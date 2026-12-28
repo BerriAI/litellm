@@ -20,7 +20,6 @@ from litellm.proxy.management.roles.exceptions import (
     refused,
     role_not_found,
     roles_unavailable,
-    unknown_permissions,
     user_not_found,
 )
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
@@ -90,24 +89,20 @@ def _require_license() -> None:
         raise license_needed()
 
 
-def _refuse_unknown(names: frozenset[str], already_stored: Iterable[str] = ()) -> None:
-    unknown: Final = names - {permission.value for permission in known_permissions(names)} - frozenset(already_stored)
-    if unknown:
-        raise unknown_permissions(unknown)
+def _ordered(permissions: Iterable[Permission]) -> tuple[Permission, ...]:
+    return tuple(sorted(permissions))
 
 
-def _names(permissions: Iterable[Permission]) -> tuple[str, ...]:
-    return tuple(sorted(permission.value for permission in permissions))
+def _stored_names(body: CreateRoleRequest) -> tuple[str, ...]:
+    return tuple(sorted(permission.value for permission in body.permissions))
 
 
 def _stored_response(role: StoredRole) -> RoleResponse:
-    known: Final = _names(known_permissions(role.permissions))
     return RoleResponse(
         role_id=role.role_id,
         name=role.name,
         description=role.description,
-        permissions=known,
-        unknown_permissions=tuple(sorted(frozenset(role.permissions) - frozenset(known))),
+        permissions=_ordered(known_permissions(role.permissions)),
         version=role.version,
     )
 
@@ -143,12 +138,12 @@ async def list_roles(admin: Administrator) -> RolesResponse:
         roles=tuple(map(_stored_response, stored)),
         templates=tuple(
             RoleTemplateResponse(
-                name=template.name, description=template.description, permissions=_names(template.permissions)
+                name=template.name, description=template.description, permissions=_ordered(template.permissions)
             )
             for template in ROLE_TEMPLATES
         ),
         permissions=tuple(
-            PermissionResponse(name=permission.value, description=info.description, trusted=info.trusted)
+            PermissionResponse(name=permission, description=info.description, trusted=info.trusted)
             for permission, info in PERMISSIONS.items()
         ),
     )
@@ -161,7 +156,7 @@ async def get_my_permissions(
     """What the dashboard offers the signed-in user. A proxy admin holds everything."""
     is_admin: Final = caller.user_role == LitellmUserRoles.PROXY_ADMIN
     return MyPermissionsResponse(
-        permissions=_names(Permission if is_admin else await permissions_from_roles(request, caller))
+        permissions=_ordered(Permission if is_admin else await permissions_from_roles(request, caller))
     )
 
 
@@ -169,9 +164,8 @@ async def get_my_permissions(
 async def create_role(body: CreateRoleRequest, admin: Administrator) -> RoleResponse:
     """Create a role from a list of permissions. Proxy admins only, and it needs an enterprise license."""
     _require_license()
-    _refuse_unknown(body.permissions)
     created: Final = await _or_unavailable(
-        admin.store.create(body.name, body.description, sorted(body.permissions), admin.name)
+        admin.store.create(body.name, body.description, _stored_names(body), admin.name)
     )
     if created is RoleWriteRefusal.NAME_TAKEN:
         raise name_taken(body.name)
@@ -185,14 +179,13 @@ async def update_role(role_id: StoredId, body: UpdateRoleRequest, admin: Adminis
     stored: Final = await _or_unavailable(admin.store.get(role_id))
     if stored is None:
         raise role_not_found(role_id)
-    # The license and the unknown names are judged against the very version the write replaces.
+    # The license is judged against the very version the write replaces.
     if stored.version != body.version:
         raise refused(RoleWriteRefusal.STALE_VERSION, role_id)
     if not body.permissions <= frozenset(stored.permissions):
         _require_license()
-    _refuse_unknown(body.permissions, already_stored=stored.permissions)
     updated: Final = await _or_unavailable(
-        admin.store.update(role_id, body.version, body.name, body.description, sorted(body.permissions), admin.name)
+        admin.store.update(role_id, body.version, body.name, body.description, _stored_names(body), admin.name)
     )
     if isinstance(updated, RoleWriteRefusal):
         raise refused(updated, role_id, body.name)

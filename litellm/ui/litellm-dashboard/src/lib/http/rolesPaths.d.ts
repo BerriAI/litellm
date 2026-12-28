@@ -69,26 +69,6 @@ declare module "./schema" {
       patch?: never;
       trace?: never;
     };
-    "/v1/mcp/toolset/addable_servers": {
-      parameters: { query?: never; header?: never; path?: never; cookie?: never };
-      get?: never;
-      put?: never;
-      post: {
-        parameters: { query?: never; header?: never; path?: never; cookie?: never };
-        requestBody: { content: { "application/json": { server_ids: string[] } } };
-        responses: {
-          200: {
-            headers: { [name: string]: unknown };
-            content: { "application/json": { server_ids: string[] } };
-          };
-        };
-      };
-      delete?: never;
-      options?: never;
-      head?: never;
-      patch?: never;
-      trace?: never;
-    };
     "/v1/mcp/server/{server_id}/tools": {
       parameters: { query?: never; header?: never; path?: never; cookie?: never };
       get: {
@@ -122,7 +102,6 @@ export interface Role {
   name: string;
   description: string;
   permissions: string[];
-  unknown_permissions: string[];
   version: number;
 }
 

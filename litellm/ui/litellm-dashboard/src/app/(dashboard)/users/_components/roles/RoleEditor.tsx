@@ -49,11 +49,10 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
   const save = useSaveRole();
   const busy = save.isPending || reload.isPending;
   const stale = isProblem(save.error, "role-changed");
-  const unknown = loaded?.unknown_permissions ?? [];
   const schema = z.object({
     name: z.string().trim().min(1, t("users.roles.editor.nameRequired")),
     description: z.string(),
-    permissions: z.array(z.string()).min(unknown.length > 0 ? 0 : 1, t("users.roles.editor.permissionsRequired")),
+    permissions: z.array(z.string()).min(1, t("users.roles.editor.permissionsRequired")),
   });
   const form = useZodForm(schema, { defaultValues: toFormValues(role) });
 
@@ -82,10 +81,9 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
 
   const submit = form.handleSubmit((values) => {
     if (reload.isPending) return;
-    const fields = { ...values, permissions: [...values.permissions, ...unknown] };
     const editing = loaded === null ? undefined : { roleId: loaded.role_id, version: loaded.version };
     save.mutate(
-      { fields, editing },
+      { fields: values, editing },
       {
         onSuccess: () => {
           toast.success(t("users.roles.toasts.saved", { name: values.name }));

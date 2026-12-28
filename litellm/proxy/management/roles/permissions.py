@@ -89,7 +89,9 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
         Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),
-        Permission.GUARDRAIL_APPROVE: PermissionInfo("Approve or reject a guardrail someone else submitted"),
+        Permission.GUARDRAIL_APPROVE: PermissionInfo(
+            "Approve or reject a guardrail someone else submitted, and see its address"
+        ),
     }
 )
 

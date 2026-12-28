@@ -22886,7 +22886,6 @@
       "title": "Roles",
       "actions": "Open actions for {{name}}",
       "view": "View",
-      "newer": "Added by a newer LiteLLM version",
       "areas": {
         "servers": "MCP servers",
         "toolsets": "Toolsets",
