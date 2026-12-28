@@ -299,13 +299,6 @@ def _build_per_user_oauth_token_store(
     return CachedOAuthTokenStore(refreshing, default_ttl_seconds=_DEFAULT_TTL_SECONDS, backend=backend), uses_redis
 
 
-def build_per_user_oauth_token_store(
-    server_lookup: ServerLookup,
-) -> CachedOAuthTokenStore:
-    store, _uses_redis = _build_per_user_oauth_token_store(server_lookup)
-    return store
-
-
 class LazyPerUserOAuthTokenStore:
     """``OAuthTokenStore`` that builds the v2-native chain on first ``fetch``.
 

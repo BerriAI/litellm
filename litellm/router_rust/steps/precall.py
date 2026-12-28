@@ -976,6 +976,8 @@ def _route_capability_resolvers() -> Mapping[str, Callable[[str, "LlmProviders"]
     return {
         "adecisions": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # litellm's config lookup
         "decisions": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
+        "asystemone": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
+        "systemone": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
     }
 
 
@@ -991,6 +993,7 @@ def serves_route_capability(handler: str | None) -> bool:
 def cannot_serve_route(deployment: Mapping[str, object], group: str, handler: str) -> bool:
     """Not ``_deployment_serves_route``: the deployment's provider has no config for the call."""
     from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
 
     resolver: Final = _route_capability_resolvers().get(handler)
     params: Final = as_str_mapping(deployment.get("litellm_params"))
@@ -999,7 +1002,9 @@ def cannot_serve_route(deployment: Mapping[str, object], group: str, handler: st
     try:
         model, provider_name = _capability_model_and_provider(params, group)
         provider: Final = next((member for member in LlmProviders if member.value == provider_name), None)
-        return provider is None or resolver(model, provider) is None
+        if provider is None:
+            return ProviderConfigManager.get_custom_provider_decisions_config(model, provider_name) is None
+        return resolver(model, provider) is None
     except Exception as e:  # noqa: BLE001  # best-effort capability filter, as the Python core keeps it
         verbose_router_logger.debug(
             "litellm.router.py::_deployment_serves_route: keeping deployment for model=%s. Got - %s", group, e

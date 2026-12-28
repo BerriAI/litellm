@@ -54,10 +54,14 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
+PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST: Final = frozenset({"openai", "custom_openai", "aiohttp_openai"})
+HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY: Final = frozenset(
+    {"api.groq.com", "generativelanguage.googleapis.com"}
+)
 PROVIDERS_SERVED_BY_THE_MISTRAL_CHAT_CONFIG: Final = frozenset({"mistral", "codestral"})
 _COMPACTION_BLOCK: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -140,33 +144,11 @@ def is_anthropic_web_search_tool(tool: Mapping[str, object]) -> bool:
     )
 
 
-def create_tool_name_mapping(
-    tools: Sequence[Mapping[str, object]],
-) -> dict[str, str]:
-    """
-    Create a mapping of truncated tool names to original names.
-
-    Args:
-        tools: List of tool definitions with 'name' field
-
-    Returns:
-        Dict mapping truncated names to original names (only for truncated tools)
-    """
-    mapping: Final[dict[str, str]] = {}
-    for tool in tools:
-        original_name = tool.get("name", "")
-        if not isinstance(original_name, str):
-            continue
-        truncated_name = truncate_tool_name(original_name)
-        if truncated_name != original_name:
-            mapping[truncated_name] = original_name
-    return mapping
-
-
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     anthropic_inline_document,
+    is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -398,6 +380,19 @@ def _keeps_encrypted_reasoning_for_responses(
         reasoning_effort=route.reasoning_effort,
         reasoning_summary=route.reasoning_summary,
         api_base=route.api_base,
+    )
+
+
+def derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+    model: str | None,
+    custom_llm_provider: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    route: ChatRouteInputs,
+) -> bool:
+    return (
+        custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST
+        and resolved_openai_api_host(route.api_base) in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
+        and not _keeps_encrypted_reasoning_for_responses(model, custom_llm_provider, deployment_model_info, route)
     )
 
 
@@ -1126,7 +1121,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
@@ -1874,20 +1868,25 @@ class LiteLLMAnthropicMessagesAdapter:
             translate_bare_output_effort=translate_bare_output_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
+        route: Final = ChatRouteInputs(
+            tools=new_kwargs.get("tools"),
+            reasoning_effort=new_kwargs.get("reasoning_effort"),
+            api_base=api_base,
+            thinking=anthropic_message_request.get("thinking"),
+            reasoning_summary=reasoning_summary,
+        )
         new_messages: Final = self.translate_anthropic_messages_to_openai(
             messages=messages_list,
             model=anthropic_message_request.get("model"),
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=deployment_model_info,
             preserve_midturn_system=preserve_midturn_system,
-            route=ChatRouteInputs(
-                tools=new_kwargs.get("tools"),
-                reasoning_effort=new_kwargs.get("reasoning_effort"),
-                api_base=api_base,
-                thinking=anthropic_message_request.get("thinking"),
-                reasoning_summary=reasoning_summary,
-            ),
+            route=route,
         )
+        if "prompt_cache_key" in new_kwargs and derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+            new_kwargs["model"], custom_llm_provider, deployment_model_info, route
+        ):
+            del new_kwargs["prompt_cache_key"]
         ## ADD SYSTEM MESSAGE TO MESSAGES
         self._add_system_message_to_messages(
             new_messages, anthropic_message_request, custom_llm_provider, deployment_base_model(deployment_model_info)
@@ -1960,14 +1959,24 @@ class LiteLLMAnthropicMessagesAdapter:
             case "text":
                 text: Final = tool_result_text_part(block)
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
-            case "image" | "document":
+            case "image":
                 return self._source_image_url_part(block.get("source"))
+            case "document":
+                return self._tool_result_document_part(block)
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
                     type="tool_reference", tool_name=str(block.get("tool_name") or "")
                 )
             case _:
                 return None
+
+    def _tool_result_document_part(
+        self, document: Mapping[str, object]
+    ) -> ChatCompletionFileObject | ChatCompletionImageObject | None:
+        part: Final = self._translate_anthropic_document_to_openai(document)
+        if part is None or part["type"] == "image_url" or is_pdf_file_part(part):
+            return part
+        return self._source_image_url_part(document.get("source"))
 
     def _translate_anthropic_document_to_openai(
         self, document: Mapping[str, object]

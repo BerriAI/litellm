@@ -4,6 +4,7 @@ import { parseAsInteger, parseAsString, parseAsStringLiteral, useQueryStates } f
 import { useTranslation } from "react-i18next";
 
 import { useMCPToolCalls } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolCalls";
+import BetaBadge from "@/components/BetaBadge";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,8 +13,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { displayTimestamp } from "@/i18n/displayDate";
-import type { ToolCall } from "@/lib/http/rolesPaths";
+import type { components } from "@/lib/http/schema";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
+
+type ToolCall = components["schemas"]["ToolCall"];
 
 const STATUSES = ["all", "success", "failure"] as const;
 const DAY_RANGES = [1, 7, 30] as const;
@@ -69,7 +72,9 @@ export const MCPActivityTab = () => {
     <div className="mt-4 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold">{t("mcpServers.activityTab.title")}</h2>
+          <h2 className="text-base font-semibold">
+            <BetaBadge>{t("mcpServers.activityTab.title")}</BetaBadge>
+          </h2>
           <p className="text-sm text-muted-foreground">{t("mcpServers.activityTab.description")}</p>
         </div>
         <Button variant="outline" size="sm" disabled={query.isFetching} onClick={() => void query.refetch()}>

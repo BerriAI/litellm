@@ -16,6 +16,7 @@ use crate::{
 use super::request::{Body, InvokeRequestSettings};
 
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
+const THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
 const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
@@ -56,11 +57,14 @@ fn on_provider(beta: &str, provider: BetaProvider) -> Option<String> {
 fn model_specific_anthropic_betas(
     capabilities: &MessagesModelCapabilities,
 ) -> BTreeSet<&'static str> {
-    if capabilities.bedrock.supports_per_turn_control {
-        BTreeSet::from([PER_TURN_CONTROL])
-    } else {
-        BTreeSet::new()
-    }
+    let bedrock = &capabilities.bedrock;
+    [
+        (PER_TURN_CONTROL, bedrock.supports_per_turn_control),
+        (THINKING_TOKEN_COUNT, bedrock.supports_thinking_token_count),
+    ]
+    .into_iter()
+    .filter_map(|(beta, supported)| supported.then_some(beta))
+    .collect()
 }
 
 fn header_value<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
@@ -370,7 +374,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         &outgoing_tools,
         &messages,
     ));
-    if injected_thinking {
+    if injected_thinking && settings.adds_interleaved_beta_for_injected_thinking {
         betas.insert("interleaved-thinking-2025-05-14".into());
     }
     if eager_input_streaming_used(&outgoing_tools)? {
@@ -522,7 +526,7 @@ mod tests {
     #[case::unknown_beta_dropped("not-a-real-beta-2099-01-01", Value::Null)]
     #[case::dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
-        Value::Null
+        json!(["interleaved-thinking-2025-05-14"])
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -583,9 +587,46 @@ mod tests {
         );
         assert_eq!(
             body["anthropic_beta"],
-            json!(["dangerous-tool-use-2026-09-03"])
+            json!([
+                "dangerous-tool-use-2026-09-03",
+                "interleaved-thinking-2025-05-14"
+            ])
         );
         assert_eq!(body["safeguards"], json!({"mode": "block"}));
+    }
+
+    #[rstest]
+    #[case::flagged(
+        true,
+        json!(["thinking-token-count-2026-05-13"]),
+        Some("thinking-token-count-2026-05-13")
+    )]
+    #[case::not_flagged(false, Value::Null, None)]
+    fn thinking_token_count_is_kept_only_where_the_model_flags_it(
+        #[case] supports_thinking_token_count: bool,
+        #[case] expected: Value,
+        #[case] header: Option<&str>,
+    ) {
+        let (body, headers) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_thinking_token_count,
+                ..BedrockCapabilities::default()
+            }),
+            Some("thinking-token-count-2026-05-13"),
+            false,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value.as_str()),
+            header
+        );
     }
 
     #[rstest]
