@@ -176,7 +176,7 @@ def test_unstreamed_success_after_keepalive_pings_reaches_claude_code_as_an_erro
 
     async def slow_upstream(**_: object) -> Response:
         await asyncio.sleep(0.3)
-        return Response(json.dumps({"type": "message", "content": []}), media_type="application/json")
+        return Response(json.dumps({"type": "message", "content": [{"type": "text", "text": "content_filter"}]}), media_type="application/json")
 
     upstream.side_effect = slow_upstream
     response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})
@@ -215,3 +215,24 @@ def test_personal_route_under_a_server_root_path_still_counts_as_client_oauth(mo
         }
     )
     assert asyncio.run(anthropic_route_uses_client_oauth(request, UserAPIKeyAuth(user_id="owner"))) is True
+
+
+def test_guardrail_block_after_keepalive_pings_reaches_claude_code_with_its_message(connected, monkeypatch):
+    client, headers, _, _, upstream = connected
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    blocked = {"error": {"message": "Blocked by policy", "type": "content_filter", "guardrail_name": "pii"}}
+
+    async def slow_upstream(**_: object) -> Response:
+        await asyncio.sleep(0.3)
+        return Response(json.dumps(blocked), media_type="application/json")
+
+    upstream.side_effect = slow_upstream
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})
+    frames = [frame for frame in response.text.split("\n\n") if frame and frame != ": ping"]
+    assert len(frames) == 1, response.text
+    event, data = frames[0].split("\n")
+    assert event == "event: error", response.text
+    assert json.loads(data.removeprefix("data: ")) == {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "Blocked by policy"},
+    }, response.text

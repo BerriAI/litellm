@@ -88,6 +88,14 @@ def _late_body_frames(produced: object) -> tuple[bytes, ...]:
     body: Final = bytes(produced.body).decode("utf-8", "replace") if isinstance(produced, Response) else ""
     if isinstance(produced, Response) and produced.status_code >= 400:
         return (anthropic_error_sse_frame(status_code=produced.status_code, raw_message=body).encode(),)
+    from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
+
+    parsed: Final = safe_json_loads_value(body)
+    error: Final = _INFO.validate_python(parsed).get("error") if isinstance(parsed, dict) else None
+    blocked: Final = _INFO.validate_python(error) if isinstance(error, dict) else {}
+    if blocked.get("type") == "content_filter":
+        message: Final = str(blocked.get("message") or "Response blocked by guardrail")
+        return (anthropic_error_sse_frame(status_code=400, raw_message=message).encode(),)
     unstreamed: Final = anthropic_error_sse_frame(
         status_code=502, raw_message="Anthropic answered a streamed request without an event stream."
     )
