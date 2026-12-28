@@ -33,6 +33,7 @@ type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
 const NO_STATUSES: HealthStatusMap = {};
+const STORED_CHECK_UNKNOWN = "";
 const HEALTH_STATUSES_KEY = ["modelHealthStatuses"];
 const LIST_MODELS_KEY = ["modelHealthStatuses", "listModels"];
 
@@ -48,11 +49,7 @@ const useModelHealthStatuses = () => {
       queryClient.setQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY, (prev) => update(prev ?? NO_STATUSES)),
     [queryClient],
   );
-  const getStatuses = useCallback(
-    () => queryClient.getQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY) ?? NO_STATUSES,
-    [queryClient],
-  );
-  return [data, setStatuses, getStatuses] as const;
+  return [data, setStatuses] as const;
 };
 
 const STATUS_TO_ERROR: Record<string, string> = {
@@ -165,6 +162,22 @@ const checkedAtOr = (checkedAt: string | null | undefined, fallback: string): st
 const lastSuccessAtOr = (checkData: LatestHealthCheck, fallback: string): string =>
   checkData.status === "healthy" ? checkedAtOr(checkData.checked_at, fallback) : fallback;
 
+const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
+  ...(current ?? { lastCheck: "None", lastSuccess: "None" }),
+  status: "checking",
+  loading: true,
+  replacedStoredCheck: current?.replacedStoredCheck ?? current?.lastCheck ?? STORED_CHECK_UNKNOWN,
+});
+
+const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus => {
+  if (!current) return stored;
+  if (current.replacedStoredCheck === STORED_CHECK_UNKNOWN)
+    return { ...current, replacedStoredCheck: stored.lastCheck };
+
+  const hasNewStoredCheck = stored.lastCheck !== "None" && stored.lastCheck !== current.replacedStoredCheck;
+  return current.loading || !hasNewStoredCheck ? current : stored;
+};
+
 interface HealthCheckComponentProps {
   accessToken: string | null;
   modelData: any;
@@ -192,7 +205,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useModelHealthStatuses();
+  const [modelHealthStatuses, setModelHealthStatuses] = useModelHealthStatuses();
   const { mutateAsync: listAllModels } = useMutation({ mutationKey: LIST_MODELS_KEY, mutationFn: fetchAllModelIds });
   const isListingModels = useIsMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
@@ -214,7 +227,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
     const initializeHealthStatuses = async () => {
       const healthStatusMap: HealthStatusMap = {};
-      const statusesBeforeLoad = getModelHealthStatuses();
 
       // Initialize all models with default state using model ids
       modelData.data.forEach((model: any) => {
@@ -267,18 +279,18 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
 
       setModelHealthStatuses((prev) => ({
-        ...healthStatusMap,
+        ...prev,
         ...Object.fromEntries(
-          Object.entries(prev).filter(([modelId, current]) => {
-            const hasStoredCheck = (healthStatusMap[modelId]?.lastCheck ?? "None") !== "None";
-            return current.loading || !hasStoredCheck || current !== statusesBeforeLoad[modelId];
-          }),
+          Object.entries(healthStatusMap).map(([modelId, stored]) => [
+            modelId,
+            mergeStoredStatus(prev[modelId], stored),
+          ]),
         ),
       }));
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData, setModelHealthStatuses, getModelHealthStatuses]);
+  }, [accessToken, modelData, setModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
@@ -286,11 +298,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
       setModelHealthStatuses((prev) => ({
         ...prev,
-        [modelId]: {
-          ...prev[modelId],
-          loading: true,
-          status: "checking",
-        },
+        [modelId]: startChecking(prev[modelId]),
       }));
 
       try {
@@ -306,6 +314,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "unhealthy",
               lastCheck: currentTime,
+              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: prev[modelId]?.lastSuccess || "None",
               loading: false,
               error: errorMessage,
@@ -318,6 +327,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "healthy",
               lastCheck: currentTime,
+              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: currentTime,
               loading: false,
               successResponse: response,
@@ -354,6 +364,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           [modelId]: {
             status: "unhealthy",
             lastCheck: currentTime,
+            replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
             lastSuccess: prev[modelId]?.lastSuccess || "None",
             loading: false,
             error: errorMessage,
@@ -376,9 +387,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
     setModelHealthStatuses((prev) => ({
       ...prev,
-      ...Object.fromEntries(
-        modelsToCheck.map((modelId) => [modelId, { ...prev[modelId], loading: true, status: "checking" }]),
-      ),
+      ...Object.fromEntries(modelsToCheck.map((modelId) => [modelId, startChecking(prev[modelId])])),
     }));
 
     const checkModel = async (modelId: string) => {
@@ -397,6 +406,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "unhealthy",
               lastCheck: currentTime,
+              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: prev[modelId]?.lastSuccess || "None",
               loading: false,
               error: errorMessage,
@@ -409,6 +419,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "healthy",
               lastCheck: currentTime,
+              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: currentTime,
               loading: false,
               successResponse: response,
@@ -425,6 +436,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           [modelId]: {
             status: "unhealthy",
             lastCheck: currentTime,
+            replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
             lastSuccess: prev[modelId]?.lastSuccess || "None",
             loading: false,
             error: errorMessage,
