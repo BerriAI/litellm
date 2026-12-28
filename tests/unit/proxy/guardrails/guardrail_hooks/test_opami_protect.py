@@ -124,10 +124,12 @@ def _guardrail(api: FakeOpami, **options: object) -> OpamiProtectGuardrail:
 class Proxy:
     """One request through LiteLLM's own proxy hooks, the way every route reaches a guardrail."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, guardrail: OpamiProtectGuardrail, route: str) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, guardrail: OpamiProtectGuardrail, route: str, key: str | None = None
+    ) -> None:
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
         self.logging = ProxyLogging(user_api_key_cache=DualCache())
-        self.auth = UserAPIKeyAuth(request_route=route)
+        self.auth = UserAPIKeyAuth(request_route=route, api_key=key)
 
     async def hide(self, data: dict, call_type: str = "acompletion") -> dict:
         return await self.logging.pre_call_hook(user_api_key_dict=self.auth, data=data, call_type=call_type)
@@ -681,9 +683,11 @@ async def test_a_process_makes_at_most_four_calls_at_once(monkeypatch):
 @pytest.mark.asyncio
 async def test_parallel_requests_never_see_each_others_names(monkeypatch):
     names = {f"Person Number{index:02d}": "PERSON" for index in range(50)}
-    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(names)), "/v1/chat/completions")
+    guardrail = _guardrail(FakeOpami(names))
+    keys = [Proxy(monkeypatch, guardrail, "/v1/chat/completions", key=key) for key in ("<KEY_ONE>", "<KEY_TWO>")]
 
     async def round_trip(name: str) -> str:
+        proxy = keys[int(name[-1]) % 2]
         data = _chat(f"Call {name}")
         sent = await proxy.hide(data)
         assert sent["messages"][0]["content"] == "Call [PERSON_1]"
@@ -880,16 +884,71 @@ async def _hidden_chat(monkeypatch: pytest.MonkeyPatch, *contents: str, **extra:
 ANSWER: Final = "Hi [PERSON_1] and [PERSON_2]! [x] [PERSON_9] ["
 
 
+def _no_half_label(pieces: Sequence[str]) -> bool:
+    return not [p for p in pieces if "[PERSON_1" in p or "[PERSON_2" in p or p.endswith("[PERS")]
+
+
 @pytest.mark.asyncio
 async def test_a_stream_cut_anywhere_never_shows_half_a_label(monkeypatch):
-    for cut in range(len(ANSWER) + 1):
+    arguments = '{"a": "[PERSON_2]", "b": "[PERSON_1]", "c": "["}'
+    restored = "Hi Ana Silva and Bruno Costa! [x] [PERSON_9] ["
+
+    def chunk(part: slice, finish: str | None = None) -> ModelResponseStream:
+        call = ChatCompletionDeltaToolCall(index=0, function=Function(name=None, arguments=arguments[part]))
+        return ModelResponseStream(
+            choices=[
+                StreamingChoices(index=0, delta=Delta(content=ANSWER[part], tool_calls=[call]), finish_reason=finish),
+                StreamingChoices(index=1, delta=Delta(content=ANSWER[part]), finish_reason=finish),
+            ]
+        )
+
+    for cut in range(max(len(ANSWER), len(arguments)) + 1):
         proxy, data = await _hidden_chat(monkeypatch, "Ana Silva, Bruno Costa")
 
-        out = await proxy.stream(data, [_chunk(ANSWER[:cut]), _chunk(ANSWER[cut:]), _chunk(finish_reason="stop")])
+        out = await proxy.stream(data, [chunk(slice(cut)), chunk(slice(cut, None), finish="tool_calls")])
 
-        pieces = _joined(out, _content)
-        assert "".join(pieces) == "Hi Ana Silva and Bruno Costa! [x] [PERSON_9] [", cut
-        assert not [p for p in pieces if "[PERSON_1" in p or "[PERSON_2" in p or p.endswith("[PERS")], cut
+        first, second = _joined(out, _content), _joined(out, _content, index=1)
+        sent_arguments = _joined(out, _arguments)
+        assert "".join(first) == "".join(second) == restored, cut
+        assert json.loads("".join(sent_arguments)) == {"a": "Bruno Costa", "b": "Ana Silva", "c": "["}, cut
+        assert _no_half_label(first) and _no_half_label(second) and _no_half_label(sent_arguments), cut
+
+
+@pytest.mark.asyncio
+async def test_native_streams_cut_anywhere_never_show_half_a_label(monkeypatch):
+    for cut in range(len(ANSWER) + 1):
+        parts = (ANSWER[:cut], ANSWER[cut:])
+        messages = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/messages")
+        message_data = {**_chat("Ana Silva, Bruno Costa"), "stream": True}
+        await messages.hide(message_data, "anthropic_messages")
+        frames = [
+            _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}})
+            for part in parts
+        ]
+        out = await messages.stream(message_data, [*frames, _sse({"type": "content_block_stop", "index": 0})])
+
+        responses = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/responses")
+        response_data = {"model": "m", "input": "Ana Silva, Bruno Costa", "stream": True}
+        await responses.hide(response_data, "aresponses")
+        events = await responses.stream(
+            response_data,
+            [
+                OutputTextDeltaEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+                    item_id="msg_1",
+                    output_index=0,
+                    content_index=0,
+                    delta=part,
+                )
+                for part in parts
+            ],
+        )
+
+        frame_texts = [_sse_deltas([frame], "text") for frame in out]
+        deltas = [event.delta for event in events]
+        expected = "Hi Ana Silva and Bruno Costa! [x] [PERSON_9] ["
+        assert "".join(frame_texts) == "".join(deltas) == expected, cut
+        assert _no_half_label(frame_texts) and _no_half_label(deltas), cut
 
 
 @pytest.mark.asyncio
