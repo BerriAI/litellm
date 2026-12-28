@@ -11,13 +11,13 @@
           "gzip,deflate"
         ],
         "anthropic-beta": [
-          "context-1m-2025-08-07"
+          "context-1m-2025-08-07,interleaved-thinking-2025-05-14"
         ],
         "authorization": [
           "AWS4-HMAC-SHA256 Credential=<aws-access-key-id>/<date>/us-west-2/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=<signature>"
         ],
         "content-length": [
-          "145"
+          "179"
         ],
         "content-type": [
           "application/json"
@@ -39,7 +39,8 @@
         "max_tokens": 16,
         "anthropic_version": "bedrock-2023-05-31",
         "anthropic_beta": [
-          "context-1m-2025-08-07"
+          "context-1m-2025-08-07",
+          "interleaved-thinking-2025-05-14"
         ]
       }
     }

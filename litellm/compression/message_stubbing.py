@@ -128,7 +128,71 @@ def stub_message(message: Mapping[str, object], key: str) -> dict[str, object]:
     return dict(_replace_message_text(message, stub_content))
 
 
-def truncate_message(message: Mapping[str, object], max_tokens: int) -> dict[str, object]:
+TRUNCATION_MARKER: Final = "...[truncated for context window]..."
+
+
+def with_retrieval_hint(truncated: str, key: str) -> str:
+    return truncated.replace(
+        TRUNCATION_MARKER,
+        f'...[truncated for context window, call litellm_content_retrieve on "{key}" for the full text]...',
+        1,
+    )
+
+
+def add_retrieval_hint_to_message(message: Mapping[str, object], key: str) -> dict[str, object] | None:
+    text: Final = _raw_message_text(message)
+    if TRUNCATION_MARKER not in text:
+        return None
+    return dict(_replace_message_text(message, with_retrieval_hint(text, key)))
+
+
+UNREADABLE_TOOL_RESULT_STUB: Final = (
+    "[Compressed after you read it: this tool result held an image or file that is no longer in the conversation.]"
+)
+
+
+def stub_tool_result_text(content: str, key: str) -> str:
+    """
+    Stub for a tool result the model already read, worded so it does not take the stub for what the tool returned.
+    """
+    line_count: Final = content.count("\n") + 1
+    return (
+        f"[Compressed after you read it: this tool result had {line_count} lines. "
+        f'Call litellm_content_retrieve on "{key}" to read it again.]'
+    )
+
+
+NON_TEXT_REMOVED_NOTE: Final = (
+    "[Compressed after you read it: a part of this message that was not text, such as an image, is no longer here.]"
+)
+
+
+def _shortened_text(content: str, max_tokens: int) -> str:
+    # Rough conversion: 1 token ≈ 3 characters
+    target_chars: Final = max(100, max_tokens * 3)
+
+    if len(content) <= target_chars:
+        return content
+
+    lines: Final = content.split("\n")
+
+    # Estimate target line count from character budget
+    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
+    target_lines: Final = max(2, target_chars // avg_line_len)
+
+    if len(lines) <= target_lines:
+        return content
+
+    first_count: Final = (target_lines * 7) // 10
+    last_count: Final = target_lines - first_count
+    return "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
+
+
+def truncate_message(
+    message: Mapping[str, object],
+    max_tokens: int,
+    notes_removed_parts: bool = True,
+) -> dict[str, object]:
     """
     Truncate a message's content to approximately max_tokens by keeping
     the first 70% and last 30% of lines with a separator in between.
@@ -140,26 +204,27 @@ def truncate_message(message: Mapping[str, object], max_tokens: int) -> dict[str
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
-    content: Final = _raw_message_text(message)
+    if message.get("type") in _RESPONSES_TOOL_OUTPUT_TYPES:
+        shortened_output: Final = _shortened_text(_raw_message_text(message), max_tokens)
+        return dict(_replace_message_text(message, shortened_output))
 
-    # Rough conversion: 1 token ≈ 3 characters
-    target_chars: Final = max(100, max_tokens * 3)
+    content: Final = message.get("content", "")
+    if not isinstance(content, list):
+        return {**message, "content": _shortened_text(str(content), max_tokens)}
 
-    if len(content) <= target_chars:
-        return dict(_replace_message_text(message, content))
+    if _is_responses_structured_content(content):
+        shortened_structured: Final = _shortened_text(_raw_message_text(message), max_tokens)
+        drops_structured_non_text: Final = notes_removed_parts and any(
+            isinstance(p, dict) and p.get("type") not in _RESPONSES_STRUCTURED_BLOCK_TYPES for p in content
+        )
+        final_text: Final = (
+            f"{shortened_structured}\n{NON_TEXT_REMOVED_NOTE}" if drops_structured_non_text else shortened_structured
+        )
+        return dict(_replace_message_text(message, final_text))
 
-    lines: Final = content.split("\n")
-
-    # Estimate target line count from character budget
-    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
-    target_lines: Final = max(2, target_chars // avg_line_len)
-
-    if len(lines) <= target_lines:
-        return dict(_replace_message_text(message, content))
-
-    first_count: Final = (target_lines * 7) // 10
-    last_count: Final = target_lines - first_count
-    truncated: Final = (
-        "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])
+    text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    shortened: Final = _shortened_text(text, max_tokens)
+    drops_non_text: Final = notes_removed_parts and any(
+        isinstance(p, dict) and p.get("type") != "text" for p in content
     )
-    return dict(_replace_message_text(message, truncated))
+    return {**message, "content": f"{shortened}\n{NON_TEXT_REMOVED_NOTE}" if drops_non_text else shortened}

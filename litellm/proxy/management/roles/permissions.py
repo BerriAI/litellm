@@ -1,4 +1,4 @@
-"""What a role can contain, which roles ship with LiteLLM, and what an operation asks of a caller. No I/O."""
+"""What a role can contain, which templates a role can start from, and what an operation asks of a caller. No I/O."""
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -39,8 +39,7 @@ class PermissionInfo:
 
 
 @dataclass(frozen=True, slots=True)
-class BuiltInRole:
-    role_id: str
+class RoleTemplate:
     name: str
     description: str
     permissions: frozenset[Permission]
@@ -81,7 +80,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         ),
         Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
         Permission.MCP_TOOLSET_WRITE: PermissionInfo("Create, change and delete toolsets", trusted=True),
-        Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers, with their full URL"),
+        Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers and their addresses"),
         Permission.MCP_SUBMISSION_DECIDE: PermissionInfo("Approve or reject a server someone else submitted"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
@@ -90,7 +89,9 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
         Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),
-        Permission.GUARDRAIL_APPROVE: PermissionInfo("Approve or reject a guardrail someone else submitted"),
+        Permission.GUARDRAIL_APPROVE: PermissionInfo(
+            "Approve or reject a guardrail someone else submitted, and see its address"
+        ),
     }
 )
 
@@ -101,37 +102,26 @@ _INSPECTOR: Final = _VIEWER | {
     Permission.MCP_SERVER_HEALTH_RUN,
 }
 
-BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
-    {
-        role.role_id: role
-        for role in (
-            BuiltInRole("mcp-viewer", "MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
-            BuiltInRole(
-                "mcp-operator",
-                "MCP Operator",
-                "Watches servers and tunes their limits",
-                _INSPECTOR | {Permission.MCP_SERVER_LIMITS_UPDATE},
-            ),
-            BuiltInRole(
-                "mcp-auditor",
-                "MCP Auditor",
-                "Reads tool calls and the history of changes",
-                _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
-            ),
-            BuiltInRole(
-                "mcp-security-reviewer",
-                "MCP Security Reviewer",
-                "Approves or rejects submitted servers",
-                _INSPECTOR | {Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE},
-            ),
-            BuiltInRole(
-                "mcp-admin",
-                "MCP Admin",
-                "Manages everything in MCP that does not need a proxy admin",
-                frozenset(permission for permission in Permission if permission.value.startswith("mcp.")),
-            ),
-        )
-    }
+ROLE_TEMPLATES: Final = (
+    RoleTemplate("MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
+    RoleTemplate(
+        "MCP Operator", "Watches servers and tunes their limits", _INSPECTOR | {Permission.MCP_SERVER_LIMITS_UPDATE}
+    ),
+    RoleTemplate(
+        "MCP Auditor",
+        "Reads tool calls and the history of changes",
+        _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
+    ),
+    RoleTemplate(
+        "MCP Security Reviewer",
+        "Approves or rejects submitted servers",
+        _INSPECTOR | {Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE},
+    ),
+    RoleTemplate(
+        "MCP Admin",
+        "Manages everything in MCP that does not need a proxy admin",
+        frozenset(permission for permission in Permission if permission.value.startswith("mcp.")),
+    ),
 )
 
 _BY_NAME: Final = MappingProxyType({permission.value: permission for permission in Permission})

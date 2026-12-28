@@ -442,6 +442,47 @@ describe("Settings", () => {
     expect(setCallbacksCall).not.toHaveBeenCalled();
   });
 
+  it("loads the callback field details on retry, so an edit after a failed load saves under the right names", async () => {
+    mockGetCallbacksCall.mockRejectedValueOnce(new Error("database unavailable"));
+    mockGetCallbackConfigsCall.mockRejectedValueOnce(new Error("database unavailable"));
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    const notice = await screen.findByRole("alert");
+
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [{ name: "langfuse", variables: { LANGFUSE_HOST: "https://test.langfuse.com" } }],
+      available_callbacks: {
+        langfuse: {
+          litellm_callback_name: "langfuse",
+          litellm_callback_params: ["LANGFUSE_HOST"],
+          ui_callback_name: "Langfuse",
+        },
+      },
+      alerts: [],
+    });
+    mockGetCallbackConfigsCall.mockResolvedValue([
+      {
+        id: "langfuse",
+        displayName: "Langfuse",
+        dynamic_params: { langfuse_host: { type: "text", ui_name: "Host URL", required: false } },
+      },
+    ]);
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+
+    await user.click(screen.getByRole("tab", { name: "Logging Callbacks" }));
+    await user.click(await screen.findByTestId("callback-actions-langfuse-success"));
+    await user.click(await screen.findByTestId("callback-action-edit"));
+    fireEvent.change(await screen.findByLabelText("Host URL"), { target: { value: "https://edited.langfuse.com" } });
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() =>
+      expect(vi.mocked(setCallbacksCall)).toHaveBeenCalledWith("token", {
+        environment_variables: { callback: "langfuse", langfuse_host: "https://edited.langfuse.com" },
+        litellm_settings: { success_callback: ["langfuse"] },
+      }),
+    );
+  });
+
   it("keeps Save disabled while a save is running", async () => {
     const pending = Promise.withResolvers<void>();
     vi.mocked(setCallbacksCall).mockReturnValueOnce(pending.promise);

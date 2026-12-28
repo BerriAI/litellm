@@ -11,8 +11,9 @@ from typing_extensions import override
 from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
-from litellm.proxy.control_plane.proxy.allowlist import mounted_dataplane_routes
+from litellm.proxy.control_plane.proxy.allowlist import DataplaneRoute, mounted_dataplane_routes, route_table
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
@@ -75,6 +76,23 @@ def test_a_pass_through_takes_the_path_of_a_route_that_is_off(
 
 
 @pytest.mark.parametrize(("route_class", "turn"), _SWITCHED)
+def test_a_route_that_is_off_answers_404_itself_to_a_caller_that_wants_only_the_route(
+    monkeypatch: pytest.MonkeyPatch, route_class: type[APIRoute], turn: Callable[[pytest.MonkeyPatch, bool], None]
+) -> None:
+    turn(monkeypatch, False)
+    app: Final = _app(route_class)
+    assert SafeRouteAdder.add_api_route_if_not_exists(app, _PATH, _target, ["POST"])
+    own_route_only: Final = {"X-LiteLLM-Own-Route-Only": "true"}
+
+    # A control plane sends this, since the switch can turn off after it read it on.
+    refused: Final = TestClient(app).post(_PATH, headers=own_route_only)
+    assert (refused.status_code, refused.json()) == (404, {"detail": "Not Found"})
+    assert TestClient(app).post(_PATH).json() == "target"
+    turn(monkeypatch, True)
+    assert TestClient(app).post(_PATH, headers=own_route_only).json() == "hidden"
+
+
+@pytest.mark.parametrize(("route_class", "turn"), _SWITCHED)
 def test_no_pass_through_takes_the_path_of_a_route_that_is_on(
     monkeypatch: pytest.MonkeyPatch, route_class: type[APIRoute], turn: Callable[[pytest.MonkeyPatch, bool], None]
 ) -> None:
@@ -113,7 +131,7 @@ def test_the_api_docs_list_a_released_route_that_is_off(route_class: type[Switch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route_class", "listed"), _LISTING)
-async def test_the_proxy_and_the_control_plane_list_a_released_route(
+async def test_the_proxy_lists_a_released_route_and_the_control_plane_leaves_out_one_whose_switch_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch, route_class: type[SwitchedRoute], listed: bool
 ) -> None:
     route: Final = route_class(_PATH, _hidden, methods=["POST"])
@@ -122,4 +140,22 @@ async def test_the_proxy_and_the_control_plane_list_a_released_route(
     served: Final = await proxy_server.get_routes()
 
     assert (_PATH in {entry["path"] for entry in served["routes"]}) is listed
-    assert (route in mounted_dataplane_routes()) is listed
+    # While it is off its path goes to a pass-through, which the control plane must not reach.
+    assert route not in mounted_dataplane_routes()
+
+
+class _ReportedRoute(_ThirdFeatureRoute):
+    ui_setting = "third_feature"
+
+
+def test_the_control_plane_carries_a_switched_route_with_the_setting_that_reports_its_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route: Final = _ReportedRoute(
+        _PATH, _hidden, methods=["POST"], openapi_extra=route_category(RouteCategory.MANAGEMENT)
+    )
+    monkeypatch.setattr(proxy_server.app.router, "routes", [*proxy_server.app.router.routes, route])
+
+    assert DataplaneRoute(_PATH, ("POST",), RouteCategory.MANAGEMENT, "third_feature") in route_table(
+        mounted_dataplane_routes()
+    )

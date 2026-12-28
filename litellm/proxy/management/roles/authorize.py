@@ -11,14 +11,12 @@ from typing_extensions import ParamSpec
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.models.role import HeldRole
 from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management.roles.permissions import (
-    BUILT_IN_ROLES,
     Needs,
     NeedsPermissions,
     Permission,
@@ -34,6 +32,7 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_CONNECTION_UPDATE,
+        Permission.MCP_SERVER_CREATE,
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SERVER_LIMITS_UPDATE,
         Permission.MCP_SERVER_METADATA_UPDATE,
@@ -41,6 +40,8 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_SERVER_DELETE,
+        Permission.MCP_SUBMISSION_DECIDE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,
@@ -76,11 +77,6 @@ def _warn_not_set_up() -> None:
     )
 
 
-def _granted(role: HeldRole) -> frozenset[Permission]:
-    built_in: Final = BUILT_IN_ROLES.get(role.role_id)
-    return built_in.permissions if built_in is not None else known_permissions(role.permissions or ())
-
-
 def _is_the_person(caller: UserAPIKeyAuth) -> bool:
     """Someone who signed in, or whom an admin's key acts for. No other virtual key carries a person's roles."""
     if caller.agent_id is not None:
@@ -111,7 +107,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
                 "Could not read the caller's roles (%s), so they add nothing to this request", type(exc).__name__
             )
         return frozenset()
-    granted: Final = frozenset(chain.from_iterable(map(_granted, roles)))
+    granted: Final = frozenset(chain.from_iterable(known_permissions(role.permissions or ()) for role in roles))
     return granted - _NOT_FOR_LIMITED_KEYS if attribute_or_none(caller, "allowed_routes") else granted
 
 
