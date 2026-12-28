@@ -13,7 +13,6 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.administrator import built_in_admin_ids, is_proxy_admin_now
 from litellm.proxy.management.roles.authorize import permissions_from_roles
 from litellm.proxy.management.roles.exceptions import (
-    built_in_role,
     license_needed,
     name_taken,
     no_database,
@@ -26,9 +25,8 @@ from litellm.proxy.management.roles.exceptions import (
 )
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.management.roles.permissions import (
-    BUILT_IN_ROLES,
     PERMISSIONS,
-    BuiltInRole,
+    ROLE_TEMPLATES,
     Permission,
     known_permissions,
 )
@@ -41,6 +39,7 @@ from litellm.proxy.management.roles.schemas import (
     PermissionResponse,
     RoleResponse,
     RolesResponse,
+    RoleTemplateResponse,
     UpdateRoleRequest,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
@@ -97,23 +96,8 @@ def _refuse_unknown(names: frozenset[str], already_stored: Iterable[str] = ()) -
         raise unknown_permissions(unknown)
 
 
-def _refuse_built_in_name(name: str) -> None:
-    if name.casefold() in {role.name.casefold() for role in BUILT_IN_ROLES.values()}:
-        raise name_taken(name)
-
-
 def _names(permissions: Iterable[Permission]) -> tuple[str, ...]:
     return tuple(sorted(permission.value for permission in permissions))
-
-
-def _built_in_response(role: BuiltInRole) -> RoleResponse:
-    return RoleResponse(
-        role_id=role.role_id,
-        name=role.name,
-        description=role.description,
-        permissions=_names(role.permissions),
-        built_in=True,
-    )
 
 
 def _stored_response(role: StoredRole) -> RoleResponse:
@@ -124,7 +108,6 @@ def _stored_response(role: StoredRole) -> RoleResponse:
         description=role.description,
         permissions=known,
         unknown_permissions=tuple(sorted(frozenset(role.permissions) - frozenset(known))),
-        built_in=False,
         version=role.version,
     )
 
@@ -154,10 +137,16 @@ async def _audit(
 
 @router.get("/roles")
 async def list_roles(admin: Administrator) -> RolesResponse:
-    """List the built-in roles, the custom roles and every permission a role can contain. Proxy admins only."""
+    """List the roles, the templates to start one from and every permission a role can contain. Proxy admins only."""
     stored: Final = await _or_unavailable(admin.store.list_roles())
     return RolesResponse(
-        roles=(*map(_built_in_response, BUILT_IN_ROLES.values()), *map(_stored_response, stored)),
+        roles=tuple(map(_stored_response, stored)),
+        templates=tuple(
+            RoleTemplateResponse(
+                name=template.name, description=template.description, permissions=_names(template.permissions)
+            )
+            for template in ROLE_TEMPLATES
+        ),
         permissions=tuple(
             PermissionResponse(name=permission.value, description=info.description, trusted=info.trusted)
             for permission, info in PERMISSIONS.items()
@@ -178,10 +167,9 @@ async def get_my_permissions(
 
 @router.post("/roles", status_code=status.HTTP_201_CREATED)
 async def create_role(body: CreateRoleRequest, admin: Administrator) -> RoleResponse:
-    """Create a custom role from a list of permissions. Proxy admins only, and it needs an enterprise license."""
+    """Create a role from a list of permissions. Proxy admins only, and it needs an enterprise license."""
     _require_license()
     _refuse_unknown(body.permissions)
-    _refuse_built_in_name(body.name)
     created: Final = await _or_unavailable(
         admin.store.create(body.name, body.description, sorted(body.permissions), admin.name)
     )
@@ -193,9 +181,7 @@ async def create_role(body: CreateRoleRequest, admin: Administrator) -> RoleResp
 
 @router.put("/roles/{role_id}")
 async def update_role(role_id: StoredId, body: UpdateRoleRequest, admin: Administrator) -> RoleResponse:
-    """Replace a custom role's name, description and permissions. Refused if it changed since `version`."""
-    if role_id in BUILT_IN_ROLES:
-        raise built_in_role(role_id)
+    """Replace a role's name, description and permissions. Refused if it changed since `version`."""
     stored: Final = await _or_unavailable(admin.store.get(role_id))
     if stored is None:
         raise role_not_found(role_id)
@@ -205,7 +191,6 @@ async def update_role(role_id: StoredId, body: UpdateRoleRequest, admin: Adminis
     if not body.permissions <= frozenset(stored.permissions):
         _require_license()
     _refuse_unknown(body.permissions, already_stored=stored.permissions)
-    _refuse_built_in_name(body.name)
     updated: Final = await _or_unavailable(
         admin.store.update(role_id, body.version, body.name, body.description, sorted(body.permissions), admin.name)
     )
@@ -217,9 +202,7 @@ async def update_role(role_id: StoredId, body: UpdateRoleRequest, admin: Adminis
 
 @router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_role(role_id: StoredId, admin: Administrator) -> Response:
-    """Delete a custom role that nobody holds. Proxy admins only."""
-    if role_id in BUILT_IN_ROLES:
-        raise built_in_role(role_id)
+    """Delete a role that nobody holds. Proxy admins only."""
     deleted: Final = await _or_unavailable(admin.store.delete(role_id))
     if isinstance(deleted, RoleWriteRefusal):
         raise refused(deleted, role_id)
@@ -231,12 +214,8 @@ async def delete_role(role_id: StoredId, admin: Administrator) -> Response:
 async def list_user_roles(user_id: StoredId, admin: Administrator) -> AssignedRolesResponse:
     """List the roles a user holds and who gave them. Proxy admins only."""
     assignments: Final = await _or_unavailable(admin.store.assignments(user_id))
-    names: Final = {
-        **{
-            role.role_id: role.name for role in (await _or_unavailable(admin.store.list_roles()) if assignments else ())
-        },
-        **{role.role_id: role.name for role in BUILT_IN_ROLES.values()},
-    }
+    stored: Final = await _or_unavailable(admin.store.list_roles()) if assignments else ()
+    names: Final = {role.role_id: role.name for role in stored}
     return AssignedRolesResponse(
         roles=tuple(
             AssignedRoleResponse(
@@ -255,8 +234,7 @@ async def list_user_roles(user_id: StoredId, admin: Administrator) -> AssignedRo
 async def assign_role(user_id: StoredId, role_id: StoredId, admin: Administrator) -> Response:
     """Give a user a role. Proxy admins only, and it needs an enterprise license."""
     _require_license()
-    give: Final = admin.store.assign_built_in if role_id in BUILT_IN_ROLES else admin.store.assign_custom
-    outcome: Final = await _or_unavailable(give(user_id, role_id, admin.name, built_in_admin_ids()))
+    outcome: Final = await _or_unavailable(admin.store.assign(user_id, role_id, admin.name, built_in_admin_ids()))
     if outcome == AssignOutcome.ROLE_NOT_FOUND:
         raise role_not_found(role_id)
     if outcome == AssignOutcome.USER_NOT_FOUND:

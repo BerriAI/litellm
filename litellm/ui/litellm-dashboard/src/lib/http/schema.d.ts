@@ -55957,6 +55957,7 @@ export interface components {
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
             allowed_openai_params?: components["schemas"]["JsonValue"];
+            chat_template_args?: components["schemas"]["JsonValue"];
             chat_template_kwargs?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
