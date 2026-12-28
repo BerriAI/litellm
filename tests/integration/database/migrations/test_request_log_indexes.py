@@ -37,6 +37,7 @@ from litellm_proxy_extras.migration_recovery import (
 from litellm_proxy_extras.request_log_indexes import (
     END_USER_RESTRICTED_PREDICATE,
     REQUEST_LOG_INDEXES,
+    IndexBuild,
     RequestLogIndex,
     build_index_on_partitioned_table,
     ensure_request_log_indexes,
@@ -118,6 +119,8 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
 )
 CALL_ID_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == CALL_ID_INDEX)
 END_USER_INDEX: Final = next(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_EndUserTable")
+USER_INDEX: Final = "LiteLLM_SpendLogs_user_startTime_idx"
+USER_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == USER_INDEX)
 RELEASES: Final = pytest.mark.parametrize(
     "release", (API_KEY_INDEX_MIGRATION, CALL_ID_INDEX_MIGRATION), ids=("v1.102.1", "v1.103.0")
 )
@@ -1541,9 +1544,7 @@ def test_an_attach_that_never_gets_its_lock_is_left_for_the_next_index_build(
 
 def _build_in_its_own_session(database_url: str, index: RequestLogIndex) -> bool:
     with psycopg.connect(database_url, autocommit=True) as builder:
-        return build_index_on_partitioned_table(
-            builder, "public", index, check_timeout_seconds=migration_data_checks.migration_data_check_timeout_seconds()
-        )
+        return build_index_on_partitioned_table(builder, "public", index) is IndexBuild.IN_PLACE
 
 
 def _wait_until_the_build_is_waiting(database_url: str) -> None:
@@ -2025,11 +2026,12 @@ def test_a_scan_that_cannot_finish_in_time_is_reported_as_unverified_rather_than
 
 
 @requires_db
-def test_a_serving_proxy_builds_the_index_whose_size_check_the_migration_job_could_not_finish_in_time(
-    scratch_database: str, monkeypatch: pytest.MonkeyPatch
+def test_the_migration_job_finishes_without_an_index_it_cannot_check_in_time_and_a_serving_proxy_builds_it(
+    scratch_database: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The migration job caps the size check and refuses a table it cannot check in time, while a serving
-    proxy's background build, which nothing waits on, checks the whole table and builds the index."""
+    """A rerun of the migration job would run out of time on the same table again, so it leaves the index out,
+    logs the statement that builds it, and exits 0, while a serving proxy's background build, which nothing
+    waits on, checks the whole table and builds the index."""
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(
             'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "litellm_call_id") '
@@ -2038,11 +2040,79 @@ def test_a_serving_proxy_builds_the_index_whose_size_check_the_migration_job_cou
         )
     monkeypatch.setenv(migration_data_checks.MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
 
-    assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ProxyExtrasDBManager.build_request_log_indexes() is True
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
+    assert f'CREATE INDEX CONCURRENTLY IF NOT EXISTS "{CALL_ID_INDEX}" ON "public"."LiteLLM_SpendLogs"' in caplog.text
 
     assert ProxyExtrasDBManager.build_request_log_indexes_in_background() is True
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
+
+
+@requires_db
+def test_a_build_cancelled_at_the_time_limit_leaves_no_index_for_writes_to_maintain_and_does_not_fail_the_job(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Postgres leaves an invalid index behind when it cancels CREATE INDEX CONCURRENTLY, and every insert keeps
+    updating it, so the build drops it. The job reports the index as out of time rather than failed, and a
+    build with no time limit makes it once the write that held the first one back is done."""
+    time_limit_seconds: Final = 3.0
+    with psycopg.connect(scratch_database) as open_write:
+        _insert_spend_log(open_write, "held-open", "2026-08-15")
+        committer: Final = threading.Timer(time_limit_seconds + 5, open_write.commit)
+        committer.start()
+        with caplog.at_level("INFO", logger="litellm_proxy_extras"):
+            finished: Final = ensure_request_log_indexes(
+                scratch_database, "public", (USER_INDEX_DEFINITION,), time_limit_seconds=lambda: time_limit_seconds
+            )
+        committer.join()
+
+    assert finished is True
+    assert _index_validity(scratch_database, "user_startTime_idx") == {}
+    assert f"Dropping the unfinished index {USER_INDEX}" in caplog.text
+    assert f'CREATE INDEX CONCURRENTLY IF NOT EXISTS "{USER_INDEX}"' in caplog.text
+
+    assert ensure_request_log_indexes(scratch_database, "public", (USER_INDEX_DEFINITION,)) is True
+    assert _index_validity(scratch_database, "user_startTime_idx") == {USER_INDEX: True}
+
+
+@requires_db
+def test_partition_builds_cut_off_at_the_time_limit_keep_the_finished_partitions_for_the_next_run(
+    partitioned_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The default partition is built last, and a write held open on it makes its build outlast the limit. The
+    partitions built before then stay attached, nothing invalid is left on the default partition, and the job
+    does not fail. A later run with no time limit builds only what is left."""
+    with psycopg.connect(partitioned_database, autocommit=True) as conn:
+        conn.execute(
+            sql.SQL('CREATE INDEX {} ON ONLY {} ("user", "startTime")').format(
+                sql.Identifier(USER_INDEX), sql.Identifier("LiteLLM_SpendLogs")
+            )
+        )
+    time_limit_seconds: Final = 30.0
+    with psycopg.connect(partitioned_database) as open_write:
+        _insert_spend_log(open_write, "held-open", "2020-01-01")
+        committer: Final = threading.Timer(time_limit_seconds + 5, open_write.commit)
+        committer.start()
+        with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+            finished: Final = ensure_request_log_indexes(
+                partitioned_database, "public", (USER_INDEX_DEFINITION,), time_limit_seconds=lambda: time_limit_seconds
+            )
+        committer.join()
+
+    assert finished is True
+    left: Final = _index_validity(partitioned_database, "user_startTime_idx")
+    assert f"{DEFAULT_PARTITION}_user_startTime_idx" not in left, left
+    assert left[USER_INDEX] is False
+    assert all(valid for name, valid in left.items() if name != USER_INDEX), left
+    finished_children: Final = frozenset(child for _, child in _attached_children(partitioned_database, USER_INDEX))
+    assert finished_children, "no partition finished before the limit"
+    kept: Final = {name: oid for name, oid in _index_oids(partitioned_database).items() if name in finished_children}
+    assert f"Index {USER_INDEX} on the partitions of LiteLLM_SpendLogs did not finish" in caplog.text
+
+    assert ensure_request_log_indexes(partitioned_database, "public", (USER_INDEX_DEFINITION,)) is True
+    _assert_index_covers_every_partition(partitioned_database, USER_INDEX, "user_startTime_idx")
+    assert {name: oid for name, oid in _index_oids(partitioned_database).items() if name in kept} == kept
 
 
 CURRENT_RELEASE: Final = "99999999999999"

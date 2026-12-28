@@ -140,7 +140,9 @@ def migrate_deploy(database_url: str, schema: Path) -> subprocess.CompletedProce
     )
 
 
-def migration_job(database_url: str, resolver: Resolver) -> subprocess.CompletedProcess[str]:
+def migration_job(
+    database_url: str, resolver: Resolver, environment: Mapping[str, str] = MappingProxyType({})
+) -> subprocess.CompletedProcess[str]:
     """The migrations image entrypoint, as the helm migration Job runs it."""
     return subprocess.run(
         [sys.executable, "-I", str(REPO_ROOT / "litellm/runtime/migrations" / "run.py")],
@@ -148,7 +150,7 @@ def migration_job(database_url: str, resolver: Resolver) -> subprocess.Completed
         text=True,
         timeout=MIGRATION_JOB_SECONDS,
         cwd=REPO_ROOT,
-        env={**os.environ, "DATABASE_URL": database_url, **resolver.job_environment},
+        env={**os.environ, "DATABASE_URL": database_url, **resolver.job_environment, **environment},
     )
 
 
@@ -422,6 +424,40 @@ def test_the_migration_job_keeps_a_plain_tables_original_indexes_and_builds_only
         assert set(SPEND_LOGS_INDEXES) <= set(after), after
         assert {name: oid for name, oid in after.items() if name in before} == before
         assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
+
+
+@RESOLVERS
+def test_an_upgrade_whose_new_index_outlasts_the_job_time_limit_finishes_and_logs_how_to_build_it(
+    gateway: Gateway, tmp_path: Path, resolver: Resolver
+) -> None:
+    """A release that adds an index to a spend log table too big to check and build within
+    LITELLM_MIGRATION_DATA_CHECK_TIMEOUT must not fail the upgrade's migration job, since every retry would
+    run out of time the same way. The job leaves the index out, with nothing invalid left behind, and logs the
+    statement that builds it."""
+    with scratch_database() as database_url:
+        deploy_schema_before_the_index_migrations(database_url, tmp_path)
+        deployed: Final = deploy_the_original_index_migrations(database_url, tmp_path)
+        assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+        first: Final = migration_job(database_url, resolver)
+        assert first.returncode == 0, first.stdout + first.stderr
+        with psycopg.connect(database_url, autocommit=True) as connection:
+            connection.execute('DROP INDEX "LiteLLM_SpendLogs_user_startTime_idx"')
+            connection.execute(
+                'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "user") '
+                "SELECT 'r' || i, 'acompletion', now(), now(), md5(i::text) || repeat('a', 1500) "
+                "FROM generate_series(1, 200000) AS i"
+            )
+        before: Final = index_oids(database_url)
+
+        upgrade: Final = migration_job(database_url, resolver, {"LITELLM_MIGRATION_DATA_CHECK_TIMEOUT": "0.01"})
+
+        output: Final = upgrade.stdout + upgrade.stderr
+        assert upgrade.returncode == 0, output
+        assert (
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS "LiteLLM_SpendLogs_user_startTime_idx" '
+            'ON "public"."LiteLLM_SpendLogs" ("user", "startTime")'
+        ) in output, output
+        assert index_oids(database_url) == before
 
 
 @RESOLVERS

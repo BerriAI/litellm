@@ -17,12 +17,16 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from itertools import accumulate
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.migration_data_checks import (
+    MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR,
+    NO_MIGRATION_DATA_CHECK_TIMEOUT,
+    CouldNotVerify,
     checks_for_index,
     find_blockers,
     migration_data_check_timeout_seconds,
@@ -33,6 +37,17 @@ from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT, held_m
 if TYPE_CHECKING:
     import psycopg
     from psycopg import sql
+
+_Outcome = TypeVar("_Outcome")
+
+
+class IndexBuild(Enum):
+    """How one index build ended: in place, cut off by the migration job's time limit, which a rerun would
+    run into again, or not built for a reason the next index build can get past."""
+
+    IN_PLACE = "in_place"
+    OUT_OF_TIME = "out_of_time"
+    NOT_BUILT = "not_built"
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +123,7 @@ _DDL_LOCK_ATTEMPTS: Final = 10
 _DDL_RETRY_BASE_SECONDS: Final = 0.25
 _DDL_RETRY_MAX_SECONDS: Final = 8.0
 _LOCK_HANDOVER_SECONDS: Final = 2.0
+_SHORTEST_STATEMENT_SECONDS: Final = 0.001
 _DIGEST_LENGTH: Final = 8
 _CREATE_INDEX_STATEMENT: Final = re.compile(
     r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
@@ -283,14 +299,17 @@ def ensure_request_log_indexes(
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
-    check_timeout_seconds: Callable[[], float] = migration_data_check_timeout_seconds,
+    time_limit_seconds: Callable[[], float] = migration_data_check_timeout_seconds,
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
-    replica gets in between partitions rather than waiting for the whole table. Any
-    failure is logged and left for the next index build; the result says whether
-    every index ended up valid. True without building when psycopg cannot be imported,
-    since it is an optional dependency and no rerun on this node can change that. Never raises."""
+    replica gets in between partitions rather than waiting for the whole table. Each index
+    gets `time_limit_seconds` for its size check and build together, 0 for no limit. Any
+    failure is logged and left for the next index build. The result says whether every
+    index ended up valid or ran out of time, since a rerun would only run out of time again,
+    and the statement that builds such an index is logged. True without building when
+    psycopg cannot be imported, since it is an optional dependency and no rerun on this
+    node can change that. Never raises."""
     try:
         import psycopg
         from psycopg import sql
@@ -306,25 +325,30 @@ def ensure_request_log_indexes(
         with connect(database_url) as connection:
             connection.execute("SET statement_timeout = 0")
             connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-            timeout: Final = check_timeout_seconds()
-            results: Final = tuple(_ensure_index(connection, schema, index, timeout) for index in indexes)
+            limit: Final = time_limit_seconds()
+            results: Final = tuple(_ensure_index(connection, schema, index, limit) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
         return False
-    if not all(results):
+    if IndexBuild.NOT_BUILT in results:
         logger.warning("Some request-log indexes are not in place yet, leaving them for the next index build")
         return False
+    if IndexBuild.OUT_OF_TIME in results:
+        logger.warning("Request-log indexes are in place apart from the ones above that ran out of time")
+        return True
     logger.info("Request-log indexes are all in place")
     return True
 
 
-def _under_migration_lock(connection: "psycopg.Connection[tuple[object, ...]]", step: Callable[[], bool]) -> bool:
+def _under_migration_lock(
+    connection: "psycopg.Connection[tuple[object, ...]]", step: Callable[[], _Outcome], held_elsewhere: _Outcome
+) -> _Outcome:
     with held_migration_lock(connection) as held:
         if not held:
             logger.info(
                 "Another process holds the migration lock, leaving the request-log indexes to the next index build"
             )
-            return False
+            return held_elsewhere
         return step()
 
 
@@ -343,7 +367,7 @@ def _with_bounded_lock(
             time.sleep(min(_DDL_RETRY_MAX_SECONDS, _DDL_RETRY_BASE_SECONDS * 2.0**attempt) * random.uniform(0.5, 1.0))
         connection.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(_DDL_LOCK_TIMEOUT)))
         try:
-            return _under_migration_lock(connection, step)
+            return _under_migration_lock(connection, step, held_elsewhere=False)
         except psycopg.errors.LockNotAvailable:
             logger.info("Waiting for open transactions before %s", what)
         finally:
@@ -358,18 +382,75 @@ def _ensure_index(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
     index: RequestLogIndex,
-    check_timeout_seconds: float,
-) -> bool:
+    time_limit_seconds: float,
+) -> IndexBuild:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_TableKind)) as cursor:
         table: Final = cursor.execute(_TABLE_KIND_SQL, (_regclass_name(connection, schema, index.table),)).fetchone()
     if table is None:
         logger.info("Table %s does not exist yet, skipping index %s", index.table, index.name)
-        return True
-    if table.partitioned:
-        return build_index_on_partitioned_table(connection, schema, index, check_timeout_seconds=check_timeout_seconds)
-    return _build_leaf_index(connection, schema, index.table, index.name, index, check_timeout_seconds)
+        return IndexBuild.IN_PLACE
+    deadline: Final = _deadline_after(time_limit_seconds)
+    built: Final = (
+        build_index_on_partitioned_table(connection, schema, index, deadline=deadline)
+        if table.partitioned
+        else _build_leaf_index(connection, schema, index.table, index.name, index, deadline)
+    )
+    if built is IndexBuild.OUT_OF_TIME:
+        _report_out_of_time(connection, schema, index, time_limit_seconds, table.partitioned)
+    return built
+
+
+def _deadline_after(seconds: float) -> float | None:
+    return None if seconds <= NO_MIGRATION_DATA_CHECK_TIMEOUT else time.monotonic() + seconds
+
+
+def _is_past(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _seconds_left(deadline: float | None) -> float:
+    """The statement timeout the next step gets, never under a millisecond so it cannot round to Postgres's
+    0, which means no limit."""
+    if deadline is None:
+        return NO_MIGRATION_DATA_CHECK_TIMEOUT
+    return max(deadline - time.monotonic(), _SHORTEST_STATEMENT_SECONDS)
+
+
+def _report_out_of_time(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    index: RequestLogIndex,
+    time_limit_seconds: float,
+    partitioned: bool,
+) -> None:
+    from psycopg import sql
+
+    if partitioned:
+        logger.warning(
+            "Index %s on the partitions of %s did not finish within %g s, so this run leaves the rest for later "
+            "instead of failing. Each run picks up where the last one stopped, and a serving proxy that runs "
+            "its own migrations finishes it with no time limit. Raise %s to let this job build more of it",
+            index.name,
+            index.table,
+            time_limit_seconds,
+            MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR,
+        )
+        return
+    prefix: Final = sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ").format(
+        sql.Identifier(index.name), sql.Identifier(schema, index.table)
+    )
+    logger.warning(
+        "Index %s on %s did not finish within %g s, so this run leaves it for later instead of failing. Queries "
+        "that need it stay slow until it exists. Build it without blocking writes with: %s; or raise %s, and the "
+        "migration job's deadline, so the job builds it",
+        index.name,
+        index.table,
+        time_limit_seconds,
+        _create_index_statement(connection, prefix, index.definition).decode(),
+        MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR,
+    )
 
 
 def _regclass_name(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, name: str) -> str:
@@ -482,52 +563,93 @@ def _build_leaf_index(
     table: str,
     name: str,
     index: RequestLogIndex,
-    check_timeout_seconds: float,
-) -> bool:
+    deadline: float | None,
+) -> IndexBuild:
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
     leaves it. An invalid index left by an interrupted build is dropped and rebuilt; a
     valid index of the same definition under another name is renamed rather than
     duplicated; an index of that name on another table is a collision this code will
-    not touch."""
+    not touch. The size check and the build stop at `deadline`, None for no limit."""
     from psycopg import sql
 
-    def build() -> bool:
+    def build() -> IndexBuild:
         existing: Final = _index_state(connection, schema, name)
         if existing is not None and existing.table != table:
             logger.warning(
                 "Index %s already exists on %s rather than %s, leaving it alone", name, existing.table, table
             )
-            return False
+            return IndexBuild.NOT_BUILT
         if existing is not None and existing.valid:
-            return True
+            return IndexBuild.IN_PLACE
         if existing is not None:
             logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
             connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
-            return True
+            return IndexBuild.IN_PLACE
+        if _is_past(deadline):
+            return IndexBuild.OUT_OF_TIME
         blockers: Final = find_blockers(
-            connection, schema, checks_for_index(table, name, index.columns), check_timeout_seconds
+            connection, schema, checks_for_index(table, name, index.columns), _seconds_left(deadline)
         )
+        if blockers and all(isinstance(blocker, CouldNotVerify) for blocker in blockers):
+            return IndexBuild.OUT_OF_TIME
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
-            return False
+            return IndexBuild.NOT_BUILT
         logger.info("Building index %s on %s concurrently", name, table)
         prefix: Final = sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ").format(
             sql.Identifier(name), sql.Identifier(schema, table)
         )
-        connection.execute(_create_index_statement(connection, prefix, index.definition))
+        if not _finished_before(connection, _create_index_statement(connection, prefix, index.definition), deadline):
+            return _drop_unfinished_index(connection, schema, table, name)
         built: Final = _index_state(connection, schema, name)
-        return built is not None and built.valid
+        return IndexBuild.IN_PLACE if built is not None and built.valid else IndexBuild.NOT_BUILT
 
     current: Final = _index_state(connection, schema, name)
     if current is None or not current.valid or current.table != table:
-        if not _under_migration_lock(connection, build):
-            return False
+        outcome: Final = _under_migration_lock(connection, build, held_elsewhere=IndexBuild.NOT_BUILT)
+        if outcome is not IndexBuild.IN_PLACE:
+            return outcome
         time.sleep(_LOCK_HANDOVER_SECONDS)
     _report_second_copies(connection, schema, table, name, index, concurrently=True)
-    return True
+    return IndexBuild.IN_PLACE
+
+
+def _finished_before(
+    connection: "psycopg.Connection[tuple[object, ...]]", statement: bytes, deadline: float | None
+) -> bool:
+    """Run `statement` with the time left before `deadline` as its statement timeout. False when Postgres
+    cancelled it there."""
+    import psycopg
+    from psycopg import sql
+
+    connection.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(int(_seconds_left(deadline) * 1000))))
+    try:
+        connection.execute(statement)
+    except psycopg.errors.QueryCanceled:
+        return False
+    else:
+        return True
+    finally:
+        connection.execute("SET statement_timeout = 0")
+
+
+def _drop_unfinished_index(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> IndexBuild:
+    """Drop the invalid index a build cancelled at its time limit leaves behind, which every write to the table
+    would otherwise keep updating, unless the build finished just as it was cancelled."""
+    from psycopg import sql
+
+    left: Final = _index_state(connection, schema, name)
+    if left is not None and left.valid:
+        return IndexBuild.IN_PLACE
+    if left is not None:
+        logger.info("Dropping the unfinished index %s on %s", name, table)
+        connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, name)))
+    return IndexBuild.OUT_OF_TIME
 
 
 def build_index_on_partitioned_table(
@@ -537,16 +659,17 @@ def build_index_on_partitioned_table(
     table: "str | None" = None,
     name: "str | None" = None,
     *,
-    check_timeout_seconds: float,
-) -> bool:
+    deadline: float | None = None,
+) -> IndexBuild:
     """Build the index the way Postgres allows on a partitioned parent: a metadata-only
     parent index ON ONLY the parent, one CONCURRENTLY build per partition, and ATTACH
     PARTITION for each child. Partitions that are themselves partitioned get the same
     treatment one level down. Every step checks the catalog before acting, so an
     interrupted run resumes where it stopped and a second run finds nothing to do; a
     parent or child index of the same definition under another name is renamed and
-    used rather than duplicated. The connection must be in autocommit mode. True when
-    the parent index ends up valid."""
+    used rather than duplicated. The connection must be in autocommit mode. IN_PLACE when
+    the parent index ends up valid, OUT_OF_TIME when the partition builds reached
+    `deadline` first."""
 
     parent_table: Final = index.table if table is None else table
     parent_index: Final = index.name if name is None else name
@@ -555,7 +678,7 @@ def build_index_on_partitioned_table(
         logger.warning(
             "Index %s already exists on %s rather than %s, leaving it alone", parent_index, existing.table, parent_table
         )
-        return False
+        return IndexBuild.NOT_BUILT
     if existing is None and not _with_bounded_lock(
         connection,
         lambda: (
@@ -564,17 +687,19 @@ def build_index_on_partitioned_table(
         ),
         f"creating the parent index {parent_index}",
     ):
-        return False
+        return IndexBuild.NOT_BUILT
     children: Final = _children_without_the_index(connection, schema, parent_table, parent_index)
-    if not all(
-        _attach_child_index(connection, schema, parent_index, child, index, check_timeout_seconds) for child in children
-    ):
-        return False
+    attached: Final = (
+        _attach_child_index(connection, schema, parent_index, child, index, deadline) for child in children
+    )
+    unfinished: Final = next((outcome for outcome in attached if outcome is not IndexBuild.IN_PLACE), None)
+    if unfinished is not None:
+        return unfinished
     final: Final = _index_state(connection, schema, parent_index)
     if final is None or not final.valid:
-        return False
+        return IndexBuild.NOT_BUILT
     _report_second_copies(connection, schema, parent_table, parent_index, index, concurrently=False)
-    return True
+    return IndexBuild.IN_PLACE
 
 
 def _create_parent_index(
@@ -601,20 +726,18 @@ def _attach_child_index(
     parent_index: str,
     child: _Relation,
     index: RequestLogIndex,
-    check_timeout_seconds: float,
-) -> bool:
+    deadline: float | None,
+) -> IndexBuild:
     from psycopg import sql
 
     child_index: Final = index.partition_index_name(child.name)
     built: Final = (
-        build_index_on_partitioned_table(
-            connection, child.schema, index, child.name, child_index, check_timeout_seconds=check_timeout_seconds
-        )
+        build_index_on_partitioned_table(connection, child.schema, index, child.name, child_index, deadline=deadline)
         if child.partitioned
-        else _build_leaf_index(connection, child.schema, child.name, child_index, index, check_timeout_seconds)
+        else _build_leaf_index(connection, child.schema, child.name, child_index, index, deadline)
     )
-    if not built:
-        return False
+    if built is not IndexBuild.IN_PLACE:
+        return built
 
     def attach() -> bool:
         connection.execute(
@@ -625,4 +748,6 @@ def _attach_child_index(
         logger.info("Attached index %s on partition %s to %s", child_index, child.name, parent_index)
         return True
 
-    return _with_bounded_lock(connection, attach, f"attaching {child_index}")
+    if not _with_bounded_lock(connection, attach, f"attaching {child_index}"):
+        return IndexBuild.NOT_BUILT
+    return IndexBuild.IN_PLACE

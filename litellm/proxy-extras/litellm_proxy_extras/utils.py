@@ -1645,16 +1645,18 @@ class ProxyExtrasDBManager:
         """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
         migrations target. Idempotent and never raises; False when an index is still
         missing or invalid, so the migration job reports it and gets rerun instead of
-        leaving the table unindexed until the next deploy."""
+        leaving the table unindexed until the next deploy. An index whose size check and
+        build outlast `LITELLM_MIGRATION_DATA_CHECK_TIMEOUT` is logged with the statement
+        that builds it and does not count, since a rerun would run out of time again."""
         writer: Final = ProxyExtrasDBManager._request_log_index_writer()
         return True if writer is None else build(*writer)
 
     @staticmethod
     def build_request_log_indexes_in_background() -> bool:
-        """`build_request_log_indexes` with no time limit on the size check. Nothing waits on a
-        serving proxy's build, and a check cut off at the limit would refuse the build on every boot."""
+        """`build_request_log_indexes` with no time limit on the size check or the build. Nothing waits
+        on a serving proxy's build, and one cut off at the limit would leave the index unbuilt on every boot."""
         return ProxyExtrasDBManager.build_request_log_indexes(
-            partial(ensure_request_log_indexes, check_timeout_seconds=lambda: NO_MIGRATION_DATA_CHECK_TIMEOUT)
+            partial(ensure_request_log_indexes, time_limit_seconds=lambda: NO_MIGRATION_DATA_CHECK_TIMEOUT)
         )
 
     @staticmethod
@@ -1688,8 +1690,9 @@ class ProxyExtrasDBManager:
         build: Callable[[], bool] = build_request_log_indexes,
     ) -> bool:
         """The migration job's whole run: `setup_database`, then the request-log indexes,
-        built synchronously so the job exits only once they are in place. False when the
-        migrations failed or an index could not be built, so the Job is rerun."""
+        built synchronously so the job exits only once they are in place or ran out of
+        time. False when the migrations failed or an index could not be built, so the Job
+        is rerun."""
         return setup(use_migrate, use_v2_resolver) and build()
 
     @staticmethod
