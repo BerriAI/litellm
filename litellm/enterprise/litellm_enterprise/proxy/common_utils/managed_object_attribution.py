@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, cast
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import CLI_SESSION_KEY_PREFIX, JWT_SESSION_KEY_PREFIX
+from litellm.constants import CLI_SESSION_KEY_PREFIX
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
@@ -27,6 +27,7 @@ from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -499,7 +500,7 @@ def _is_cli_session_key(api_key: str, created_by: str | None) -> bool:
 
 
 def _is_jwt_session_key(api_key: str, created_by: str | None) -> bool:
-    return bool(created_by) and api_key == f"{JWT_SESSION_KEY_PREFIX}-{created_by}"
+    return is_own_jwt_session_key(api_key, created_by)
 
 
 def _key_alias(

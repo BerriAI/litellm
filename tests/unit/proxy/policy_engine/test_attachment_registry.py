@@ -13,12 +13,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.policy_engine.attachment_registry import (
     AttachmentRegistry,
     get_attachment_registry,
 )
 from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
-from litellm.types.proxy.policy_engine import Policy, PolicyCondition, PolicyGuardrails, PolicyMatchContext
+from litellm.types.proxy.policy_engine import (
+    GuardrailPipeline,
+    PipelineStep,
+    Policy,
+    PolicyCondition,
+    PolicyGuardrails,
+    PolicyMatchContext,
+)
 
 
 class _TraceFunction(Protocol):
@@ -635,6 +643,85 @@ class TestDefaultAttachments:
         registry.load_attachments([{"policy": "p"}])
 
         assert registry.get_all_attachments()[0].default is False
+
+
+def _pipeline_policy(guardrail: str, mode: str) -> Policy:
+    return Policy(
+        guardrails=PolicyGuardrails(add=[guardrail]),
+        pipeline=GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail=guardrail, on_pass="next")]),
+    )
+
+
+class TestDefaultAttachmentsPerHook:
+    """A default is dropped only when a matching non-default attachment runs on one of its hooks."""
+
+    POLICIES: Final = {
+        "default-input": _pipeline_policy("input-scan", "pre_call"),
+        "default-output": _pipeline_policy("output-scan", "post_call"),
+        "default-flat": Policy(guardrails=PolicyGuardrails(add=["flat-scan"])),
+        "custom-input": _pipeline_policy("custom-input-scan", "pre_call"),
+        "custom-output": _pipeline_policy("custom-output-scan", "post_call"),
+        "custom-flat": Policy(guardrails=PolicyGuardrails(add=["custom-flat-scan"])),
+    }
+    GUARDRAILS: Final = tuple(
+        CustomGuardrail(guardrail_name=name, event_hook=hook)
+        for name, hook in (
+            ("input-scan", "pre_call"),
+            ("output-scan", "post_call"),
+            ("custom-input-scan", "pre_call"),
+            ("custom-output-scan", "post_call"),
+        )
+    )
+
+    @staticmethod
+    def _registry() -> AttachmentRegistry:
+        registry = AttachmentRegistry()
+        registry.load_attachments(
+            [
+                {"policy": "default-input", "scope": "*", "default": True},
+                {"policy": "default-output", "scope": "*", "default": True},
+                {"policy": "default-flat", "scope": "*", "default": True},
+                {"policy": "custom-input", "tags": ["custom-input"]},
+                {"policy": "custom-output", "tags": ["custom-output"]},
+                {"policy": "custom-flat", "tags": ["custom-flat"]},
+                {"policy": "unregistered", "tags": ["unregistered"]},
+            ]
+        )
+        return registry
+
+    @pytest.mark.parametrize(
+        ("tags", "expected"),
+        [
+            pytest.param(None, ["default-input", "default-output", "default-flat"], id="no-override"),
+            pytest.param(["custom-input"], ["default-output", "custom-input"], id="pre-call-pipeline-override"),
+            pytest.param(["custom-output"], ["default-input", "custom-output"], id="post-call-pipeline-override"),
+            pytest.param(["custom-flat"], ["custom-flat"], id="flat-override"),
+            pytest.param(["unregistered"], ["unregistered"], id="override-missing-from-registry"),
+            pytest.param(
+                ["custom-input", "custom-output"], ["custom-input", "custom-output"], id="both-pipeline-overrides"
+            ),
+        ],
+    )
+    def test_defaults_survive_overrides_on_other_hooks(self, tags: list[str] | None, expected: list[str]):
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="m", tags=tags)
+
+        attached = self._registry().get_attached_policies(
+            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES, self.GUARDRAILS)
+        )
+
+        assert attached == expected
+
+    def test_kept_default_keeps_its_default_label(self):
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="m", tags=["custom-input"])
+
+        results = self._registry().get_attached_policies_with_reasons(
+            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES, self.GUARDRAILS)
+        )
+
+        assert results == [
+            {"policy_name": "default-output", "matched_via": "default:scope:*"},
+            {"policy_name": "custom-input", "matched_via": "tag:custom-input"},
+        ]
 
 
 class TestAttachmentRegistrySingleton:
