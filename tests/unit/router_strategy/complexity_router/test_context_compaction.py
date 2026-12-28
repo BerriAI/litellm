@@ -81,6 +81,9 @@ def make_router(
         context_window_fallbacks=[{"auto": ["large"]}] if context_fallback else [])
 
 
+PIXEL: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
 def exchange(surface: Surface, phase: str) -> list[dict[str, object]]:
     identifier: Final = f"{phase}-call"
     result: Final = f"{phase} result"
@@ -233,6 +236,79 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
         assert answer_body["input"][0] == original["input"][0]
         assert answer_body["instructions"] == original["instructions"] and answer_body["tools"] == original["tools"]
     assert payload == original
+
+
+@pytest.mark.parametrize(
+    ("surface", "replayed"),
+    [
+        ("responses", {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed",
+            "content": [{"type": "output_text", "text": "Recorded as HAZEL-9"}]}),
+        ("chat", {"role": "assistant", "content": [{"type": "text", "text": "Recorded as HAZEL-9"}]}),
+    ],
+)
+async def test_compaction_accepts_assistant_history_sent_as_content_parts(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, replayed: Mapping[str, object],
+) -> None:
+    payload: Final = history(surface)
+    key: Final = "input" if surface == "responses" else "messages"
+    sent: Final = {**payload, key: [
+        replayed if item == {"role": "assistant", "content": "Recorded"} else item for item in payload[key]
+    ]}
+    assert replayed in sent[key]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), surface, sent)
+    assert compactor.call_count == answer.call_count == 1
+    assert "Recorded as HAZEL-9" in str(json.loads(compactor.calls[0].request.content)["messages"])
+    assert "MAPLE-47" in str(response)
+
+
+async def test_fitting_responses_history_with_assistant_content_parts_is_answered_without_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    compactor, answer = wire
+    response: Final = await invoke(
+        make_router(window=32000, settings={"enable_context_window_escalation": True}),
+        "responses",
+        {"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer with the project code"}]},
+            {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed", "content": [
+                {"type": "output_text", "text": "MAPLE-47"},
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer again"}]},
+        ]},
+    )
+    assert (compactor.call_count, answer.call_count) == (0, 1)
+    assert "MAPLE-47" in str(response)
+
+
+async def test_responses_compaction_keeps_cache_markers_out_of_the_compactor_request(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    marked: Final = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Project code MAPLE-47. Background detail. " * 30, "cache_control": {"type": "ephemeral"}}
+        for _ in range(5)
+    ]}
+    tool_output: Final = {"type": "function_call_output", "call_id": "prefix-call", "output": [
+        {"type": "input_text", "text": "prefix result"},
+        {"type": "input_image", "image_url": f"data:image/png;base64,{PIXEL}", "cache_control": {"type": "ephemeral"}},
+    ]}
+    sent: Final = {**payload, "input": [
+        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code")
+        else tool_output if item.get("call_id") == "prefix-call" and item.get("type") == "function_call_output"
+        else item
+        for item in payload["input"]
+    ]}
+    assert marked in sent["input"]
+    assert tool_output in sent["input"]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), "responses", sent)
+    assert compactor.call_count == answer.call_count == 1
+    summarized: Final = compactor.calls[0].request.content.decode()
+    assert "Background detail" in summarized
+    assert PIXEL in summarized
+    assert "cache_control" not in summarized
+    assert "MAPLE-47" in str(response)
 
 
 async def _compaction_child(
