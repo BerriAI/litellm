@@ -1,10 +1,8 @@
 import asyncio
-import io
-import locale
+import codecs
 import os
 import posixpath
 from collections.abc import Awaitable, Mapping
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
@@ -44,12 +42,9 @@ class BucketReadErrorLog(Protocol):
     def __call__(self, msg: str, /, *args: object) -> None: ...
 
 
-def config_file_text_stream(file_path: str) -> io.StringIO:
-    raw: Final = Path(file_path).read_bytes()
-    try:
-        return io.StringIO(raw.decode("utf-8"))
-    except UnicodeDecodeError:
-        return io.StringIO(raw.decode(locale.getpreferredencoding(False)))
+def config_file_encoding(file_path: str) -> str | None:
+    with open(file_path, "rb") as config_file:
+        return "utf-8-sig" if config_file.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8 else None
 
 
 def _parsed_config(object_key: str, file_contents: str, log_error: BucketReadErrorLog | None) -> object | None:

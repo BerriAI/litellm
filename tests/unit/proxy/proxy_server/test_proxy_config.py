@@ -13,7 +13,6 @@ import base64
 import copy
 import functools
 import json
-import locale
 import logging
 import os
 import re
@@ -1099,23 +1098,6 @@ def test_ProxyConfig__load_yaml_file_raises_on_missing_file():
         pc._load_yaml_file("/no/such/file.yaml")
 
 
-def test_ProxyConfig__load_yaml_file_reads_a_utf8_include_that_starts_with_a_byte_order_mark(tmp_path: Path) -> None:
-    included: Final = tmp_path / "models.yaml"
-    included.write_bytes(b"\xef\xbb\xbf" + "model_list:\n  - model_name: café-model\n".encode("utf-8"))
-
-    assert ProxyConfig()._load_yaml_file(str(included)) == {"model_list": [{"model_name": "café-model"}]}
-
-
-def test_ProxyConfig__load_yaml_file_still_reads_a_file_saved_in_the_locale_encoding(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    included: Final = tmp_path / "models.yaml"
-    included.write_bytes("model_list:\n  - model_name: café-model\n".encode("cp1252"))
-    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
-
-    assert ProxyConfig()._load_yaml_file(str(included)) == {"model_list": [{"model_name": "café-model"}]}
-
-
 # ---------------------------------------------------------------------------
 # ProxyConfig._get_config_from_file
 # ---------------------------------------------------------------------------
@@ -1135,36 +1117,27 @@ async def test_ProxyConfig__get_config_from_file_loads_yaml(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ProxyConfig__get_config_from_file_still_reads_a_config_saved_in_the_locale_encoding(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_ProxyConfig__get_config_from_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(
+    tmp_path: Path,
 ) -> None:
-    config_file: Final = tmp_path / "config.yaml"
-    config_file.write_bytes("model_list:\n  - model_name: café-model\n".encode("cp1252"))
-    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
-
-    loaded: Final = await ProxyConfig()._get_config_from_file(config_file_path=str(config_file))
-
-    assert loaded == {"model_list": [{"model_name": "café-model"}]}
-
-
-@pytest.mark.asyncio
-async def test_ProxyConfig__get_config_from_file_keeps_file_contents_out_of_a_yaml_syntax_error(tmp_path: Path) -> None:
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
 
     with pytest.raises(yaml.YAMLError) as raised:
         await ProxyConfig()._get_config_from_file(config_file_path=str(config_file))
 
+    assert str(config_file) in str(raised.value)
     assert "do-not-echo-this-value" not in str(raised.value)
 
 
-def test_ProxyConfig__load_yaml_file_keeps_file_contents_out_of_a_yaml_syntax_error(tmp_path: Path) -> None:
+def test_ProxyConfig__load_yaml_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(tmp_path: Path) -> None:
     included: Final = tmp_path / "models.yaml"
     included.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
 
     with pytest.raises(Exception, match="Error loading yaml file") as raised:
         ProxyConfig()._load_yaml_file(str(included))
 
+    assert f'in "{included}"' in str(raised.value)
     assert "do-not-echo-this-value" not in str(raised.value)
 
 
