@@ -216,3 +216,61 @@ it.each([
     });
   },
 );
+
+it.each([
+  { threshold: "67.5", criteria: [{ name: "Accuracy", weight: 100, description: "Check the facts" }] },
+  { threshold: 67, criteria: [{ name: "Accuracy", weight: "100", description: "Check the facts" }] },
+  { threshold: 67, criteria: [{ name: "Accuracy", weight: 100 }, { name: "Unweighted" }] },
+  {
+    threshold: 101,
+    criteria: [
+      { name: "Accuracy", weight: 101 },
+      { name: "Offset", weight: -1 },
+    ],
+  },
+  { threshold: "67.5", criteria: [{ name: "Accuracy", weight: "100" }, {}] },
+])("preserves saved judge values during unrelated edits: $threshold, $criteria", async ({ threshold, criteria }) => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue({});
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-stored" }] });
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue({
+    ...stored({}),
+    litellm_params: {
+      guardrail: "llm_as_a_judge",
+      mode: "post_call",
+      default_on: true,
+      judge_model: "judge-stored",
+      overall_threshold: threshold,
+      on_failure: "block",
+      criteria,
+    },
+  });
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+  const thresholdInput = await screen.findByLabelText("Minimum Score to Pass");
+  await user.click(thresholdInput);
+  for (const weight of screen.getAllByPlaceholderText("e.g. 50")) await user.click(weight);
+  await user.click(screen.getByLabelText("Guardrail Name"));
+  expect(thresholdInput).toHaveValue(Number(threshold));
+  fireEvent.change(screen.getByLabelText("Guardrail Name"), { target: { value: "Renamed Guardrail" } });
+  await user.click(screen.getByText("Save Changes"));
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({ guardrail_name: "Renamed Guardrail" });
+
+  if (criteria.length === 2 && criteria[1].weight === undefined) {
+    await user.click(await screen.findByText("Edit Settings"));
+    const descriptions = screen.getAllByPlaceholderText("What should the judge check for this criterion?");
+    fireEvent.change(descriptions[1], { target: { value: "Optional criterion" } });
+    await user.click(screen.getByText("Save Changes"));
+    await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.updateGuardrailCall).mock.calls[1][2].litellm_params).toEqual({
+      criteria: [
+        { name: "Accuracy", weight: 100 },
+        { ...criteria[1], description: "Optional criterion" },
+      ],
+    });
+  }
+});

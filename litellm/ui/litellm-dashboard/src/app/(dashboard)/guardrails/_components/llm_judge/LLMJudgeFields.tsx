@@ -53,10 +53,26 @@ interface BoundedNumberInputProps {
   max: number;
   suffix: string;
   placeholder?: string;
+  isEdit?: boolean;
 }
 
-const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, max, suffix, placeholder }) => {
+const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({
+  control,
+  min,
+  max,
+  suffix,
+  placeholder,
+  isEdit = false,
+}) => {
   const { id, name, value, onChange, onBlur, ...aria } = control;
+  const [initialValue] = React.useState(value);
+  const unchanged = isEdit && Object.is(value, initialValue);
+  const saved = unchanged && typeof value === "number" && Number.isFinite(value) ? value : null;
+  const handleBlur = () => {
+    const bounded = clampToRange(value, min, max);
+    if (!unchanged && value != null && bounded !== value) onChange(bounded);
+    onBlur();
+  };
 
   return (
     <InputGroup>
@@ -65,15 +81,12 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
         name={name}
         type="number"
         step="any"
-        min={min}
-        max={max}
+        min={saved === null ? min : Math.min(min, saved)}
+        max={saved === null ? max : Math.max(max, saved)}
         placeholder={placeholder}
         value={asText(value)}
         onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
-        onBlur={() => {
-          onChange(clampToRange(value, min, max));
-          onBlur();
-        }}
+        onBlur={handleBlur}
         {...aria}
       />
       <InputGroupAddon align="inline-end">{suffix}</InputGroupAddon>
@@ -133,7 +146,9 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
         label={labelWithHint(t("guardrails.llmJudge.threshold.label"), t("guardrails.llmJudge.threshold.hint"))}
         defaultValue={80}
       >
-        {(fieldControl) => <BoundedNumberInput control={fieldControl} min={0} max={100} suffix="/ 100" />}
+        {(fieldControl) => (
+          <BoundedNumberInput control={fieldControl} min={0} max={100} suffix="/ 100" isEdit={isEdit} />
+        )}
       </GuardrailField>
 
       <GuardrailField
@@ -169,7 +184,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
               <GuardrailField
                 control={control}
                 name={`criteria.${index}.name`}
-                rules={requiredRule(t("guardrails.llmJudge.criteria.nameRequired"))}
+                rules={isEdit ? undefined : requiredRule(t("guardrails.llmJudge.criteria.nameRequired"))}
                 className="flex-2"
               >
                 {({ ref, value, ...field }) => (
@@ -190,7 +205,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
                   </span>,
                   t("guardrails.llmJudge.criteria.weightHint"),
                 )}
-                rules={requiredRule(t("guardrails.llmJudge.criteria.weightRequired"))}
+                rules={isEdit ? undefined : requiredRule(t("guardrails.llmJudge.criteria.weightRequired"))}
                 className="flex-1"
               >
                 {(fieldControl) => (
@@ -199,6 +214,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
                     min={0}
                     max={100}
                     suffix="%"
+                    isEdit={isEdit}
                     placeholder={t("guardrails.llmJudge.criteria.weightPlaceholder")}
                   />
                 )}

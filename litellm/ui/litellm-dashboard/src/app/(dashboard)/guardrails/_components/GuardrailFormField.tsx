@@ -23,8 +23,8 @@ import {
 } from "./guardrail_info_helpers";
 
 export interface GuardrailCriterion {
-  name: string;
-  weight: number | string;
+  name?: string;
+  weight?: number | string | null;
   description?: string;
 }
 

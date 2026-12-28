@@ -116,7 +116,7 @@ export const validateLlmJudgeFields = (
   values: Record<string, unknown>,
   t: TFunction,
   ctx: z.RefinementCtx,
-  requireDescription = true,
+  requireCompleteCriteria = true,
 ) => {
   if (isBlankGuardrailValue(values.judge_model)) {
     ctx.addIssue({
@@ -125,6 +125,7 @@ export const validateLlmJudgeFields = (
       message: t("guardrails.llmJudge.judgeModel.required"),
     });
   }
+  if (!requireCompleteCriteria) return;
   const criteria = Array.isArray(values.criteria) ? values.criteria : [];
   criteria.forEach((criterion, index) => {
     const item = (criterion ?? {}) as Record<string, unknown>;
@@ -142,7 +143,7 @@ export const validateLlmJudgeFields = (
         message: t("guardrails.llmJudge.criteria.weightRequired"),
       });
     }
-    if (requireDescription && isBlankGuardrailValue(item.description)) {
+    if (isBlankGuardrailValue(item.description)) {
       ctx.addIssue({
         code: "custom",
         path: ["criteria", index, "description"],

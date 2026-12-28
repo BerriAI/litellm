@@ -1,4 +1,4 @@
-import { asText, readRecord, type GuardrailFormValues } from "./GuardrailFormField";
+import { asText, readRecord, type GuardrailCriterion, type GuardrailFormValues } from "./GuardrailFormField";
 import {
   getLoggingOnlyScopeUpdate,
   guardrail_provider_map,
@@ -92,9 +92,12 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     return {
       ...values,
       judge_model: storedParams.judge_model,
-      overall_threshold: storedParams.overall_threshold ?? 80,
+      overall_threshold: Number(storedParams.overall_threshold ?? 80),
       on_failure: storedParams.on_failure ?? "block",
-      criteria: storedParams.criteria ?? [],
+      criteria: ((storedParams.criteria ?? []) as GuardrailCriterion[]).map((criterion) => ({
+        ...criterion,
+        ...(criterion.weight == null ? {} : { weight: Number(criterion.weight) }),
+      })),
     };
   }
   if (!storedParams?.optional_params) {
@@ -258,9 +261,10 @@ export const buildGuardrailUpdatePayload = ({
       judge_model: values.judge_model,
       overall_threshold: values.overall_threshold ?? 80,
       on_failure: values.on_failure ?? "block",
-      criteria: values.criteria?.map(({ name, weight, description }) => ({
-        name,
-        weight: Number(weight),
+      criteria: values.criteria?.map(({ name, weight, description, ...rest }) => ({
+        ...rest,
+        ...(name == null ? {} : { name }),
+        ...(weight == null ? {} : { weight: Number(weight) }),
         ...(description == null ? {} : { description }),
       })),
     };
