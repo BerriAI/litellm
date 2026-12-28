@@ -16408,6 +16408,9 @@ def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model:
         ("mistral.mistral-large-2407-v1:0", 20_000),
         ("mistral.mistral-small-2402-v1:0", 20_000),
         ("mistral.mistral-large-3-675b-instruct", 10_000),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123", 20_000),
+        ("il-central-1/amazon.nova-lite-v1:0", 20_000),
+        ("us.anthropic.claude-not-in-the-cost-map", 20_000),
     ],
 )
 def test_converse_lowers_a_tool_max_items_only_for_the_models_that_refuse_it(model: str, sent_max_items: int) -> None:

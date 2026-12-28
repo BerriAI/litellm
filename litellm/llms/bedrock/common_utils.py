@@ -717,10 +717,10 @@ def with_schema_size_limits_bedrock_accepts(params: Mapping[str, object], model:
     return accepted
 
 
-def _converse_takes_tool_max_items_above_limit(model: str) -> bool:
+def _converse_refuses_tool_max_items_above_limit(model: str) -> bool:
     base_model: Final = get_bedrock_base_model(split_bedrock_region_path(model)[1])
     return any(
-        _bedrock_map_flag(candidate, "bedrock_supports_converse_tool_max_items_above_10000") is True
+        _bedrock_map_flag(candidate, "bedrock_supports_converse_tool_max_items_above_10000") is False
         for candidate in (model, base_model)
     )
 
@@ -728,9 +728,10 @@ def _converse_takes_tool_max_items_above_limit(model: str) -> bool:
 def converse_tool_schema_bedrock_accepts(schema: Mapping[str, object], model: str | None) -> Mapping[str, object]:
     """Lower the ``maxItems`` above 10000 that Converse answers 400 to in a tool schema.
 
-    A model that takes a larger one sets the price-map ``bedrock_supports_converse_tool_max_items_above_10000`` flag.
+    Only a model whose price-map ``bedrock_supports_converse_tool_max_items_above_10000`` flag is false is lowered, so a
+    model the map does not know, such as an inference profile, gets the schema as sent.
     """
-    if model is not None and _converse_takes_tool_max_items_above_limit(model):
+    if model is None or not _converse_refuses_tool_max_items_above_limit(model):
         return schema
     accepted: Final = _with_size_limits_tool_accepts(schema)
     if accepted is not schema:
