@@ -564,6 +564,39 @@ async def test_gemini_stream_preserves_reported_cost(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_gemini_stream_bills_the_price_set_on_the_request_over_the_reported_cost(
+    opencode_catalog: None, cost_recorder: CostRecorder, provider: str
+) -> None:
+    chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "hello"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 15,
+            "cost": 0.0022,
+            "opencode": {"billing_source": "balance", "list_cost": 0.00412},
+        },
+    }
+    with respx.mock(using="httpx") as transport:
+        transport.post(url__regex=r"https://opencode\.ai/inference/.*streamGenerateContent.*").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(chunk))
+        )
+        stream: Final = await litellm.acompletion(
+            model=f"{provider}/fixture-gemini",
+            api_key="console-key",
+            messages=[{"role": "user", "content": "hello"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
+        pieces: Final = [piece async for piece in stream]
+    assert pieces
+    assert await logged_cost(cost_recorder) == pytest.approx(10 * 0.001 + 5 * 0.002)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "expected_cost"),
     [("opencode", 0.00042), ("opencode_go", 0.00084)],
