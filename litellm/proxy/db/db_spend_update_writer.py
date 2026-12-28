@@ -416,6 +416,14 @@ async def _increment_entity_spend(
             await database_rows.ProjectRowsRepository(transaction).increment_spend(entity_id, cost)
 
 
+def _spend_transaction_conflict(error: Exception) -> bool:
+    return (
+        isinstance(error, database_transactions.WriteConflict)
+        or PrismaDBExceptionHandler.is_deadlock_error(error)
+        or PrismaDBExceptionHandler.is_lock_timeout_error(error)
+    )
+
+
 def _spend_tables_left_to_send(
     transactions: DBSpendUpdateTransactions,
     committed: Sequence[_SpendTableName],
@@ -2538,16 +2546,10 @@ class DBSpendUpdateWriter:
         start_time: float,
         proxy_logging_obj: ProxyLogging,
     ) -> None:
-        """Retry a failed spend-update transaction on connection errors, deadlocks or a rollup
-        ``lock_timeout`` (55P03), else re-raise. All three roll the transaction back before any
-        increment applied, so re-sending the same batch cannot double-count."""
+        """Retry an unsent write or a transaction PostgreSQL aborted due to contention."""
         from litellm.proxy.utils import raise_failed_update_spend_exception
 
-        is_retryable = (
-            db_write_never_sent(e)
-            or PrismaDBExceptionHandler.is_deadlock_error(e)
-            or PrismaDBExceptionHandler.is_lock_timeout_error(e)
-        )
+        is_retryable = db_write_never_sent(e) or _spend_transaction_conflict(e)
         if not is_retryable or attempt >= n_retry_times:
             raise_failed_update_spend_exception(e=e, start_time=start_time, proxy_logging_obj=proxy_logging_obj)
         verbose_proxy_logger.warning(
@@ -3259,15 +3261,7 @@ class DBSpendUpdateWriter:
                         break
 
                     except Exception as e:
-                        from litellm.proxy.db.exception_handler import (
-                            PrismaDBExceptionHandler,
-                        )
-
-                        is_retryable = (
-                            isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
-                            or PrismaDBExceptionHandler.is_deadlock_error(e)
-                            or PrismaDBExceptionHandler.is_lock_timeout_error(e)
-                        )
+                        is_retryable = isinstance(e, DB_RETRY_SAFE_ERROR_TYPES) or _spend_transaction_conflict(e)
                         if not is_retryable:
                             raise
                         if i >= n_retry_times:

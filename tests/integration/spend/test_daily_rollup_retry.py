@@ -2,6 +2,7 @@ import json
 import os
 import uuid
 from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Final
@@ -18,7 +19,8 @@ from psycopg import sql
 
 from litellm.proxy.db.model_usage_rollup import ModelUsageKey, ModelUsageTransaction
 from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
-from litellm.proxy.utils import PrismaClient, ProxyLogging, UserApiKeyCache, update_spend_logs_job
+from litellm.proxy.utils import PrismaClient, ProxyLogging, ProxyUpdateSpend, UserApiKeyCache, update_spend_logs_job
+from litellm.repositories.transactions import QueryFailure
 
 ROLLUP_TIME: Final = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 ROLLUP_DAY: Final = ROLLUP_TIME.date().isoformat()
@@ -32,6 +34,37 @@ def _queue_rollups(client: PrismaClient, monkeypatch: pytest.MonkeyPatch, reques
 
 def _model_increment() -> ModelUsageTransaction:
     return ModelUsageTransaction(ModelUsageKey(ROLLUP_DAY, "group", "model", "provider", "task"), 0.25, 4, 3, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "retry"), [("40001", True), ("40P01", True), ("57P01", False), ("23514", False)])
+async def test_end_user_spend_retries_the_whole_charge_only_for_rolled_back_conflicts(state: str, retry: bool) -> None:
+    with private_schema("LiteLLM_EndUserTable") as (db, schema, url):
+        db.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        db.execute("""INSERT INTO "LiteLLM_EndUserTable" (user_id, spend, blocked) VALUES ('first', 2.0, false)""")
+        db.execute("CREATE SEQUENCE charge_attempts")
+        db.execute(
+            sql.SQL(
+                "CREATE FUNCTION refuse_once() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN IF nextval('charge_attempts') = 1 THEN "
+                "RAISE EXCEPTION 'charge refused' USING ERRCODE = {}; END IF; RETURN NEW; END $$"
+            ).format(sql.Literal(state))
+        )
+        db.execute(
+            """CREATE TRIGGER refuse AFTER INSERT ON "LiteLLM_EndUserTable"
+            FOR EACH ROW WHEN (NEW.user_id = 'second') EXECUTE FUNCTION refuse_once()"""
+        )
+        async with connected_proxy_database(url) as client:
+            with nullcontext() if retry else pytest.raises(QueryFailure):
+                await ProxyUpdateSpend.update_end_user_spend(
+                    n_retry_times=1,
+                    prisma_client=client,
+                    proxy_logging_obj=ProxyLogging(UserApiKeyCache()),
+                    end_user_list_transactions={"first": 0.25, "second": 0.5},
+                )
+        assert db.execute("SELECT last_value, is_called FROM charge_attempts").fetchone() == (2 if retry else 1, True)
+        expected: Final = [("first", 2.25), ("second", 0.5)] if retry else [("first", 2.0)]
+        assert db.execute('SELECT user_id, spend FROM "LiteLLM_EndUserTable" ORDER BY user_id').fetchall() == expected
 
 
 @pytest.mark.asyncio
