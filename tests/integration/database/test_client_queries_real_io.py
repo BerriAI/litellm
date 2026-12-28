@@ -27,6 +27,70 @@ def writer() -> Iterator[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "lifecycle", "connection", "capacity"),
+    [
+        ("57P01", True, False, False),
+        ("57P02", True, False, False),
+        ("57P05", True, False, False),
+        ("57P03", True, True, False),
+        ("53300", False, True, True),
+    ],
+)
+async def test_database_outages_distinguish_a_lost_session_from_a_refused_connection(
+    writer: str, state: str, lifecycle: bool, connection: bool, capacity: bool
+) -> None:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+    from litellm.repositories.rows import ConfigRowsRepository
+
+    name: Final = uuid.uuid4().hex
+    condition: Final = sql.SQL("NEW.param_name = {}").format(sql.Literal(name))
+    async with connected_proxy_database(writer) as client:
+        settings: Final = ConfigRowsRepository(client)
+        with refused_writes("LiteLLM_Config", condition, sqlstate=state), pytest.raises(QueryFailure) as failure:
+            await settings.insert(name, "1")
+        error: Final = failure.value
+        assert error.sqlstate == state
+        assert PrismaDBExceptionHandler.is_database_service_unavailable_error(error)
+        assert not PrismaDBExceptionHandler.is_permanent_database_fault(error)
+        assert PrismaDBExceptionHandler.is_database_lifecycle_error(error) is lifecycle
+        assert PrismaDBExceptionHandler.is_database_connection_error(error) is connection
+        assert PrismaDBExceptionHandler.is_database_capacity_error(error) is capacity
+        assert db_write_never_sent(error) is connection
+        assert await settings.record_by_param_name(name, use_writer=True) is None
+
+
+@pytest.mark.asyncio
+async def test_a_writer_checkout_timeout_is_a_capacity_failure_before_any_write(writer: str) -> None:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+    from litellm.repositories import transactions
+    from litellm.repositories.rows import ConfigRowsRepository
+
+    committed, waiting = uuid.uuid4().hex, uuid.uuid4().hex
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        async with transactions.transaction(client, timeout_ms=30000) as active:
+            await ConfigRowsRepository(active).insert(committed, "1")
+            with pytest.raises(QueryFailure) as failure:
+                async with transactions.transaction(client, max_wait_ms=100) as blocked:
+                    await ConfigRowsRepository(blocked).insert(waiting, "2")
+
+        settings: Final = ConfigRowsRepository(client)
+        assert await settings.record_by_param_name(committed, use_writer=True) is not None
+        assert await settings.record_by_param_name(waiting, use_writer=True) is None
+        assert db_write_never_sent(failure.value)
+        assert not PrismaDBExceptionHandler.is_database_transport_error(failure.value)
+        assert PrismaDBExceptionHandler.is_database_service_unavailable_error(failure.value)
+        assert PrismaDBExceptionHandler.is_database_capacity_error(failure.value)
+        assert PrismaDBExceptionHandler.database_unavailable_message(
+            failure.value
+        ) == PrismaDBExceptionHandler.database_unavailable_message(TimeoutError())
+        assert (await settings.insert(waiting, "2")).param_value == 2
+        with pytest.raises(UniqueViolation) as duplicate:
+            await settings.insert(waiting, "3")
+        assert not PrismaDBExceptionHandler.is_database_capacity_error(duplicate.value)
+
+
+@pytest.mark.asyncio
 async def test_cancelling_a_blocked_query_rolls_back_the_whole_transaction_and_releases_the_writer(writer: str) -> None:
     from litellm.repositories import transactions
     from litellm.repositories.rows import ConfigRowsRepository

@@ -209,7 +209,7 @@ class PrismaDBExceptionHandler:
         ``is_database_infrastructure_error`` for those.
         """
         if isinstance(e, RustDatabaseFailure):
-            return e.unavailable
+            return e.unavailable and e.sqlstate not in _SERVER_TERMINATED_SQLSTATES
         if isinstance(e, (*DB_CONNECTION_ERROR_TYPES, DBLookupDeadlineExceeded)):
             return True
         if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
@@ -394,10 +394,12 @@ class PrismaDBExceptionHandler:
     def is_database_capacity_error(e: Exception) -> bool:
         """True iff Postgres refused the pool a new connection (SQLSTATE 53300:
         ``too many clients already``, a reserved slot, or a per-role limit) or
-        prisma's own pool timed out handing one over (P2024). The server is up
+        the database pool timed out handing one over. The server is up
         but full, so the failure is neither a transport error (which would tear
         the engine down and open yet more connections against it) nor a
         rejection of the rows being written."""
+        if isinstance(e, RustDatabaseFailure):
+            return getattr(e, "kind", None) == "capacity"
         try:
             import prisma
         except ImportError:
@@ -439,13 +441,15 @@ class PrismaDBExceptionHandler:
         so the rows are not at fault. A terminated session may have committed before it
         was cut, so only ``is_database_not_accepting_connections_error`` proves a
         non-idempotent write never applied."""
+        if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
+            return True
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate in _SERVER_TERMINATED_SQLSTATES
         try:
             import prisma
         except ImportError:
             return False
 
-        if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
-            return True
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
         if PrismaDBExceptionHandler.postgres_sqlstate(e) in _SERVER_TERMINATED_SQLSTATES:
@@ -639,6 +643,8 @@ class PrismaDBExceptionHandler:
         Picks only the wording of a 503, never whether one is sent;
         ``is_database_service_unavailable_error`` stays the status gate.
         """
+        if isinstance(e, RustDatabaseFailure):
+            return False
         if PrismaDBExceptionHandler.is_database_connection_error(e):
             return False
         if PrismaDBExceptionHandler.is_database_transport_error(e):
