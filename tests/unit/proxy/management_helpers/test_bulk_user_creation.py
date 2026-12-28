@@ -768,6 +768,7 @@ def test_request_rejects_unknown_fields_at_both_levels():
     with pytest.raises(ValidationError, match="extra_forbidden"):
         BulkNewUserRequest(users=[{"user_email": "a@example.com"}], dry_run=True)
 
+
 @pytest.mark.asyncio
 async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -> None:
     metadata: Final = {"opted_out_global_guardrails": ["pii"]}
@@ -896,6 +897,83 @@ async def test_strict_bulk_create_refuses_only_the_row_whose_organization_cannot
         ("u2", "org-a", "internal_user"),
     }
     assert keys.team_by_user == {"u2": None}
+
+
+@pytest.mark.asyncio
+async def test_strict_bulk_create_row_refused_for_its_organization_uses_no_license_seat_and_saves_no_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a"}))
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    license: Final = _License(max_users=1)
+
+    response: Final = await _run(
+        prisma,
+        [
+            {"user_id": "u1", "organizations": ["org-missing"], "object_permission": {"vector_stores": ["vs-1"]}},
+            {"user_id": "u2", "organizations": ["org-a"]},
+        ],
+        license=license,
+    )
+
+    assert [(row.success, row.error) for row in response.data] == [
+        (False, "Organization id=org-missing does not exist"),
+        (True, None),
+    ]
+    assert license.seen == [1]
+    assert prisma.db.litellm_objectpermissiontable.rows == []
+
+
+class _LaggingReplica:
+    """The same database, where organizations created a moment ago have not arrived yet."""
+
+    def __init__(self, writer: _Db) -> None:
+        self._writer = writer
+        self.litellm_organizationtable = _OrganizationTable(frozenset())
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._writer, name)
+
+
+@pytest.mark.asyncio
+async def test_strict_bulk_create_finds_an_organization_the_read_replica_does_not_have_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a"}))
+    prisma.db = _LaggingReplica(prisma.writer_db)
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+
+    response: Final = await _run(prisma, [{"user_id": "u1", "organizations": ["org-a"]}])
+
+    assert [(row.success, row.error) for row in response.data] == [(True, None)]
+    assert prisma.writer_db.litellm_organizationmembership.saved() == {("u1", "org-a", "internal_user")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_organizations", "created", "memberships"),
+    [
+        (["org-a"], True, {("u1", "org-a", "internal_user")}),
+        (["org-missing"], False, set()),
+        ("org-a", False, set()),
+    ],
+    ids=["known", "unknown", "not_a_list"],
+)
+async def test_strict_bulk_create_applies_the_default_organizations(
+    monkeypatch: pytest.MonkeyPatch,
+    default_organizations: object,
+    created: bool,
+    memberships: set[tuple[str, str, str]],
+) -> None:
+    prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a"}))
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"organizations": default_organizations})
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+
+    response: Final = await _run(prisma, [{"user_id": "u1"}])
+
+    assert [row.success for row in response.data] == [created]
+    assert ("u1" in prisma.db.litellm_usertable.rows) is created
+    assert prisma.db.litellm_organizationmembership.saved() == memberships
 
 
 @pytest.mark.asyncio

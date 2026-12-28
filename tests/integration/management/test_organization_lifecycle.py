@@ -598,7 +598,8 @@ def test_strict_bulk_create_refuses_only_the_row_that_names_an_unknown_organizat
         refused_user: Final = f"integration-{uuid.uuid4().hex}"
         created_user: Final = f"integration-{uuid.uuid4().hex}"
         unknown_org: Final = f"org-does-not-exist-{uuid.uuid4().hex}"
-        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [refused_user, created_user]})
+        for user_id in (refused_user, created_user):
+            scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [user_id]})
         refused, created = _bulk_create(
             strict_membership_gateway,
             _bulk_row(refused_user, team, unknown_org),
@@ -626,7 +627,8 @@ def test_strict_bulk_create_saves_no_user_whose_organization_membership_the_data
         team: Final = scenario.team(organization_id=organization)
         refused_user: Final = f"integration-{uuid.uuid4().hex}"
         created_user: Final = f"integration-{uuid.uuid4().hex}"
-        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [refused_user, created_user]})
+        for user_id in (refused_user, created_user):
+            scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [user_id]})
         with _refusing_organization_memberships_for(refused_user):
             refused, created = _bulk_create(
                 strict_membership_gateway, _bulk_row(refused_user, team), _bulk_row(created_user, team)
