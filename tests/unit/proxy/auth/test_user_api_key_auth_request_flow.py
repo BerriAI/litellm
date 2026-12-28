@@ -79,6 +79,7 @@ from litellm.proxy._types import (
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
 from litellm.proxy.deps.database import get_database
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
@@ -1088,10 +1089,6 @@ def test_route_checks_is_llm_api_route():
 
     # Test routes with placeholders
     placeholder_routes = [
-        "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/v1/assistants/assistant_123",
-        "/assistants/assistant_123",
         "/v1/files/file_123",
         "/files/file_123",
         "/v1/batches/batch_123",
@@ -10725,6 +10722,8 @@ async def test_jwt_shaped_key_error_names_enable_jwt_auth_when_disabled():
     opaque_error = await _proxy_exception_for_key("not-a-jwt-at-all", {}, True)
     two_segment_error = await _proxy_exception_for_key("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMtMSJ9", {}, True)
 
+    assert "not-a-jwt-at-all" not in opaque_error.message
+    assert "Received=not-****-all" in opaque_error.message
     assert "enable_jwt_auth" not in opaque_error.message
     assert "enable_jwt_auth" not in two_segment_error.message
 
@@ -13307,8 +13306,12 @@ async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
         settings=settings,
     )
 
+    user_id: Final = headers.get("X-User")
     assert result == UserAPIKeyAuth(
-        user_id=headers.get("X-User"), user_email=headers.get("X-Email"), user_role=expected_role
+        user_id=user_id, user_email=headers.get("X-Email"), user_role=expected_role
+    ).model_copy(update={"via_trusted_header": True})
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(result) == (
+        None if user_id is None else f"jwt-session-{user_id}"
     )
     assert len(lookups) == (1 if looked_up and database_connected else 0)
 

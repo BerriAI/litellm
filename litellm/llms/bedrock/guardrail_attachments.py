@@ -54,6 +54,9 @@ _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyTyp
 )
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+)
 _OPENAI_IMAGE_TYPES: Final = frozenset({"image_url", "input_image", "computer_screenshot"})
 _OPENAI_UNSCANNABLE_TYPES: Final = frozenset(
     {"file", "input_file", "input_audio", "video_url", "audio_url", "document", "container_upload"}
@@ -94,11 +97,22 @@ def find_request_attachments(
             if _in_scope(entry, skip_tool_messages, scan_only_tool_results)
         )
     )
+    extra_unscannable: Final = () if scan_only_tool_results else _decisions_document_unscannables(data, call_type)
     return RequestAttachments(
         images=tuple(result.item for result in classified if isinstance(result, _Image)),
-        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable)),
+        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable))
+        + extra_unscannable,
         document_texts=tuple(result.text for result in classified if isinstance(result, _DocumentText)),
     )
+
+
+def _decisions_document_unscannables(data: Mapping[str, object], call_type: str) -> tuple[str, ...]:
+    if call_type not in _DECISIONS_CALL_TYPES:
+        return ()
+    documents: Final = data.get("documents")
+    if _is_list(documents):
+        return ("document",) * len(documents)
+    return ()
 
 
 def _classify_entry(entry: _Block, classify: _BlockClassifier) -> tuple[_Image | _Unscannable | _DocumentText, ...]:
@@ -138,7 +152,7 @@ def _messages_and_classifier(
         return _mappings(data.get("messages")), _classify_openai_block, _no_nested_blocks
     if call_type == CallTypes.anthropic_messages.value:
         return _mappings(data.get("messages")), _classify_anthropic_block, _anthropic_tool_result_blocks
-    if call_type in _RESPONSES_CALL_TYPES:
+    if call_type in _RESPONSES_CALL_TYPES or call_type in _DECISIONS_CALL_TYPES:
         return _mappings(data.get("input")), _classify_openai_block, _no_nested_blocks
     if call_type == CallTypes.allm_passthrough_route.value and data.get("custom_llm_provider") == "bedrock":
         body: Final = data.get("data")

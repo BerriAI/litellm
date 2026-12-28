@@ -14,7 +14,7 @@ from pydantic import InstanceOf, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, subscript
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, subscript
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -38,6 +38,7 @@ from litellm.llms.bedrock.chat.converse_to_openai import (
     converse_tools,
     parse_converse_request,
 )
+from litellm.llms.bedrock.common_utils import get_anthropic_beta_from_headers
 from litellm.llms.bedrock.passthrough.guardrail_translation.structured_edits import (
     Edit,
     ReplacedTools,
@@ -109,6 +110,44 @@ def _body_level_request_data(
     body: Final = as_str_mapping(passthrough_request.get("data")) or {}
     proxy_keys: Final = {key: value for key, value in passthrough_request.items() if key != "data"}
     return {**body, **proxy_keys}
+
+
+_GUARDRAIL_REWRITABLE_BODY_KEYS: Final = frozenset(("messages", "system", "tools", "tool_choice"))
+
+
+def _request_data_rewrites(
+    sent: Mapping[str, object], request_data: Mapping[str, object]
+) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    """A guardrail that rewrites the request writes `request_data`, a copy here, so its body keys go back on the body"""
+    return (
+        {
+            key: request_data[key]
+            for key, value in sent.items()
+            if key in request_data and request_data[key] is not value
+        },
+        tuple(key for key in sent if key not in request_data),
+    )
+
+
+def _client_header_betas(request_data: Mapping[str, object]) -> frozenset[str]:
+    proxy_request: Final = as_str_mapping(request_data.get("proxy_server_request")) or {}
+    return frozenset(get_anthropic_beta_from_headers(as_str_mapping(proxy_request.get("headers")) or {}))
+
+
+def _anthropic_betas_with(
+    body_betas: object, extra_headers: object, client_header_betas: frozenset[str]
+) -> tuple[str, ...] | None:
+    """Bedrock invoke reads Anthropic betas from the body, so a beta a guardrail adds as a header goes there.
+    A beta the client sent only as a header never reached Bedrock, so an echo of it stays out"""
+    added: Final = tuple(
+        beta
+        for beta in get_anthropic_beta_from_headers(as_str_mapping(extra_headers) or {})
+        if beta and beta not in client_header_betas
+    )
+    if not added:
+        return None
+    existing: Final = (beta for beta in as_object_list(body_betas) or () if isinstance(beta, str))
+    return tuple(dict.fromkeys((*existing, *added)))
 
 
 def _is_well_formed_message(message: object) -> bool:
@@ -1403,13 +1442,33 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
                 and not overrides_bedrock_call(guardrail_to_apply),
             )
             if anthropic_body is not None:
+                request_data: Final = _body_level_request_data(passthrough_request)
+                body_as_sent: Final = {
+                    key: value
+                    for key, value in anthropic_body.items()
+                    if key in _GUARDRAIL_REWRITABLE_BODY_KEYS and request_data.get(key) is value
+                }
+                headers_as_sent: Final = request_data.get("extra_headers")
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                     data=anthropic_body,
                     guardrail_to_apply=guardrail_to_apply,
                     litellm_logging_obj=litellm_logging_obj,
-                    request_data=_body_level_request_data(passthrough_request),
+                    request_data=request_data,
                     keep_cache_control=True,
                 )
+                rewrites, dropped = _request_data_rewrites(body_as_sent, request_data)
+                betas: Final = (
+                    _anthropic_betas_with(
+                        anthropic_body.get("anthropic_beta"),
+                        request_data.get("extra_headers"),
+                        _client_header_betas(request_data),
+                    )
+                    if request_data.get("extra_headers") is not headers_as_sent
+                    else None
+                )
+                anthropic_body.update({**rewrites, **({"anthropic_beta": list(betas)} if betas else {})})
+                for key in dropped:
+                    _ = anthropic_body.pop(key, None)
                 return passthrough_request
             return await _generic_passthrough_handler().process_input_messages(
                 data=data,

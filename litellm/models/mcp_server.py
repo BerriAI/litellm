@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from pydantic import Field, ValidationInfo, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
@@ -117,6 +118,16 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     byok_api_key_help_url: str | None = None
     has_user_credential: bool | None = None
     connected_app_reachable: bool | None = None
+    needs_oauth_client: str | None = Field(
+        default=None,
+        description="The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+    )
+    can_add_to_toolset: SkipJsonSchema[bool | None] = Field(
+        default=None,
+        description="Whether the caller's roles let them put a tool of this server in a toolset. "
+        "Set only for a caller who changes toolsets through a role.",
+        exclude_if=lambda value: value is None,
+    )
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None

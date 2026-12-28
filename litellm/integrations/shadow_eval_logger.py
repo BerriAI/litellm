@@ -11,6 +11,7 @@ across pods or stop races; the hook reads active jobs through a short-TTL cache.
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import random
@@ -139,7 +140,7 @@ def _chat_request_from_anthropic_messages(
     system: Final = kwargs.get("system") or wire_body.get("system")
     param_keys: Final = (
         frozenset(adapter.translatable_anthropic_params()) | _ANTHROPIC_SAMPLING_PARAM_KEYS
-    ) - frozenset(("messages", "system"))
+    ) - frozenset(("messages", "system", "service_tier"))
     request: Final = MappingProxyType(
         dict(
             (
@@ -366,6 +367,14 @@ def request_guardrail_fingerprint(request_metadata: Mapping[str, object]) -> str
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
+_FILE_LIST: Final = TypeAdapter(Sequence[object])
+
+
+def _is_uploaded_file(value: object) -> bool:
+    files: Final = _FILE_LIST.validate_python(value) if type(value) in (list, tuple) else (value,)
+    return bool(files) and all(isinstance(file, io.IOBase) for file in files)
+
+
 @dataclass(frozen=True, slots=True)
 class GuardrailRequestSnapshot:
     body: Mapping[str, object]
@@ -379,7 +388,16 @@ class GuardrailRequestSnapshot:
         if fingerprint is None:
             return None
         return GuardrailRequestSnapshot(
-            body=MappingProxyType(_CHAT_REQUEST_ADAPTER.validate_python(independent_snapshot(dict(body)))),
+            body=MappingProxyType(
+                _CHAT_REQUEST_ADAPTER.validate_python(
+                    {
+                        **body,
+                        **independent_snapshot(
+                            {key: value for key, value in body.items() if not _is_uploaded_file(value)}
+                        ),
+                    }
+                )
+            ),
             fingerprint=fingerprint,
         )
 

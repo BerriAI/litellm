@@ -29,12 +29,14 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
-/// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
+/// `require_key_mcp_access_defined` and `mcp_user_permissions_mode` only shape which MCP servers a key
+/// reaches, which `admit` never admits.
 /// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+const HONORED_GENERAL_SETTINGS: [&str; 11] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "mcp_user_permissions_mode",
     "maximum_spend_logs_cleanup_cron",
     "maximum_spend_logs_cleanup_target_size",
     "maximum_spend_logs_size_check_interval",
@@ -354,6 +356,10 @@ fn general(
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    // `false` reads as unset: the gateway settles what it serves from deliveries either way.
+    let ledger_written_off = use_spend_logs_ledger
+        .as_ref()
+        .is_some_and(|written| written.valid() == Some(&false));
     let supervised_search_tools = companion == Companion::Python
         && additional_fields
             .get("search_tools")
@@ -401,13 +407,13 @@ fn general(
     .chain(
         set!(
             "general_settings.",
-            [
-                disable_spend_logs,
-                use_redis_transaction_buffer,
-                use_spend_logs_ledger
-            ]
+            [disable_spend_logs, use_redis_transaction_buffer]
         )
         .filter(move |_| !buffered),
+    )
+    .chain(
+        set!("general_settings.", [use_spend_logs_ledger])
+            .filter(move |_| !buffered && !ledger_written_off),
     )
     .chain(other(
         "general_settings.",
@@ -545,6 +551,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
+        strip_base64_files_from_logs,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -584,6 +591,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
+            strip_base64_files_from_logs => |flag: &bool| *flag,
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
@@ -692,6 +700,7 @@ mod tests {
     #[case::messages("/v1/messages", "", true)]
     #[case::alias("/messages", "", true)]
     #[case::other_endpoint("/v1/responses", "", false)]
+    #[case::ledger_written_off("/v1/messages", "  use_spend_logs_ledger: false", true)]
     #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'false'", false)]
     #[case::unsupported_log_value("/v1/messages", "  disable_spend_logs: null", false)]
     #[case::other_setting("/v1/messages", "  custom_auth: my.auth", false)]
@@ -716,6 +725,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unset("{}", true)]
+    #[case::written_off("{use_spend_logs_ledger: false}", true)]
+    #[case::written_on("{use_spend_logs_ledger: true}", false)]
+    fn an_unbuffered_ledger_flag_written_off_reads_as_unset(
+        #[case] asked: &str,
+        #[case] admitted: bool,
+    ) {
+        let config = Config::from_yaml(&format!("general_settings: {asked}")).unwrap();
+        let admit = Admit {
+            spend: config.general_settings.spend().unwrap(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(settings(&admit, &request).is_none(), admitted);
+    }
+
+    #[rstest]
     #[case::unread_ledger_flag(
         "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
         "{use_redis_transaction_buffer: true}",
@@ -725,16 +755,6 @@ mod tests {
         "{use_redis_transaction_buffer: true}",
         "{}",
         "general_settings.use_redis_transaction_buffer"
-    )]
-    #[case::legacy_with_a_buffer(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
-        "{use_redis_transaction_buffer: true}",
-        "general_settings.use_spend_logs_ledger"
-    )]
-    #[case::legacy_without_a_buffer(
-        "{use_spend_logs_ledger: false}",
-        "{}",
-        "general_settings.use_spend_logs_ledger"
     )]
     #[case::logs_turned_off_by_a_reload(
         "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
@@ -851,6 +871,14 @@ mod tests {
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
         "litellm_settings.prometheus_emit_stream_label"
     )]
+    #[case::metrics_pushed_over_otlp(
+        "litellm_settings:\n  prometheus_metrics_export_mode: otlp\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
+    #[case::metrics_pushed_and_scraped(
+        "litellm_settings:\n  prometheus_metrics_export_mode: both\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -894,6 +922,10 @@ mod tests {
     #[case::the_raw_model_name_opt_out(
         "general_settings:\n  return_raw_model_name: true\n",
         "general_settings.return_raw_model_name"
+    )]
+    #[case::files_stripped_from_the_logging_payload(
+        "litellm_settings:\n  strip_base64_files_from_logs: true\n",
+        "litellm_settings.strip_base64_files_from_logs"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
@@ -1021,7 +1053,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (

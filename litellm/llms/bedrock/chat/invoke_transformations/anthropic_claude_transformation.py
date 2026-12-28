@@ -43,7 +43,6 @@ from litellm.llms.bedrock.common_utils import (
     normalize_bedrock_opus_output_config_effort,
     normalize_custom_field_on_tools,
     normalize_tool_input_schema_types_for_bedrock_invoke,
-    requests_opt_in_native_output,
     strip_bedrock_routing_prefix,
     strip_unsupported_bedrock_invoke_output_config_keys,
     tools_without_eager_input_streaming,
@@ -137,7 +136,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock"
 
-    def should_strip_billing_metadata(self) -> bool:
+    def should_strip_malformed_billing_metadata(self) -> bool:
         return True
 
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
@@ -162,17 +161,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def chat_uses_native_structured_output(
         self, model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
     ) -> bool:
-        return bedrock_chat_uses_native_structured_output(
-            model,
-            will_think=self.will_think(model, "bedrock", request_params),
-            thinking_requested=self.is_thinking_requested(request_params),
-            model_info=model_info,
-        )
+        return bedrock_chat_uses_native_structured_output(model, "bedrock", model_info)
 
-    def uses_opt_in_native_output(
-        self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-    ) -> bool:
-        return requests_opt_in_native_output(model, optional_params, deployment_model_info(litellm_params))
+    def native_output_route_model(self, model: str) -> str:
+        return model
 
     def uses_native_output(
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
@@ -404,12 +396,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         anthropic_request.pop("stream", None)
         model_info: Final = deployment_model_info(_LITELLM_PARAMS.validate_python(litellm_params))
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=self.native_output_route_model(model),
             request_body=anthropic_request,
             model_info=model_info,
-            chat_uses_native_output=lambda: self.chat_uses_native_structured_output(
-                model, _NON_DEFAULT_PARAMS.validate_python(filtered_params), model_info
-            ),
+            custom_llm_provider=self.custom_llm_provider or "bedrock",
         )
         strip_unsupported_bedrock_invoke_output_config_keys(
             model=model,
