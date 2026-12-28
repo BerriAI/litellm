@@ -17,7 +17,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._lazy_features import load_lazy_features
+from litellm.proxy._lazy_features import LAZY_FEATURES, load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
     LiteLLMRoutes,
@@ -29,6 +29,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
+from litellm.proxy.route_metadata import RouteCategory
 
 if TYPE_CHECKING:
     from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
@@ -78,6 +79,11 @@ _IDENTITY_MAPPINGS: Final[TypeAdapter[tuple[dict[str, object], ...] | dict[str, 
 )
 _OAUTH_MAPPINGS: Final = TypeAdapter(dict[str, str])
 _ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
+_ADMIN_FEATURES: Final = frozenset(
+    feature.name
+    for feature in LAZY_FEATURES
+    if feature.route_category in (RouteCategory.MANAGEMENT, RouteCategory.SCIM)
+)
 
 
 def _admin_route_allowed(auth: UserAPIKeyAuth, request: Request, method: str, path: str) -> bool:
@@ -170,7 +176,7 @@ async def get_admin_mcp_permissions(
 
     app: Final = _scope_app(request.scope)
     if isinstance(app, FastAPI):
-        await load_lazy_features(app, frozenset({"mcp_management", "skill_hub"}))
+        await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(request))
     allowed: Final = tuple(
         operation.name

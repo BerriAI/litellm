@@ -605,6 +605,20 @@ def permissions_request() -> Request:
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize("tool", ["get_fallback", "delete_fallback"])
+async def test_fallback_permission_checks_the_full_qualified_name(tool: str, permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/fallback/provider/model"]
+    )
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/fallback/provider%2Fmodel")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/fallback/provider%2Fother")
+    assert tool in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+    assert "update_router_settings" not in own.tools
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 @pytest.mark.parametrize(
     "routes,session,can_write",
     [
@@ -769,6 +783,8 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     [
         ("/v1/mcp/server", {"create_mcp_server"}),
         ("/skill-hub/skills/upload", {"upload_skill"}),
+        ("/guardrails/list", {"list_guardrails"}),
+        ("/scim/v2/Groups", {"scim_get_groups"}),
         ("/key/list", set()),
     ],
 )
@@ -783,4 +799,4 @@ async def test_first_admin_mcp_discovery_respects_route_grants_on_a_cold_worker(
         response: Final = await client.get("/user/info", params={"admin_mcp": "true"})
     assert response.status_code == 200, response.text
     tools: Final = response.json()["admin_mcp_permissions"]["tools"]
-    assert {"create_mcp_server", "upload_skill"}.intersection(tools) == visible
+    assert {"create_mcp_server", "upload_skill", "list_guardrails", "scim_get_groups"}.intersection(tools) == visible
