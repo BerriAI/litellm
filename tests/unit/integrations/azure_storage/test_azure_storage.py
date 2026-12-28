@@ -24,6 +24,7 @@ from litellm.integrations.azure_storage.azure_storage import (
     _COLD_STORAGE_SIGN_IN_WAIT_SECONDS,
     _MAX_LOGS_HELD_FOR_RETRY,
     AzureBlobStorageLogger,
+    AzureStorageLogQueueItem,
     _cached_credential_chain_token_provider,
     _queued_log,
     adls_safe_file_name,
@@ -1215,6 +1216,78 @@ async def test_long_outage_drops_the_oldest_retried_logs_before_any_newer_log(da
     await logger.flush_queue()
 
     assert [item.payload["id"] for item in logger.log_queue] == [*old_ids[len(new_ids) :], *new_ids]
+
+
+def _two_logs_of_one_file() -> tuple[AzureStorageLogQueueItem, AzureStorageLogQueueItem]:
+    """A failed call and the fallback that answered it share a call id, so both logs name the same file"""
+    older, newer = (
+        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
+        for status in ("failure", "success")
+    )
+    return older, newer
+
+
+@pytest.mark.asyncio
+async def test_older_log_whose_upload_failed_is_not_written_over_the_newer_log_of_the_same_file(data_lake):
+    logger, store = _logger_holding_a_token(), data_lake
+    store.busy_once.append("call-1.json")
+    logger.log_queue.extend(_two_logs_of_one_file())
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert [json.loads(content)["status"] for content in store.files.values()] == ["success"]
+    assert _file_names(store.created) == ["call-1.json"] * 2
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_tries", [1, 2])
+async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file_is_written(
+    data_lake, failed_tries: int
+):
+    """After one failed try the older log is due at the next flush, and after two it is still waiting"""
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["call-1.json"] * failed_tries)
+    older, newer = _two_logs_of_one_file()
+    logger.log_queue.append(older)
+    for seconds_later in range(0, 10 * failed_tries, 10):
+        now[0] = 1_000.0 + seconds_later
+        await logger.flush_queue()
+
+    now[0] += 1.0
+    logger.log_queue.append(newer)
+    await logger.flush_queue()
+    now[0] += 600.0
+    await logger.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert len(data_lake.created) == failed_tries + 1
+    assert logger.log_queue == []
+
+
+class _LoggerWithUploadsOverriddenAsBefore(AzureBlobStorageLogger):
+    async def async_upload_payload_to_azure_blob_storage(
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        await super().async_upload_payload_to_azure_blob_storage(payload, file_name, cold_storage_path)
+
+    async def upload_to_azure_data_lake_with_azure_account_key(
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        await super().upload_to_azure_data_lake_with_azure_account_key(payload, file_name, cold_storage_path)
+
+
+@pytest.mark.asyncio
+async def test_subclass_that_overrides_the_upload_methods_with_their_earlier_arguments_still_uploads(data_lake):
+    logger: Final = _LoggerWithUploadsOverriddenAsBefore()
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1"))
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
 
 
 @pytest.mark.asyncio
