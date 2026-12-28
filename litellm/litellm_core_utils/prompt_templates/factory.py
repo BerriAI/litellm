@@ -2105,6 +2105,21 @@ def convert_to_anthropic_tool_result(
         ]
     }
     """
+    raw_content: Final = message["content"]
+    single_block: Final = raw_content[0] if isinstance(raw_content, list) and len(raw_content) == 1 else None
+    plain_text_block: Final = (
+        single_block
+        if single_block is not None
+        and single_block["type"] == "text"
+        and single_block.keys() <= {"type", "text", "cache_control"}
+        and string_field(single_block, "text") is not None
+        else None
+    )
+    normalized_content: Final = plain_text_block["text"] if plain_text_block is not None else raw_content
+    message_cache: Final = message.get("cache_control")
+    block_cache: Final = plain_text_block.get("cache_control") if plain_text_block is not None else None
+    cache_control: Final = message_cache if message_cache is not None else block_cache
+
     anthropic_content: (
         str
         | list[
@@ -2113,28 +2128,19 @@ def convert_to_anthropic_tool_result(
             | AnthropicMessagesDocumentParam
             | ToolReference
         ]
-    ) = ""
-    if isinstance(message["content"], str):
-        anthropic_content = message["content"]
-    elif isinstance(message["content"], list):
-        content_list: Final = message["content"]
+    ) = normalized_content if isinstance(normalized_content, str) else ""
+    if isinstance(normalized_content, list):
         anthropic_content_list: list[
             AnthropicMessagesToolResultContent
             | AnthropicMessagesImageParam
             | AnthropicMessagesDocumentParam
             | ToolReference
         ] = []
-        for content in content_list:
+        for content in normalized_content:
             if content["type"] == "text":
-                # Only include cache_control if explicitly set and not None
-                # to avoid sending "cache_control": null which breaks some API channels
-                text_content: AnthropicMessagesToolResultContent = {
-                    "type": "text",
-                    "text": content["text"],
-                }
-                cache_control_value = content.get("cache_control")
-                if cache_control_value is not None:
-                    text_content["cache_control"] = cache_control_value
+                text_content: AnthropicMessagesToolResultContent = {**content}
+                if "cache_control" in text_content and text_content["cache_control"] is None:
+                    del text_content["cache_control"]
                 anthropic_content_list.append(text_content)
             elif content["type"] == "image_url":
                 image_url_value = content["image_url"]
@@ -2182,8 +2188,6 @@ def convert_to_anthropic_tool_result(
 
         anthropic_content = anthropic_content_list
     anthropic_tool_result: AnthropicMessagesToolResultParam | None = None
-    ## PROMPT CACHING CHECK ##
-    cache_control: Final = message.get("cache_control", None)
     if message["role"] == "tool":
         tool_message: Final[ChatCompletionToolMessage] = message
         tool_call_id: str = tool_message["tool_call_id"]
