@@ -21,6 +21,14 @@ PACKAGE: Final = "litellm/packaging/litellm-runtime"
 
 
 @pytest.fixture
+def distribution_directory() -> Path:
+    directory: Final = os.environ.get("CORE_DISTRIBUTION_DIR")
+    if directory is None:
+        pytest.skip("CORE_DISTRIBUTION_DIR is supplied by the installed-distribution CI job")
+    return Path(directory)
+
+
+@pytest.fixture
 def source(tmp_path: Path) -> Path:
     source: Final = tmp_path / "source"
     source.mkdir()
@@ -99,11 +107,8 @@ def test_runtime_source_build_preserves_locked_workspace(tmp_path: Path) -> None
     )
 
 
-def test_runtime_installs_without_sdk_and_embeds_current_catalog(tmp_path: Path) -> None:
-    directory: Final = os.environ.get("RUNTIME_DISTRIBUTION_DIR")
-    if directory is None:
-        pytest.skip("RUNTIME_DISTRIBUTION_DIR is supplied by the installed-distribution CI job")
-    dist: Final = Path(directory)
+def test_runtime_installs_without_sdk_and_embeds_current_catalog(tmp_path: Path, distribution_directory: Path) -> None:
+    dist: Final = distribution_directory
     version: Final = tomllib.loads((ROOT / PACKAGE / "pyproject.toml").read_text())["project"]["version"]
     (wheel,) = dist.glob("litellm_runtime-*.whl")
     (sdist,) = dist.glob("litellm_runtime-*.tar.gz")
@@ -130,3 +135,24 @@ sys.stdout.buffer.write(_rust.bundled_model_cost_map())
 """
     catalog: Final = subprocess.check_output([str(python), "-I", "-c", probe], cwd=tmp_path)
     assert catalog == (ROOT / "model_prices_and_context_window.json").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("archived", "tracked"),
+    [
+        ("rust-toolchain.toml", "litellm/rust/rust-toolchain.toml"),
+        (".cargo/config.toml", "litellm/rust/.cargo/config.toml"),
+        ("model_prices_and_context_window.json", "model_prices_and_context_window.json"),
+    ],
+)
+def test_runtime_sdist_preserves_native_build_configuration(
+    distribution_directory: Path, archived: str, tracked: str
+) -> None:
+    sdists: Final = tuple(distribution_directory.glob("litellm_runtime-*.tar.gz"))
+    assert len(sdists) == 1
+    with tarfile.open(sdists[0]) as archive:
+        name: Final = f"{sdists[0].name.removesuffix('.tar.gz')}/{archived}"
+        assert name in archive.getnames(), f"Runtime source distribution is missing {archived}"
+        content: Final = archive.extractfile(name)
+        assert content is not None
+        assert content.read() == (ROOT / tracked).read_bytes()

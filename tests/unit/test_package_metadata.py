@@ -1,4 +1,5 @@
 import sys
+from importlib import import_module
 from pathlib import Path
 from typing import Final
 
@@ -56,7 +57,9 @@ def _requirement_names(requirements: list[str]) -> frozenset[NormalizedName]:
     return frozenset(canonicalize_name(Requirement(requirement).name) for requirement in requirements)
 
 
-def _proxy_requirements_installed_on(sys_platform: str, platform_system: str, os_name: str) -> frozenset[NormalizedName]:
+def _proxy_requirements_installed_on(
+    sys_platform: str, platform_system: str, os_name: str
+) -> frozenset[NormalizedName]:
     environment: Final = {
         "sys_platform": sys_platform,
         "platform_system": platform_system,
@@ -76,6 +79,23 @@ def test_importing_litellm_reports_the_declared_release_version() -> None:
     assert litellm._version.version == PYPROJECT["project"]["version"]
 
 
+def test_runtime_repair_excludes_incompatible_local_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm._version import version
+
+    local: Final = f"{Version(version).public}+local.1"
+    dist: Final = tmp_path / f"litellm_runtime-{local}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm-runtime\nVersion: {local}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "litellm.rust_bridge", raising=False)
+    with pytest.raises(ImportError, match="Incompatible litellm-runtime") as error:
+        import_module("litellm.rust_bridge")
+    repair: Final = Requirement(str(error.value).split("pip install ", 1)[1].split("'", 1)[0])
+    assert repair.name == "litellm-runtime"
+    assert version in repair.specifier
+    assert local not in repair.specifier
+
+
 def test_gateway_binary_package_ships_at_the_litellm_release_version() -> None:
     manifest: Final = tomllib.loads((PROJECT_ROOT / "litellm/packaging/litellm-proxy/pyproject.toml").read_text())
 
@@ -85,7 +105,19 @@ def test_gateway_binary_package_ships_at_the_litellm_release_version() -> None:
 
 def test_native_runtime_ships_at_the_litellm_release_version() -> None:
     manifest: Final = tomllib.loads((PROJECT_ROOT / "litellm/packaging/litellm-runtime/pyproject.toml").read_text())
-    assert manifest["project"]["version"] == PYPROJECT["project"]["version"]
+    version: Final = PYPROJECT["project"]["version"]
+    assert manifest["project"]["version"] == version
+    assert _locked_package("litellm-runtime")["version"] == version
+
+
+@pytest.mark.parametrize("manifest", ["pyproject.toml", "litellm/packaging/litellm-core/pyproject.toml"])
+def test_sdk_requires_its_own_runtime_release(manifest: str) -> None:
+    project: Final = tomllib.loads((PROJECT_ROOT / manifest).read_text())["project"]
+    requirements: Final = tuple(
+        req for req in map(Requirement, project["dependencies"]) if canonicalize_name(req.name) == "litellm-runtime"
+    )
+    assert project["version"] == PYPROJECT["project"]["version"]
+    assert requirements == (Requirement(f"litellm-runtime=={project['version']}"),)
 
 
 def test_every_declared_extra_is_locked_with_its_requirements() -> None:
