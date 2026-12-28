@@ -868,6 +868,7 @@ class _DataLakeOverRest:
         self.unreadable_once: Final[list[str]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
+        self.refuses_reads = False
 
     async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
@@ -886,6 +887,8 @@ class _DataLakeOverRest:
         self.asked_for.append(_file_a_url_names(url))
         if not self.answers:
             await self.hangs.wait()
+        if self.refuses_reads:
+            return httpx.Response(403, request=httpx.Request("GET", url))
         if _file_a_url_names(url).rsplit("/", 1)[-1] in self.unreadable_once:
             self.unreadable_once.remove(_file_a_url_names(url).rsplit("/", 1)[-1])
             return httpx.Response(503, request=httpx.Request("GET", url))
@@ -1273,11 +1276,34 @@ async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file
     now[0] += 1.0
     logger.log_queue.append(newer)
     await logger.flush_queue()
+    queued_once_the_newer_log_landed: Final = list(logger.log_queue)
     now[0] += 600.0
     await logger.flush_queue()
 
+    assert queued_once_the_newer_log_landed == []
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert len(data_lake.created) == failed_tries + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_identity_that_may_write_but_not_read_still_retries_and_keeps_the_newer_log_of_a_file(data_lake):
+    """The read before a retry is refused, so the retry goes ahead, and the worker's own queue still stops its
+    older log from replacing the newer one it wrote"""
+    data_lake.refuses_reads = True
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    data_lake.busy_once.extend(["call-1.json", "chatcmpl-1.json"])
+    logger.log_queue.extend([older, *(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))])
+    await logger.flush_queue()
+
+    logger.log_queue.append(newer)
+    await logger.flush_queue()
+
+    assert {
+        file_path: json.loads(content).get("status", "retried") for file_path, content in data_lake.files.items()
+    } == {"call-1.json": "success", "chatcmpl-1.json": "retried"}
+    assert _file_names(data_lake.created) == ["call-1.json", "chatcmpl-1.json", "call-1.json", "chatcmpl-1.json"]
     assert logger.log_queue == []
 
 
