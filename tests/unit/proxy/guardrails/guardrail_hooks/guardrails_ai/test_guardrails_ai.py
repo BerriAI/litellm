@@ -282,3 +282,106 @@ async def test_guardrails_ai_pre_call_request_returns_the_first_output_text(monk
 
     assert result == "cleaned text"
     assert json.loads(client.posts[0]["data"])["inputs"][0]["data"] == ["raw text"]
+
+
+class _EchoingGuardrailsClient:
+    def __init__(self, rewrite: str | None) -> None:
+        self.rewrite = rewrite
+
+    async def post(self, **kwargs: object) -> httpx.Response:
+        sent = json.loads(str(kwargs["data"]))["llmOutput"]
+        validated = sent if self.rewrite is None else self.rewrite
+        return httpx.Response(
+            200,
+            json={"callId": "call-3", "rawLlmOutput": sent, "validatedOutput": validated, "validationPassed": True},
+        )
+
+
+def _system_then_two_user_messages_with_an_image() -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": "You are a helpful assistant"},
+        {"role": "user", "content": "What is in this picture?"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe it in one line"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            ],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_messages_as_sent_when_the_guard_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "module_level_aclient", _EchoingGuardrailsClient(rewrite=None))
+
+    logged_kwargs, _ = await _guardrails_ai().async_logging_hook(
+        kwargs={"messages": _system_then_two_user_messages_with_an_image()}, result=None, call_type="acompletion"
+    )
+
+    assert logged_kwargs["messages"] == _system_then_two_user_messages_with_an_image()
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_guard_rewrite_as_the_last_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "module_level_aclient", _EchoingGuardrailsClient(rewrite="Describe the [REDACTED]"))
+    messages = _system_then_two_user_messages_with_an_image()
+
+    logged_kwargs, _ = await _guardrails_ai().async_logging_hook(
+        kwargs={"messages": messages}, result=None, call_type="acompletion"
+    )
+
+    assert logged_kwargs["messages"] == [messages[0], {"role": "user", "content": "Describe the [REDACTED]"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, messages",
+    [
+        ("aembedding", [{"role": "user", "content": "my phone is 212-555-0187"}]),
+        ("acompletion", [{"role": "system", "content": "You are a helpful assistant"}]),
+        ("acompletion", None),
+    ],
+    ids=["not_a_chat_call", "no_user_message", "no_messages"],
+)
+async def test_guardrails_ai_logging_hook_skips_the_guard_when_there_is_no_chat_prompt_to_validate(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, messages: list[dict[str, object]] | None
+) -> None:
+    client = _RecordingGuardrailsClient(200, {"validatedOutput": "[REDACTED]", "validationPassed": True})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    kwargs = {"messages": messages}
+
+    logged_kwargs, logged_result = await _guardrails_ai().async_logging_hook(
+        kwargs=kwargs, result="reply", call_type=call_type
+    )
+
+    assert (logged_kwargs, logged_result) == ({"messages": messages}, "reply")
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_rewrite_from_an_inputs_format_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"outputs": [{"name": "text", "shape": [1], "datatype": "BYTES", "data": ["my phone is [REDACTED]"]}]}
+    client = _RecordingGuardrailsClient(200, body)
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    guardrail = GuardrailsAI(
+        guardrail_name="test_guard",
+        api_base="http://guardrails.test",
+        guard_name="pii_guard",
+        guardrails_ai_api_input_format="inputs",
+    )
+
+    logged_kwargs, _ = await guardrail.async_logging_hook(
+        kwargs={"messages": [{"role": "user", "content": "my phone is 212-555-0187"}]},
+        result=None,
+        call_type="acompletion",
+    )
+
+    assert logged_kwargs["messages"] == [{"role": "user", "content": "my phone is [REDACTED]"}]
+    assert json.loads(client.posts[0]["data"])["inputs"][0]["data"] == ["my phone is 212-555-0187"]

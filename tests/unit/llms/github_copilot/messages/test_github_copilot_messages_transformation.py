@@ -546,6 +546,23 @@ def test_github_copilot_anthropic_messages_validate_environment_injects_context_
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
+def test_a_deployment_user_agent_reaches_copilot_messages_once() -> None:
+    session: Final = GithubCopilotUserSession(token="gh.test-key", api_base="https://api.githubcopilot.com")
+
+    validated_headers, _ = GithubCopilotAnthropicMessagesConfig().validate_anthropic_messages_environment(
+        headers={"User-Agent": "deploy-client/3.0"},
+        model="github_copilot/claude-haiku-4.5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={GITHUB_COPILOT_USER_SESSION_KWARG_KEY: session},
+        api_key=None,
+        api_base=None,
+    )
+
+    assert httpx.Headers(validated_headers).get_list("user-agent") == ["deploy-client/3.0"], validated_headers
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
 def test_github_copilot_safeguards_do_not_derive_the_dangerous_tool_use_beta() -> None:
     session: Final = GithubCopilotUserSession(token="gh.test-key", api_base="https://api.githubcopilot.com")
 
@@ -743,6 +760,57 @@ def test_per_user_session_token_wins_over_caller_authorization():
         litellm_params={"github_copilot_user_session": session},
     )
     assert headers["Authorization"] == "Bearer user-copilot-token"
+
+
+@pytest.mark.parametrize("caller_header_name", ["authorization", "Authorization", "AUTHORIZATION"])
+def test_shared_login_copilot_token_wins_over_caller_authorization(caller_header_name: str):
+    config = GithubCopilotAnthropicMessagesConfig()
+    config.authenticator = MagicMock()
+    config.authenticator.get_api_key.return_value = "shared-copilot-token"
+    config.authenticator.get_api_base.return_value = None
+
+    headers, _ = config.validate_anthropic_messages_environment(
+        headers={caller_header_name: "Bearer caller-token"},
+        model="github_copilot/claude-sonnet-4.5",
+        messages=[],
+        optional_params={},
+        litellm_params={},
+    )
+
+    sent_authorization: Final = [value for name, value in headers.items() if name.lower() == "authorization"]
+    assert sent_authorization == ["Bearer shared-copilot-token"]
+
+
+def _shared_login_messages_headers(caller_headers: dict[str, str]) -> httpx.Headers:
+    config: Final = GithubCopilotAnthropicMessagesConfig()
+    config.authenticator = MagicMock()
+    config.authenticator.get_api_key.return_value = "shared-copilot-token"
+    config.authenticator.get_api_base.return_value = None
+    headers, _ = config.validate_anthropic_messages_environment(
+        headers=caller_headers,
+        model="github_copilot/claude-sonnet-4.5",
+        messages=[],
+        optional_params={},
+        litellm_params={},
+    )
+    return httpx.Headers(headers)
+
+
+@pytest.mark.parametrize(
+    "caller_header_name", ["OpenAI-Intent", "X-Interaction-Type", "X-GitHub-Api-Version", "openai-intent"]
+)
+def test_copilot_messages_headers_go_out_once_whatever_the_caller_casing(caller_header_name: str) -> None:
+    sent: Final = _shared_login_messages_headers({caller_header_name: "caller-value"})
+
+    assert sent.get_list(caller_header_name) == _shared_login_messages_headers({}).get_list(caller_header_name)
+    assert len(sent.get_list(caller_header_name)) == 1
+
+
+@pytest.mark.parametrize("caller_header_name", ["anthropic-version", "Anthropic-Version"])
+def test_caller_anthropic_version_goes_out_once_whatever_its_casing(caller_header_name: str) -> None:
+    sent: Final = _shared_login_messages_headers({caller_header_name: "2024-10-22"})
+
+    assert sent.get_list("anthropic-version") == ["2024-10-22"]
 
 
 def test_transform_response_carries_upstream_usage():

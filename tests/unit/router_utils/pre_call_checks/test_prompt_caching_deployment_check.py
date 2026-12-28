@@ -590,6 +590,46 @@ async def test_repeated_auto_cached_prefix_pins_to_one_deployment(monkeypatch, l
 
 
 @pytest.mark.asyncio
+async def test_auto_cached_prefix_pins_bedrock_profiles_identified_by_their_base_model(
+    monkeypatch, local_model_cost_map
+):
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "anthropic.claude-qa-cached",
+        {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_caching": True},
+    )
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": MODEL_GROUP_ALIAS,
+                "litellm_params": {
+                    "model": f"bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{model_id}",
+                    "aws_region_name": "us-east-1",
+                },
+                "model_info": {"id": model_id, "base_model": "anthropic.claude-qa-cached"},
+            }
+            for model_id in ("profile-1", "profile-2", "profile-3")
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+    messages = _auto_caching_messages()
+
+    first = await router.acompletion(model=MODEL_GROUP_ALIAS, messages=messages, mock_response="ok")
+    served_by = first._hidden_params["model_id"]
+    await _eventually(lambda: router.prompt_caching_pin_cache.in_memory_cache.cache_dict)
+
+    subsequent = [
+        (await router.acompletion(model=MODEL_GROUP_ALIAS, messages=messages, mock_response="ok"))._hidden_params[
+            "model_id"
+        ]
+        for _ in range(8)
+    ]
+
+    assert subsequent == [served_by] * 8
+
+
+@pytest.mark.asyncio
 async def test_per_request_enable_prompt_caching_reaches_the_affinity_key(monkeypatch, local_model_cost_map):
     """
     `enable_prompt_caching` turns auto-injection on for a single request while the global flag stays
@@ -2613,3 +2653,29 @@ async def test_same_size_base64_documents_pin_their_own_deployment_while_loggers
     logged_sources: Final = [logged[0][0]["content"][0]["source"]["data"] for logged in probe.logged_messages]
     assert len(logged_sources) == 10
     assert all(source.startswith("[base64_data truncated: ") for source in logged_sources), logged_sources
+
+
+@pytest.mark.asyncio
+async def test_base64_documents_still_pin_their_deployment_when_logs_drop_attachments(monkeypatch):
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", False)
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    probe: Final = _LoggedMessagesProbe()
+    monkeypatch.setattr(litellm, "callbacks", [probe])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": MODEL_GROUP_ALIAS,
+                "litellm_params": {"model": "anthropic/claude-opus-4-6", "api_key": "sk-fake"},
+                "model_info": {"id": model_id},
+            }
+            for model_id in ("dep-1", "dep-2")
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+
+    served_by, pin, later = await _pinned_and_later_deployments(router, _base64_document_messages("QUJD" * 4096))
+
+    assert pin == {"model_id": served_by}
+    assert later == (served_by,) * 4
+    await _eventually(lambda: len(probe.logged_messages) == 5)
+    assert [[part["type"] for part in logged[0][0]["content"]] for logged in probe.logged_messages] == [["text"]] * 5
