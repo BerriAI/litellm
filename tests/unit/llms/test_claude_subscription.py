@@ -76,9 +76,7 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
         body: Final = json.loads(request.content)
         assert body["system"] == [subscription_billing_attribution()]
-        assert body["messages"] == [
-            {"role": "user", "content": [{"type": "text", "text": "ping"}]}
-        ]
+        assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "ping"}]}]
 
 
 def test_subscription_completion_leads_system_with_truthful_billing_attribution() -> None:
@@ -312,12 +310,25 @@ def test_messages_config_attributes_requests_that_skip_the_public_dispatch() -> 
 
 
 @pytest.mark.parametrize("container", (list, tuple))
-def test_billing_attribution_keeps_every_caller_system_block(container: type[list[object]] | type[tuple[object]]) -> None:
+def test_billing_attribution_keeps_every_caller_system_block(
+    container: type[list[object]] | type[tuple[object]],
+) -> None:
     blocks: Final = (
         {"type": "text", "text": "Answer tersely", "cache_control": {"type": "ephemeral"}},
         {"type": "text", "text": "Use English"},
     )
     assert with_subscription_billing_attribution(container(blocks)) == [subscription_billing_attribution(), *blocks]
+
+
+@pytest.mark.parametrize("container", (list, tuple))
+def test_billing_attribution_preserves_caller_attribution_in_every_block_container(
+    container: type[list[object]] | type[tuple[object]],
+) -> None:
+    blocks: Final = (
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0.0; cc_entrypoint=caller;"},
+        {"type": "text", "text": "Answer tersely"},
+    )
+    assert with_subscription_billing_attribution(container(blocks)) == [*blocks]
 
 
 def test_billing_attribution_leaves_malformed_system_for_the_provider_to_reject() -> None:

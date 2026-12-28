@@ -83,6 +83,8 @@ def subscription_billing_attribution() -> AnthropicSystemMessageContent:
 
 
 def with_subscription_billing_attribution(system: object) -> object:
+    if isinstance(system, tuple):
+        return with_subscription_billing_attribution([*_SYSTEM_BLOCKS.validate_python(system)])
     if claude_code_billing_header_text(system) is not None:
         return system
     attribution: Final = subscription_billing_attribution()
@@ -90,7 +92,7 @@ def with_subscription_billing_attribution(system: object) -> object:
         if not system.strip():
             return [attribution]
         return [attribution, AnthropicSystemMessageContent(type="text", text=system)]
-    if isinstance(system, (list, tuple)):
+    if isinstance(system, list):
         return [attribution, *_SYSTEM_BLOCKS.validate_python(system)]
     return [attribution] if system is None else system
 
