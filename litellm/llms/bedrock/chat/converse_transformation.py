@@ -8,6 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
@@ -112,6 +113,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
+    converse_tool_schema_bedrock_accepts,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -320,9 +322,13 @@ def _system_text_converse_sends(message: AllMessageValues) -> AllMessageValues |
 def _tools_the_model_accepts(
     tools: Sequence[Mapping[str, object]], model: str, litellm_params: Mapping[str, object] | None
 ) -> list[Mapping[str, object]]:
+    sized: Final = [
+        tool_with_sanitized_parameters(tool, partial(converse_tool_schema_bedrock_accepts, model=model))
+        for tool in tools
+    ]
     if bedrock_model_supports_regex_lookaround(model, litellm_params):
-        return list(tools)
-    return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in tools]
+        return sized
+    return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in sized]
 
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)

@@ -1174,9 +1174,20 @@ class TestCapSchemaKeywords:
             lambda tags: _discriminated(tags, {"type": "array"}),
             lambda tags: _discriminated(_tagged({"const": "a"}, tags=tags), _tagged({"enum": ["a", "b"]})),
             lambda tags: _discriminated(_tagged({"const": "a"}, tags=tags), _tagged({"type": "string"})),
-            lambda tags: _discriminated(
-                {**_tagged({"const": "a"}, tags=tags), "required": []}, {**_tagged({"const": "b"}), "required": []}
-            ),
+            lambda tags: {
+                "oneOf": [
+                    {**_tagged({"const": "a"}, tags=tags), "required": []},
+                    {**_tagged({"const": "b"}), "required": []},
+                ]
+            },
+            lambda tags: {
+                "discriminator": {"propertyName": ["kind"]},
+                "oneOf": [
+                    {**_tagged({"const": "a"}, tags=tags), "required": []},
+                    {**_tagged({"const": "b"}), "required": []},
+                ],
+            },
+            lambda tags: _discriminated(_tagged({"const": 1}, tags=tags), _tagged({"const": 1.0})),
             lambda tags: _discriminated(
                 {"properties": {"kind": {"const": "a"}, "tags": tags}, "required": ["kind"]},
                 {"properties": {"kind": {"const": "b"}}, "required": ["kind"]},
@@ -1193,7 +1204,9 @@ class TestCapSchemaKeywords:
             "discriminator_over_arrays",
             "shared_tag",
             "open_tag",
-            "optional_tag",
+            "optional_tag_without_discriminator",
+            "optional_tag_with_malformed_discriminator",
+            "equal_number_tags",
             "untyped_tagged",
             "if",
             "contains",
@@ -1235,8 +1248,51 @@ class TestCapSchemaKeywords:
                     _tagged({"const": "one"}),
                 ]
             },
+            lambda bound: {
+                "oneOf": [{"$ref": "#/$defs/Tags", "type": "array", "maxItems": bound}, {"type": "null"}],
+                "$defs": {"Tags": {"items": {"type": "string"}}},
+            },
+            lambda bound: {
+                "oneOf": [
+                    {
+                        "$ref": "#/$defs/Many",
+                        "properties": {"tags": {"type": "array", "maxItems": bound}},
+                        "required": ["tags"],
+                    },
+                    _tagged({"const": "one"}),
+                ],
+                "$defs": {"Many": _tagged({"const": "many"})},
+            },
+            lambda bound: {
+                "oneOf": [
+                    _tagged({"const": 1}, tags={"type": "array", "maxItems": bound}),
+                    _tagged({"const": 2}),
+                    _tagged({"const": True}),
+                ]
+            },
+            lambda bound: _discriminated(
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"const": "many", "default": "many"},
+                        "tags": {"type": "array", "maxItems": bound},
+                    },
+                    "required": ["tags"],
+                },
+                {"type": "object", "properties": {"kind": {"const": "one", "default": "one"}}},
+            ),
         ],
-        ids=["nullable", "type_list", "nullable_ref", "tagged_refs", "tagged_without_discriminator"],
+        ids=[
+            "nullable",
+            "type_list",
+            "nullable_ref",
+            "tagged_refs",
+            "tagged_without_discriminator",
+            "type_beside_ref",
+            "properties_beside_tagged_ref",
+            "number_and_boolean_tags",
+            "discriminator_tag_with_a_default",
+        ],
     )
     def test_lowers_a_one_of_whose_branches_cannot_both_match(self, schema):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
