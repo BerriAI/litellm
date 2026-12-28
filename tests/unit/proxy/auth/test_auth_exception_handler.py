@@ -1687,3 +1687,24 @@ def test_auth_failure_error_body_carries_a_json_null_param(auth_failure: Excepti
 
     assert body["error"]["type"] == ProxyErrorTypes.auth_error.value
     assert body["error"]["param"] is None
+
+
+def test_as_proxy_exception_types_body_rejection_as_invalid_request():
+    rejection = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Rejected Request: pricing_currency is not allowed in request body.",
+    )
+
+    converted = _as_proxy_exception(rejection)
+
+    assert converted.code == str(status.HTTP_400_BAD_REQUEST)
+    assert converted.type == "invalid_request_error"
+
+
+def test_as_proxy_exception_keeps_auth_error_for_invalid_key():
+    converted = _as_proxy_exception(
+        HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication Error, invalid key")
+    )
+
+    assert converted.code == str(status.HTTP_401_UNAUTHORIZED)
+    assert converted.type == ProxyErrorTypes.auth_error
