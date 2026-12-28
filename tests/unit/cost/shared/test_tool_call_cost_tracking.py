@@ -703,6 +703,27 @@ def test_responses_web_search_and_file_search_costs_are_additive(local_model_cos
     assert tool_cost(web_search, file_search) == pytest.approx(web_cost + file_cost)
 
 
+@pytest.mark.parametrize("model", ["gpt-4.1-mini", "gpt-4o-search-preview"])
+def test_responses_file_search_cost_scales_with_file_search_calls(local_model_cost_map: None, model: str) -> None:
+    tools: Final = StandardBuiltInToolsParams(file_search=FileSearchTool(type="file_search"))
+
+    def tool_cost(calls: int) -> float:
+        output: Final[list[dict[str, object]]] = [
+            {"type": "file_search_call", "id": f"fs_{index}", "status": "completed", "queries": ["test"]}
+            for index in range(calls)
+        ]
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=model,
+            response_object=_openai_responses_response(model, output),
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=tools,
+        )
+
+    one_call: Final = tool_cost(1)
+    assert one_call > 0
+    assert tool_cost(4) == pytest.approx(4 * one_call)
+
+
 def test_responses_incomplete_image_generation_call_not_billed(local_model_cost_map):
     """A failed image_generation_call produced no billable image, so it must cost $0."""
     response = _openai_responses_response(
