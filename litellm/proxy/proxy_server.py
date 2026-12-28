@@ -17198,7 +17198,9 @@ class CountRoute:
         if usable is not None and keep(usable):
             return usable
         allowed: Final = tuple(
-            filter(keep, await _caller_allowed_deployments(self.served, self.select_request, self.routable))
+            deployment
+            for deployment in await _caller_allowed_deployments(self.served, self.select_request, self.routable)
+            if keep(deployment) and not _is_paused_deployment(deployment)
         )
         if not allowed:
             return None
@@ -17857,6 +17859,14 @@ async def _first_caller_allowed_deployment(
     served: str, select_request: Mapping[str, object], routable: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object] | None:
     return next(iter(await _caller_allowed_deployments(served, select_request, routable)), None)
+
+
+def _is_paused_deployment(deployment: Mapping[str, object]) -> bool:
+    match deployment.get("model_info"):
+        case {"blocked": True}:
+            return True
+        case _:
+            return False
 
 
 def _lowest_order_deployments(deployments: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:

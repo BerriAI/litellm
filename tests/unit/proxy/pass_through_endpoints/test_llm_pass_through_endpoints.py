@@ -9688,6 +9688,48 @@ async def test_bedrock_native_count_tokens_keeps_a_proxy_admin_off_a_teams_bedro
 
 
 @pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_skips_a_paused_bedrock_deployment_when_the_router_serves_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+) -> None:
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        model_list=(
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+                ),
+                1,
+            ),
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "paused-bedrock-deployment", "blocked": True}
+                ),
+                2,
+                weight=1000,
+            ),
+            _ordered(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS,
+                    "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                    {"id": "healthy-bedrock-deployment"},
+                ),
+                2,
+            ),
+        ),
+    )
+
+    assert result == {"inputTokens": 12}
+    assert [line["model_id"] for line in token_count_log_lines()] == ["healthy-bedrock-deployment"]
+
+
+@pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_keeps_the_deployment_order_when_the_router_serves_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
