@@ -19874,6 +19874,7 @@ def test_a_post_call_rejection_of_an_unpriced_model_logs_the_provider_usage_with
     assert prepared is None, "an unpriced model has no prepared cost to finalize"
     assert logged == {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}, payload
     assert payload["response_cost"] == 0.0, payload
+    assert logging_obj.model_call_details["response_cost"] == 0, "failure callbacks keep receiving a numeric cost"
 
 
 def test_a_post_call_rejection_of_an_unpriced_response_without_usage_keeps_the_prompt_estimate() -> None:

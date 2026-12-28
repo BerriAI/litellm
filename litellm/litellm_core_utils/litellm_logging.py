@@ -6702,7 +6702,10 @@ class Logging(LiteLLMLoggingBaseClass):
         # here instead of zeroing the spend on an otherwise-failed request.
         if self.finalized_cost is not None:
             self.model_call_details["response_cost"] = self.finalized_cost.amount
-        elif self.model_call_details.get("combined_usage_object") is None:
+        elif (
+            self.model_call_details.get("combined_usage_object") is None
+            or self.model_call_details.get("response_cost") is None
+        ):
             self.model_call_details["response_cost"] = 0
         if estimate_prompt_tokens and self._should_estimate_failed_prompt():
             self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = self._prompt_token_estimate()
