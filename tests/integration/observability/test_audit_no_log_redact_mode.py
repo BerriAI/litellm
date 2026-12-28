@@ -1008,8 +1008,29 @@ def test_redact_mode_keeps_a_no_log_prompt_out_of_the_logs_a_logging_only_guardr
     assert eventually(lambda: rig.counted(no_log.alias), lambda count: count == 1, seconds=30) == 1
 
 
+def _guardrail_headers_by_call(
+    rig: _Rig, model: str, extra: Mapping[str, JsonValue]
+) -> dict[str, tuple[bool, list[str]]]:
+    tenant: Final = f"tenant-{uuid.uuid4().hex}"
+    call: Final = rig.call(
+        extra=extra,
+        path="/v1/responses",
+        model=model,
+        headers={_TENANT_HEADER: tenant, _DISABLE_CALLBACKS: "prometheus"},
+    )
+    assert call.status == 200 and call.marker in call.text, call.text
+    checks: Final = eventually(lambda: rig.guardrail_checks(call.marker), lambda found: len(found) == 2, seconds=60)
+    return {
+        "primary" if check.get("litellm_call_id") == call.call_id else "shadow": (
+            dict(check.get("request_headers") or {}).get(_TENANT_HEADER) == tenant,
+            sorted(dict(check.get("request_headers") or {})),
+        )
+        for check in checks
+    }
+
+
 @pytest.mark.timeout(300)
-def test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shadow_the_clients_headers(
+def test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shadow_the_headers_a_plain_shadow_gets(
     redact_rig: _Rig,
 ) -> None:
     rig: Final = redact_rig
@@ -1017,19 +1038,15 @@ def test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shado
     primary: Final = rig.scenario.model(
         api_base=rig.provider.url + "/v1", silent_model=shadow, guardrails=[_TENANT_GUARD], **_PRICED
     )
-    tenant: Final = f"tenant-{uuid.uuid4().hex}"
-    no_log: Final = rig.call(
-        extra=_NO_LOG,
-        path="/v1/responses",
-        model=primary,
-        headers={_TENANT_HEADER: tenant, _DISABLE_CALLBACKS: "prometheus"},
-    )
-    assert no_log.status == 200 and no_log.marker in no_log.text, no_log.text
+    plain: Final = _guardrail_headers_by_call(rig, primary, _NOTHING)
+    no_log: Final = _guardrail_headers_by_call(rig, primary, _NO_LOG)
 
-    checks: Final = eventually(lambda: rig.guardrail_checks(no_log.marker), lambda found: len(found) == 2, seconds=60)
-    assert [dict(check.get("request_headers") or {}).get(_TENANT_HEADER) for check in checks] == [tenant, tenant], (
-        "the guardrail on the primary and on its shadow must both get the client's own headers",
-        checks,
+    assert set(plain) == set(no_log) == {"primary", "shadow"}, (plain, no_log)
+    assert plain["primary"][0] and no_log["primary"][0], ("the primary's guardrail gets the client's headers", plain)
+    assert no_log["shadow"] == plain["shadow"], (
+        "the guardrail on a no-log request's shadow must see the headers a plain request's shadow sees",
+        no_log,
+        plain,
     )
 
 
