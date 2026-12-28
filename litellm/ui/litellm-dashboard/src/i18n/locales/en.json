@@ -749,11 +749,8 @@
         "unmatched": "Unmatched",
         "removed": "Removed"
       },
-      "accounts": "Accounts",
-      "accountsFailed_one": "Accounts, {{count}} failed",
-      "accountsFailed_other": "Accounts, {{count}} failed",
-      "sync": "Sync",
-      "syncAccount": "Sync {{name}}",
+      "accounts": "Cloud accounts",
+      "sync": "Scan now",
       "pause": "Pause",
       "resume": "Resume",
       "scanning": "Scanning",
@@ -785,29 +782,29 @@
         "days": "{{count}} d ago"
       },
       "status": {
-        "synced": "Synced {{ago}}",
-        "syncing": "Syncing",
+        "synced": "Scanned {{ago}}",
+        "syncing": "Scanning",
         "paused": "Paused",
-        "neverSynced": "Not synced yet",
-        "cancelled": "Sync cancelled",
+        "neverSynced": "Not scanned yet",
+        "cancelled": "Scan cancelled",
         "throttled": "Rate limited, retrying at {{time}}",
         "autoPaused": {
           "limit": "Paused: too many agents",
-          "crash": "Paused: sync keeps crashing"
+          "crash": "Paused: scan keeps crashing"
         }
       },
       "failure": {
         "denied": "Access denied",
         "throttled": "Rate limited",
-        "timeout": "Sync timed out",
+        "timeout": "Scan timed out",
         "invalid": "Unreadable reply from the cloud",
         "scope": "Account or project not found",
         "limit": "Too many agents",
-        "crash": "Sync crashed",
+        "crash": "Scan crashed",
         "internal": "Gateway error",
         "transient": "Cloud unavailable"
       },
-      "queued": "Will sync at {{time}}",
+      "queued": "Will scan at {{time}}",
       "errors": {
         "invalid_input": "The gateway rejected the request",
         "scanning_stopped": "Scanning is off",
@@ -829,6 +826,13 @@
         "noMatch": "No matching agents",
         "scanning": "Scanning your accounts",
         "scanFailed": "Couldn't scan your accounts"
+      },
+      "accountsHint": "LiteLLM scans these accounts for agents.",
+      "problem": {
+        "one": "Couldn't scan {{name}}",
+        "many": "Couldn't scan {{count}} accounts",
+        "denied": "Access denied. Check that the {{credential}} credential can list agents.",
+        "view": "View accounts"
       }
     },
     "killSwitchConfig": {

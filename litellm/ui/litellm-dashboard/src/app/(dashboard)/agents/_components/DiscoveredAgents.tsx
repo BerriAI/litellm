@@ -1,4 +1,4 @@
-import { Bot, Cloud, ExternalLink, Info, Search, X } from "lucide-react";
+import { Bot, Cloud, ExternalLink, Info, Search, TriangleAlert, X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -19,6 +19,7 @@ import { DiscoveredAccounts } from "./DiscoveredAccounts";
 import { getAgentColumns, type AgentRow } from "./DiscoveredTableColumns";
 import { addAgentPrefill } from "./discoveryPrefill";
 import { isUnmatched, matchOf } from "./discoveryMatch";
+import { accountStatus } from "./discoveryRows";
 import type { Source } from "./discoveryTypes";
 import { type Controls, SyncIcon, useScanning } from "./ScanControls";
 import { useDiscovery, type Discovery } from "./useDiscovery";
@@ -153,6 +154,31 @@ function SyncAll({ sources, discovery }: { sources: readonly Source[]; discovery
   );
 }
 
+/** The accounts a scan could not read, so a short list is never mistaken for a complete one. */
+function ScanProblems({ failed, onOpen }: { failed: readonly { name: string; reason: string }[]; onOpen: () => void }) {
+  const { t } = useTranslation();
+  if (!failed.length) return null;
+  const [{ name, reason }] = failed;
+  return (
+    <Alert variant="error">
+      <TriangleAlert />
+      <AlertTitle>
+        {failed.length === 1
+          ? t("agents.discovery.problem.one", { name })
+          : t("agents.discovery.problem.many", { count: failed.length })}
+      </AlertTitle>
+      <AlertDescription>
+        {failed.length === 1 ? reason : failed.map((f) => f.name).join(t("agents.discovery.listSeparator"))}
+      </AlertDescription>
+      <AlertAction>
+        <Button variant="outline" size="sm" className="text-foreground" onClick={onOpen}>
+          {t("agents.discovery.problem.view")}
+        </Button>
+      </AlertAction>
+    </Alert>
+  );
+}
+
 interface ToolbarProps {
   search: string;
   onSearch: (value: string) => void;
@@ -251,6 +277,14 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
     ]).toSorted((a, b) => a.agent.name.localeCompare(b.agent.name));
   }, [list, sources, view, url.search]);
 
+  const problems = sources.flatMap((source) => {
+    const { tone, text } = accountStatus(source, discovery.isSyncing(source), now, t);
+    if (tone !== "error") return [];
+    const denied = source.state === "active" && source.error === "denied";
+    const reason = denied ? t("agents.discovery.problem.denied", { credential: source.credential_name }) : text;
+    return [{ name: source.name, reason }];
+  });
+
   const counts = useMemo(() => {
     if (!listed) return undefined;
     return { all: listed.length, unmatched: listed.filter(isUnmatched).length };
@@ -295,6 +329,7 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
   return (
     <section className="flex flex-col gap-4">
       {health?.stopped && <ScanningOff controls={controls} />}
+      <ScanProblems failed={problems} onOpen={() => setAccountsOpen(true)} />
       {failed && !unreachable && <Outdated onRetry={() => discovery.changed()} />}
       <DataTable
         data={rows}
@@ -320,18 +355,22 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {health && (
-                <DiscoveredAccounts
-                  open={accountsOpen}
-                  onOpenChange={setAccountsOpen}
-                  sources={sources}
-                  discovery={discovery}
-                  controls={controls}
-                />
+                <Button variant="outline" onClick={() => setAccountsOpen(true)}>
+                  <Cloud className="max-lg:hidden" />
+                  {t("agents.discovery.accounts")}
+                </Button>
               )}
               {canWrite && health && <SyncAll sources={sources} discovery={discovery} />}
             </div>
           </div>
         )}
+      />
+      <DiscoveredAccounts
+        open={accountsOpen}
+        onOpenChange={setAccountsOpen}
+        sources={sources}
+        discovery={discovery}
+        controls={controls}
       />
       {adding && (
         <AddAgentForm
