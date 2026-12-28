@@ -4579,6 +4579,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Team member is already in team
     """
 
+    organization_member_already_in_organization = "organization_member_already_in_organization"
+    """
+    Organization member is already in organization
+    """
+
     tool_access_denied = "tool_access_denied"
     """
     Tool is not in the allowed tools list for this key/team

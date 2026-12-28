@@ -7,9 +7,11 @@ import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/test
 import { vi, test, expect, beforeEach, describe, type Mock } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 import OrganizationInfoView from "./organization_view";
+import { organizationMemberAddCall, userFilterUICall } from "../networking";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 import i18n from "@/i18n/i18n";
+import { toast } from "@/lib/toast";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn() }),
@@ -233,6 +235,23 @@ test("labels the default and available roles in Add Organization Member", async 
   await user.click(role);
   expect(screen.getByRole("option", { name: /^Org Admin/ })).toBeInTheDocument();
   expect(screen.getByRole("option", { name: /^Internal User Viewer/ })).toBeInTheDocument();
+});
+
+test("shows the proxy's own error when adding a member is refused", async () => {
+  mockUseOrganization.mockReturnValue({ data: mockOrg, isLoading: false } as ReturnType<typeof useOrganization>);
+  vi.mocked(userFilterUICall).mockResolvedValueOnce([{ user_id: "u-1", user_email: "picked@example.com" }] as never);
+  const refusal = JSON.stringify({ error: { type: "organization_member_already_in_organization", code: "400" } });
+  vi.mocked(organizationMemberAddCall).mockRejectedValueOnce(new Error(refusal));
+  const user = userEvent.setup();
+  renderWithProviders(renderOrgView({ is_proxy_admin: true }), { searchParams: "?org=org_123&org_tab=members" });
+
+  await user.click(screen.getByRole("button", { name: /add member/i }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(within(dialog.getByTestId("member-email-search")).getByRole("combobox"), "pick");
+  await user.click(await screen.findByRole("option", { name: "picked@example.com" }, { timeout: 3000 }));
+  await user.click(dialog.getByRole("button", { name: /add member/i }));
+
+  await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(refusal));
 });
 
 test("keeps the members pager on its page when an admin opens a member's edit dialog", async () => {

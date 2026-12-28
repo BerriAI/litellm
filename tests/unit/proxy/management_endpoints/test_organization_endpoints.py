@@ -11,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from prisma.errors import ClientNotConnectedError, UniqueViolationError
+
 from litellm.proxy._types import (
     BudgetNewRequest,
     LiteLLM_OrganizationMembershipTable,
@@ -18,6 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     OrganizationAddMemberResponse,
     OrganizationMemberAddRequest,
+    ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -676,7 +679,9 @@ async def test_organization_member_add_budget_omission_and_null_leave_budget_uns
     mock_db = SimpleNamespace(
         litellm_organizationtable=SimpleNamespace(find_unique=AsyncMock(return_value=SimpleNamespace())),
         litellm_usertable=SimpleNamespace(find_unique=AsyncMock(return_value=user)),
-        litellm_organizationmembership=SimpleNamespace(create=create_membership),
+        litellm_organizationmembership=SimpleNamespace(
+            create=create_membership, find_unique=AsyncMock(return_value=None)
+        ),
     )
     mock_prisma = SimpleNamespace(db=mock_db, writer_db=mock_db)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2629,7 +2634,7 @@ async def test_a_blank_email_never_picks_the_user_who_has_none(monkeypatch: pyte
 @pytest.mark.parametrize(
     ("member", "code"),
     [
-        ({"user_id": "u1"}, "500"),
+        ({"user_id": "u1"}, "400"),
         ({"user_id": "mallory", "user_email": "known@example.com"}, "400"),
         ({"user_email": "shared@example.com"}, "400"),
     ],
@@ -2655,6 +2660,138 @@ async def test_a_refused_member_leaves_no_budget_or_membership(
     assert str(exc_info.value.code) == code
     assert tables.budgets == ()
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
+
+
+def _assert_already_in_organization(error: ProxyException) -> None:
+    assert (error.type, error.param, error.code) == (
+        ProxyErrorTypes.organization_member_already_in_organization,
+        "member",
+        "400",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", [{"user_id": "u1"}, {"user_email": "known@example.com"}], ids=["id", "email"])
+@pytest.mark.parametrize("budget", [{}, {"max_budget_in_organization": 7.0}], ids=["no budget", "budget"])
+async def test_adding_an_existing_member_is_a_400_that_keeps_their_role(
+    monkeypatch: pytest.MonkeyPatch, member: dict[str, str], budget: dict[str, float]
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "org_admin", **member}, **budget)
+
+    _assert_already_in_organization(exc_info.value)
+    assert all(identity in exc_info.value.message for identity in member.values())
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
+    assert tables.budgets == ()
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_skips_existing_and_repeated_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=tuple(LiteLLM_UserTable(user_id=user_id) for user_id in ("u1", "u2", "u3")))
+    await tables.join("u1")
+    members: Final = [{"role": "org_admin", "user_id": user_id} for user_id in ("u1", "u2", "u2", "u3")]
+
+    response: Final = await _add_org_members(monkeypatch, tables, member=members, max_budget_in_organization=7.0)
+
+    assert [user.user_id for user in response.updated_users] == ["u2", "u3"]
+    assert [row.user_id for row in response.updated_organization_memberships] == ["u2", "u3"]
+    roles: Final = [(row.user_id, row.user_role) for row in tables.memberships]
+    assert roles == [("u1", "internal_user"), ("u2", "org_admin"), ("u3", "org_admin")]
+    assert len(tables.budgets) == 2
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member=members)
+    _assert_already_in_organization(exc_info.value)
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == roles
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_still_fails_on_an_error_other_than_an_existing_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"), *_TWO_USERS_ONE_EMAIL[1:]))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member=[
+                {"role": "internal_user", "user_id": "u1"},
+                {"role": "internal_user", "user_id": "mallory", "user_email": "shared@example.com"},
+            ],
+        )
+
+    assert exc_info.value.code == "400"
+    assert "belongs to a user other than mallory" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_an_empty_member_list_adds_nobody(monkeypatch: pytest.MonkeyPatch) -> None:
+    response: Final = await _add_org_members(monkeypatch, _OrgMemberTables(users=()), member=[])
+
+    assert (response.updated_users, response.updated_organization_memberships) == ([], [])
+
+
+class _FailingOrgMemberTables(_OrgMemberTables):
+    """Fails one write, as when another request adds the row first or the database is down"""
+
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...], failure: str) -> None:
+        self.failure = failure
+        super().__init__(users)
+
+    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        if self.failure == "membership":
+            raise UniqueViolationError({}, message="Unique constraint failed")
+        return await super()._create_membership(data)
+
+    async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
+        if self.failure == "user":
+            raise UniqueViolationError({}, message="Unique constraint failed")
+        return await super().insert_data(data, table_name)
+
+    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+        if self.failure == "outage":
+            raise ClientNotConnectedError()
+        await super().new_budget(budget_obj=budget_obj, user_api_key_dict=user_api_key_dict)
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_stops_on_a_database_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure="outage")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch, tables, member=[{"role": "internal_user", "user_id": "u1"}], max_budget_in_organization=7.0
+        )
+
+    assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+
+@pytest.mark.asyncio
+async def test_a_membership_created_by_a_concurrent_request_is_a_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure="membership")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"})
+
+    _assert_already_in_organization(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_user_created_by_a_concurrent_request_is_not_reported_as_a_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure="user")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"})
+
+    assert exc_info.value.type != ProxyErrorTypes.organization_member_already_in_organization
+    assert exc_info.value.code == "500"
 
 
 _TWO_USERS_ONE_EMAIL: Final = (

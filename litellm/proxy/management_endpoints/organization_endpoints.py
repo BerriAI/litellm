@@ -77,6 +77,7 @@ from litellm.proxy.management_helpers.utils import (
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -1502,19 +1503,32 @@ async def organization_member_add(
         )
 
         for member in members:
-            (
-                updated_user,
-                updated_organization_membership,
-            ) = await add_member_to_organization(
+            added = await add_member_to_organization(
                 member=member,
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
                 create_budget=create_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
+            if added is None:
+                verbose_proxy_logger.info("%s is already in organization %s", member, data.organization_id)
+                continue
 
+            updated_user, updated_organization_membership = added
             updated_users.append(updated_user)
             updated_organization_memberships.append(updated_organization_membership)
+
+        if members and not updated_organization_memberships:
+            raise ProxyException(
+                message=(
+                    "All users are already in organization"
+                    if isinstance(data.member, list)
+                    else f"User already in organization. Member: user_id={data.member.user_id}, user_email={data.member.user_email}"
+                ),
+                type=ProxyErrorTypes.organization_member_already_in_organization,
+                param="member",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
 
         return OrganizationAddMemberResponse(
             organization_id=data.organization_id,
@@ -1838,9 +1852,9 @@ async def add_member_to_organization(
     prisma_client: PrismaClient,
     create_budget: Callable[[], Awaitable[str]] | None = None,
     may_match_email: bool = False,
-) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
+) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
-    Add a member to an organization
+    Add a member to an organization, or return None when they are already in it
 
     - Checks if member.user_id or member.user_email is in LiteLLM_UserTable
     - If not found, create a new user in LiteLLM_UserTable
@@ -1885,7 +1899,7 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
-        if existing_user is not None and create_budget is not None:
+        if existing_user is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
                 where={
@@ -1893,7 +1907,7 @@ async def add_member_to_organization(
                 }
             )
             if existing_membership is not None:
-                raise ValueError("User is already a member of this organization")
+                return None
         budget_id: Final = await create_budget() if create_budget is not None else None
 
         ## If user does not exist, create a new user
@@ -1917,14 +1931,19 @@ async def add_member_to_organization(
             )
 
         # Add user to organization
-        _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
-            data={
-                "organization_id": organization_id,
-                "user_id": user_object.user_id,
-                "user_role": member.role,
-                **({"budget_id": budget_id} if budget_id is not None else {}),
-            }
-        )
+        try:
+            _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
+                data={
+                    "organization_id": organization_id,
+                    "user_id": user_object.user_id,
+                    "user_role": member.role,
+                    **({"budget_id": budget_id} if budget_id is not None else {}),
+                }
+            )
+        except Exception as e:
+            if is_unique_violation(e):
+                return None
+            raise
         organization_membership: Final = LiteLLM_OrganizationMembershipTable.model_validate(
             _organization_membership.model_dump()
         )
