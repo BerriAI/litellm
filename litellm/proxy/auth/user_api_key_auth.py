@@ -200,7 +200,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
-from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
+from litellm.proxy.common_utils.model_listing_utils import (
+    claude_code_looks_listed,
+    claude_code_requested_group,
+    is_configured_anthropic_name,
+)
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
@@ -325,6 +329,12 @@ def get_model_from_request_context(
 
 _CLAUDE_MODEL_ROUTES: Final = frozenset(
     f"/{prefix}{endpoint}" for prefix in ("", "v1/") for endpoint in ("messages", "chat/completions", "responses")
+) | frozenset(
+    (
+        "/v1/messages/count_tokens",
+        f"{CLAUDE_CODE_GATEWAY_PREFIX}/v1/messages",
+        f"{CLAUDE_CODE_GATEWAY_PREFIX}/v1/messages/count_tokens",
+    )
 )
 _FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
@@ -333,10 +343,22 @@ _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
+def claude_listed_model(
+    model: str, route: str, llm_router: litellm.Router | None, team_id: str | None, alias_maps: tuple[object, ...]
+) -> str:
+    """The model a Claude Code or `anthropic_model_name` spelling of `model` reads back to on the routes that read
+    them back, else `model`, so a JWT's team pick judges the model the request reaches."""
+    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
+        return model
+    if not claude_code_looks_listed(model) and not is_configured_anthropic_name(llm_router, model):
+        return model
+    return claude_code_requested_group(model, llm_router, team_id, alias_maps) or model
+
+
 async def _normalize_claude_model(
     request_data: dict[str, object], valid_token: UserAPIKeyAuth, request: Request | None, route: str
 ) -> None:
-    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+    from litellm.proxy.proxy_server import llm_router
 
     if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
         return
@@ -352,20 +374,32 @@ async def _normalize_claude_model(
     body_model: Final = next((name for name in candidates if name == sent_model), None)
     if not isinstance(body_model, str):
         return
-    if not claude_code_looks_listed(body_model):
+    if not claude_code_looks_listed(body_model) and not is_configured_anthropic_name(llm_router, body_model):
         return
+    source: Final = await claude_listed_request_model(body_model, valid_token, route)
+    if request is not None:
+        request.scope[_CLAUDE_MODEL_NORMALIZED] = True
+    if source == body_model:
+        return
+    rewrite_request_model(request_data, request, source)
+
+
+async def claude_listed_request_model(model: str, valid_token: UserAPIKeyAuth, route: str) -> str:
+    """The model a request from `valid_token` on `route` naming `model` reaches once a Claude Code or
+    `anthropic_model_name` spelling is read back, else `model`."""
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+
+    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
+        return model
+    if not claude_code_looks_listed(model) and not is_configured_anthropic_name(llm_router, model):
+        return model
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    source: Final = claude_code_requested_group(
-        body_model, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
+    return claude_listed_model(
+        model, route, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
     )
-    if request is not None:
-        request.scope[_CLAUDE_MODEL_NORMALIZED] = True
-    if source is None:
-        return
-    rewrite_request_model(request_data, request, source)
 
 
 _CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"

@@ -644,6 +644,40 @@ async def test_team_model_access_follows_the_teams_model_list(model: str, allowe
     assert await _host().team_model_access(team, model) is allowed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "team_models", "model", "allowed"),
+    [
+        ("/v1/messages", ["Claude Sonnet 5.6 – EU"], "claude-sonnet-5-6-eu", True),
+        ("/v1/messages", ["Claude Sonnet 5.6 – EU"], "claude-sonnet-5-6-eu[1m]", True),
+        ("/v1/messages", ["Claude Sonnet 5.6 – EU"], "claude-router-" + "fast-eu".encode().hex(), False),
+        ("/v1/messages", ["Fast EU"], "claude-router-" + "fast-eu".encode().hex(), True),
+        ("/v1/messages", ["Fast EU"], "claude-sonnet-5-6-eu", False),
+        ("/embeddings", ["Claude Sonnet 5.6 – EU"], "claude-sonnet-5-6-eu", False),
+    ],
+)
+async def test_team_model_access_judges_the_model_a_claude_spelling_reads_back_to(
+    route: str, team_models: list[str], model: str, allowed: bool
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "Claude Sonnet 5.6 – EU",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-6", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "claude-sonnet-5-6-eu"},
+            },
+            {
+                "model_name": "Fast EU",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "fast-eu"},
+            },
+        ]
+    )
+    team: Final = LiteLLM_TeamTable(team_id="eu", models=team_models)
+
+    assert await replace(_host(route=route), llm_router=router).team_model_access(team, model) is allowed
+
+
 class _OneAgent:
     def __init__(self, agent: AgentResponse) -> None:
         self.agent: Final = agent
