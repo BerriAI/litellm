@@ -12287,32 +12287,22 @@ def test_get_config_list_includes_apply_user_budget_to_team_keys(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_get_config_list_includes_strict_organization_membership_as_a_boolean(monkeypatch):
-    import types
-    from unittest.mock import AsyncMock, MagicMock
-
-    from fastapi.testclient import TestClient
-
-    import litellm.proxy.proxy_server as ps
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.proxy_server import app
-
-    mock_prisma = MagicMock()
-    mock_config_table = MagicMock()
-    mock_config_table.find_first = AsyncMock(return_value=None)
-    mock_prisma.db = types.SimpleNamespace(litellm_config=mock_config_table)
-    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+def test_get_config_list_includes_strict_organization_membership_as_a_boolean(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = types.SimpleNamespace(
+        litellm_config=types.SimpleNamespace(find_first=AsyncMock(return_value=None))
     )
-    try:
-        client = TestClient(app)
-        resp = client.get("/config/list", params={"config_type": "general_settings"})
-        assert resp.status_code == 200, resp.text
-        fields = {item["field_name"]: item["field_type"] for item in resp.json()}
-        assert fields.get("strict_organization_membership") == "Boolean", sorted(fields)
-    finally:
-        app.dependency_overrides.clear()
+    monkeypatch.setattr(proxy_server_module, "prisma_client", types.SimpleNamespace(db=database))
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    response: Final = TestClient(app).get("/config/list", params={"config_type": "general_settings"})
+
+    assert response.status_code == 200, response.text
+    field_types: Final = {item["field_name"]: item["field_type"] for item in response.json()}
+    assert field_types.get("strict_organization_membership") == "Boolean", sorted(field_types)
 
 
 def test_get_config_list_includes_user_api_key_cache_max_size(monkeypatch):
