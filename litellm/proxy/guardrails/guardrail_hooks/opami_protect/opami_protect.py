@@ -102,13 +102,6 @@ _SPACED_LETTER: Final = r"[^\W\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\U00
 _WORD_BREAK: Final = rf"(?!(?<={_SPACED_LETTER})(?={_SPACED_LETTER}))"
 
 
-class OpamiProtectConfigError(Exception):
-    """A setting the guardrail cannot run with.
-
-    Not a `ValueError`: LiteLLM skips a guardrail that raises one and starts without it.
-    """
-
-
 _ROUTE_TYPES: Final = MappingProxyType(
     {
         "audio": ("atranscription", "transcription", "aspeech", "speech"),
@@ -444,6 +437,14 @@ class _StreamRestorer:
                 _append(choice, key[1], text)
 
 
+def _hides_before_every_call(mode: GuardrailEventHooks | Sequence[GuardrailEventHooks] | Mode | None) -> bool:
+    if mode is None:
+        return True
+    chosen: Final = (*mode.tags.values(), mode.default) if isinstance(mode, Mode) else (mode,)
+    named: Final = tuple((hooks,) if isinstance(hooks, str) else tuple(hooks) for hooks in chosen if hooks)
+    return bool(named) and all(GuardrailEventHooks.pre_call in hooks for hooks in named)
+
+
 class OpamiProtectGuardrail(CustomGuardrail):
     """Replaces private details with labels before the model is called and restores them in the answer.
 
@@ -471,20 +472,17 @@ class OpamiProtectGuardrail(CustomGuardrail):
     ) -> None:
         key: Final = api_key or os.environ.get("OPAMI_API_KEY")
         if not key:
-            raise OpamiProtectConfigError(
-                "Opami Protect needs an API key. Set `api_key` or the OPAMI_API_KEY environment variable."
-            )
+            raise ValueError("Opami Protect needs an API key. Set `api_key` or the OPAMI_API_KEY environment variable.")
         self.api_key: Final = key
         self.api_base: Final = (api_base or os.environ.get("OPAMI_BASE_URL") or _DEFAULT_API_BASE).rstrip("/")
-        address: Final = httpx.URL(self.api_base)
+        try:
+            address: Final = httpx.URL(self.api_base)
+        except httpx.InvalidURL:
+            raise ValueError("Opami Protect: `api_base` is not a valid address.") from None
         if address.scheme != "https" and address.host not in _THIS_MACHINE:
-            raise OpamiProtectConfigError(
-                "Opami Protect needs an https `api_base`: the key and the texts must travel encrypted."
-            )
-        if unknown := sorted(set(unprotected_route_types) - set(_ROUTE_TYPES)):
-            raise OpamiProtectConfigError(
-                f"Opami Protect: `unprotected_route_types` takes {', '.join(_ROUTE_TYPES)}, not {', '.join(unknown)}."
-            )
+            raise ValueError("Opami Protect needs an https `api_base`: the key and the texts must travel encrypted.")
+        if set(unprotected_route_types) - set(_ROUTE_TYPES):
+            raise ValueError(f"Opami Protect: `unprotected_route_types` takes only {', '.join(_ROUTE_TYPES)}.")
         if unprotected_route_types:
             verbose_proxy_logger.warning(
                 "Opami Protect sends %s requests to the model provider unchecked", ", ".join(unprotected_route_types)
@@ -508,6 +506,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
             default_on=default_on,
             timeout=timeout,
         )
+        if not _hides_before_every_call(event_hook):
+            raise ValueError("Opami Protect hides nothing without `pre_call`: set `mode` to [pre_call, post_call].")
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:  # mutable-ok: parent's signature
@@ -626,7 +626,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
                 raise self._refusal(
                     "it does not check this route, only chat completions, messages, responses and completions"
                 )
-            reason: Final = await refused_form(data)
+            reason: Final = await refused_form(data, call_type)
             if reason:
                 raise self._refusal(reason)
             return await self._hide_texts(data, key_hash)

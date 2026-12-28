@@ -5,6 +5,7 @@ import functools
 import json
 import operator
 import re
+import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
@@ -18,11 +19,12 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
+from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import (
     SEPARATOR,
-    OpamiProtectConfigError,
     OpamiProtectGuardrail,
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
@@ -263,16 +265,47 @@ def test_settings_fall_back_to_the_environment_and_the_hosted_api(monkeypatch):
 @pytest.mark.parametrize(
     "params, reason",
     [
-        ({}, "OPAMI_API_KEY"),
-        ({"api_key": "<API_KEY>", "api_base": "http://opami.test"}, "https"),
-        ({"api_key": "<API_KEY>", "unprotected_route_types": ["chat"]}, "unprotected_route_types"),
+        ({"api_key": None}, "OPAMI_API_KEY"),
+        ({"api_base": "http://opami.test"}, "https"),
+        ({"api_base": "https://opami.test:PRIVATEVALUE"}, "`api_base`"),
+        ({"unprotected_route_types": ["PRIVATEVALUE"]}, "unprotected_route_types"),
+        ({"unprotected_route_types": "PRIVATEVALUE"}, "unprotected_route_types"),
+        ({"unprotected_route_types": {"PRIVATEVALUE": 1}}, "unprotected_route_types"),
+        ({"unprotected_route_types": [1]}, "unprotected_route_types"),
+        ({"restore_system_values": "PRIVATEVALUE"}, "restore_system_values"),
+        ({"opami_model": {"PRIVATEVALUE": 1}}, "opami_model"),
+        ({"mode": "post_call"}, "`pre_call`"),
+        ({"mode": "pre-call"}, "pre-call"),
+        ({"mode": {"tags": {"eu": "pre_call"}, "default": "post_call"}}, "`pre_call`"),
+        ({"mode": {"tags": {}}}, "`pre_call`"),
+        ({"default_on": "maybe"}, "default_on"),
+        ({"timeout": "soon"}, "timeout"),
+        ({"api_key": 5}, "api_key"),
+        ({"api_base": 5}, "api_base"),
     ],
 )
 def test_a_setting_it_cannot_run_with_stops_the_proxy_instead_of_being_skipped(monkeypatch, params, reason):
     monkeypatch.delenv("OPAMI_API_KEY", raising=False)
 
-    with pytest.raises(OpamiProtectConfigError, match=reason):
-        _register(monkeypatch, **params)
+    with pytest.raises(ValueError, match=reason) as stopped:
+        _register(monkeypatch, **{"api_key": "<API_KEY>", **params})
+
+    assert "PRIVATEVALUE" not in "".join(traceback.format_exception(stopped.value))
+
+
+def test_another_guardrail_with_a_bad_setting_is_still_skipped(monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    broken = {"guardrail": "llm_shield_proxy", "mode": "pre_call", "default_on": "maybe"}
+
+    init_guardrails_v2(all_guardrails=[{"guardrail_name": "shield", "litellm_params": broken}], config_file_path="")
+
+    assert litellm.callbacks == []
+
+
+def test_tags_that_all_hide_before_the_call_are_taken(monkeypatch):
+    mode = {"tags": {"eu": ["pre_call", "post_call"]}, "default": "pre_call"}
+
+    assert _register(monkeypatch, api_key="<API_KEY>", mode=mode).api_base
 
 
 def test_a_mode_that_would_hide_nothing_is_refused_at_startup():
@@ -1708,6 +1741,8 @@ async def test_every_prompt_option_of_litellm_is_hidden_or_named_as_not_sent(mon
 
 
 _AZURE_KEY: Final = {"type": "azure_search", "parameters": {"authentication": {"type": "api_key", "key": "k"}}}
+_AZURE_LOGIN: Final = {"type": "username_and_password", "username": "svc", "password": "<PASSWORD>"}
+_AZURE_PASSWORD: Final = {"type": "azure_search", "parameters": {"authentication": _AZURE_LOGIN}}
 _SHELL_SECRETS: Final = {"type": "shell", "environment": {"network_policy": {"domain_secrets": [{"value": "k"}]}}}
 
 
@@ -1723,6 +1758,8 @@ _SHELL_SECRETS: Final = {"type": "shell", "environment": {"network_policy": {"do
         ("tools", [{"type": "mcp", "server_url": "litellm_proxy/mcp/crm"}], "MCP tools this proxy runs"),
         ("tools", [_SHELL_SECRETS], "domain_secrets"),
         ("data_sources", [_AZURE_KEY], "data_sources"),
+        ("data_sources", [_AZURE_PASSWORD], "data_sources"),
+        ("container", _SHELL_SECRETS, "domain_secrets"),
     ],
     ids=[
         "previous_response",
@@ -1733,6 +1770,8 @@ _SHELL_SECRETS: Final = {"type": "shell", "environment": {"network_policy": {"do
         "mcp",
         "domain",
         "azure",
+        "azure_password",
+        "domain_outside_tools",
     ],
 )
 async def test_a_form_that_cannot_be_checked_is_refused(monkeypatch, name, value, reason):
@@ -1788,12 +1827,98 @@ async def test_the_websocket_form_of_responses_is_refused(monkeypatch):
     assert api.requests == []
 
 
+_FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner, call_type, body, reason",
+    [
+        (None, "aresponses", _FILE_SEARCH, "file_search"),
+        (None, "aresponses", {"extra_body": _FILE_SEARCH}, "file_search"),
+        (WebSearchInterceptionLogger, "aresponses", {"tools": [{"type": "web_search"}]}, "web search"),
+        (WebSearchInterceptionLogger, "acompletion", {"web_search_options": {}}, "web search"),
+        (
+            WebSearchInterceptionLogger,
+            "acompletion",
+            {"tools": [{"type": "function", "function": {"name": "litellm_web_search"}}]},
+            "web search",
+        ),
+        (
+            WebSearchInterceptionLogger,
+            "anthropic_messages",
+            {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},
+            "web search",
+        ),
+        (
+            CodeInterpreterInterceptionLogger,
+            "aresponses",
+            {"tools": [{"type": "code_interpreter"}]},
+            "code_interpreter",
+        ),
+        (
+            None,
+            "anthropic_messages",
+            {"container": {"skills": [{"type": "custom", "skill_id": "litellm_skill_1"}]}},
+            "LiteLLM skill",
+        ),
+        (None, "anthropic_messages", {"tools": [{"name": "litellm_code_execution"}]}, "LiteLLM skill"),
+        (None, "acompletion", {"tools": [{"function": {"name": "litellm_code_execution"}}]}, "LiteLLM skill"),
+    ],
+)
+async def test_a_tool_this_proxy_runs_itself_is_refused(monkeypatch, runner, call_type, body, reason):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    if runner:
+        litellm.callbacks.append(runner())
+
+    with pytest.raises(GuardrailRaisedException, match=reason):
+        await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)}, call_type)
+
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, body",
+    [
+        ("acompletion", _FILE_SEARCH),
+        ("acompletion", {"web_search_options": {}}),
+        ("aresponses", {"tools": [{"type": "web_search"}, {"type": "code_interpreter"}]}),
+        ("anthropic_messages", {"container": {"skills": [{"type": "anthropic", "skill_id": "xlsx"}]}}),
+    ],
+    ids=["vector_store_on_chat", "providers_search", "providers_tools", "providers_skill"],
+)
+async def test_a_tool_the_provider_runs_passes(monkeypatch, call_type, body):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)}, call_type)
+
+    assert sent["messages"][0]["content"] == "[PERSON_1]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role, signature",
+    [("user", "c2ln" * 12), ("system", "c2ln" * 12), ("assistant", "x"), ("assistant", "Ana Silva " * 8)],
+    ids=["from_the_user", "from_the_system", "short_signature", "prose_signature"],
+)
+@pytest.mark.parametrize("holder", ["content", "thinking_blocks"])
+async def test_only_a_signed_block_of_a_reply_is_sent_as_it_came(monkeypatch, holder, role, signature):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    block = {"type": "thinking", "thinking": "Ana Silva", "signature": signature}
+
+    sent = await proxy.hide({"model": "m", "messages": [{"role": role, holder: [block]}]})
+
+    assert sent["messages"][0][holder][0]["thinking"] == "[PERSON_1]"
+
+
 @pytest.mark.asyncio
 async def test_a_signed_thinking_block_goes_back_unchanged_and_the_tool_loop_goes_on(monkeypatch):
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/messages")
     first = await proxy.hide({**_chat("Write to Ana Silva")}, "anthropic_messages")
-    thought = {"type": "thinking", "thinking": "[PERSON_1] reports to Bruno Costa.", "signature": "sig"}
+    thought = {"type": "thinking", "thinking": "[PERSON_1] reports to Bruno Costa.", "signature": "c2ln" * 12}
     call = {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {"to": "[PERSON_1]"}}
     answered = await proxy.restore(first, {"content": [dict(thought), call]})
 

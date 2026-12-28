@@ -10,7 +10,14 @@ from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_pr
 from litellm.router_api import ChangeSet
 
 # v2 implementation
-from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope, is_blank
+from litellm.types.guardrails import (
+    Guardrail,
+    GuardrailItem,
+    GuardrailItemSpec,
+    SupportedGuardrailIntegrations,
+    coerce_stream_scope,
+    is_blank,
+)
 
 all_guardrails: list[GuardrailItem] = []
 
@@ -18,6 +25,10 @@ all_guardrails: list[GuardrailItem] = []
 Map guardrail_name: <pre_call>, <post_call>, during_call
 
 """
+
+
+# These hide private data, so a bad setting stops startup instead of starting without them.
+_NEVER_SKIPPED: Final = frozenset((SupportedGuardrailIntegrations.OPAMI_PROTECT.value,))
 
 
 class GuardrailInitializationError(Exception):
@@ -51,7 +62,8 @@ def _initialize_config_guardrail(
     except Exception as init_error:
         if fail_on_invalid_guardrail:
             return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
-        if not isinstance(init_error, (ValueError, TypeError)):
+        params: Final = as_str_mapping(guardrail.get("litellm_params"))
+        if not isinstance(init_error, (ValueError, TypeError)) or (params or {}).get("guardrail") in _NEVER_SKIPPED:
             raise
         verbose_proxy_logger.error(
             "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",

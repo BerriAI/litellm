@@ -69,7 +69,7 @@ _REFUSED_FIELDS: Final = MappingProxyType(
         "content_policy_fallbacks": "set fallbacks in the proxy config",
     }
 )
-_DATA_SOURCE_KEYS: Final = ("access_token", "connection_string", "encoded_api_key", "key")
+_DATA_SOURCE_KEYS: Final = ("access_token", "connection_string", "encoded_api_key", "key", "password")
 _SEALED: Final = 0  # identifiers and metadata: never restored
 PRIVILEGED: Final = 1  # what only the application wrote
 VISIBLE: Final = 2  # what the caller sees: replies, tool calls and tool results
@@ -219,6 +219,12 @@ _TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
         "web_search_result": _shape("type ~encrypted_content"),
         "web_search_result_location": _shape("type ~encrypted_index"),
     }
+)
+
+
+_REPLY: Final = _Shape(  # an assistant message, the one place a provider's signed block comes back in
+    _SHAPES["message"].protocol,
+    MappingProxyType({**_SHAPES["message"].holds, "content": "reply_part", "thinking_blocks": "reply_part"}),
 )
 
 
@@ -439,8 +445,10 @@ def _shape_of(fields: Mapping[str, object], position: str | None) -> _Shape | No
     """The shape of an object standing in this position. None where it is free-form."""
     if position == "metadata":  # LiteLLM reads callback secrets out of metadata
         return _Shape(frozenset(f"!{name}" for name in _callback_params()), MappingProxyType({}))
-    if position not in ("message", "part"):
+    if position not in ("message", "part", "reply_part"):
         return None if position is None else _SHAPES[position]
+    if position == "message" and fields.get("role") == "assistant" and fields.get("type") in (None, "message"):
+        return _REPLY
     kind: Final = fields.get("type")
     if isinstance(kind, str) and kind in _TYPED:
         return _TYPED[kind]
@@ -492,7 +500,11 @@ def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_N
     shape: Final = _shape_of(fields, node.position)
     role: Final = fields.get("role") if node.position == "message" else None
     named: Final = frozenset(("name",)) if role in ("function", "tool") else frozenset[str]()
-    signed: Final = shape is not None and fields.get("type") == "thinking" and bool(fields.get("signature"))
+    signed: Final = (
+        node.position == "reply_part"
+        and fields.get("type") == "thinking"
+        and _OPAQUE.fullmatch(str(fields.get("signature"))) is not None
+    )
     protocol: Final = named if shape is None else shape.protocol | named | (_SIGNED if signed else frozenset[str]())
     holds: Final[Mapping[str, str]] = MappingProxyType({}) if shape is None else shape.holds
     sink: Final = _written_by(fields, node.position, node.sink)
@@ -556,13 +568,46 @@ async def _proxy_runs_a_tool(tools: object) -> bool:
     return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp))
 
 
+def _run_by_this_proxy(payload: Mapping[str, object], on_responses: bool) -> str | None:
+    """A tool of this request that LiteLLM itself would run, sending the model its result unchecked."""
+    from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+    from litellm.integrations.websearch_interception.tools import (
+        is_web_search_tool,
+        is_web_search_tool_chat_completion,
+        is_web_search_tool_responses,
+    )
+    from litellm.llms.litellm_proxy.skills.constants import LITELLM_SKILL_ID_PREFIX
+
+    configured: Final = litellm.logging_callback_manager.callback_is_active
+    tools: Final = tuple(filter(None, map(as_object, as_array(payload.get("tools")) or ())))
+    types: Final = tuple(tool.get("type") for tool in tools)
+    if on_responses and "file_search" in types:
+        return "the `file_search` tool"
+    searches: Final = (is_web_search_tool, is_web_search_tool_chat_completion, is_web_search_tool_responses)
+    if configured(WebSearchInterceptionLogger) and (
+        payload.get("web_search_options") is not None or any(any(map(search, tools)) for search in searches)
+    ):
+        return "web search"
+    if configured(CodeInterpreterInterceptionLogger) and "code_interpreter" in types:
+        return "the `code_interpreter` tool"
+    container: Final = as_object(payload.get("container"))
+    skills: Final = tuple(map(as_object, as_array(container.get("skills")) or ())) if container else ()
+    named: Final = tuple((as_object(tool.get("function")) or tool).get("name") for tool in tools)
+    if "litellm_code_execution" in named or any(
+        skill and str(skill.get("skill_id")).startswith(LITELLM_SKILL_ID_PREFIX) for skill in skills
+    ):
+        return "a LiteLLM skill"
+    return None
+
+
 def _from_websocket(data: Mapping[str, object]) -> bool:
     """LiteLLM writes the URL into its own metadata. A socket forwards only some of what a guardrail rewrites."""
     holders: Final = (as_object(data.get(name)) for name in ("metadata", "litellm_metadata"))
     return any(holder and _stamped(holder) and str(holder.get("endpoint")).startswith("ws") for holder in holders)
 
 
-async def refused_form(data: MutableRequest) -> str | None:
+async def refused_form(data: MutableRequest, call_type: str) -> str | None:
     """Why a request of a form that cannot be checked is refused, before anything reaches the API."""
     if _from_websocket(data):
         return "it does not check the WebSocket form of /v1/responses (use HTTP)"
@@ -577,10 +622,12 @@ async def refused_form(data: MutableRequest) -> str | None:
         for name, instead in _REFUSED_FIELDS.items():
             if payload.get(name) is not None:
                 return f"it does not take `{name}` ({instead})"
-        if _has_key(payload.get("tools"), ("domain_secrets",)):
+        if _has_key(payload, ("domain_secrets",)):
             return "it does not take `domain_secrets`, which are credentials"
         if _has_key(payload.get("data_sources"), _DATA_SOURCE_KEYS):
             return "it does not take `data_sources` with keys"
+        if ran := _run_by_this_proxy(payload, call_type.endswith("responses")):
+            return f"this proxy would run {ran} itself and send the model a result it cannot check"
         if await _proxy_runs_a_tool(payload.get("tools")):
             return "it cannot check the results of MCP tools this proxy runs itself"
     return None
