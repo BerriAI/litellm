@@ -256,6 +256,46 @@ impl McpServerRepository {
             .await
     }
 
+    pub async fn account_profile_columns(
+        &self,
+        server_ids: &[String],
+    ) -> Result<Vec<(String, String)>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::account_profile_columns(db, server_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn stored_server_ids(
+        &self,
+        server_ids: &[String],
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::stored_server_ids(db, server_ids).await,
+                )
+            })
+            .await
+    }
+
     pub async fn policy_fingerprint(
         &self,
         key_hash: Option<&str>,

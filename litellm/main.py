@@ -2253,7 +2253,7 @@ def _complete_azure_ai(
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
-    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
+    if not has_explicit_azure_entra_credentials(litellm_params):
         api_key = AzureFoundryModelInfo.get_api_key(api_key)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>

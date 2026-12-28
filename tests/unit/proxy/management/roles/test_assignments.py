@@ -9,6 +9,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.permissions import ROLE_TEMPLATES
 from tests.unit.proxy.management.roles.fake_database import FakeDatabase, from_template, problem
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -24,7 +25,7 @@ ADMIN: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_A
 
 @pytest.fixture
 def database(monkeypatch: pytest.MonkeyPatch) -> FakeDatabase:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     fake: Final = FakeDatabase()
     monkeypatch.setattr(proxy_server, "prisma_client", fake)
     monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -226,7 +227,7 @@ def test_the_routes_do_not_exist_while_roles_are_off(
     path: str,
     body: dict[str, object] | None,
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
 
     response: Final = client.request(method, path, json=body)
 

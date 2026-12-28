@@ -723,7 +723,7 @@ class _KindEdit:
         if takes_profiles(row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type):
             return
         if await servers_with_accounts(tx, (row.server_id,)):
-            needed: Final = "Remove this server's accounts first, or send additional_auth: [] in the same edit."
+            needed: Final = "Remove this server's accounts first, or send auth_profiles: [] in the same edit."
             raise AccountsRefused(status_code=400, detail={"error": needed})
 
 

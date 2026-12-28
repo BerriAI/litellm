@@ -19,6 +19,7 @@ from litellm.proxy.management_endpoints.mcp_management_endpoints import (
 )
 from litellm.proxy.management_helpers import audit_logs
 from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -69,7 +70,7 @@ async def test_a_rejection_through_a_role_is_audited_and_published(monkeypatch: 
     monkeypatch.setattr(audit_logs, "create_audit_log_for_update", record)
     monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
     monkeypatch.setattr(litellm, "store_audit_logs", True)
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     monkeypatch.setattr(
         proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(tx=transaction), writer_db=table)
     )
@@ -79,7 +80,7 @@ async def test_a_rejection_through_a_role_is_audited_and_published(monkeypatch: 
         "s",
         RejectMCPServerRequest(review_notes="no"),
         user_api_key_dict=reviewer.with_role_permissions(
-            frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE})
+            frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_APPROVE})
         ),
         expected_updated_at=NOW.isoformat(),
     )

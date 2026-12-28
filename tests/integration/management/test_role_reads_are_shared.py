@@ -17,6 +17,7 @@ from integration._support.database import read_rows, write_rows
 from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 from litellm.proxy.proxy_cli import LiteLLMDatabaseConnectionPool
 from litellm.repositories.role_repository import RoleRepository
@@ -42,8 +43,8 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
     with owned_proxy(
         session_gateway,
         directory,
-        {"LITELLM_ENABLE_ROLES": "true"},
-        config=_config_with_the_default_pool(directory),
+        {},
+        config=roles_on(directory, _config_with_the_default_pool(directory)),
         state=OwnedState.PRIVATE,
     ) as owned:
         word: Final = {"keyword": "osprey", "action": "BLOCK"}

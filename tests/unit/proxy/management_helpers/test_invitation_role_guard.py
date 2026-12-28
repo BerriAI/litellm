@@ -25,6 +25,7 @@ from litellm.proxy._types import (
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management_helpers import user_invitation
 from litellm.types.integrations.slack_alerting import WebhookEvent
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -106,10 +107,7 @@ class RecordingEmailLogger(BaseEmailLogger):
 
 def _install(monkeypatch: pytest.MonkeyPatch, database: FakeInvitationDatabase, roles: bool) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", FakeClient(database))
-    if roles:
-        monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-    else:
-        monkeypatch.delenv("LITELLM_ENABLE_ROLES", raising=False)
+    switch_roles(monkeypatch, roles)
 
 
 def _caller(role: LitellmUserRoles | None, user_id: str = "olive") -> UserAPIKeyAuth:

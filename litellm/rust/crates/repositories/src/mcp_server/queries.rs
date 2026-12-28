@@ -141,6 +141,32 @@ pub(super) async fn stored_profiles(
     )
 }
 
+pub(super) async fn account_profile_columns(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_ids: &[String],
+) -> Result<Vec<(String, String)>, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_server/queries/account_profile_columns.sql",
+        server_ids
+    )
+    .fetch_all(executor)
+    .await?
+    .into_iter()
+    .map(|row| (row.server_id, row.stored))
+    .collect())
+}
+
+pub(super) async fn stored_server_ids(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_ids: &[String],
+) -> Result<Vec<String>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/stored_server_ids.sql", server_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 pub(super) async fn policy_fingerprint(
     executor: impl sqlx::PgExecutor<'_>,
     key_hash: Option<&str>,
@@ -453,6 +479,47 @@ mod record_reads {
     use rstest::rstest;
     use sqlx::PgPool;
     use std::error::Error;
+
+    #[rstest]
+    #[case::never_set(None)]
+    #[case::json_null(Some("null"))]
+    #[case::cleared(Some("[]"))]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_saved_server_shadows_yaml_even_without_an_account_list(
+        #[case] column: Option<&'static str>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        #[expect(clippy::disallowed_methods, reason = "Test fixture for nullable account lists")]
+        sqlx::query(
+            r#"INSERT INTO "LiteLLM_MCPServerTable" (server_id, additional_auth) VALUES ($1, $2::jsonb)"#,
+        )
+        .bind(&id)
+        .bind(column)
+        .execute(&mut *tx)
+        .await?;
+
+        let ids = [id.clone(), "missing".to_owned(), id.clone()];
+        assert_eq!(
+            super::stored_server_ids(&mut *tx, &ids).await?,
+            [id.clone()]
+        );
+        let columns = super::account_profile_columns(&mut *tx, &ids).await?;
+        match column {
+            None => assert!(columns.is_empty()),
+            Some(value) => assert_eq!(columns, [(id.clone(), value.to_owned())]),
+        }
+        let loaded = super::stored_profiles(&mut *tx, &ids).await?;
+        if column == Some("[]") {
+            let row = projected_record(loaded, "server_id", &id)?;
+            assert_eq!(row["auth_profiles"], serde_json::json!([]));
+        } else {
+            assert!(loaded.is_empty());
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[tokio::test]

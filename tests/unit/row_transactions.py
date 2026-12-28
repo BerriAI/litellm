@@ -1261,6 +1261,11 @@ async def answer(
             _target(client, "client", True), "access_group", name, (json.dumps(args[0]),), False
         )
         return tuple(row["access_group_id"] for row in grants)
+    if name in {"account_profile_columns", "stored_server_ids"}:
+        accounts: Final = await _statement(_target(client, "writer", True), "mcp_server", name, args, False)
+        if name == "stored_server_ids":
+            return tuple(row["server_id"] for row in accounts)
+        return tuple((row["server_id"], row["stored"]) for row in accounts)
     if table.startswith("litellm_mcp") and name not in _STATEMENTS:
         from tests.unit.row_mcp import answer_mcp
 

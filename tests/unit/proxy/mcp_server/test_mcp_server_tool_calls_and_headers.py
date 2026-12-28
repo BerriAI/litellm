@@ -1326,7 +1326,7 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
 
     # Mock servers
     working_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     working_server.name = "working_server"
     working_server.alias = "working"
@@ -1341,7 +1341,7 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
     working_server.tool_name_to_description = None
 
     failing_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server.name = "failing_server"
     failing_server.alias = "failing"
@@ -1443,7 +1443,7 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
 
     # Mock servers
     failing_server1: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server1.name = "failing_server1"
     failing_server1.alias = "failing1"
@@ -1455,7 +1455,7 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
     failing_server1.extra_headers = None
 
     failing_server2: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server2.name = "failing_server2"
     failing_server2.alias = "failing2"
@@ -4579,7 +4579,7 @@ async def test_list_tools_single_server_unprefixed_names():
 
     # One allowed server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Zapier MCP"
@@ -4649,7 +4649,7 @@ async def test_list_tools_multiple_servers_prefixed_names():
 
     # Two allowed servers
     server1: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server1.server_id = "server1"
     server1.name = "Zapier MCP"
@@ -4661,7 +4661,7 @@ async def test_list_tools_multiple_servers_prefixed_names():
     server1.extra_headers = None
 
     server2: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server2.server_id = "server2"
     server2.name = "Jira MCP"
@@ -4848,7 +4848,7 @@ async def test_call_mcp_tool_user_unauthorized_access():
     # Mock global_mcp_server_manager.get_mcp_server_by_id to return servers
     # only for allowed servers, not "restricted_server" (the server the user is trying to access)
     allowed_server_obj: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     allowed_server_obj.name = "allowed_server"
     allowed_server_obj.server_name = "allowed_server"
@@ -4860,7 +4860,7 @@ async def test_call_mcp_tool_user_unauthorized_access():
     allowed_server_obj.extra_headers = None
 
     another_server_obj: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     another_server_obj.name = "another_server"
     another_server_obj.server_name = "another_server"
@@ -5079,7 +5079,7 @@ async def test_list_tools_filters_by_key_team_permissions():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5192,7 +5192,7 @@ async def test_list_tools_with_team_tool_permissions_inheritance():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5291,7 +5291,7 @@ async def test_list_tools_with_no_tool_permissions_shows_all():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5396,7 +5396,7 @@ async def test_list_tools_strips_prefix_when_matching_permissions():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "gitmcp_server"
     server.name = "GITMCP"
@@ -8603,7 +8603,7 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     )
 
     fake_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     fake_server.name = "openapi-petstore"
     fake_server.is_byok = False
@@ -10568,7 +10568,7 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     set_auth_context(user_api_key_auth)
 
     working_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     working_server.name = "working_server"
     working_server.alias = "working"
@@ -10583,7 +10583,7 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     working_server.tool_name_to_description = None
 
     broken_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     broken_server.name = "broken_server"
     broken_server.alias = "broken"
@@ -10646,7 +10646,7 @@ async def test_outcome_keys_use_display_prefix_never_canonical_names():
         pytest.skip("MCP server not available")
 
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.alias = "public-alias"
     server.server_name = "internal-canonical-name"
@@ -11666,7 +11666,7 @@ async def test_list_tools_injects_byok_credential_for_non_oauth2_auth_types(auth
     set_auth_context(user_api_key_auth)
 
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "byok_server"
     server.name = "byok"

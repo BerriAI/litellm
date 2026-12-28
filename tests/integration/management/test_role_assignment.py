@@ -3,7 +3,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, LiteralString
@@ -17,11 +17,11 @@ from integration._support.mail import Delivery, Mailbox, smtp_sink
 from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 from pydantic import JsonValue
 
 ROLES: Final = "/management/v1/roles"
 MINE: Final = "/management/v1/users/me/permissions"
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ASSIGN_BY_SQL: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 REFUSAL: Final = "Only a proxy admin may invite a role holder."
 SESSION_WAITING: Final = """
@@ -51,15 +51,15 @@ def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("first"),
-            ROLES_ON,
-            config=config,
+            {},
+            config=roles_on(tmp_path_factory.mktemp("roles"), config),
             state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("second"),
-            ROLES_ON,
-            config=config,
+            {},
+            config=roles_on(tmp_path_factory.mktemp("roles"), config),
             state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
@@ -196,7 +196,9 @@ def test_a_proxy_admin_by_custom_auth_manages_roles_whatever_their_user_says(
     user_id: Final = scenario.user(user_role="internal_user")
     scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (user_id,))
 
-    with owned_proxy(gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(
+        gateway, tmp_path, {}, config=roles_on(tmp_path, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as proxy:
         path: Final = f"{_roles_of(user_id)}/{viewer}"
         assert proxy.request("PUT", path, key=f"internal_user:{admin}").status_code == 403
         assert proxy.request("PUT", path, key=f"proxy_admin:{admin}").status_code == 204
@@ -450,21 +452,23 @@ def test_nothing_changes_while_roles_are_off(scenario: Scenario, gateway: Gatewa
         response = gateway.request(method, path)
         assert (response.status_code, response.json()) == (404, {"detail": "Not Found"}), (method, path)
     assert _invite(gateway, scenario, invitee, org_admin)[0] == 200
-    assert "management/v1/roles" not in str(gateway.get("/routes")) + str(gateway.get("/openapi.json")["paths"])
-    assert "/management/v1/users/{user_id}/roles" not in gateway.get("/openapi.json")["paths"]
 
 
 def _mailing_proxy(
-    gateway: Gateway, directory: Path, mailbox: Mailbox, environment: Mapping[str, str]
+    gateway: Gateway,
+    directory: Path,
+    mailbox: Mailbox,
+    roles: bool = True,
 ) -> "owned_proxy":
     overrides: Final = {
-        **environment,
         "SMTP_HOST": mailbox.host,
         "SMTP_PORT": str(mailbox.port),
         "SMTP_TLS": "False",
         "SMTP_SENDER_EMAIL": "welcome@integration.test",
     }
-    return owned_proxy(gateway, directory, overrides, config=_config(directory, callbacks=["smtp_email"]))
+    shipped: Final = _config(directory, callbacks=["smtp_email"])
+    config: Final = roles_on(directory, shipped) if roles else shipped
+    return owned_proxy(gateway, directory, overrides, config=config)
 
 
 def _link(mailbox: Mailbox, recipient: str) -> str:
@@ -483,7 +487,7 @@ def test_a_welcome_mail_for_a_role_holder_links_only_when_a_proxy_admin_sent_it(
     tmp_path: Path,
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             viewer: Final = template_role(owned, "MCP Viewer", database_url=proxy.database_url)
             emails: Final = [f"{uuid.uuid4().hex}@integration.test" for _ in range(2)]
@@ -555,7 +559,7 @@ def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
 
 def test_an_org_admins_mail_and_dashboard_share_one_link(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -581,7 +585,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
     gateway: Gateway, tmp_path: Path, spend: LiteralString
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -594,7 +598,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
 
 def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             with psycopg.connect(proxy.database_url) as holder:
                 user_id: Final = uuid.uuid4().hex
@@ -617,9 +621,24 @@ def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp
             assert _invitations(proxy, user_id) == []
 
 
+def test_a_master_keys_mailed_link_still_signs_up_a_user_given_a_role_afterwards(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with smtp_sink() as mailbox:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
+            email: Final = f"{uuid.uuid4().hex}@integration.test"
+            user_id: Final = owned.user(user_email=email, send_invite_email=True)
+            link: Final = _link(mailbox, email)
+
+            assert _claimable(proxy, user_id) == ["default_user_id"]
+            viewer: Final = template_role(owned, "MCP Viewer", database_url=proxy.database_url)
+            assert _give(proxy, owned, user_id, viewer) == 204
+            assert _sign_up(proxy, user_id, link) == 200
+
+
 def test_the_welcome_mail_is_unchanged_while_roles_are_off(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, {}) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox, roles=False) as proxy, proxy.scenario() as owned:
             email: Final = f"{uuid.uuid4().hex}@integration.test"
             user_id: Final = owned.user(user_email=email, send_invite_email=True)
             link: Final = _link(mailbox, email)

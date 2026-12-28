@@ -4,6 +4,7 @@ import { Plus, Trash2 } from "lucide-react";
 
 import { useAssignRole, useRoles, useUnassignRole, useUserRoles } from "@/app/(dashboard)/hooks/roles/useRoles";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import BetaBadge from "@/components/BetaBadge";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,7 +17,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { AssignedRole } from "@/lib/http/rolesPaths";
+import type { AssignedRole } from "@/app/(dashboard)/hooks/roles/types";
 
 interface AssignedRoleTableProps {
   readonly roles: readonly AssignedRole[];
@@ -88,7 +89,9 @@ export const UserRolesCard = ({ userId }: { userId: string }) => {
   return (
     <Card className="block p-6">
       <div className="mb-2 flex items-center justify-between">
-        <p>{t("users.userInfo.roles.title")}</p>
+        <p>
+          <BetaBadge>{t("users.userInfo.roles.title")}</BetaBadge>
+        </p>
         <DropdownMenu>
           <DropdownMenuTrigger
             disabled={!licensed || busy || choices.length === 0}

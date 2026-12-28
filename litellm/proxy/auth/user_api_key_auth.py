@@ -4029,18 +4029,18 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     """
     try:
         from litellm.integrations.otel.logger import fan_out_provider
-        from litellm.integrations.otel.plumbing.context import set_request_destinations
-        from litellm.integrations.otel.plumbing.providers import deliverable_destinations
+        from litellm.integrations.otel.plumbing.context import set_request_destinations, set_request_sampled_out
+        from litellm.integrations.otel.plumbing.providers import deliverable_destinations, sampled_out_destinations
         from litellm.proxy.litellm_pre_call_utils import (
             resolve_tenant_otel_destinations,
         )
 
-        set_request_destinations(
-            deliverable_destinations(
-                resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
-                fan_out_provider(),
-            )
+        destinations: Final = deliverable_destinations(
+            resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
+            fan_out_provider(),
         )
+        set_request_destinations(destinations)
+        set_request_sampled_out(*sampled_out_destinations(destinations, fan_out_provider()))
     except Exception as exc:  # noqa: BLE001  # telemetry routing is best-effort and must never break authentication
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 

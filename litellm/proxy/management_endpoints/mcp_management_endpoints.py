@@ -209,7 +209,12 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
-    from litellm.proxy.mcp_server.auth_profile_store import AccountsRefused, AccountsWrite, refuse_accounts
+    from litellm.proxy.mcp_server.auth_profile_store import (
+        AccountsRefused,
+        AccountsWrite,
+        refuse_accounts,
+        show_accounts,
+    )
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -277,6 +282,7 @@ if MCP_AVAILABLE:
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
+    from litellm.proxy.mcp_server.operations import ServerToolsResponse
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
         ResolvedMCPServer,
@@ -422,9 +428,7 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
-    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields) - {
-        "additional_auth"
-    }
+    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields) - {"auth_profiles"}
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
@@ -1437,7 +1441,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[LiteLLM_MCPServerTable],
     )
-    @role_route(Permission.MCP_SERVER_READ, Permission.MCP_TOOLSET_WRITE)
+    @role_route(Permission.MCP_SERVER_READ, Permission.MCP_TOOLSET_CREATE, Permission.MCP_TOOLSET_UPDATE)
     @catalog_operation(lambda: global_mcp_server_manager)
     async def fetch_all_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -1555,23 +1559,33 @@ if MCP_AVAILABLE:
 
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
-        if not _user_is_full_admin(user_api_key_dict):
-            todays: Final = _sanitize_mcp_server_list_for_non_admin(redacted_mcp_servers)
-            # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
-            filtered: Final = connected_app_view is True or any(
-                isinstance(value, str) and value.strip() for value in (team_id, user_id)
+        answer: Final = (
+            redacted_mcp_servers
+            if _user_is_full_admin(user_api_key_dict)
+            else await _non_admin_list(
+                redacted_mcp_servers,
+                user_api_key_dict,
+                # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
+                filtered=connected_app_view is True
+                or any(isinstance(value, str) and value.strip() for value in (team_id, user_id)),
             )
-            if filtered:
-                return todays
-            if not may(user_api_key_dict, Permission.MCP_SERVER_READ):
-                return await _marked_for_toolsets(todays, user_api_key_dict)
-            every: Final = _redact_mcp_credentials_list(
-                await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
-            )
-            shown: Final = sorted(servers_shown(todays, every, held(user_api_key_dict)), key=_mcp_server_display_order)
-            return await _marked_for_toolsets(shown, user_api_key_dict)
+        )
+        return await show_accounts(
+            _byok_prisma_client, user_api_key_dict, answer, global_mcp_server_manager.config_mcp_servers
+        )
 
-        return redacted_mcp_servers
+    async def _non_admin_list(
+        servers: Sequence[LiteLLM_MCPServerTable], caller: UserAPIKeyAuth, *, filtered: bool
+    ) -> Sequence[LiteLLM_MCPServerTable]:
+        """What a caller who is not a proxy admin sees: today's view, widened by what a role may read."""
+        todays: Final = _sanitize_mcp_server_list_for_non_admin(servers)
+        if filtered:
+            return todays
+        if not may(caller, Permission.MCP_SERVER_READ):
+            return await _marked_for_toolsets(todays, caller)
+        every: Final = _redact_mcp_credentials_list(await global_mcp_server_manager.get_all_mcp_servers_unfiltered())
+        shown: Final = sorted(servers_shown(todays, every, held(caller)), key=_mcp_server_display_order)
+        return await _marked_for_toolsets(shown, caller)
 
     async def _marked_for_toolsets(
         servers: Sequence[LiteLLM_MCPServerTable], caller: UserAPIKeyAuth
@@ -1580,7 +1594,8 @@ if MCP_AVAILABLE:
         A read that fails leaves the list unmarked, and the save still refuses what the role may not add."""
         from litellm.proxy.proxy_server import prisma_client
 
-        if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not may(caller, Permission.MCP_TOOLSET_WRITE):
+        saves_toolsets: Final = may(caller, Permission.MCP_TOOLSET_CREATE) or may(caller, Permission.MCP_TOOLSET_UPDATE)
+        if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not saves_toolsets:
             return servers
         if prisma_client is None:
             return servers
@@ -1721,7 +1736,7 @@ if MCP_AVAILABLE:
                 },
             )
 
-        refuse_accounts(payload.additional_auth)
+        refuse_accounts(payload.auth_profiles)
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
@@ -1935,8 +1950,13 @@ if MCP_AVAILABLE:
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 
-    # Reviewers who are not proxy admins send the updated_at of the submission they saw. Undocumented until release.
-    SeenUpdatedAt: TypeAlias = Annotated[str | None, Query(include_in_schema=False)]
+    SeenUpdatedAt: TypeAlias = Annotated[
+        str | None,
+        Query(
+            description="The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, "
+            "and then the call answers 409 if the submission has changed since. Ignored for proxy admins."
+        ),
+    ]
 
     async def _decide_as_reviewer(
         server_id: str,
@@ -1977,12 +1997,13 @@ if MCP_AVAILABLE:
 
     @router.put(
         "/server/{server_id}/approve",
-        description="Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.",
+        description="Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve "
+        "(roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/approve.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_SUBMISSION_DECIDE)
+    @role_route(Permission.MCP_SUBMISSION_APPROVE)
     async def approve_mcp_server_submission(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -1991,7 +2012,7 @@ if MCP_AVAILABLE:
         """
         Admin approves a pending or previously-rejected MCP server — sets approval_status=active and loads it into the runtime registry.
         """
-        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_DECIDE):
+        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_APPROVE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to approve MCP server submissions."},
@@ -2028,12 +2049,13 @@ if MCP_AVAILABLE:
 
     @router.put(
         "/server/{server_id}/reject",
-        description="Reject a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/reject.",
+        description="Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve "
+        "(roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/reject.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_SUBMISSION_DECIDE)
+    @role_route(Permission.MCP_SUBMISSION_APPROVE)
     async def reject_mcp_server_submission(
         server_id: str,
         payload: RejectMCPServerRequest,
@@ -2043,7 +2065,7 @@ if MCP_AVAILABLE:
         """
         Admin rejects a pending MCP server — sets approval_status=rejected with optional review_notes.
         """
-        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_DECIDE):
+        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_APPROVE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to reject MCP server submissions."},
@@ -2215,7 +2237,7 @@ if MCP_AVAILABLE:
         include_disabled_tools: Annotated[
             bool, Query(description="Also return the tools the server's allowlist turns off.")
         ] = False,
-    ) -> Mapping[str, object]:
+    ) -> ServerToolsResponse:
         if _is_restricted_virtual_key_request(user_api_key_dict):
             raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot list management tools."})
         is_view_only: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY
@@ -2237,9 +2259,9 @@ if MCP_AVAILABLE:
             )
         from litellm.proxy.mcp_server.rest_endpoints import list_server_tools_for_management
 
-        return {
-            "tools": await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
-        }
+        return ServerToolsResponse(
+            tools=await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
+        )
 
     router.add_api_route(
         "/server/{server_id}/tools",
@@ -2312,9 +2334,15 @@ if MCP_AVAILABLE:
             return _sanitize_mcp_server_for_virtual_key(redacted)
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
-        if not _user_is_full_admin(user_api_key_dict):
-            return _shown_to(redacted, user_api_key_dict, by_role=seen_by_role, today=True)
-        return redacted
+        answer: Final = (
+            redacted
+            if _user_is_full_admin(user_api_key_dict)
+            else _shown_to(redacted, user_api_key_dict, by_role=seen_by_role, today=True)
+        )
+        (shown,) = await show_accounts(
+            prisma_client, user_api_key_dict, (answer,), global_mcp_server_manager.config_mcp_servers
+        )
+        return shown
 
     @router.post(
         "/server",
@@ -2421,7 +2449,13 @@ if MCP_AVAILABLE:
                 "MCP server %s created but in-memory registry refresh failed: %s", new_mcp_server.server_id, e
             )
 
-        return _answer_after_write(new_mcp_server, user_api_key_dict)
+        created: Final = _answer_after_write(new_mcp_server, user_api_key_dict)
+        if accounts is None:
+            return created
+        (shown,) = await show_accounts(
+            prisma_client, user_api_key_dict, (created,), global_mcp_server_manager.config_mcp_servers
+        )
+        return shown
 
     @router.post(
         "/server/import",
@@ -2455,7 +2489,7 @@ if MCP_AVAILABLE:
         entries: Final = (
             payload.mcp_servers.values() if isinstance(payload.mcp_servers, Mapping) else payload.mcp_servers
         )
-        refuse_accounts(next((e.additional_auth for e in entries if e.additional_auth is not None), None))
+        refuse_accounts(next((e.auth_profiles for e in entries if e.auth_profiles is not None), None))
 
         return await _import_connectors(
             prisma_client,
@@ -2637,7 +2671,7 @@ if MCP_AVAILABLE:
                 },
             )
 
-        refuse_accounts(payload.additional_auth)
+        refuse_accounts(payload.auth_profiles)
 
         created_by: Final = user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
         payload_with_credentials: Final = inherit_credentials_from_existing_server(payload)
@@ -3882,7 +3916,13 @@ if MCP_AVAILABLE:
                     exc,
                 )
 
-        return _answer_after_write(mcp_server_record_updated, user_api_key_dict)
+        (shown,) = await show_accounts(
+            prisma_client,
+            user_api_key_dict,
+            (_answer_after_write(mcp_server_record_updated, user_api_key_dict),),
+            global_mcp_server_manager.config_mcp_servers,
+        )
+        return shown
 
     def _answer_after_write(record: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> LiteLLM_MCPServerTable:
         redacted: Final = _redact_mcp_credentials(record)
@@ -4079,7 +4119,7 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_201_CREATED,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_TOOLSET_WRITE)
+    @role_route(Permission.MCP_TOOLSET_CREATE)
     async def add_mcp_toolset(
         payload: NewMCPToolsetRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -4087,7 +4127,7 @@ if MCP_AVAILABLE:
     ):
         """Create a named toolset — a curated selection of {server_id, tool_name} pairs."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
+        if not may(user_api_key_dict, Permission.MCP_TOOLSET_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can create MCP toolsets."},
@@ -4174,7 +4214,7 @@ if MCP_AVAILABLE:
         description="Update an existing MCP toolset (admin only)",
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_TOOLSET_WRITE)
+    @role_route(Permission.MCP_TOOLSET_UPDATE)
     async def edit_mcp_toolset(
         payload: UpdateMCPToolsetRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -4183,7 +4223,7 @@ if MCP_AVAILABLE:
         """Partial update: a field left out keeps its stored value, and a field sent as null is cleared, except
         ``toolset_name`` and ``tools``, which a toolset always has; empty the tool selection with an explicit []."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
+        if not may(user_api_key_dict, Permission.MCP_TOOLSET_UPDATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can update MCP toolsets."},
@@ -4251,14 +4291,14 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_202_ACCEPTED,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_TOOLSET_WRITE)
+    @role_route(Permission.MCP_TOOLSET_DELETE)
     async def remove_mcp_toolset(
         toolset_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
         litellm_changed_by: str | None = Header(None),
     ):
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
+        if not may(user_api_key_dict, Permission.MCP_TOOLSET_DELETE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can delete MCP toolsets."},

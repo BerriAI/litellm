@@ -95,6 +95,12 @@ class McpServerRowsRepository:
         stored: Final = await self._repository.stored_profiles(list(server_ids))
         return rust_database.raw_rows(stored)
 
+    async def account_profile_columns(self, server_ids: Sequence[str]) -> Sequence[tuple[str, str]]:
+        return await self._repository.account_profile_columns(list(server_ids))
+
+    async def stored_server_ids(self, server_ids: Sequence[str]) -> Sequence[str]:
+        return await self._repository.stored_server_ids(list(server_ids))
+
     async def policy_fingerprint(
         self, key_hash: str | None, user_id: str | None, pinned_team_id: str | None, pinned_org_id: str | None
     ) -> Sequence[Mapping[str, object]]:

@@ -2151,7 +2151,7 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         auth_type=None,
         extra_headers=None,
         uses_auth_profile=False,
-        additional_auth=None,
+        auth_profiles=None,
         auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(

@@ -150,14 +150,14 @@ describe("ViewUserDashboard", () => {
     getUiSettings.mockResolvedValueOnce({ values: {}, enable_roles: true });
     renderDashboard();
 
-    await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
+    await userEvent.click(await screen.findByRole("tab", { name: /^Roles/ }));
     expect(await screen.findByRole("row", { name: /MCP Viewer/ })).toBeInTheDocument();
   });
 
   it("keeps an open role editor when the settings cannot be read again", async () => {
     getUiSettings.mockResolvedValueOnce({ values: {}, enable_roles: true }).mockRejectedValue(new Error("unavailable"));
     renderDashboard();
-    await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
+    await userEvent.click(await screen.findByRole("tab", { name: /^Roles/ }));
     await userEvent.click(await screen.findByRole("button", { name: "Create Role" }));
     await act(async () => {
       await dashboardClient.refetchQueries({ queryKey: ["uiSettings"] });
@@ -172,7 +172,7 @@ describe("ViewUserDashboard", () => {
 
     await screen.findByText("test@example.com");
     expect(getUiSettings).toHaveBeenCalled();
-    expect(screen.queryByRole("tab", { name: "Roles" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /^Roles/ })).not.toBeInTheDocument();
   });
 
   it("should render the ViewUserDashboard component", async () => {

@@ -12,8 +12,9 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import type { PermissionOption, Role, RoleTemplate } from "@/lib/http/rolesPaths";
+import type { PermissionOption, Role, RoleTemplate } from "@/app/(dashboard)/hooks/roles/types";
 import { toast } from "@/lib/toast";
+import type { PermissionName } from "@/utils/permissions";
 
 import { PermissionPicker } from "./PermissionPicker";
 
@@ -52,7 +53,7 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
   const schema = z.object({
     name: z.string().trim().min(1, t("users.roles.editor.nameRequired")),
     description: z.string(),
-    permissions: z.array(z.string()).min(1, t("users.roles.editor.permissionsRequired")),
+    permissions: z.array(z.custom<PermissionName>()).min(1, t("users.roles.editor.permissionsRequired")),
   });
   const form = useZodForm(schema, { defaultValues: toFormValues(role) });
 

@@ -234,6 +234,40 @@ impl RustMcpServerRepository {
         )
     }
 
+    fn account_profile_columns<'py>(
+        &self,
+        py: Python<'py>,
+        server_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .account_profile_columns(&server_ids)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn stored_server_ids<'py>(
+        &self,
+        py: Python<'py>,
+        server_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .stored_server_ids(&server_ids)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
     #[pyo3(signature = (key_hash, user_id, pinned_team_id, pinned_org_id))]
     fn policy_fingerprint<'py>(
         &self,
