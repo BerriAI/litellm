@@ -519,6 +519,8 @@ _TIMEOUT_CELLS: Final = (
     pytest.param({"timeout": 30.0}, {}, {}, id="deployment_timeout"),
     pytest.param({"timeout": 30.0, "stream_timeout": 2.5}, {}, {}, id="deployment_timeout_and_stream_timeout"),
     pytest.param({"timeout": 30.0}, {"stream_timeout": 5.0}, {}, id="router_stream_timeout"),
+    pytest.param({}, {"timeout": 7.5}, {}, id="router_timeout"),
+    pytest.param({}, {"timeout": 7.5, "stream_timeout": 5.0}, {}, id="router_timeout_and_stream_timeout"),
     pytest.param(
         {"timeout": 30.0, "stream_timeout_by_service_tier": {"flex": 2.5}},
         {},
