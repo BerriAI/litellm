@@ -610,6 +610,7 @@ describe("Anthropic credentials", () => {
     fill("Upstream API Base", "https://example.org");
     await chooseOption(user, /^Authentication:/, "Claude subscription OAuth");
     expect(screen.queryByLabelText("Upstream API Base")).not.toBeInTheDocument();
+    expect(screen.getByText(/^lite --base-url \S+ claude connect$/)).toBeInTheDocument();
     expect(screen.getByLabelText(/Subscription OAuth token/)).toHaveValue("");
     await user.click(screen.getByRole("button", { name: "Add Credential" }));
     expect(onSubmit).not.toHaveBeenCalled();

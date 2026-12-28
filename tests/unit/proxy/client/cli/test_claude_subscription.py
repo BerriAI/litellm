@@ -1,0 +1,338 @@
+import json
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from typing import Final
+
+import click
+import pytest
+import responses
+from click.testing import CliRunner
+
+from litellm.proxy.client.cli.commands.claude_subscription import (
+    DEFAULT_MODELS,
+    Gateway,
+    SetupToken,
+    connect_subscription,
+    disconnect_subscription,
+    printed_token,
+    reconnect_subscription,
+    show_status,
+)
+from litellm.proxy.client.cli.main import cli
+from litellm.proxy.client.credentials import CredentialsManagementClient
+from litellm.proxy.client.models import ModelsManagementClient
+
+PROXY: Final = "http://litellm.test"
+NOW: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+TOKEN: Final = "sk-ant-oat" + "-example" * 6
+OTHER_TOKEN: Final = "sk-ant-oat" + "-another" * 6
+
+
+def _screen(token: str, *, newline: str = "\r\n") -> str:
+    return (
+        "\x1b[2J\x1b]0;Claude Code\x07\x1b[32mLong-lived authentication token created\x1b[39m"
+        f"{newline}Your OAuth token (valid for 1 year):{newline}\x1b[33m{token}\x1b[39m{newline}"
+        f"Store this token securely. You won't be able to see it again.{newline}"
+    )
+
+
+def _setup(captured: str | None = None, pasted: str = "") -> SetupToken:
+    return SetupToken(sign_in=lambda: captured, paste=lambda: pasted, now=lambda: NOW)
+
+
+def _never(message: str) -> Callable[[], str]:
+    def fail() -> str:
+        raise AssertionError(message)
+
+    return fail
+
+
+def _gateway() -> Gateway:
+    return Gateway(CredentialsManagementClient(PROXY, "sk-test"), ModelsManagementClient(PROXY, "sk-test"))
+
+
+def _credential(
+    name: str, auth_type: str = "claude_subscription", expires: datetime | None = None
+) -> dict[str, object]:
+    return {
+        "credential_name": name,
+        "credential_info": {"claude_subscription_expires_at": expires.isoformat()} if expires else {},
+        "credential_values": {"anthropic_auth_type": auth_type, "api_key": "sk****le"},
+    }
+
+
+def _model(name: str, credential: str | None, model_id: str) -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": f"anthropic/{name}", "litellm_credential_name": credential},
+        "model_info": {"id": model_id},
+    }
+
+
+def _proxy(credentials: tuple[dict[str, object], ...] = (), models: tuple[dict[str, object], ...] = ()) -> None:
+    responses.get(f"{PROXY}/credentials", json={"success": True, "credentials": list(credentials)})
+    responses.get(f"{PROXY}/v1/model/info", json={"data": list(models)})
+
+
+def _writes() -> tuple[tuple[str, str, object], ...]:
+    return tuple(
+        (
+            str(call.request.method),
+            str(call.request.url).removeprefix(PROXY),
+            json.loads(call.request.body) if call.request.body else None,
+        )
+        for call in responses.calls
+        if call.request.method != "GET"
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    (
+        _screen(TOKEN),
+        _screen(f"{TOKEN[:30]}\r\n{TOKEN[30:]}"),
+        _screen(TOKEN) + _screen(TOKEN),
+    ),
+    ids=("plain", "wrapped", "redrawn"),
+)
+def test_the_printed_token_is_read_off_the_terminal(output: str) -> None:
+    assert printed_token(output) == TOKEN
+
+
+@pytest.mark.parametrize(
+    "output",
+    ("", "Sign in cancelled", _screen("sk-ant-oat-short"), _screen(TOKEN) + _screen(OTHER_TOKEN), TOKEN),
+    ids=("empty", "cancelled", "too-short", "two-different-tokens", "without-the-closing-line"),
+)
+def test_an_unclear_screen_gives_no_token(output: str) -> None:
+    assert printed_token(output) is None
+
+
+@responses.activate
+def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+    setup: Final = SetupToken(sign_in=lambda: TOKEN, paste=_never("a captured token needs no paste"), now=lambda: NOW)
+
+    connect_subscription(_gateway(), setup, "work", (), paste=False)
+
+    credential, *models = _writes()
+    assert credential == (
+        "POST",
+        "/credentials",
+        {
+            "credential_name": "work",
+            "credential_info": {
+                "custom_llm_provider": "anthropic",
+                "claude_subscription_expires_at": (NOW + timedelta(days=365)).isoformat(),
+            },
+            "credential_values": {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
+        },
+    )
+    assert [body["model_name"] for _, _, body in models if isinstance(body, dict)] == list(DEFAULT_MODELS)
+    assert all(
+        isinstance(body, dict)
+        and body["litellm_params"] == {"model": f"anthropic/{body['model_name']}", "litellm_credential_name": "work"}
+        for _, _, body in models
+    )
+    assert TOKEN not in capsys.readouterr().out
+
+
+@responses.activate
+@pytest.mark.parametrize("paste", (False, True), ids=("nothing-captured", "asked-to-paste"))
+def test_connect_falls_back_to_a_pasted_token(paste: bool) -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+    sign_in: Final = _never("--paste must not start a sign-in") if paste else lambda: None
+
+    connect_subscription(
+        _gateway(), SetupToken(sign_in=sign_in, paste=lambda: TOKEN, now=lambda: NOW), "work", ("m",), paste=paste
+    )
+
+    stored: Final = _writes()[0][2]
+    assert isinstance(stored, dict) and stored["credential_values"]["api_key"] == TOKEN
+
+
+@responses.activate
+@pytest.mark.parametrize("pasted", ("", "sk-ant-api03-example-example-example", f"{TOKEN} extra"))
+def test_connect_saves_nothing_without_a_setup_token(pasted: str) -> None:
+    _proxy()
+
+    with pytest.raises(click.ClickException) as error:
+        connect_subscription(_gateway(), _setup(pasted=pasted), "work", (), paste=False)
+
+    assert _writes() == ()
+    assert not pasted or pasted not in error.value.message
+
+
+@responses.activate
+def test_a_second_account_joins_the_first_but_never_a_metered_group(capsys: pytest.CaptureFixture[str]) -> None:
+    subscribed, metered, *free = DEFAULT_MODELS
+    _proxy((_credential("first"),), (_model(subscribed, "first", "1"), _model(metered, None, "2")))
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "second", (), paste=False)
+
+    added: Final = [
+        body["model_name"] for _, path, body in _writes() if path == "/model/new" and isinstance(body, dict)
+    ]
+    assert added == [subscribed, *free]
+    assert metered in capsys.readouterr().out
+
+
+@responses.activate
+def test_an_explicit_model_joins_a_metered_group() -> None:
+    model: Final = DEFAULT_MODELS[0]
+    _proxy(models=(_model(model, None, "1"),))
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", (model,), paste=False)
+
+    assert [path for _, path, _ in _writes()] == ["/credentials", "/model/new"]
+
+
+@responses.activate
+def test_connect_never_replaces_a_credential_or_starts_a_sign_in_for_one() -> None:
+    _proxy((_credential("work", "api_key"),))
+    setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
+
+    with pytest.raises(click.ClickException, match="already exists"):
+        connect_subscription(_gateway(), setup, "work", (), paste=False)
+
+    assert _writes() == ()
+
+
+@responses.activate
+def test_a_non_admin_is_told_why_before_signing_in() -> None:
+    responses.get(f"{PROXY}/credentials", status=403, json={"error": "no"})
+    setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
+
+    with pytest.raises(click.ClickException, match="proxy admin"):
+        connect_subscription(_gateway(), setup, "work", (), paste=False)
+
+
+@responses.activate
+def test_a_model_failure_says_the_credential_is_saved_and_hides_the_token() -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", status=500, json={"error": TOKEN})
+
+    with pytest.raises(click.ClickException, match="work is saved but not every model was added") as error:
+        connect_subscription(_gateway(), _setup(TOKEN), "work", (), paste=False)
+
+    assert TOKEN not in error.value.message
+
+
+@responses.activate
+def test_reconnect_changes_only_the_token_and_expiry() -> None:
+    _proxy((_credential("team/work"),))
+    responses.patch(f"{PROXY}/credentials/team%2Fwork", json={"success": True})
+
+    reconnect_subscription(_gateway(), _setup(OTHER_TOKEN), "team/work", paste=False)
+
+    ((method, path, body),) = _writes()
+    assert (method, path) == ("PATCH", "/credentials/team%2Fwork")
+    assert isinstance(body, dict)
+    assert body["credential_values"] == {"anthropic_auth_type": "claude_subscription", "api_key": OTHER_TOKEN}
+    assert body["credential_info"]["claude_subscription_expires_at"] == (NOW + timedelta(days=365)).isoformat()
+
+
+@responses.activate
+def test_disconnect_removes_only_its_own_models_before_the_credential() -> None:
+    _proxy(
+        (_credential("work"), _credential("home")),
+        (_model("a", "work", "1"), _model("a", "home", "2"), _model("a", None, "3")),
+    )
+    responses.post(f"{PROXY}/model/delete", json={})
+    responses.delete(f"{PROXY}/credentials/work", json={"success": True})
+
+    disconnect_subscription(_gateway(), "work")
+
+    assert [(method, path) for method, path, _ in _writes()] == [
+        ("POST", "/model/delete"),
+        ("DELETE", "/credentials/work"),
+    ]
+    assert _writes()[0][2] == {"id": "1"}
+
+
+@responses.activate
+@pytest.mark.parametrize("action", ("reconnect", "disconnect"))
+def test_other_credentials_are_out_of_reach(action: str) -> None:
+    _proxy((_credential("metered", "api_key"),), (_model("a", "metered", "1"),))
+
+    with pytest.raises(click.ClickException, match="No Claude subscription called metered"):
+        if action == "reconnect":
+            reconnect_subscription(_gateway(), _setup(TOKEN), "metered", paste=False)
+        else:
+            disconnect_subscription(_gateway(), "metered")
+
+    assert _writes() == ()
+
+
+@responses.activate
+def test_status_lists_each_subscription_with_its_models_and_expiry(capsys: pytest.CaptureFixture[str]) -> None:
+    _proxy(
+        (
+            _credential("current", expires=NOW + timedelta(days=30)),
+            _credential("old", expires=NOW),
+            _credential("by-hand"),
+            _credential("metered", "api_key"),
+        ),
+        (_model("b", "current", "1"), _model("a", "current", "2")),
+    )
+
+    show_status(_gateway(), NOW)
+
+    assert capsys.readouterr().out.splitlines() == [
+        "current: expires by 2030-01-31, models: a, b",
+        "old: expired, run `lite claude reconnect old`, models: none",
+        "by-hand: expiry unknown, models: none",
+    ]
+
+
+@responses.activate
+def test_the_command_line_reaches_the_subscription_commands_and_hides_a_pasted_token() -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    result: Final = CliRunner().invoke(
+        cli,
+        ["--base-url", PROXY, "--api-key", "sk-test", "claude", "connect", "work", "--paste", "--model", "m"],
+        input=f"{TOKEN}\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Connected work. Models: m" in result.output
+    assert TOKEN not in result.output
+
+
+@pytest.mark.parametrize(
+    ("arguments", "forwarded"),
+    (
+        (("--resume",), ["--resume"]),
+        (("-p", "status"), ["-p", "status"]),
+        (("--", "connect"), ["connect"]),
+        (("explain", "connect"), ["explain", "connect"]),
+        ((), []),
+    ),
+)
+def test_every_other_claude_argument_still_reaches_claude(
+    arguments: tuple[str, ...], forwarded: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launched: Final[list[tuple[str, list[str]]]] = []
+    monkeypatch.setattr(
+        "litellm.proxy.client.cli.commands.agents._launch",
+        lambda _ctx, binary, args, **_options: launched.append((binary, args)),
+    )
+
+    result: Final = CliRunner().invoke(cli, ["--base-url", PROXY, "--api-key", "sk-test", "claude", *arguments])
+
+    assert result.exit_code == 0, result.output
+    assert launched == [("claude", forwarded)]

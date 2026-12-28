@@ -370,6 +370,7 @@ export interface CredentialItem {
     custom_llm_provider?: string;
     description?: string;
     required?: boolean;
+    claude_subscription_expires_at?: string;
   };
 }
 

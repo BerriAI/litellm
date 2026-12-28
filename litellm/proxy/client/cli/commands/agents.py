@@ -2284,9 +2284,26 @@ def _user_connection_option(binary: str) -> Callable[[_Decorated], _Decorated]:
     )
 
 
+_SUBSCRIPTION_COMMANDS: Final = frozenset({"connect", "status", "disconnect", "reconnect"})
+
+
+class _ClaudeCommand(click.Command):
+    """`lite claude connect` and its siblings run here. Everything else, `lite claude -- connect` too, goes to Claude."""
+
+    def make_context(
+        self, info_name: str | None, args: list[str], parent: click.Context | None = None, **extra: object
+    ) -> click.Context:
+        if not args or args[0] not in _SUBSCRIPTION_COMMANDS:
+            return super().make_context(info_name, args, parent, **extra)
+        from .claude_subscription import claude_subscription_group
+
+        return claude_subscription_group.make_context(info_name, args, parent, **extra)
+
+
 def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
         name=binary,
+        cls=_ClaudeCommand if binary == "claude" else click.Command,
         context_settings={"ignore_unknown_options": True},
         short_help="Run Claude Code through LiteLLM or with a local connection"
         if binary == "claude"
@@ -2338,7 +2355,9 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
     _command.help = (
         "By default, route Claude Code through your LiteLLM proxy and forward arguments to claude. "
         "With --user-connection, LiteLLM checks your linked account and Claude Code sends a single prompt "
-        "directly to Anthropic. Supply it on stdin without other options or arguments."
+        "directly to Anthropic. Supply it on stdin without other options or arguments.\n\n"
+        "Use `lite claude connect`, `status`, `reconnect` and `disconnect` to manage Claude subscriptions "
+        "stored on the proxy."
         if binary == "claude"
         else f"Run {display_name} routed through your LiteLLM proxy.\n\n"
         f"Logs in with LiteLLM if needed, verifies your key against the proxy, "

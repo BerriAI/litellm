@@ -197,6 +197,21 @@ class CredentialsManagementClient:
                 raise UnauthorizedError(e)
             raise
 
+    def update_values(
+        self,
+        credential_name: str,
+        credential_info: Mapping[str, object],
+        credential_values: Mapping[str, object],
+    ) -> object:
+        """Replace the given info and values of a stored credential, leaving its other fields alone."""
+        request: Final = requests.Request(
+            "PATCH",
+            f"{self._base_url}/credentials/{quote(credential_name, safe='')}",
+            headers=self._get_headers(),
+            json={"credential_info": credential_info, "credential_values": credential_values},
+        )
+        return self._send_json(request)
+
     def get(
         self,
         credential_name: str,

@@ -1,0 +1,338 @@
+import os
+import re
+import shutil
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
+from typing import Final
+
+import click
+import requests
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+
+from ...credentials import CredentialsManagementClient
+from ...exceptions import NotFoundError, UnauthorizedError
+from ...models import ModelsManagementClient
+from .auth import cli_context_obj
+
+DEFAULT_NAME: Final = "claude-subscription"
+DEFAULT_MODELS: Final = ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
+SETUP_TOKEN_LIFETIME: Final = timedelta(days=365)
+_AUTH_TYPE: Final = "claude_subscription"
+_EXPIRES_AT: Final = "claude_subscription_expires_at"
+_INSTALL_URL: Final = "https://code.claude.com/docs/en/setup"
+
+_RUN_AT_SIZE: Final = 'stty rows "$1" cols "$2"; shift 2; exec "$@"'
+_TERMINAL_CODES: Final = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_PRINTED_TOKEN: Final = re.compile(
+    rf"({re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w\-\s]+?)\s*Store\s*this\s*token", re.ASCII
+)
+_TOKEN: Final = re.compile(rf"{re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w-]{{20,}}", re.ASCII)
+
+
+class _Credential(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    credential_name: str
+    credential_info: Mapping[str, object] = MappingProxyType({})
+    credential_values: Mapping[str, object] = MappingProxyType({})
+
+    @property
+    def is_subscription(self) -> bool:
+        return self.credential_values.get("anthropic_auth_type") == _AUTH_TYPE
+
+
+class _Credentials(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    credentials: tuple[_Credential, ...] = ()
+
+
+class _ModelParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    litellm_credential_name: str | None = None
+
+
+class _ModelInfo(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str | None = None
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model_name: str
+    litellm_params: _ModelParams = _ModelParams()
+    model_info: _ModelInfo = _ModelInfo()
+
+
+_MODELS: Final = TypeAdapter(tuple[_Model, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class SetupToken:
+    """How the official client signs in, how a token is pasted, and what time it is."""
+
+    sign_in: Callable[[], str | None]
+    paste: Callable[[], str]
+    now: Callable[[], datetime]
+
+
+def printed_token(output: str) -> str | None:
+    """The token `claude setup-token` printed, rejoined when the terminal wrapped it."""
+    text: Final = _TERMINAL_CODES.sub("", output)
+    found: Final = frozenset("".join(match.split()) for match in _PRINTED_TOKEN.findall(text))
+    token: Final = next(iter(found), "")
+    return token if len(found) == 1 and _TOKEN.fullmatch(token) else None
+
+
+def _spawn_with_terminal(argv: Sequence[str]) -> str:
+    import pty
+
+    chunks: Final[list[bytes]] = []  # mutable-ok: pty.spawn hands output to a callback one chunk at a time
+
+    def read(terminal: int) -> bytes:
+        chunk: Final = os.read(terminal, 65536)
+        chunks.append(chunk)
+        return chunk
+
+    size: Final = shutil.get_terminal_size()
+    sized: Final = ("/bin/sh", "-c", _RUN_AT_SIZE, "sh", str(size.lines), str(size.columns), *argv)
+    if os.waitstatus_to_exitcode(pty.spawn(sized, read)) != 0:
+        raise click.ClickException("Claude Code did not finish the sign-in. Nothing was saved.")
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def _official_sign_in() -> str | None:
+    executable: Final = shutil.which("claude")
+    if executable is None:
+        click.echo(f"Claude Code is not installed here. Install it from {_INSTALL_URL}, or run")
+        click.echo("`claude setup-token` on another machine and paste the token below.")
+        return None
+    if sys.platform == "win32" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        click.echo("Run `claude setup-token` in another terminal, then paste the token below.")
+        return None
+    return printed_token(_spawn_with_terminal((executable, "setup-token")))
+
+
+def _paste() -> str:
+    pasted: Final[str] = click.prompt("Paste the token from `claude setup-token`", hide_input=True)
+    return "".join(pasted.split())
+
+
+OFFICIAL_SETUP_TOKEN: Final = SetupToken(
+    sign_in=_official_sign_in, paste=_paste, now=lambda: datetime.now(timezone.utc)
+)
+
+
+def _failure(error: Exception) -> click.ClickException:
+    if isinstance(error, UnauthorizedError):
+        return click.ClickException("LiteLLM rejected your key. Run `lite login` and try again.")
+    status: Final = error.response.status_code if isinstance(error, requests.HTTPError) else None
+    if status == 403:
+        return click.ClickException("Only a LiteLLM proxy admin can manage shared Claude subscriptions.")
+    return click.ClickException(
+        f"LiteLLM returned HTTP {status}." if status else "Could not reach LiteLLM or read its answer."
+    )
+
+
+_API_ERRORS: Final = (UnauthorizedError, NotFoundError, requests.RequestException, ValidationError)
+
+
+@dataclass(frozen=True, slots=True)
+class Gateway:
+    credentials: CredentialsManagementClient
+    models: ModelsManagementClient
+
+    def subscriptions(self) -> tuple[_Credential, ...]:
+        return tuple(credential for credential in self.all_credentials() if credential.is_subscription)
+
+    def all_credentials(self) -> tuple[_Credential, ...]:
+        return _Credentials.model_validate(self.credentials.list()).credentials
+
+    def deployments(self) -> tuple[_Model, ...]:
+        return _MODELS.validate_python(self.models.info())
+
+
+def _new_token(setup: SetupToken, paste: bool) -> str:
+    captured: Final = None if paste else setup.sign_in()
+    token: Final = captured or setup.paste()
+    if not _TOKEN.fullmatch(token):
+        raise click.ClickException("That is not a token from `claude setup-token`. Nothing was saved.")
+    return token
+
+
+def _info(setup: SetupToken) -> Mapping[str, object]:
+    return {
+        "custom_llm_provider": "anthropic",
+        _EXPIRES_AT: (setup.now() + SETUP_TOKEN_LIFETIME).isoformat(timespec="seconds"),
+    }
+
+
+def _values(token: str) -> Mapping[str, object]:
+    return {"anthropic_auth_type": _AUTH_TYPE, "api_key": token}
+
+
+def _shared_with_other_billing(model: str, deployments: Sequence[_Model], subscriptions: frozenset[str]) -> bool:
+    return any(
+        deployment.model_name == model and deployment.litellm_params.litellm_credential_name not in subscriptions
+        for deployment in deployments
+    )
+
+
+def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models: Sequence[str], *, paste: bool) -> None:
+    try:
+        existing: Final = gateway.all_credentials()
+        deployments: Final = gateway.deployments()
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    if any(credential.credential_name == name for credential in existing):
+        raise click.ClickException(
+            f"{name} already exists. Use `lite claude reconnect {name}`, or connect another account under a new name."
+        )
+    subscriptions: Final = frozenset(
+        credential.credential_name for credential in existing if credential.is_subscription
+    )
+    skipped: Final = tuple(
+        model for model in DEFAULT_MODELS if _shared_with_other_billing(model, deployments, subscriptions)
+    )
+    chosen: Final = tuple(models) or tuple(model for model in DEFAULT_MODELS if model not in skipped)
+    token: Final = _new_token(setup, paste)
+    try:
+        gateway.credentials.create(name, _info(setup), _values(token))
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    try:
+        for model in chosen:
+            gateway.models.new(model, {"model": f"anthropic/{model}", "litellm_credential_name": name})
+    except _API_ERRORS as error:
+        raise click.ClickException(
+            f"{_failure(error).message} {name} is saved but not every model was added. "
+            f"Run `lite claude disconnect {name}` and connect again."
+        ) from None
+    click.echo(f"Connected {name}. Models: {', '.join(chosen) or 'none'}")
+    if skipped and not models:
+        click.echo(
+            f"Left alone because they already use another credential: {', '.join(skipped)}. "
+            "Add one to its group with --model."
+        )
+    click.echo(
+        "Anthropic decides which clients may use a subscription. It can answer 429 for a model outside Claude Code."
+    )
+
+
+def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, paste: bool) -> None:
+    _require_subscription(gateway, name)
+    token: Final = _new_token(setup, paste)
+    try:
+        gateway.credentials.update_values(name, _info(setup), _values(token))
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    click.echo(f"Reconnected {name}. Its models are unchanged.")
+
+
+def disconnect_subscription(gateway: Gateway, name: str) -> None:
+    _require_subscription(gateway, name)
+    try:
+        for deployment in gateway.deployments():
+            if deployment.litellm_params.litellm_credential_name == name and deployment.model_info.id:
+                gateway.models.delete(deployment.model_info.id)
+        gateway.credentials.delete(name)
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    click.echo(f"Disconnected {name}. The token stays valid at Anthropic until you revoke it in your Claude account.")
+
+
+def _require_subscription(gateway: Gateway, name: str) -> None:
+    try:
+        known: Final = tuple(credential.credential_name for credential in gateway.subscriptions())
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    if name not in known:
+        raise click.ClickException(f"No Claude subscription called {name}. Run `lite claude status` to list them.")
+
+
+def _expiry(credential: _Credential, now: datetime) -> str:
+    try:
+        expires: Final = datetime.fromisoformat(str(credential.credential_info.get(_EXPIRES_AT)))
+    except ValueError:
+        return "expiry unknown"
+    if expires <= now:
+        return f"expired, run `lite claude reconnect {credential.credential_name}`"
+    return f"expires by {expires.date().isoformat()}"
+
+
+def show_status(gateway: Gateway, now: datetime) -> None:
+    try:
+        subscriptions: Final = gateway.subscriptions()
+        deployments: Final = gateway.deployments()
+    except _API_ERRORS as error:
+        raise _failure(error) from None
+    if not subscriptions:
+        click.echo("No Claude subscription is connected. Run `lite claude connect`.")
+    for credential in subscriptions:
+        models: Final = sorted(
+            deployment.model_name
+            for deployment in deployments
+            if deployment.litellm_params.litellm_credential_name == credential.credential_name
+        )
+        click.echo(f"{credential.credential_name}: {_expiry(credential, now)}, models: {', '.join(models) or 'none'}")
+
+
+def _gateway(ctx: click.Context) -> Gateway:
+    from .agents import resolve_api_key
+
+    key: Final = resolve_api_key(ctx)
+    base_url: Final = cli_context_obj(ctx)["base_url"]
+    return Gateway(CredentialsManagementClient(base_url, key), ModelsManagementClient(base_url, key))
+
+
+_PASTE_HELP: Final = "Paste a token from `claude setup-token` instead of signing in here."
+
+
+@click.group()
+def claude_subscription_group() -> None:
+    """Connect Claude subscriptions to LiteLLM"""
+
+
+@claude_subscription_group.command()
+@click.argument("name", default=DEFAULT_NAME)
+@click.option("--model", "models", multiple=True, help="Claude model to add. Repeat for several.")
+@click.option("--paste", is_flag=True, help=_PASTE_HELP)
+@click.pass_context
+def connect(ctx: click.Context, name: str, models: tuple[str, ...], paste: bool) -> None:
+    """Sign in with Claude Code and add the subscription's models to LiteLLM.
+
+    Connect a second account under another NAME to share the same models between them.
+    """
+    connect_subscription(_gateway(ctx), OFFICIAL_SETUP_TOKEN, name, models, paste=paste)
+
+
+@claude_subscription_group.command()
+@click.argument("name", default=DEFAULT_NAME)
+@click.option("--paste", is_flag=True, help=_PASTE_HELP)
+@click.pass_context
+def reconnect(ctx: click.Context, name: str, paste: bool) -> None:
+    """Replace a subscription's token and keep its models"""
+    reconnect_subscription(_gateway(ctx), OFFICIAL_SETUP_TOKEN, name, paste=paste)
+
+
+@claude_subscription_group.command()
+@click.argument("name", default=DEFAULT_NAME)
+@click.pass_context
+def disconnect(ctx: click.Context, name: str) -> None:
+    """Remove a subscription and the models it serves"""
+    disconnect_subscription(_gateway(ctx), name)
+
+
+@claude_subscription_group.command()
+@click.pass_context
+def status(ctx: click.Context) -> None:
+    """List connected subscriptions, their models and expiry"""
+    show_status(_gateway(ctx), OFFICIAL_SETUP_TOKEN.now())

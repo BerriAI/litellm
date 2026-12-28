@@ -537,6 +537,32 @@ lite login
 
 The value is compared exactly, including case, first against your team ids and then against your team aliases. An alias only counts when exactly one of your teams has it. With a match, the default flow signs in to that team without prompting, and the `--pkce` consent page opens with that team already chosen, so you still review it and click Approve. Without a match, including a team you are not a member of, you pick the team the same way as without the option. The default flow says the team was not found. The `--pkce` consent page gives no such sign, so the CLI prints the team you requested before it opens the browser and you should check the team on the page before you click Approve. After the sign-in it prints the team ID the login is for next to the team you requested. `--team` overrides `LITELLM_PROXY_TEAM`. For PKCE, `--pkce` / `--no-pkce` overrides `LITELLM_PROXY_LOGIN_PKCE`, which overrides `lite config set pkce`. When `lite up` or an agent command such as `lite claude` starts the login for you, a set `LITELLM_PROXY_LOGIN_PKCE` (`true` or `false`) also overrides the flow remembered from your previous login.
 
+### Connect a Claude Subscription
+
+A proxy admin can add a Claude subscription to LiteLLM with one command. Claude Code must be installed on the computer you run it from.
+
+```bash
+lite claude connect
+```
+
+It runs the official `claude setup-token`, which signs you in through your browser. LiteLLM reads the token Claude Code prints, stores it encrypted on the proxy as a `claude_subscription` credential, and adds the current Haiku, Sonnet and Opus models on it. If it cannot read the token, it asks you to paste it and hides what you type. Use `--paste` to skip the sign-in and paste a token made on another computer. Claude Code prints the token in your terminal, so clear the screen if you share it.
+
+```bash
+lite claude connect work --model claude-sonnet-5-6   # choose the name and the models
+lite claude status                                   # list subscriptions, models and expiry
+lite claude reconnect work                           # replace the token, keep the models
+lite claude disconnect work                          # remove the credential and its models
+```
+
+- Connect a second account under another name to share the same model names. The router then balances and fails over between them like any other deployments
+- `connect` leaves out a default model whose name already uses another credential, so a subscription never joins an API key, Bedrock or Vertex group by accident. Pass `--model` to add it on purpose
+- The token lasts one year and Claude Code offers no way to refresh it, so run `reconnect` before it expires. The date shown counts from when you connected, so a token pasted later can expire sooner
+- `disconnect` does not revoke the token at Anthropic. Do that in your Claude account
+
+LiteLLM sends the token as a plain Bearer token and does not present itself as Claude Code. Anthropic decides which clients and models a subscription covers, and can answer 429 for a model outside Claude Code. Its terms also limit using or sharing a subscription outside its own apps, so check them before you connect one. For shared or production traffic use an Anthropic API key, Bedrock, Vertex AI or Microsoft Foundry.
+
+To run Claude Code on your own subscription without storing a token, use `lite claude --subscription`. To pass one of the words above to Claude Code as a prompt, put `--` first, as in `lite claude -- status`.
+
 ### Route Every Claude Code Session Through the Proxy
 
 `lite claude` wraps a single invocation, but `lite up` goes further: it patches `~/.claude/settings.json`, Claude Code's own config file, so that every Claude Code session started afterward -- from any terminal, launched normally with just `claude`, no wrapper needed -- routes through your LiteLLM proxy. It sets `env.ANTHROPIC_BASE_URL` to the proxy URL, `env.ENABLE_TOOL_SEARCH` to `true` and `env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` to `1` when those keys are missing, writes the key it resolved (your fresh `lite login`, or an explicit `--api-key`) into `env.ANTHROPIC_AUTH_TOKEN` as a static token, drops any stray `ANTHROPIC_API_KEY` or `apiKeyHelper` so nothing fights that token, and leaves every other setting in the file untouched. It backs up the original file before patching it. Nothing here writes an `apiKeyHelper`: Claude Code would spawn `lite` (and its keychain check) on every credential refresh, so the key is copied in instead and `lite up` restores the file when it stops.
