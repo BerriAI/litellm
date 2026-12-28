@@ -1755,6 +1755,7 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_skips_the_ca
     from litellm.litellm_core_utils.llm_request_utils import get_proxy_server_request_headers
 
     monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    monkeypatch.setattr(litellm, "extra_spend_tag_headers", ["x-team"])
     path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
     model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
     suffix: Final = "/v1" if surface == "responses" else ""
@@ -1786,6 +1787,8 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_skips_the_ca
             "headers": {
                 "x-litellm-disable-callbacks": " Langfuse, datadog ",
                 "authorization": " ".join(("Bearer", "client-token")),
+                "user-agent": "claude-cli/2.1.0",
+                "x-team": "payments",
             },
             "body": {"model": "primary", "no-log": True},
         },
@@ -1808,9 +1811,18 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_skips_the_ca
         (
             call["standard_callback_dynamic_params"].get("litellm_disabled_callbacks"),
             dict(get_proxy_server_request_headers(call["litellm_params"])),
+            call["litellm_params"]["proxy_server_request"]["body"]["no-log"],
+            call["litellm_params"]["proxy_server_request"]["url"],
         )
         for call in shadows
-    ] == [(disabled, {})]
+    ] == [
+        (
+            disabled,
+            {"user-agent": "claude-cli/2.1.0", "x-team": "payments"},
+            True,
+            f"http://proxy.test{path}",
+        )
+    ]
     assert "litellm_disabled_callbacks" not in routes["shadow"].calls.last.request.content.decode()
 
 

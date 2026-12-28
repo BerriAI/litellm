@@ -1775,9 +1775,9 @@ def _callback_names(value: object) -> tuple[str, ...]:
 
 def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     """The client's ``no-log``, and the callbacks its ``x-litellm-disable-callbacks`` header turns off as
-    ``litellm_disabled_callbacks``, for the shadow of a request that ``no_log_mode: redact`` logs, which the shadow
-    otherwise loses with the primary's ``proxy_server_request``. The shadow keeps no request headers, so its guardrails
-    read the client's headers from the same place as before."""
+    ``litellm_disabled_callbacks``, for the shadow of a request that ``no_log_mode: redact`` logs. The shadow's
+    ``proxy_server_request`` keeps the caller's url, method, and the headers spend logs and request tags read, with a
+    body that holds only ``no-log``."""
     from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 
     if not is_redacted_no_log_call(kwargs):
@@ -1790,7 +1790,10 @@ def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object
     )
     names: Final = list(dict.fromkeys((*_callback_names(kwargs.get("litellm_disabled_callbacks")), *disabled)))
     return {
-        "proxy_server_request": {"body": {"no-log": True}},
+        "proxy_server_request": {
+            **_mirror_logged_request(kwargs.get("proxy_server_request")),
+            "body": {"no-log": True},
+        },
         **({"litellm_disabled_callbacks": names} if disabled else {}),
     }
 
