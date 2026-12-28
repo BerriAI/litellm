@@ -218,7 +218,7 @@ def test_remove_prompt_is_a_no_op_for_an_unknown_registry_key(isolated_callbacks
 
 @pytest.mark.parametrize(
     ("raw_version", "expected"),
-    [(2, 2), ("2", 2), (None, None), ("v2", None), (True, None), (2.0, None)],
+    [(2, 2), ("2", 2), ("１", 1), ("١٢", 12), (None, None), ("v2", None), (True, None), (2.0, None)],
 )
 def test_parse_prompt_version_accepts_integers_and_json_strings(raw_version: object, expected: int | None) -> None:
     assert parse_prompt_version(raw_version) == expected
