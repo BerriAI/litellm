@@ -945,6 +945,14 @@ async def _install_gemini_managed_file(
         return row if where.get("unified_file_id") == file_id else None
 
     prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(side_effect=stored_row)
+
+    async def rows_matching(where: dict[str, object]) -> list[LiteLLM_ManagedFileTable]:
+        unified_ids: Final = (where.get("unified_file_id") or {}).get("in", ())
+        provider_ids: Final = (where.get("flat_model_file_ids") or {}).get("hasSome", ())
+        matches: Final = file_id in unified_ids or bool(set(row.flat_model_file_ids) & set(provider_ids))
+        return [row] if matches else []
+
+    prisma_client.db.litellm_managedfiletable.find_many = AsyncMock(side_effect=rows_matching)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.proxy_hook_mapping["managed_files"] = _PROXY_LiteLLMManagedFiles(
         internal_usage_cache=file_cache, prisma_client=prisma_client
@@ -2616,3 +2624,59 @@ async def test_a_gemini_file_whose_upload_named_too_many_models_is_refused_under
     assert refused.value.status_code == 400
     assert f"names more than {MAX_BATCH_ROW_MODELS} different models" in str(refused.value.detail)
     assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_another_callers_gemini_file_sent_under_another_spelling_is_denied_before_it_is_estimated(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorded_id: Final = f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}"
+    await _install_gemini_managed_file(
+        openai_files,
+        monkeypatch,
+        recorded_id,
+        _uploaded_gemini_summary(),
+        model_mappings={"_provider_upload_gemini": recorded_id},
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-outsider"),
+                user_id="outsider",
+                team_id="team-other",
+                metadata={"batch_enqueued_token_limit": 5},
+            ),
+            cache=DualCache(),
+            data={"input_file_id": _GEMINI_PROVIDER_FILE, "custom_llm_provider": "gemini"},
+            call_type="acreate_batch",
+        )
+
+    assert denied.value.status_code == 403
+    assert "tokens" not in str(denied.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_model_routed_file_that_cannot_be_read_is_refused_for_the_read_not_the_request_model(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    monkeypatch.setattr(proxy_server, "llm_router", _gpt_batch_router())
+    openai_files.get("https://api.openai.com/v1/files/file-gone/content").mock(
+        return_value=httpx.Response(404, json={"error": {"message": "No such File object"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-routed-gone"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model("file-gone", "gpt-batch"), "model": "model-not-here"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert "could not read batch input file" in str(refused.value.detail)

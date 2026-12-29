@@ -68,7 +68,7 @@ from litellm.proxy.hooks.batch_input_file_summary import (
     MAX_BATCH_ROW_MODELS,
     UploadReadability,
     copy_readabilities,
-    run_batch_file_count,
+    run_batch_create_count,
     size_estimate_summary,
     summarize_batch_input,
     uploaded_file_readability,
@@ -91,7 +91,7 @@ from litellm.proxy.hooks.rate_limiter_utils import io_limit_entries, resolve_llm
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, CounterIncrement, RateLimitScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
-from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader
+from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader, ProviderFileAccessChecker
 from litellm.types.utils import LlmProvidersSet
 
 if TYPE_CHECKING:
@@ -267,6 +267,16 @@ def _ensure_recorded_owner(
         raise _file_access_denied(file_id, user_api_key_dict)
 
 
+async def _deny_another_owners_file(file_id: str, user_api_key_dict: UserAPIKeyAuth | None) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files") if proxy_logging_obj else None
+    if user_api_key_dict is None or not isinstance(managed_files_obj, ProviderFileAccessChecker):
+        return
+    if await managed_files_obj.provider_file_ids_denied_to((file_id,), user_api_key_dict):
+        raise _file_access_denied(file_id, user_api_key_dict)
+
+
 def _estimated_when_unread(readabilities: Sequence[UploadReadability]) -> bool:
     return bool(readabilities) and "served" not in readabilities
 
@@ -331,10 +341,12 @@ def _raise_if_the_named_provider_is_not_a_string(input_file_id: str, data: Mappi
         )
 
 
-def _raise_if_the_routing_model_is_unknown(data: Mapping[str, object]) -> None:
+def _raise_if_the_routing_model_is_unknown(input_file_id: str, data: Mapping[str, object]) -> None:
     from litellm.proxy.openai_files_endpoints.common_utils import get_credentials_for_model
     from litellm.proxy.proxy_server import llm_router
 
+    if decode_model_from_file_id(input_file_id) is not None:
+        return
     routing_model: Final = _batch_create_routing_model(data)
     if routing_model is not None and llm_router is not None:
         get_credentials_for_model(llm_router=llm_router, model_id=routing_model, operation_context="batch creation")
@@ -1460,12 +1472,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             )
         )
         _ensure_recorded_owner(row, file_id, user_api_key_dict)
+        if row is None and readability != "served":
+            await _deny_another_owners_file(file_id, user_api_key_dict)
         if row is not None and row.batch_input_summary is not None:
             return row.batch_input_summary
         if readability != "never_served":
             downloaded: Final = await _downloaded_batch_input(provider_file_id, fetch_kwargs, user_api_key_dict)
             if not isinstance(downloaded, Exception):
-                return await run_batch_file_count(_summary_of_content, file_id, downloaded)
+                return await run_batch_create_count(_summary_of_content, file_id, downloaded)
             if readability == "served":
                 raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
         return _size_estimate(
@@ -1653,7 +1667,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if _estimated_when_unread(readabilities):
                 return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
-        return await run_batch_file_count(_summary_of_content, file_id, file_content)
+        return await run_batch_create_count(_summary_of_content, file_id, file_content)
 
     async def _batch_limits_apply(
         self,
@@ -1701,7 +1715,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 or await self._batch_limits_apply(data, user_api_key_dict, has_enqueued_scopes, descriptors)
             ):
                 _raise_if_the_named_provider_is_not_a_string(input_file_id, data)
-                _raise_if_the_routing_model_is_unknown(data)
+                _raise_if_the_routing_model_is_unknown(input_file_id, data)
                 raise
             verbose_proxy_logger.warning(
                 "Batch input file %s could not be read, so its rows' models were not checked; no batch limit "

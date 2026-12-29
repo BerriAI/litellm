@@ -100,6 +100,15 @@ class ManagedFileIdReader(Protocol):
 
 
 @runtime_checkable
+class ProviderFileAccessChecker(Protocol):
+    """Owner check on the enterprise managed-files hook for provider file ids in any spelling."""
+
+    async def provider_file_ids_denied_to(
+        self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+    ) -> Sequence[str]: ...
+
+
+@runtime_checkable
 class ManagedFileIdWriter(Protocol):
     """Row persistence on the enterprise managed-files hook."""
 

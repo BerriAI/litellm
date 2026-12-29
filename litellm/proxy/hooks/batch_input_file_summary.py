@@ -36,18 +36,27 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _BATCH_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OUTPUT_CAP_FIELDS: Final = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 MAX_BATCH_ROW_MODELS: Final = 1000
-_BATCH_FILE_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-file-count")
+_UPLOAD_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-upload-count")
+_BATCH_CREATE_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-create-count")
 
 _Args = TypeVarTuple("_Args")
 _R = TypeVar("_R")
 
 
-async def run_batch_file_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
-    """Run a batch file count on its own threads, since the default executor's are the ones every completion call
-    waits for."""
+async def _run_on(pool: ThreadPoolExecutor, count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
     return await asyncio.get_running_loop().run_in_executor(
-        _BATCH_FILE_COUNTER, functools.partial(contextvars.copy_context().run, count, *args)
+        pool, functools.partial(contextvars.copy_context().run, count, *args)
     )
+
+
+async def run_upload_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
+    """Count an uploaded batch file off the default executor, whose threads every completion call waits for, and off
+    the batch-create threads, so a batch create never queues behind a large upload."""
+    return await _run_on(_UPLOAD_COUNTER, count, *args)
+
+
+async def run_batch_create_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
+    return await _run_on(_BATCH_CREATE_COUNTER, count, *args)
 
 
 @dataclass(frozen=True, slots=True)

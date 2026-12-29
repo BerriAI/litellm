@@ -18,7 +18,8 @@ from litellm.proxy.hooks.batch_input_file_summary import (
     deployment_model_counted_at_upload,
     summarize_batch_input,
     summarize_upload_to_deployment,
-    run_batch_file_count,
+    run_batch_create_count,
+    run_upload_count,
     summarize_uploaded_batch_input,
 )
 from litellm.types.llms.openai import BatchInputFormat
@@ -275,7 +276,7 @@ async def test_batch_file_counts_leave_the_threads_completion_calls_wait_for_fre
     default_threads: Final = ThreadPoolExecutor(max_workers=2)
     loop.set_default_executor(default_threads)
     release: Final = threading.Event()
-    counts: Final = tuple(asyncio.create_task(run_batch_file_count(release.wait)) for _ in range(3))
+    counts: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(3))
     await asyncio.sleep(0)
     try:
         assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "ran"), timeout=2) == "ran"
@@ -283,3 +284,15 @@ async def test_batch_file_counts_leave_the_threads_completion_calls_wait_for_fre
         release.set()
         await asyncio.gather(*counts)
         default_threads.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_create_count_does_not_queue_behind_upload_counts():
+    release: Final = threading.Event()
+    uploads: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(3))
+    await asyncio.sleep(0)
+    try:
+        assert await asyncio.wait_for(run_batch_create_count(lambda: "counted"), timeout=2) == "counted"
+    finally:
+        release.set()
+        await asyncio.gather(*uploads)

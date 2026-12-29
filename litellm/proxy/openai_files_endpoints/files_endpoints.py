@@ -87,7 +87,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.hooks.batch_input_file_summary import (
     counted_at_upload,
     deployment_model_counted_at_upload,
-    run_batch_file_count,
+    run_upload_count,
     summarize_upload_to_deployment,
     summarize_uploaded_batch_input,
 )
@@ -589,7 +589,7 @@ async def route_create_file(
                 model_info=resolved_deployment_model_info(llm_router, model),
             )
             batch_input_summary: Final = (
-                await run_batch_file_count(summarize_uploaded_batch_input, upload_request["file"])
+                await run_upload_count(summarize_uploaded_batch_input, upload_request["file"])
                 if purpose == "batch"
                 and counted_at_upload(credentials["custom_llm_provider"])
                 and _keeps_upload_counts(proxy_logging_obj)
@@ -662,7 +662,7 @@ async def route_create_file(
             proxy_logging_obj,
             user_api_key_dict,
             batch_input_summary=(
-                await run_batch_file_count(summarize_upload_to_deployment, _create_file_request, counted_model)
+                await run_upload_count(summarize_upload_to_deployment, _create_file_request, counted_model)
                 if counted_model is not None
                 else None
             ),
@@ -691,7 +691,7 @@ async def route_create_file(
         proxy_logging_obj,
         user_api_key_dict,
         batch_input_summary=(
-            await run_batch_file_count(summarize_uploaded_batch_input, provider_upload_request["file"])
+            await run_upload_count(summarize_uploaded_batch_input, provider_upload_request["file"])
             if purpose == "batch" and counted_at_upload(custom_llm_provider) and _keeps_upload_counts(proxy_logging_obj)
             else None
         ),
