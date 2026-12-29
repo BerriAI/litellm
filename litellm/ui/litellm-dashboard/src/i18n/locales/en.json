@@ -5725,7 +5725,8 @@
         "templates": "Templates",
         "policies": "Policies",
         "attachments": "Attachments",
-        "simulator": "Policy Simulator"
+        "simulator": "Policy Simulator",
+        "codingAgents": "Coding Agents"
       },
       "dismissAlert": "Dismiss {{title}}",
       "aboutPolicies": {
@@ -23584,10 +23585,53 @@
       "storedPolicies": "Stored policies:"
     },
     "tabs": {
+      "policies": "Policies",
       "guided": "Guided Governance Controls",
-      "native": "Native Harness Config (JSON)",
+      "native": "Native config",
       "effective": "Effective Policy & Provenance",
-      "fleet": "Fleet Status"
+      "fleet": "Rollout"
+    },
+    "import": {
+      "title": "Set up coding-agent policies",
+      "description": "Define company defaults once and add org or team exceptions — without editing per-team JSON by hand.",
+      "importLegacy": "Import existing global Claude Code settings",
+      "importJson": "Import Claude Code JSON",
+      "startFromScratch": "Start from scratch",
+      "importAsDefault": "Import as Everyone default",
+      "cancel": "Cancel",
+      "invalidJson": "Paste a valid Claude Code managed_settings.json object."
+    },
+    "rules": {
+      "viewAs": "View as",
+      "viewAsLabel": "View as team",
+      "everyoneOption": "Everyone (all rules)",
+      "resolving": "Resolving...",
+      "customKeysLink": "Additional custom keys in Native config",
+      "effectiveBanner": "Showing effective policy for {{team}} (layers: {{layers}}, revision {{revision}}).",
+      "noLayers": "none",
+      "edit": "Edit",
+      "close": "Close",
+      "addPolicy": "Add a policy",
+      "defaultForEveryone": "Default for everyone",
+      "lockForTeams": "Lock so teams cannot override",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "exceptionsTitle": "Exceptions by team or org",
+      "additiveTitle": "Additional items by team or org",
+      "additiveHint": "Lists combine across layers — team entries add to the global list and cannot remove global items.",
+      "lockedHint": "Locked globally — unlock above to allow team or org exceptions.",
+      "removeException": "Remove {{label}} exception",
+      "addException": "Add exception",
+      "appliesTo": "Applies to:",
+      "saveRule": "Save rule",
+      "cancel": "Cancel",
+      "harnessLabel": "Harness",
+      "scopeLabel": "Scope",
+      "teamIdLabel": "Team ID",
+      "refreshPreview": "Refresh effective preview",
+      "saveNative": "Save native config",
+      "deleteScope": "Delete scope policy",
+      "emptyDash": "—"
     },
     "mcp": {
       "title": "MCP Governance",

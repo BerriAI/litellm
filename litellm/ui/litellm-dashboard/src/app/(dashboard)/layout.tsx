@@ -135,7 +135,6 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["", "default"],
   ["access-groups", "default"],
   ["admin-panel", "default"],
-  ["agent-policies", "default"],
   ["agents", "default"],
   ["alerts", "default"],
   ["api-keys", "fill"],

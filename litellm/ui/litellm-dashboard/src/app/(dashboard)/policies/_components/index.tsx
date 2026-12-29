@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "next/navigation";
 import { Trans, useTranslation } from "react-i18next";
 import { Alert, AlertDescription, AlertTitle, AlertAction } from "@/components/shared/Alert";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,8 @@ import {
 import { Policy, PolicyAttachment } from "@/components/policies/types";
 import { Guardrail } from "@/components/guardrails/types";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
+import AgentPoliciesView from "@/components/AgentPolicies/AgentPoliciesView";
+import useCan from "@/app/(dashboard)/hooks/useCan";
 
 interface DismissibleAlertProps {
   title: string;
@@ -98,6 +101,9 @@ interface PoliciesPanelProps {
 
 const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) => {
   const { t } = useTranslation();
+  const searchParams = useSearchParams();
+  const canViewAgentPolicies = useCan("viewAgentPolicies");
+  const initialTab = searchParams?.get("tab") === "coding-agents" ? "coding-agents" : "templates";
   const [policiesList, setPoliciesList] = useState<Policy[]>([]);
   const [attachmentsList, setAttachmentsList] = useState<PolicyAttachment[]>([]);
   const [guardrailsList, setGuardrailsList] = useState<Guardrail[]>([]);
@@ -107,7 +113,7 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
   const [isAddAttachmentModalVisible, setIsAddAttachmentModalVisible] = useState(false);
   const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
   const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<string>("templates");
+  const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [isDeleting, setIsDeleting] = useState(false);
   const [policyToDelete, setPolicyToDelete] = useState<Policy | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -473,6 +479,9 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
                 <PageTabsTrigger value="policies">{t("policies.panel.tabs.policies")}</PageTabsTrigger>
                 <PageTabsTrigger value="attachments">{t("policies.panel.tabs.attachments")}</PageTabsTrigger>
                 <PageTabsTrigger value="simulator">{t("policies.panel.tabs.simulator")}</PageTabsTrigger>
+                {canViewAgentPolicies && (
+                  <PageTabsTrigger value="coding-agents">{t("policies.panel.tabs.codingAgents")}</PageTabsTrigger>
+                )}
               </PageTabsBar>
             </PageHeaderControls>
           </PageHeader>
@@ -618,6 +627,12 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
           <TabsContent value="simulator" keepMounted>
             <PolicyTestPanel accessToken={accessToken} />
           </TabsContent>
+
+          {canViewAgentPolicies && (
+            <TabsContent value="coding-agents">
+              <AgentPoliciesView embedded />
+            </TabsContent>
+          )}
         </PageTabs>
       </PageContent>
 
