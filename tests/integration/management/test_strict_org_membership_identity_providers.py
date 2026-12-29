@@ -383,46 +383,59 @@ def test_an_organization_add_during_a_group_push_for_the_same_user_leaves_both_o
 
 
 @pytest.mark.timeout(300)
+@pytest.mark.parametrize("first", ["add", "move"])
 @pytest.mark.parametrize("route", ["scim", "jwt"])
-def test_a_user_added_while_the_team_moves_joins_the_organization_the_team_moved_to(
-    identities: _Identities, route: str
+def test_a_user_added_while_a_team_update_moves_the_team_joins_the_organization_it_moves_to(
+    identities: _Identities, route: str, first: str
 ) -> None:
     gateway: Final = identities.gateway
     assert gateway.database_url is not None
-    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=2) as pool:
         destination: Final = scenario.organization()
         seeded: Final = _org_team(scenario)
         model: Final = scenario.model()
         gateway.post("/team/update", {"team_id": seeded.team, "models": [model]})
-        request: Final[dict[str, JsonValue]] = {
+        chat: Final[dict[str, JsonValue]] = {
             "model": model,
             "messages": [{"role": "user", "content": "strict organization control"}],
         }
-        with psycopg.connect(gateway.database_url) as mover:
-            _ = mover.execute(TAKE_TEAM_LOCK_SQL, (seeded.team,))
-            pending: Final = (
-                pool.submit(replace_group, gateway, seeded.team, (seeded.newcomer,))
-                if route == "scim"
-                else pool.submit(
-                    gateway.request,
-                    "POST",
-                    "/v1/chat/completions",
-                    request,
-                    key=identities.token(seeded.newcomer, seeded.team),
-                )
-            )
-            _ = eventually(lambda: _waiting_sessions(gateway), lambda waiting: waiting >= 1, seconds=30)
-            _ = mover.execute(
-                'UPDATE "LiteLLM_TeamTable" SET organization_id = %s WHERE team_id = %s', (destination, seeded.team)
-            )
-            mover.commit()
+        token: Final = identities.token(seeded.newcomer, seeded.team)
 
-        assert pending.result().status_code == 200, pending.result().text
+        def add() -> httpx.Response:
+            if route == "scim":
+                return replace_group(gateway, seeded.team, (seeded.newcomer,))
+            return gateway.request("POST", "/v1/chat/completions", chat, key=token)
+
+        def move() -> httpx.Response:
+            return gateway.request("POST", "/team/update", {"team_id": seeded.team, "organization_id": destination})
+
+        with psycopg.connect(gateway.database_url) as holder:
+            _ = holder.execute(TAKE_TEAM_LOCK_SQL, (seeded.team,))
+            leading: Final = pool.submit(add if first == "add" else move)
+            _ = eventually(
+                lambda: leading.done() or _waiting_sessions(gateway) >= 1, lambda settled: settled, seconds=30
+            )
+            # Only a strict move waits for the team's lock, so with the flag off it is done while the add still waits
+            trailing: Final = pool.submit(move if first == "add" else add)
+            _ = eventually(
+                lambda: leading.done() + trailing.done() + _waiting_sessions(gateway) >= 2,
+                lambda settled: settled,
+                seconds=30,
+            )
+            assert (leading.done() or trailing.done()) is not identities.strict
+            holder.rollback()
+
+        assert leading.result().status_code == 200, leading.result().text
+        assert trailing.result().status_code == 200, trailing.result().text
+        assert gateway.rows('SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (seeded.team,)) == [
+            {"organization_id": destination}
+        ]
         assert _team_members(gateway, seeded.team) == frozenset((seeded.newcomer,))
-        assert seeded.newcomer not in _organization_members(gateway, seeded.organization)
         assert _organization_members(gateway, destination) == (
             {seeded.newcomer: ("internal_user", None)} if identities.strict else {}
         )
+        joined_before_the_move: Final = identities.strict and first == "add"
+        assert (seeded.newcomer in _organization_members(gateway, seeded.organization)) is joined_before_the_move
 
 
 @pytest.mark.timeout(400)
