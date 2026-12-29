@@ -144,7 +144,9 @@ def _mean_ms(runs: Sequence[Mapping[str, JsonValue]], field: str) -> float:
 
 def _counted_ms(runs: Sequence[Mapping[str, JsonValue]]) -> float:
     """What the Monitor averages: a run's added wait when it carries one, else its whole run."""
-    counted: Final = (_seconds(run, "latency_added" if "latency_added" in run else "duration") for run in runs)
+    counted: Final = (
+        _seconds(run, "latency_added" if run.get("latency_added") is not None else "duration") for run in runs
+    )
     return 1000 * sum(counted) / len(runs)
 
 
@@ -164,7 +166,7 @@ def _assert_every_run_counted_once(gateway: Gateway, database_url: str, names: t
         shipped_runs,
     )
     assert all(_seconds(run, "duration") >= _VENDOR_SECONDS for run in code_runs), _timings(code_runs)
-    assert all("latency_added" not in run for run in code_runs), _timings(code_runs)
+    assert all(run.get("latency_added") is None for run in code_runs), _timings(code_runs)
     assert code_detail["avgLatency"] == pytest.approx(_mean_ms(code_runs, "duration"), abs=0.1), code_detail
     assert all(_seconds(run, "duration") >= _VENDOR_SECONDS for run in shipped_runs), _timings(shipped_runs)
     assert all(

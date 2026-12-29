@@ -35,6 +35,7 @@ def _payload(
     cost_in_spend: bool | None = None,
     duration: float | None = None,
     latency_added: float | None = None,
+    unstamped: bool = False,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "guardrail_id": "bedrock-guard",
@@ -48,7 +49,7 @@ def _payload(
         entry["guardrail_cost_in_spend"] = cost_in_spend
     if duration is not None:
         entry["duration"] = duration
-    if latency_added is not None:
+    if latency_added is not None or unstamped:
         entry["latency_added"] = latency_added
     return {
         "request_id": request_id,
@@ -285,12 +286,13 @@ async def test_latency_counts_only_the_wait_a_run_added_when_it_ran_beside_the_c
             _payload("r1", duration=1.6, latency_added=0.6),
             _payload("r2", duration=0.3, latency_added=0.0),
             _payload("r3", duration=0.2),
+            _payload("r4", duration=0.4, unstamped=True),
         ],
         pending=PendingRollups(),
     )
 
     data: Final = prisma.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]
-    assert (data["create"]["latency_count"], data["create"]["total_latency_ms"]) == (3, pytest.approx(800.0))
+    assert (data["create"]["latency_count"], data["create"]["total_latency_ms"]) == (4, pytest.approx(1200.0))
 
 
 @pytest.mark.asyncio

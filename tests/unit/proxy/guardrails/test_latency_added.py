@@ -260,6 +260,38 @@ async def test_a_run_that_only_waits_on_its_vendor_counts_nothing() -> None:
     assert _runs(request)[0]["latency_added"] == 0.0
 
 
+class _SocketFuture(asyncio.Future[None]):
+    """The kind of future uvloop hands back while a socket read or write waits."""
+
+
+async def _socket_reply(clock: _Clock, seconds: float) -> None:
+    sent: Final = _SocketFuture()
+
+    def reply() -> None:
+        clock.now += seconds
+        sent.set_result(None)
+
+    _ = asyncio.get_running_loop().call_soon(reply)
+    await sent
+
+
+@pytest.mark.asyncio
+async def test_a_run_waiting_on_a_socket_future_of_its_event_loop_counts_nothing() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 2.0)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await _socket_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.5)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.0
+
+
 @pytest.mark.asyncio
 async def test_each_record_of_one_run_counts_only_the_loop_time_inside_it() -> None:
     request: Final[dict[str, object]] = {}
@@ -300,6 +332,58 @@ async def test_a_run_that_outlasts_the_call_counts_the_wait_when_it_held_the_loo
     assert _runs(request)[0]["latency_added"] == 0.5
 
 
+async def _hold_the_loop(clock: _Clock, seconds: float) -> None:
+    clock.now += seconds
+
+
+async def _gathered(clock: _Clock) -> None:
+    await asyncio.gather(_hold_the_loop(clock, 0.5))
+
+
+async def _awaited_task(clock: _Clock) -> None:
+    await asyncio.create_task(_hold_the_loop(clock, 0.5))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hand_off", [_gathered, _awaited_task], ids=["gathered tasks", "a task it awaits"])
+async def test_a_run_that_hands_its_work_to_other_tasks_counts_its_whole_run(
+    hand_off: Callable[[_Clock], Awaitable[None]],
+) -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1.0)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await hand_off(clock)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.5)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] is None
+
+
+@pytest.mark.asyncio
+async def test_stamping_a_record_never_changes_which_fields_it_has_once_logged() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1.0)
+    fields_when_logged: Final[list[frozenset[str]]] = []
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        await _vendor_reply(clock, 1.25)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=1.25)
+        fields_when_logged.append(frozenset(_runs(request)[0]))
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 0.25
+    assert fields_when_logged == [frozenset(_runs(request)[0])]
+
+
 @pytest.mark.asyncio
 async def test_a_run_that_never_yields_and_logs_no_duration_is_left_unstamped() -> None:
     request: Final[dict[str, object]] = {}
@@ -311,7 +395,7 @@ async def test_a_run_that_never_yields_and_logs_no_duration_is_left_unstamped() 
     await _timed(beside, guardrail)
     beside.record_latency_added()
 
-    assert "latency_added" not in _runs(request)[0]
+    assert _runs(request)[0]["latency_added"] is None
 
 
 @pytest.mark.asyncio

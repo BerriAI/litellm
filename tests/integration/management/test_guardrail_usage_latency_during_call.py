@@ -48,6 +48,8 @@ _PET_TOOL: Final = "-getpet"
 _IN_PROCESS: Final = "filter"
 _HOLDING: Final = "holding"
 _CHILD_TASK: Final = "child-task"
+_IMAGES: Final = "images"
+_TINY_PNG: Final = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 _ALLOW: Final = Reply(body=json.dumps({"action": "NONE"}).encode())
 _BLOCK: Final = Reply(body=json.dumps({"action": "BLOCKED", "blocked_reason": "scripted block"}).encode())
 
@@ -196,6 +198,16 @@ def _config(path: Path, urls: tuple[str, str], servers: Mapping[str, JsonValue],
                 },
             },
             {
+                "guardrail_name": names[_IMAGES],
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "during_call",
+                    "default_on": False,
+                    "image_model": _MODEL,
+                    "blocked_words": [{"keyword": f"forbidden{names[_IMAGES]}", "action": "BLOCK"}],
+                },
+            },
+            {
                 "guardrail_name": names[_HOLDING],
                 "litellm_params": {
                     "guardrail": "integration._support.loop_holding_guardrail.LoopHoldingGuardrail",
@@ -233,7 +245,7 @@ def _server_id(gateway: Gateway, alias: str) -> str:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-during-latency")
     tag: Final = uuid.uuid4().hex[:12]
-    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _HOLDING, _CHILD_TASK)}
+    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _IMAGES, _HOLDING, _CHILD_TASK)}
     alias: Final = f"notes{tag[:6]}"
     pets_alias: Final = f"pets{tag[:6]}"
     with (
@@ -450,8 +462,8 @@ def test_a_model_level_guardrail_run_inside_the_model_call_keeps_counting_its_wh
     assert statuses == (200, 200), statuses
     detail: Final = _settled(rig, _DEPLOYED, 4)
     stored: Final = _stored_runs(rig, _DEPLOYED)
-    during: Final = tuple(run for run in stored if "latency_added" in run)
-    post: Final = tuple(run for run in stored if "latency_added" not in run)
+    during: Final = tuple(run for run in stored if run.get("latency_added") is not None)
+    post: Final = tuple(run for run in stored if run.get("latency_added") is None)
     assert (len(during), len(post)) == (2, 2), stored
     assert all(0 <= _seconds(run, "latency_added") <= _seconds(run, "duration") for run in during), stored
     assert all(_seconds(run, "duration") >= _VENDORS[_DEPLOYED].seconds for run in post), stored
@@ -483,6 +495,20 @@ def test_a_during_call_guardrail_that_holds_the_event_loop_counts_its_whole_run(
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 
+def test_a_shipped_guardrail_that_gathers_its_checks_counts_its_whole_run(rig: _Rig) -> None:
+    images: Final = [{"type": "image_url", "image_url": {"url": _TINY_PNG}}] * 2
+    content: Final = [{"type": "text", "text": f"describe {uuid.uuid4().hex}"}, *images]
+    body: Final = {"model": _MODEL, "messages": [{"role": "user", "content": content}]}
+    response: Final = rig.owned.gateway.request("POST", "/v1/chat/completions", body, key=rig.keys[_IMAGES])
+    assert response.status_code == 200, response.text
+    detail: Final = _settled(rig, _IMAGES, 1)
+    stored: Final = _stored_runs(rig, _IMAGES)
+    assert len(stored) == 1, stored
+    assert all(_seconds(run, "duration") >= _CALL_SECONDS for run in stored), stored
+    assert all(run.get("latency_added") is None for run in stored), stored
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
+
+
 @pytest.mark.parametrize("cell", [_HOLDING, _CHILD_TASK])
 def test_a_during_guardrail_class_of_your_own_counts_its_whole_run_on_chat_and_mcp(rig: _Rig, cell: str) -> None:
     status: Final = _call(rig, cell)
@@ -492,7 +518,7 @@ def test_a_during_guardrail_class_of_your_own_counts_its_whole_run_on_chat_and_m
     stored: Final = _stored_runs(rig, cell)
     assert len(stored) == 3, stored
     assert all(_seconds(run, "duration") >= _HOLD_SECONDS for run in stored), stored
-    assert all("latency_added" not in run for run in stored), stored
+    assert all(run.get("latency_added") is None for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 
@@ -505,7 +531,7 @@ def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:
     detail: Final = observed[0]
     stored: Final = observed[1]
     assert all(_seconds(run, "duration") >= _VENDORS[cell].seconds for run in stored), stored
-    assert all("latency_added" not in run for run in stored), stored
+    assert all(run.get("latency_added") is None for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 

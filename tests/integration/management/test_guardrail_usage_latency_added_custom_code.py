@@ -353,7 +353,9 @@ def _timings(runs: Sequence[Mapping[str, JsonValue]]) -> tuple[tuple[JsonValue, 
 def _counted_ms(runs: Sequence[Mapping[str, JsonValue]]) -> float:
     """What the Monitor averages: a run's added wait when it carries one, else its whole run."""
     return (
-        1000 * sum(_seconds(run, "latency_added" if "latency_added" in run else "duration") for run in runs) / len(runs)
+        1000
+        * sum(_seconds(run, "latency_added" if run.get("latency_added") is not None else "duration") for run in runs)
+        / len(runs)
     )
 
 
@@ -362,7 +364,7 @@ def _assert_whole_runs_counted(rig: _Rig, cell: str, runs: int, at_least: float)
     assert detail["avgLatency"] == pytest.approx(_counted_ms(stored), abs=0.1), (detail, _timings(stored))
     assert _overview_latency(rig, cell) == detail["avgLatency"]
     assert all(_seconds(run, "duration") >= at_least for run in stored), _timings(stored)
-    assert all("latency_added" not in run for run in stored), _timings(stored)
+    assert all(run.get("latency_added") is None for run in stored), _timings(stored)
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, _timings(stored))
 
 

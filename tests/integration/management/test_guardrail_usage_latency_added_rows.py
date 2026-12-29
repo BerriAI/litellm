@@ -403,7 +403,7 @@ def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:
     detail: Final = observed[0]
     stored: Final = observed[1]
     assert all(_seconds(run, "duration") >= _VENDORS[cell].seconds for run in stored), stored
-    assert all("latency_added" not in run for run in stored), stored
+    assert all(run.get("latency_added") is None for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, cell) == detail["avgLatency"]
 
@@ -545,7 +545,7 @@ def test_a_guardrail_saved_with_pre_and_during_modes_counts_its_pre_call_run_who
     by_start: Final = sorted(stored, key=lambda run: _seconds(run, "start_time"))
     pre_call_runs: Final = by_start[0::2]
     during_call_runs: Final = by_start[1::2]
-    assert all("latency_added" not in run for run in pre_call_runs), by_start
+    assert all(run.get("latency_added") is None for run in pre_call_runs), by_start
     assert all(_skips_the_vendor_wait(run, "list-pre-during") for run in during_call_runs), by_start
     counted: Final = _mean_ms(pre_call_runs, "duration") + _mean_ms(during_call_runs, "latency_added")
     assert detail["avgLatency"] == pytest.approx(counted / 2, abs=0.1), (detail, by_start)

@@ -1,8 +1,9 @@
 """The wait a during_call or during_mcp_call guardrail adds: the part of its run past the end of the call it runs
 beside, since the caller waits for both, or the time its own steps held the event loop, which held that call back too,
-whichever is larger. Only guardrails litellm ships are timed this way, since their checks run in the hook's own task.
-Custom Code runs user code in tasks and threads of its own, and any other guardrail class may too, which step timing
-cannot see, so those runs count their whole duration."""
+whichever is larger. Only guardrails litellm ships are timed this way, and only runs that keep their work in the
+hook's own task. Custom Code runs user code in tasks and threads of its own, any other guardrail class may too, and a
+shipped run that waits on a task or on gathered tasks hands its work to them; step timing cannot see that work, so
+those runs count their whole duration."""
 
 import asyncio
 import math
@@ -120,6 +121,12 @@ def _is_native_coroutine(run: object) -> bool:
     return isinstance(run, types.CoroutineType)
 
 
+def _hands_work_off(waited_on: object) -> bool:
+    """A task, or the future ``asyncio.gather`` returns over the tasks it started, does work this run's steps never
+    time; the futures an event loop hands back for socket and timer waits, uvloop's subclasses included, do not."""
+    return isinstance(waited_on, asyncio.Task) or type(waited_on).__name__ == "_GatheringFuture"
+
+
 def _checks_in_its_own_task(guardrail: object) -> bool:
     module: Final = type(guardrail).__module__
     return module.startswith(_SHIPPED) and not module.startswith(_RUNS_USER_CODE)
@@ -130,7 +137,7 @@ class GuardrailRun:
     record is charged the loop time inside its own start and end, so scans logged by one run do not count each other's
     work. A run that never yields holds the loop, and the call beside it, for its whole run."""
 
-    __slots__ = ("_beside", "_clock", "_collecting", "_records", "_steps", "yielded")
+    __slots__ = ("_beside", "_clock", "_collecting", "_records", "_steps", "handed_off", "yielded")
 
     def __init__(self, beside: CallBeside, clock: Callable[[], float] = time.time) -> None:
         self._beside: Final = beside
@@ -139,6 +146,7 @@ class GuardrailRun:
         self._records: Final[list[object]] = []  # mutable-ok: the records this run logs
         self._steps: Final[list[tuple[float, float]]] = []  # mutable-ok: when each step began and ended
         self.yielded: bool = False
+        self.handed_off: bool = False
 
     @classmethod
     def beside_a_call(cls, guardrail: object) -> "GuardrailRun | None":
@@ -146,6 +154,10 @@ class GuardrailRun:
         return cls(beside) if isinstance(beside, CallBeside) and _checks_in_its_own_task(guardrail) else None
 
     def add(self, record: object) -> None:
+        """Keep a record this run logged. It gets ``latency_added`` set to None before anyone can read it, so stamping
+        it later changes a value and never the size of a dict a logger may be walking."""
+        if is_str_keyed_dict(record):
+            record.setdefault("latency_added", None)
         if self._collecting:
             self._records.append(record)
         self._beside.add(record)
@@ -160,8 +172,9 @@ class GuardrailRun:
         finally:
             during_records.reset(collecting)
             self._collecting = False
-            for record in _records(self._records):
-                self._beside.hold(record, self._held_within(record) if self.yielded else math.inf)
+            if not self.handed_off:
+                for record in _records(self._records):
+                    self._beside.hold(record, self._held_within(record) if self.yielded else math.inf)
 
     def _held_within(self, record: Mapping[str, object]) -> float:
         start: Final = record.get("start_time")
@@ -186,6 +199,7 @@ class GuardrailRun:
             finally:
                 self._steps.append((began, self._clock()))
             self.yielded = True
+            self.handed_off = self.handed_off or _hands_work_off(yielded)
             try:
                 reply, error = (yield yielded), None
             except GeneratorExit:
