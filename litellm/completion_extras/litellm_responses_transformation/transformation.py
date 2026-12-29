@@ -64,7 +64,6 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
-    MESSAGES_THINKING_SEPARATOR_FIELD,
     REASONING_ORIGIN_PREFIX,
     REASONING_SUMMARY_SEPARATOR,
     responses_reasoning_items_from_thinking_blocks,
@@ -1076,6 +1075,10 @@ def _shifted_annotations(messages: Sequence["Message"], offsets: Sequence[int]) 
             yield _shift_annotation(annotation, offset)
 
 
+def _summary_separator(serves_anthropic_messages_client: bool) -> str:
+    return REASONING_SUMMARY_SEPARATOR if serves_anthropic_messages_client else " "
+
+
 def _fold_choices_into_one(
     choices: Sequence["Choices"],
     tool_calls: Sequence[Mapping[str, object]],
@@ -1083,6 +1086,7 @@ def _fold_choices_into_one(
     trailing_reasoning_items: Sequence[_BuiltReasoningItem],
     tool_search_items: Sequence[Mapping[str, object]],
     structured_output: bool = False,
+    reasoning_separator: str = " ",
 ) -> "Choices":
     """Clients that only read choices[0] must still see every text and tool call.
 
@@ -1107,7 +1111,7 @@ def _fold_choices_into_one(
             content="".join(texts) if messages else None,
             annotations=list(annotations) or None,
             tool_calls=list(tool_calls) or None,
-            reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
+            reasoning_content=reasoning_separator.join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
             provider_specific_fields=_tool_search_provider_fields(tool_search_items),
         ),
@@ -2120,7 +2124,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 first message item becomes content
             replay_openai_history: Record the output's item sequence for the next turn
             completed: The response finished, so its item sequence is whole
-            keeps_every_reasoning_item: Keep each reasoning item before an answer, not only the last
+            keeps_every_reasoning_item: Serve an Anthropic Messages client, so keep each reasoning item
+                before an answer, not only the last, and split its summary parts with a blank line
 
         Returns:
             List of Choices objects
@@ -2161,7 +2166,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         content_raw=item.content if keeps_every_reasoning_item else None,
                     ),
                 )
-                reasoning_content = " ".join(
+                reasoning_content = _summary_separator(keeps_every_reasoning_item).join(
                     s["text"]
                     for s in chain.from_iterable(built["summary"] for built in pending_reasoning_items)
                     if s.get("text")
@@ -2265,6 +2270,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             trailing_reasoning_items=pending_reasoning_items,
             tool_search_items=tool_search_items,
             structured_output=structured_output,
+            reasoning_separator=_summary_separator(keeps_every_reasoning_item),
         )
         if not replay_openai_history:
             return [folded]
@@ -2282,7 +2288,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         reasoning_items: Final = _reasoning_items_from_output_items(
             output_items, keeps_raw_text=keeps_raw_reasoning_text
         )
-        reasoning_content: Final = " ".join(
+        reasoning_content: Final = _summary_separator(keeps_raw_reasoning_text).join(
             summary_block["text"]
             for reasoning_item in reasoning_items
             for summary_block in reasoning_item["summary"]
@@ -2904,7 +2910,6 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._first_message_item_done: bool = False
         self._message_phases: Mapping[int, Phase] = MappingProxyType({})
         self._reasoning_summary_streamed: bool = False
-        self._thinking_block_has_summary: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
         self._streamed_content_length: int = 0
@@ -2964,7 +2969,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item_phase: Phase | None = None,
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
-        messages_thinking_separator: str | None = None,
+        reasoning_summary_separator: str = " ",
         annotation_offset: int = 0,
     ) -> "ModelResponseStream":
         """
@@ -2979,8 +2984,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
-            messages_thinking_separator: Text an Anthropic Messages client gets in place of the space that
-                opens a new summary part
+            reasoning_summary_separator: Text that opens a new summary part after earlier summary text
             annotation_offset: Length of the content streamed before the annotated content part
 
         Returns:
@@ -3196,19 +3200,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             )
         elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
             return ModelResponseStream(
-                choices=[
-                    StreamingChoices(
-                        index=0,
-                        delta=Delta(
-                            reasoning_content=" ",
-                            provider_specific_fields=(
-                                {MESSAGES_THINKING_SEPARATOR_FIELD: messages_thinking_separator}
-                                if messages_thinking_separator is not None
-                                else None
-                            ),
-                        ),
-                    )
-                ]
+                choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=reasoning_summary_separator))]
             )
         elif event_type == "response.reasoning_summary_text.delta":
             content_part = parsed_chunk.get("delta", None)
@@ -3340,7 +3332,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item_phase=self._item_phase(event),
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
-                messages_thinking_separator=self._messages_thinking_separator(),
+                reasoning_summary_separator=_summary_separator(self._streams_reasoning_signatures),
                 annotation_offset=self._content_part_offset(event),
             )
         )
@@ -3351,18 +3343,12 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             self._first_message_item_done = True
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
-            self._thinking_block_has_summary = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
         if reasoning_chunk is not None or (
             self._streams_reasoning_signatures and _shows_answer_or_tool_call(translated)
         ):
-            self._thinking_block_has_summary = False
+            self._reasoning_summary_streamed = False
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
-
-    def _messages_thinking_separator(self) -> str | None:
-        if not self._streams_reasoning_signatures:
-            return None
-        return REASONING_SUMMARY_SEPARATOR if self._thinking_block_has_summary else ""
 
     def _with_missing_usage_counts_filled(self, event: _StreamEvent) -> _StreamEvent:
         if _responses_event_type(event) not in _USAGE_BEARING_EVENT_TYPES:

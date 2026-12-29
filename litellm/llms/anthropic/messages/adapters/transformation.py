@@ -161,7 +161,6 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     reasoning_content_from_thinking_blocks,
     thinking_blocks_with_encrypted_reasoning,
-    unsigned_thinking_text,
 )
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     parse_tool_call_arguments,
@@ -473,9 +472,7 @@ def _thinking_and_text_content(
         else (
             (
                 AnthropicResponseContentBlockThinking(
-                    type="thinking",
-                    thinking=unsigned_thinking_text(getattr(message, "reasoning_items", None), reasoning_content),
-                    signature="",
+                    type="thinking", thinking=str(reasoning_content), signature=""
                 ).model_dump(),
             )
             if reasoning_content

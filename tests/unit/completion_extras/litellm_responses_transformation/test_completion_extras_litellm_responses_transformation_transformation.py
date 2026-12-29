@@ -10065,15 +10065,15 @@ def _logged_streamed_reasoning(items: Sequence[Mapping[str, object]]) -> str:
 
 
 @pytest.mark.parametrize("encrypted", [True, False], ids=["signed", "unsigned"])
-def test_messages_bridge_logs_one_space_between_summary_parts_while_the_client_gets_a_blank_line(encrypted: bool):
+def test_messages_bridge_logs_the_same_blank_line_between_summary_parts_that_the_client_gets(encrypted: bool):
     items: Final = (_summary_join_output_item(0, "reasoning", encrypted), _summary_join_output_item(1, "message", True))
     summary_parts: Final = tuple(part["text"] for part in items[0]["summary"])
 
-    assert _logged_streamed_reasoning(items) == " ".join(summary_parts)
     assert _streamed_thinking_blocks(items, "stop") == ("\n\n".join(summary_parts),)
+    assert _logged_streamed_reasoning(items) == "\n\n".join(summary_parts)
 
 
-def test_non_streamed_messages_bridge_logs_one_space_between_unsigned_summary_parts():
+def test_non_streamed_messages_bridge_logs_the_same_blank_line_between_unsigned_summary_parts():
     from litellm.types.utils import CallTypes, Usage
 
     item: Final = _summary_join_output_item(0, "reasoning", encrypted=False)
@@ -10104,7 +10104,7 @@ def test_non_streamed_messages_bridge_logs_one_space_between_unsigned_summary_pa
         encoding=Mock(),
     )
 
-    assert logged.choices[0].message.reasoning_content == " ".join(summary_parts)
+    assert logged.choices[0].message.reasoning_content == "\n\n".join(summary_parts)
     assert _non_streamed_thinking_blocks((item, _summary_join_output_item(1, "message", True)), False) == (
         "\n\n".join(summary_parts),
     )
