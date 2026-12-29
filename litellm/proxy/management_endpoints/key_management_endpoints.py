@@ -6974,7 +6974,7 @@ async def reencrypt_credentials_for_aes_migration(
         models = None
     # 2. process model table
     if models:
-        decrypted_models: Final = proxy_config.decrypt_model_list_from_db(new_models=models)
+        decrypted_models: Final = proxy_config.decrypt_model_list_from_db(new_models=models, skip_invalid=False)
         verbose_proxy_logger.debug("ABLE TO DECRYPT MODELS - len(decrypted_models): %s", len(decrypted_models))
         reencrypted_models: Final = tuple(
             [

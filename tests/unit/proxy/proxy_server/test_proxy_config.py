@@ -6997,6 +6997,72 @@ def test_ProxyConfig_decrypt_model_list_from_db_resolves_team_env_refs_after_db_
     assert out[0]["litellm_params"]["api_base"] == "https://team.example"
 
 
+def _rows_around_a_model_with_an_unset_reference(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, ...]:
+    monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
+    monkeypatch.delenv("UNSET_DB_MODEL_NAME", raising=False)
+    unset: Final = SimpleNamespace(
+        model_id="unset-row",
+        model_name="from-env",
+        model_info={"id": "unset-row"},
+        litellm_params={
+            "model": encrypt_value_helper("os.environ/UNSET_DB_MODEL_NAME"),
+            "api_key": encrypt_value_helper("made-up-provider-value"),
+        },
+        blocked=False,
+    )
+    return (_db_model("before-row"), unset, _db_model("after-row"))
+
+
+def test_db_model_with_an_unset_environment_reference_does_not_stop_the_others_from_loading(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rows: Final = _rows_around_a_model_with_an_unset_reference(monkeypatch)
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        added: Final = ProxyConfig()._add_deployment(db_models=list(rows))
+
+    assert added == 2
+    assert set(router.get_model_ids()) == {"before-row", "after-row"}
+    assert "unset-row" in caplog.text
+    assert "made-up-provider-value" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_continues_when_a_db_model_has_an_unset_environment_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    rows: Final = _rows_around_a_model_with_an_unset_reference(monkeypatch)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_models_from_db", AsyncMock(return_value=rows))
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_config.find_unique = AsyncMock(return_value=MagicMock(param_value="{}"))
+
+    baselines: Final = await proxy_server.ProxyStartupEvent.enforce_heuristic_v1_tuning_baseline(
+        prisma_client=prisma_client, llm_router=None, limit=1
+    )
+
+    assert baselines == {}
+
+
+def test_db_model_without_model_info_loads_with_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    rows: Final = [_db_model("before-row"), _db_model("null-info-row"), _db_model("after-row")]
+    rows[1].model_info = None
+
+    listed: Final = ProxyConfig().decrypt_model_list_from_db(rows)
+    added: Final = ProxyConfig()._add_deployment(db_models=rows)
+
+    assert [entry["model_info"]["id"] for entry in listed] == ["before-row", "null-info-row", "after-row"]
+    assert added == 3
+    assert set(router.get_model_ids()) == {"before-row", "null-info-row", "after-row"}
+    assert router.get_deployment("null-info-row").model_info.db_model is True
+
+
 def test_ProxyConfig_decrypt_model_list_from_db_invalid_params_skips():
     pc = ProxyConfig()
     bad = SimpleNamespace(model_id="m-1", model_name="x", model_info={}, litellm_params="not-a-dict")

@@ -6404,6 +6404,16 @@ def _applying_db_setting(setting: str) -> Generator[None]:
         _log_db_setting_failure(setting, error)
 
 
+def _log_skipped_db_model(model: _ProxyModelRow, error: ValidationError) -> None:
+    verbose_proxy_logger.error(
+        "Skipping model %s (id %s) from the database, its settings are not valid: %s. "
+        "Check that every os.environ/ reference it uses is set.",
+        model.model_name,
+        model.model_id,
+        "; ".join(f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}" for detail in error.errors()),
+    )
+
+
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
@@ -8631,6 +8641,8 @@ class ProxyConfig:
 
         Return model info w/ id
         """
+        if model.model_info is None:
+            return RouterModelInfo(id=model.model_id, db_model=True, blocked=bool(getattr(model, "blocked", False)))
         _id: Final[str | None] = getattr(model, "model_id", None)
         if _id is not None:
             model.model_info["id"] = _id
@@ -8761,31 +8773,15 @@ class ProxyConfig:
         ## ADD MODEL LOGIC
         with model_cost_registration_batch():
             for m in db_models:
-                _litellm_params = m.litellm_params
-                if isinstance(_litellm_params, dict):
-                    # decrypt values
-                    for k, v in _litellm_params.items():
-                        _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                    _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
+                try:
+                    deployment = self._db_deployment(m, db_model=True)
+                except ValidationError as e:
+                    _log_skipped_db_model(m, e)
+                    continue
+                if deployment is None:
+                    continue
 
-                else:
-                    verbose_proxy_logger.error(
-                        "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
-                    )
-                    continue  # skip to next model
-                _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
-
-                added = llm_router.apply(
-                    ChangeSet(
-                        upsert=[
-                            Deployment(
-                                model_name=m.model_name,
-                                litellm_params=_litellm_params,
-                                model_info=_model_info,
-                            )
-                        ]
-                    )
-                ).upserted[0]
+                added = llm_router.apply(ChangeSet(upsert=[deployment])).upserted[0]
 
                 if added is not None:
                     added_models += 1
@@ -8797,31 +8793,34 @@ class ProxyConfig:
             ProxyStartupEvent.schedule_model_info_refresh()
         return added
 
-    def decrypt_model_list_from_db(self, new_models: list) -> list:
+    def _db_deployment(self, model: _ProxyModelRow, *, db_model: bool = False) -> Deployment | None:
+        stored: Final = model.litellm_params
+        litellm_params: Final = as_str_mapping(stored.model_dump() if isinstance(stored, BaseModel) else stored)
+        if litellm_params is None:
+            verbose_proxy_logger.error(
+                "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", stored
+            )
+            return None
+        return Deployment(
+            model_name=model.model_name,
+            litellm_params=LiteLLM_Params.model_validate(
+                {k: self._resolve_db_litellm_param(key=k, value=v) for k, v in litellm_params.items()}
+            ),
+            model_info=self.get_model_info_with_id(model=model, db_model=db_model),
+        )
+
+    def decrypt_model_list_from_db(self, new_models: list, *, skip_invalid: bool = True) -> list:
         _model_list: Final[list[object]] = []
         for m in new_models:
-            _litellm_params = m.litellm_params
-            if isinstance(_litellm_params, BaseModel):
-                _litellm_params = _litellm_params.model_dump()
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
-            else:
-                verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
-                )
-                continue  # skip to next model
-
-            _model_info = self.get_model_info_with_id(model=m)
-            _model_list.append(
-                Deployment(
-                    model_name=m.model_name,
-                    litellm_params=_litellm_params,
-                    model_info=_model_info,
-                ).to_json(exclude_none=True)
-            )
+            try:
+                deployment = self._db_deployment(m)
+            except ValidationError as e:
+                if not skip_invalid:
+                    raise
+                _log_skipped_db_model(m, e)
+                continue
+            if deployment is not None:
+                _model_list.append(deployment.to_json(exclude_none=True))
 
         return _model_list
 
