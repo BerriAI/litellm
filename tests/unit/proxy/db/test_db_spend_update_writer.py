@@ -2273,7 +2273,7 @@ async def test_endpoint_field_is_correctly_mapped_from_call_type():
 
     for key, transaction in update_dict.items():
         # Verify endpoint is included in the key
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/chat/completions"
+        assert "/chat/completions" in json.loads(key)
 
         # Verify endpoint is set in the transaction
         assert transaction["endpoint"] == "/chat/completions"
@@ -2319,7 +2319,7 @@ async def test_endpoint_field_maps_retrieve_batch_spend_row_to_batches_endpoint(
     assert len(update_dict) == 1
 
     for key, transaction in update_dict.items():
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/batches"
+        assert "/batches" in json.loads(key)
         assert transaction["endpoint"] == "/batches"
 
 
@@ -2727,6 +2727,40 @@ async def test_team_spend_for_the_same_tool_name_on_two_mcp_servers_stays_on_sep
     )
     assert daily_team is not None
     assert sorted((row["mcp_namespaced_tool_name"], row["spend"]) for row in daily_team.values()) == [
+        ("github-search", 0.25),
+        ("jira-search", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_user_spend_for_the_same_tool_name_on_two_mcp_servers_stays_on_separate_daily_rows() -> None:
+    db_writer: Final = DBSpendUpdateWriter()
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    for server, spend in (("github-search", 0.25), ("jira-search", 0.5)):
+        await db_writer.add_spend_log_transaction_to_daily_user_transaction(
+            payload={  # pyright: ignore[reportArgumentType]  # only the fields the daily rollup reads
+                "request_id": f"req-{server}",
+                "api_key": "hashed-key",
+                "user": "test-user",
+                "startTime": "2024-01-01T00:00:00",
+                "endTime": "2024-01-01T00:00:01",
+                "model": "",
+                "custom_llm_provider": "",
+                "mcp_namespaced_tool_name": server,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "spend": spend,
+                "metadata": '{"usage_object": {}}',
+            },
+            prisma_client=prisma,
+        )
+
+    daily_user: Final = (
+        await db_writer.daily_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert daily_user is not None
+    assert sorted((row["mcp_namespaced_tool_name"], row["spend"]) for row in daily_user.values()) == [
         ("github-search", 0.25),
         ("jira-search", 0.5),
     ]
