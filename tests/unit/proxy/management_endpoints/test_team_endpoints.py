@@ -9322,6 +9322,10 @@ async def test_update_team_guardrails_with_org_id(
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=mock_existing_team
         )
+        mock_prisma.tx.return_value.__aenter__.return_value = SimpleNamespace(
+            litellm_teamtable=mock_prisma.db.litellm_teamtable,
+            query_raw=AsyncMock(side_effect=[[], [{"organization_id": None}], [], []]),
+        )
         mock_prisma.writer_db.litellm_guardrailstable.find_many = AsyncMock(
             return_value=[
                 SimpleNamespace(guardrail_name="aporia-pre-call"),
@@ -21597,3 +21601,123 @@ async def test_team_routes_hide_secret_manager_credentials(call_route: Callable[
     serialized: Final = json.dumps(jsonable_encoder(response))
     assert "stored-secret" not in serialized
     assert '"aws_region_name": "us-gov-west-1"' in serialized
+
+
+class _TeamMoveTx:
+    """The transaction update_team moves a team in: it answers the locked read from the stored row and reports
+    `moved_tokens` as the keys whose organization changes, or fails that write with `key_write_error`."""
+
+    def __init__(
+        self, store: _TeamRowStore, table: MagicMock, moved_tokens: Sequence[str], key_write_error: Exception | None
+    ) -> None:
+        self.litellm_teamtable: Final = table
+        self._store: Final = store
+        self._moved_tokens: Final = moved_tokens
+        self._key_write_error: Final = key_write_error
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        if "SET organization_id" not in query:
+            return [{"organization_id": self._store.row["organization_id"]}]
+        if self._key_write_error is not None:
+            raise self._key_write_error
+        return [{"token": token} for token in self._moved_tokens]
+
+
+def _wire_team_move(
+    stack: ExitStack,
+    *,
+    moved_tokens: Sequence[str] = (),
+    key_write_error: Exception | None = None,
+    committed_after_read: Mapping[str, object] = MappingProxyType({}),
+) -> _TeamRowStore:
+    prisma = _wire_update_team(stack, {})
+    store = _TeamRowStore(
+        prisma.db.litellm_teamtable,
+        {
+            "team_id": "test_team_id",
+            "team_alias": "test_team",
+            "organization_id": "org-1",
+            "max_budget": None,
+            "members_with_roles": [],
+        },
+        committed_after_read=committed_after_read,
+    )
+    prisma.tx.return_value.__aenter__.return_value = _TeamMoveTx(
+        store, prisma.db.litellm_teamtable, moved_tokens, key_write_error
+    )
+    prisma.tx.return_value.__aexit__.return_value = None
+    stack.enter_context(
+        patch(  # test-quality-ok: update_team reads orgs through this module-level import; no seam to inject
+            "litellm.proxy.management_endpoints.team_endpoints.get_org_object", AsyncMock(return_value=None)
+        )
+    )
+    return store
+
+
+@pytest.mark.asyncio
+async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_every_worker(
+    disable_audit_logging_for_mocked_team: None, monkeypatch: pytest.MonkeyPatch
+):
+    """Auth serves a cached key without rereading its row, so a worker that keeps the entry keeps charging the
+    organization the team left."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    moved = ("moved-key", "key-storing-no-organization")
+    handling, peer = UserApiKeyCache(), UserApiKeyCache()
+    for cache in (handling, peer):
+        for token in (*moved, "key-of-another-team"):
+            await cache.async_set_cache(
+                key=AuthObject.virtual_key(token), value=UserAPIKeyAuth(token=token, org_id="org-1"), ttl=60
+            )
+    invalidation, _ = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, moved_tokens=moved)
+        stack.enter_context(patch.object(proxy_server, "user_api_key_cache", handling))
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+            http_request=_update_request_stub(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert store.row["organization_id"] is None
+    for cache in (handling, peer):
+        assert [await cache.async_get_cache(key=AuthObject.virtual_key(token)) for token in moved] == [None, None]
+        assert await cache.async_get_cache(key=AuthObject.virtual_key("key-of-another-team")) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_team_stays_in_its_organization_when_its_keys_cannot_move(
+    disable_audit_logging_for_mocked_team: None,
+):
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, key_write_error=RuntimeError("key write failed"))
+        with pytest.raises(ProxyException, match="key write failed"):
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+                http_request=_update_request_stub(),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            )
+
+    assert store.row["organization_id"] == "org-1"
+
+
+@pytest.mark.asyncio
+async def test_an_org_admin_must_reload_when_the_team_changed_organization_during_the_update(
+    disable_audit_logging_for_mocked_team: None,
+):
+    """The caller's access was checked against org-1, which says nothing about the organization the team is in now."""
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, committed_after_read={"organization_id": "org-2"})
+        stack.enter_context(_org_admins(("org-1-admin", "org-1")))
+        with pytest.raises(ProxyException) as raised:
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+                http_request=_update_request_stub(),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="org-1-admin"),
+            )
+
+    assert str(raised.value.code) == "409"
+    assert store.row["organization_id"] == "org-2"
