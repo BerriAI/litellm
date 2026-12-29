@@ -52,8 +52,9 @@ from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
-from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
+from litellm.types.utils import CallTypes, EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
 from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
@@ -80,43 +81,34 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "generation_config",
     }
 )
-_PROVIDER_EMBEDDING_PARAMS: Final = frozenset(
-    {
-        "task_type",
-        "taskType",
-        "title",
-        "outputDimensionality",
-        "output_dimension",
-        "output_dtype",
-        "embedContentConfig",
-        "embed_content_config",
-        "document_ocr",
-        "documentOcr",
-        "audio_track_extraction",
-        "audioTrackExtraction",
-        "auto_truncate",
-        "autoTruncate",
-        "input_type",
-        "inputType",
-        "embeddingPurpose",
-        "embeddingDimension",
-        "embedding_dimension",
-        "embedding_types",
-        "embeddingTypes",
-        "embeddingType",
-        "embeddingOption",
-        "embeddingScope",
-        "task",
-        "type",
-        "truncate",
-        "textTruncate",
-    }
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
+_UNKEYED_EMBEDDING_KWARGS: Final = frozenset(
+    {*GenericLiteLLMParams.model_fields, "litellm_params", "extra_headers", "extra_body"}
 )
-_NAMED_KEYED_PARAMS: Final = _ALWAYS_KEYED_PROVIDER_PARAMS | _PROVIDER_EMBEDDING_PARAMS
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
+
+
+class _SupportsCallType(Protocol):
+    @property
+    def call_type(self) -> object: ...
+
+
+def _is_embedding_call(kwargs: Mapping[str, object]) -> bool:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return (
+        has_attributes(logging_obj, _SupportsCallType, "call_type") and logging_obj.call_type in _EMBEDDING_CALL_TYPES
+    )
+
+
+def _keys_provider_param(param: str, value: object, embedding_call: bool) -> bool:
+    if value is None or is_litellm_owned_kwarg(param):
+        return False
+    if litellm.enable_caching_on_provider_specific_optional_params is True:
+        return True
+    return embedding_call and param not in _UNKEYED_EMBEDDING_KWARGS
 
 
 class _SupportsAsyncPing(Protocol):
@@ -947,23 +939,20 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
+        embedding_call: Final = _is_embedding_call(kwargs)
         for param in kwargs:
             if param in scope_excluded_params:
                 continue
             if (
                 param in combined_kwargs
-                or param in _NAMED_KEYED_PARAMS
+                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
                 or ModelParamHelper.is_image_config_form_field(param)
             ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
                     param not in _ALWAYS_KEYED_PROVIDER_PARAMS or param_value
                 ):
                     yield param, param_value
-            elif (
-                not is_litellm_owned_kwarg(param)
-                and litellm.enable_caching_on_provider_specific_optional_params is True
-                and kwargs[param] is not None
-            ):
+            elif _keys_provider_param(param, kwargs[param], embedding_call):
                 yield param, kwargs[param]
             elif param == "extra_body" and (forwarded := _extra_body_beyond_always_keyed_params(kwargs[param])):
                 yield param, forwarded
