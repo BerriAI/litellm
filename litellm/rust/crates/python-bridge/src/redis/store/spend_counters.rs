@@ -209,15 +209,19 @@ impl PySpendCounters {
         })
     }
 
+    /// `(counter, the spend the reset left or None)` pairs.
     fn delete_after_reset<'py>(
         &self,
         py: Python<'py>,
-        counters: Vec<PyData<SpendCounter>>,
+        resets: Vec<(PyData<SpendCounter>, Option<PyNumber>)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let counters = unwrap_all(counters);
+        let resets: Vec<(SpendCounter, Option<Number>)> = resets
+            .into_iter()
+            .map(|(counter, left)| (counter.0, left.map(|left| left.0)))
+            .collect();
         redis_async(py, "async_delete_cache", kind_error, async move {
-            store.delete_after_reset(&counters).await
+            store.delete_after_reset(&resets).await
         })
     }
 

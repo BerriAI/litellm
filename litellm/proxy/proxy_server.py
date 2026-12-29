@@ -4174,10 +4174,10 @@ _invalidate_spend_counter: Final = invalidate_spend_counter
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
-async def drop_spend_counter_after_reset(counter_key: str) -> None:
+async def drop_spend_counter_after_reset(counter_key: str, spend_after_reset: float) -> None:
     forget_spend_counter(counter_key)
     with contextlib.suppress(Exception):
-        await spend_counter_store.delete_after_reset((counter_key,))
+        await spend_counter_store.delete_after_reset(((counter_key, spend_after_reset),))
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)

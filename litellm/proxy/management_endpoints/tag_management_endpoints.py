@@ -378,7 +378,7 @@ async def new_tag(
                 await _add_tag_to_model(transaction=transaction, model_id=model_id, tag=tag.name)
 
         await _evict_tag_cache_keys((AuthObject.tag(tag.name).key, AuthObject.tag_registry().key))
-        await drop_spend_counter_after_reset(counter_key=tag_counter(tag.name))
+        await drop_spend_counter_after_reset(counter_key=tag_counter(tag.name), spend_after_reset=0.0)
         if model_ids:
             await publish_model_rows_written(model_ids)
 

@@ -70,8 +70,9 @@ class DeclaredRead:
 class FakeSpendCounters:
     """``redis`` is None for a worker without Redis, and ``redis_default`` answers reads of a key it lacks. ``fail``
     makes every Redis call fail with ``failure``, ``fail_pipelines`` only the increment pipelines and ``failing`` only
-    the named writes ("set", "set_max", "delete"). A reset (``set``, ``delete_after_reset``) fences its counters, which
-    holds off ``set_max`` until ``lift_fences``, as the native store's fence does until it expires."""
+    the named writes ("set", "set_max", "delete"). A reset (``set``, ``delete_after_reset``) fences its counters at the
+    spend it left, which caps ``set_max`` and ``seed`` (or holds ``set_max`` off when that spend is unknown) until
+    ``lift_fences``, as the native store's fence does until it expires."""
 
     redis: dict[str, object] | None = field(default_factory=dict)
     memory: dict[str, float] = field(default_factory=dict)
@@ -83,7 +84,7 @@ class FakeSpendCounters:
     redis_default: float | None = None
     redis_ttl: float = 60
     counter_ttl: float | None = None
-    fenced: set[str] = field(default_factory=set)
+    fenced: dict[str, float | None] = field(default_factory=dict)
     batch_reads: bool = True
     read_hook: Callable[[str], Awaitable[None]] | None = None
     on_delete: Callable[[tuple[str, ...]], None] | None = None
@@ -191,8 +192,11 @@ class FakeSpendCounters:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SETMAX {counter} {spend}")
         current: Final = self.redis.get(counter)
-        if counter not in self.fenced and (current is None or current < spend):
-            self.redis[counter] = spend
+        cap: Final = self.fenced.get(counter, spend)
+        if counter not in self.fenced or cap is not None:
+            capped: Final = spend if cap is None else min(spend, cap)
+            if current is None or current < capped:
+                self.redis[counter] = capped
         stored: Final = self.redis.get(counter)
         if stored is None:
             self.memory.pop(counter, None)
@@ -210,7 +214,8 @@ class FakeSpendCounters:
         if self.fail:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SETNX {counter} {spend}")
-        current: Final = self.redis.setdefault(counter, spend)
+        cap: Final = self.fenced.get(counter)
+        current: Final = self.redis.setdefault(counter, spend if cap is None else min(spend, cap))
         self.memory[counter] = float(current)
         return _done(float(current))
 
@@ -222,7 +227,7 @@ class FakeSpendCounters:
         if self.fail or "set" in self.failing:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SET {counter} {spend} {ttl_seconds}")
-        self.fenced.add(counter)
+        self.fenced[counter] = spend
         self.redis[counter] = spend
         return _done(None)
 
@@ -246,10 +251,10 @@ class FakeSpendCounters:
             self.redis.pop(counter, None)
         return _done(None)
 
-    def delete_after_reset(self, counters: Sequence[str]) -> asyncio.Future[None]:
+    def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> asyncio.Future[None]:
         if self.redis is not None and not self.fail and "delete" not in self.failing:
-            self.fenced.update(counters)
-        return self.delete(counters)
+            self.fenced.update(resets)
+        return self.delete(tuple(counter for counter, _ in resets))
 
     def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
         _check(counter)
