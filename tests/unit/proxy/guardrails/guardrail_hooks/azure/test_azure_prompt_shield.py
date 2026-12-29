@@ -1222,6 +1222,40 @@ async def test_prompt_shield_blocks_an_attack_found_in_a_tool_output() -> None:
     assert entry["guardrail_usage"] == {"requests": 1, "input_characters": len(_TOOL_OUTPUT), "text_records": 1}
 
 
+_BLANK_RUN_TEXT: Final = "Opening hours: nine to five." + "\n" * 45_000 + "Closed on Sundays."
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param(
+            [_ASSISTANT_TOOL_CALL, {"role": "tool", "tool_call_id": "call_1", "content": _BLANK_RUN_TEXT}],
+            id="tool-output",
+        ),
+        pytest.param([{"role": "user", "content": _BLANK_RUN_TEXT}], id="user-prompt"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prompt_shield_never_sends_azure_a_blank_chunk_of_a_long_blank_run(
+    messages: list[dict[str, object]],
+) -> None:
+    guardrail: Final = _priced_shield_guardrail(cost_tier="paid", price_per_1000_text_records=0.38)
+
+    with patch.object(guardrail.async_handler, "post", side_effect=_shield_by_request()) as mock_post:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+            cache=DualCache(),
+            data={"messages": messages},
+            call_type="acompletion",
+        )
+
+    bodies: Final = [call.kwargs["json"] for call in mock_post.call_args_list]
+    sent: Final = [body["userPrompt"] for body in bodies] + [doc for body in bodies for doc in body["documents"]]
+    submitted: Final = [text for text in sent if text]
+    assert all(text.strip() for text in submitted)
+    assert "Opening hours" in "".join(submitted) and "Closed on Sundays." in "".join(submitted)
+
+
 @pytest.mark.asyncio
 async def test_prompt_shield_billing_counts_every_tool_output_chunk_with_the_user_prompt() -> None:
     guardrail: Final = _priced_shield_guardrail(cost_tier="paid", price_per_1000_text_records=0.38)

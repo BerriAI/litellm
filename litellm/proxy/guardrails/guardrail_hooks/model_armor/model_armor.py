@@ -195,7 +195,7 @@ class _StreamSurface(Enum):
 
 async def _sanitized_in_chunks(text: str, sanitized_chunk: Callable[[str], Awaitable[str | None]]) -> str | None:
     chunks: Final = split_text_at_whitespace(text, MODEL_ARMOR_TEXT_CHUNK_CHARACTERS)
-    sanitized_chunks: Final = tuple([await sanitized_chunk(chunk) for chunk in chunks])
+    sanitized_chunks: Final = tuple([await sanitized_chunk(chunk) if chunk.strip() else None for chunk in chunks])
     sanitized: Final = "".join(
         chunk if scanned is None else scanned for chunk, scanned in zip(chunks, sanitized_chunks)
     )
@@ -206,9 +206,10 @@ class ModelArmorAPIError(Exception):
     """Model Armor API failure (non-2xx), distinct from a content-block decision so
     hooks can honor fail_on_error. The detail is already sanitized per configuration."""
 
-    def __init__(self, detail: str):
+    def __init__(self, detail: str, summary: str | None = None):
         super().__init__(detail)
         self.detail = detail
+        self.summary = detail if summary is None else summary
 
 
 _SCANNED_CONTENT_KEYS: Final = frozenset({"text", "sanitizedText", "findings", "maliciousUriMatchedItems"})
@@ -334,10 +335,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         verbose_proxy_logger.debug("Model Armor: Skipping non-ModelResponse type: %s", type(response).__name__)
         return ""
 
-    def _build_api_error_detail(self, status_code: int, response_text: str) -> str:
-        if self.sanitize_error_detail:
-            return f"Model Armor API error (upstream {status_code})"
-        return f"Model Armor API error (upstream {status_code}): {response_text}"
+    def _api_error(self, status_code: int, response_text: str) -> ModelArmorAPIError:
+        summary: Final = f"Model Armor API error (upstream {status_code})"
+        return ModelArmorAPIError(summary if self.sanitize_error_detail else f"{summary}: {response_text}", summary)
 
     def _build_block_error_detail(self, message: str, armor_response: Mapping[str, object]) -> Mapping[str, object]:
         if self.sanitize_error_detail:
@@ -456,24 +456,24 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 timeout=self.timeout,
             )
         except httpx.HTTPStatusError as e:
-            detail = self._build_api_error_detail(e.response.status_code, e.response.text)
+            status_error: Final = self._api_error(e.response.status_code, e.response.text)
             verbose_proxy_logger.error(
                 "Model Armor API error - Status: %s, Detail: %s",
                 e.response.status_code,
-                detail,
+                status_error.detail,
             )
-            raise ModelArmorAPIError(detail) from None
+            raise status_error from None
 
         self._log_response_debug(status_code=response.status_code, response_text=response.text)
 
         if response.status_code != 200:
-            detail = self._build_api_error_detail(response.status_code, response.text)
+            api_error: Final = self._api_error(response.status_code, response.text)
             verbose_proxy_logger.error(
                 "Model Armor API error - Status: %s, Detail: %s",
                 response.status_code,
-                detail,
+                api_error.detail,
             )
-            raise ModelArmorAPIError(detail)
+            raise api_error
 
         json_response: Final = _RESPONSE_JSON.validate_python(response.json())
         return _ModelArmorResponseRoot.model_validate(
@@ -1171,7 +1171,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             if input_type == "request"
             else (self._logged_response_content(inputs, request_data, texts),)
         )
-        return tuple(content for content in contents if content)
+        return tuple(content for content in contents if content.strip())
 
     async def _scan_or_none(
         self,
@@ -1202,8 +1202,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return self._build_logging_response(outcome)
         if alone:
             return str(outcome)
-        if isinstance(outcome, ModelArmorAPIError) and self.sanitize_error_detail:
-            return {"error": outcome.detail}
+        if isinstance(outcome, ModelArmorAPIError):
+            return {"error": outcome.summary}
         return {"error": type(outcome).__name__}
 
     def _record_scans(

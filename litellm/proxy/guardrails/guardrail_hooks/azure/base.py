@@ -223,7 +223,8 @@ class AzureGuardrailBase:
         Returns:
             List of text chunks, each not exceeding max_length
         """
-        return list(split_text_at_whitespace(text, max_length))
+        chunks: Final = [chunk for chunk in split_text_at_whitespace(text, max_length) if chunk.strip()]
+        return chunks or [text]
 
     def get_user_prompt(self, messages: list[AllMessageValues]) -> str | None:
         """

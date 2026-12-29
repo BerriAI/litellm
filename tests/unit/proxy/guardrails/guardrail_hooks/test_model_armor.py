@@ -5779,16 +5779,10 @@ async def test_logging_only_logs_one_request_entry_when_a_tool_output_turn_scan_
     ]
 
 
-@pytest.mark.parametrize(
-    ("sanitize_error_detail", "expected_error"),
-    [
-        pytest.param(True, "Model Armor API error (upstream 429)", id="sanitized-keeps-the-upstream-status"),
-        pytest.param(False, "ModelArmorAPIError", id="unsanitized-keeps-only-the-error-type"),
-    ],
-)
+@pytest.mark.parametrize("sanitize_error_detail", [True, False])
 @pytest.mark.asyncio
-async def test_logging_only_names_a_failed_api_scan_in_a_multi_scan_entry_without_upstream_text(
-    sanitize_error_detail: bool, expected_error: str
+async def test_logging_only_names_a_failed_api_scan_in_a_multi_scan_entry_by_its_upstream_status_alone(
+    sanitize_error_detail: bool,
 ):
     upstream_body: Final = "quota exceeded for project internal-armor-host"
     handler: Final = _FakeArmorHandler(
@@ -5819,7 +5813,34 @@ async def test_logging_only_names_a_failed_api_scan_in_a_multi_scan_entry_withou
 
     entries: Final = _metadata_entries(out_kwargs)
     assert [entry["guardrail_status"] for entry in entries] == ["guardrail_failed_to_respond"]
-    assert entries[0]["guardrail_response"] == [_clean_armor_response(), {"error": expected_error}]
+    assert entries[0]["guardrail_response"] == [
+        _clean_armor_response(),
+        {"error": "Model Armor API error (upstream 429)"},
+    ]
+
+
+@pytest.mark.parametrize("event_hook", [GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only])
+@pytest.mark.asyncio
+async def test_a_tool_output_with_a_long_blank_run_never_sends_model_armor_a_blank_chunk(
+    event_hook: GuardrailEventHooks,
+):
+    tool_output: Final = "Opening hours: nine to five." + "\n" * (MODEL_ARMOR_TEXT_CHUNK_CHARACTERS + 5_000) + "Closed."
+    guardrail: Final = _tool_turn_guardrail([_clean_armor_response()] * 4, event_hook)
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": tool_output},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    await _run_request_hook(guardrail, data)
+
+    scanned: Final = _scanned_prompt_texts(guardrail)
+    assert all(cast(str, text).strip() for text in scanned)
+    assert "Opening hours" in "".join(cast(list[str], scanned)) and "Closed." in "".join(cast(list[str], scanned))
+    assert cast(list[dict[str, object]], data["messages"])[1]["content"] == tool_output
 
 
 @pytest.mark.asyncio
