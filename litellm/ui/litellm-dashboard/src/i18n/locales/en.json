@@ -12908,6 +12908,9 @@
         "crowdstrikeAidr": {
           "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
         },
+        "netzilo_aidr": {
+          "description": "Netzilo judges every prompt, answer, and tool call against the guardrails of the calling user's own Netzilo filters, resolved through their groups."
+        },
         "realmlabs": {
           "description": "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow."
         }

@@ -41,6 +41,7 @@ const TOP_LEVEL_FIRST: ReadonlySet<string> = new Set([
 
 const NESTED_NULL_HIDES_TOP_LEVEL: ReadonlySet<string> = new Set([
   "crowdstrike_aidr",
+  "netzilo_aidr",
   "realmlabs",
   "ibm_guardrails",
   "typesafe",

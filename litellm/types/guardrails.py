@@ -112,6 +112,7 @@ class SupportedGuardrailIntegrations(Enum):
     CATO_NETWORKS = "cato_networks"
     PANGEA = "pangea"
     CROWDSTRIKE_AIDR = "crowdstrike_aidr"
+    NETZILO_AIDR = "netzilo_aidr"
     LASSO = "lasso"
     PILLAR = "pillar"
     GRAYSWAN = "grayswan"
@@ -1225,7 +1226,7 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         default=True,
         description=(
             "Whether to fail the request if the guardrail encounters an error. "
-            "Implemented by guardrail='model_armor', 'generic_guardrail_api' and 'crowdstrike_aidr'. "
+            "Implemented by guardrail='model_armor', 'generic_guardrail_api', 'crowdstrike_aidr' and 'netzilo_aidr'. "
             "True (default) raises the error. False logs a critical error and lets the request proceed, "
             "so only a valid guardrail response can block or modify it."
         ),
