@@ -103,7 +103,8 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
   const { t } = useTranslation();
   const searchParams = useSearchParams();
   const canViewAgentPolicies = useCan("viewAgentPolicies");
-  const initialTab = searchParams?.get("tab") === "coding-agents" ? "coding-agents" : "templates";
+  const initialTab =
+    searchParams?.get("tab") === "coding-agents" && canViewAgentPolicies ? "coding-agents" : "templates";
   const [policiesList, setPoliciesList] = useState<Policy[]>([]);
   const [attachmentsList, setAttachmentsList] = useState<PolicyAttachment[]>([]);
   const [guardrailsList, setGuardrailsList] = useState<Guardrail[]>([]);
