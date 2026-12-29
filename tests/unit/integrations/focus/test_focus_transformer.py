@@ -109,7 +109,7 @@ def test_empty_and_populated_exports_have_the_same_schema():
     assert "PublisherName" not in result.columns
 
 
-@pytest.mark.parametrize("user_id", ["u1", None])
+@pytest.mark.parametrize("user_id", ["u1", "", None])
 @pytest.mark.parametrize("api_key", ["a" * 64, None])
 @pytest.mark.parametrize("has_names", [True, False])
 def test_requester_entries_only_describe_present_identifiers(
@@ -119,13 +119,13 @@ def test_requester_entries_only_describe_present_identifiers(
     alias: Final = 'production "key" \\ café' if has_names else None
     result: Final = _transform([_base_row(user_id=user_id, api_key=api_key, user_email=email, api_key_alias=alias)])
     assert result.select("PrincipalId", "CredentialId", "BillingAccountType").row(0) == (
-        user_id,
+        user_id or None,
         api_key,
         "API Key" if api_key is not None else None,
     )
     expected_principal: Final = (
         [{"key": "Principal", "value": {"Type": "User", **({"Name": email, "Email": email} if has_names else {})}}]
-        if user_id is not None
+        if user_id
         else []
     )
     expected_credential: Final = (
@@ -133,8 +133,9 @@ def test_requester_entries_only_describe_present_identifiers(
         if api_key is not None
         else []
     )
+    assert json.loads(result["Tags"][0]).get("user_id") == (user_id or None)
     raw: Final = result["RequesterDetails"][0]
-    if user_id is None and api_key is None:
+    if not user_id and api_key is None:
         assert raw is None
         return
     details: Final = json.loads(raw)

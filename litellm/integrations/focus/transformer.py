@@ -35,7 +35,7 @@ def _build_tags_expr(available_keys: list[str]) -> pl.Expr:
     """
 
     def _struct_to_json(row: Mapping[str, object]) -> str:
-        tags: Final = {k: str(v) for k, v in row.items() if v is not None}
+        tags: Final = {k: str(v) for k, v in row.items() if v is not None and v != ""}
         return json.dumps(tags) if tags else "{}"
 
     return pl.struct(available_keys).map_elements(_struct_to_json, return_dtype=pl.String).alias("Tags")
@@ -52,7 +52,7 @@ def _requester_details(row: Mapping[str, object]) -> str | None:
                 },
             },
         )
-        if row["user_id"] is not None
+        if row["user_id"]
         else ()
     )
     credential: Final = (
@@ -120,7 +120,7 @@ class FocusTransformer:
             return pl.col(name).cast(pl.String)
 
         none_str: Final = pl.lit(None, dtype=pl.Utf8)
-        none_dec: Final = pl.lit(None, dtype=pl.Decimal(18, 6))
+        none_dec: Final = pl.lit(None, dtype=DEC)
         spend: Final = dec(pl.col("spend").fill_null(0.0))
         requests: Final = dec(pl.col("api_requests").cast(pl.Int64).cast(pl.Float64).fill_null(0.0))
         sku_id: Final = pl.concat_str(string_col("custom_llm_provider"), string_col("model"), separator="/")
@@ -160,7 +160,7 @@ class FocusTransformer:
             spend.alias("PricingCurrencyEffectiveCost"),
             none_dec.alias("PricingCurrencyListUnitPrice"),
             pl.lit("Requests").alias("PricingUnit"),
-            string_col("user_id").alias("PrincipalId"),
+            string_col("user_id").replace("", None).alias("PrincipalId"),
             string_col("custom_llm_provider").alias("ServiceProviderName"),
             string_col("custom_llm_provider").alias("HostProviderName"),
             pl.struct("user_id", "user_email", "api_key", "api_key_alias")
