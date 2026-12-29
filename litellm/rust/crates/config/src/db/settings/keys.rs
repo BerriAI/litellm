@@ -140,6 +140,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "proxy_config_reload_interval_seconds",
     "redact_tokens_in_spend_logs",
     "reject_clientside_metadata_tags",
+    "reject_on_customer_free_tier_limit",
     "reject_unregistered_guardrails",
     "request_tag_mappings",
     "require_key_mcp_access_defined",

@@ -6,16 +6,21 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.customer_hierarchy_auth import CustomerBudgetExceededError
+from litellm.proxy.auth.customer_hierarchy_auth import (
+    CustomerBudgetExceededError,
+    CustomerIdentityHeaderNames,
+    OrganizationRegistrar,
+)
 from litellm.proxy.auth.customer_provisioning import (
     gated_registrars,
     refuse_unknown_customer,
     registration_refusal,
+    rejects_over_free_tier,
     resolve_registered_customer,
     unknown_customer_header,
 )
 from litellm.proxy.management_helpers.apps import AppStore
-from litellm.proxy.management_helpers.customer_hierarchy import ErrorCode, Failure
+from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarchy, ErrorCode, Failure
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerRequestIdentity
 from litellm.types.proxy.management_endpoints.apps import (
     AppCreate,
@@ -24,8 +29,9 @@ from litellm.types.proxy.management_endpoints.apps import (
     AppPatch,
     AppResourceType,
 )
+from litellm.types.proxy.management_endpoints.customer_hierarchy import CustomerMember, Organization, OrganizationCreate
 from tests.unit.proxy.management_helpers.test_apps import AppDatabase, seed_resources
-from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
+from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW, Database
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -247,3 +253,161 @@ async def test_a_known_customer_resolves_to_its_hierarchy_when_registration_is_o
         return KNOWN
 
     assert await resolve_registered_customer(identity, _refused, known) is KNOWN
+
+
+def _prisma(database: Database) -> "PrismaClient":
+    return cast("PrismaClient", database)  # cast-ok: in-memory Prisma edge
+
+
+async def _database_with_organizations(count: int) -> Database:
+    database: Final = Database()
+    hierarchy: Final = CustomerHierarchy(_prisma(database), premium_user=False, clock=lambda: NOW)
+    for index in range(count):
+        created = await hierarchy.create_organization(OrganizationCreate(customer_org_id=f"org-{index}"), "admin")
+        assert not isinstance(created, Failure), created
+    return database
+
+
+@pytest.fixture
+def unlicensed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_the_sixth_organization_is_still_reported_as_a_failure_value_when_the_setting_is_off() -> None:
+    database: Final = await _database_with_organizations(5)
+    _, organization = gated_registrars(_allowed)
+
+    assert await organization("sixth", _prisma(database)) == Failure(ErrorCode.FREE_TIER_LIMIT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_with_the_setting_on_the_first_five_organizations_register_and_the_sixth_is_refused_with_403() -> None:
+    database: Final = await _database_with_organizations(4)
+    connection: Final = _prisma(database)
+    _, organization = gated_registrars(_allowed, reject_over_free_tier=True)
+
+    fifth: Final = await organization("fifth", connection)
+    assert isinstance(fifth, Organization) and fifth.customer_org_id == "fifth"
+
+    with pytest.raises(ProxyException) as refused:
+        await organization("sixth", connection)
+
+    assert (refused.value.code, refused.value.type, refused.value.param) == (
+        "403",
+        "auth_error",
+        "x-litellm-customer-org-alias",
+    )
+    assert "free tier limit" in refused.value.message
+    assert "Upgrade to Enterprise" in refused.value.message
+    assert "sixth" not in database.litellm_customerorganizationtable.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_with_the_setting_on_an_organization_that_is_already_tracked_is_not_refused_past_the_limit() -> None:
+    database: Final = await _database_with_organizations(5)
+    _, organization = gated_registrars(_allowed, reject_over_free_tier=True)
+
+    again: Final = await organization("org-0", _prisma(database))
+
+    assert isinstance(again, Organization) and again.customer_org_id == "org-0"
+
+
+@pytest.mark.asyncio
+async def test_with_the_setting_on_a_licensed_proxy_registers_a_sixth_organization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = await _database_with_organizations(5)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    _, organization = gated_registrars(_allowed, reject_over_free_tier=True)
+
+    sixth: Final = await organization("sixth", _prisma(database))
+
+    assert isinstance(sixth, Organization) and sixth.customer_org_id == "sixth"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_with_the_setting_on_the_sixth_member_of_a_team_is_refused_naming_the_member_header() -> None:
+    database: Final = await _database_with_organizations(1)
+    connection: Final = _prisma(database)
+    member_off, _ = gated_registrars(_allowed)
+    member_on, _ = gated_registrars(_allowed, reject_over_free_tier=True)
+    for index in range(5):
+        assert isinstance(await member_on("org-0", f"member-{index}", connection), CustomerMember)
+
+    assert await member_off("org-0", "sixth", connection) == Failure(ErrorCode.FREE_TIER_LIMIT)
+    with pytest.raises(ProxyException) as refused:
+        await member_on("org-0", "sixth", connection)
+    assert (refused.value.code, refused.value.type, refused.value.param) == (
+        "403",
+        "auth_error",
+        "x-litellm-customer-member-id",
+    )
+    assert isinstance(await member_on("org-0", "member-0", connection), CustomerMember)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_the_refusal_names_the_configured_customer_header() -> None:
+    database: Final = await _database_with_organizations(5)
+    names: Final = CustomerIdentityHeaderNames.from_settings({"customer_org_alias_header": "X-Tenant-ID"})
+    _, organization = gated_registrars(_allowed, reject_over_free_tier=True, header_names=names)
+
+    with pytest.raises(ProxyException) as refused:
+        await organization("sixth", _prisma(database))
+
+    assert refused.value.param == "X-Tenant-ID"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+async def test_an_app_that_may_not_register_customers_is_refused_as_before_even_with_the_setting_on() -> None:
+    database: Final = await _database_with_organizations(5)
+    _, organization = gated_registrars(_refused, reject_over_free_tier=True)
+
+    assert await organization("sixth", _prisma(database)) == Failure(ErrorCode.NOT_FOUND)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unlicensed")
+@pytest.mark.parametrize(("reject", "refused"), ((False, False), (True, True)))
+async def test_resolving_a_request_refuses_the_sixth_organization_only_when_the_setting_is_on(
+    reject: bool, refused: bool
+) -> None:
+    database: Final = await _database_with_organizations(5)
+    connection: Final = _prisma(database)
+    identity: Final = CustomerRequestIdentity(customer_org_alias="sixth")
+
+    async def resolve(register: object, register_organization: OrganizationRegistrar) -> CustomerHierarchyAuth | None:
+        registered: Final = await register_organization("sixth", connection)
+        assert registered == Failure(ErrorCode.FREE_TIER_LIMIT)
+        return None
+
+    if refused:
+        with pytest.raises(ProxyException) as error:
+            await resolve_registered_customer(identity, _allowed, resolve, reject_over_free_tier=reject)
+        assert error.value.code == "403"
+    else:
+        assert await resolve_registered_customer(identity, _allowed, resolve, reject_over_free_tier=reject) is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    (
+        ({}, False),
+        ({"reject_on_customer_free_tier_limit": None}, False),
+        ({"reject_on_customer_free_tier_limit": False}, False),
+        ({"reject_on_customer_free_tier_limit": "true"}, False),
+        ({"reject_on_customer_free_tier_limit": True}, True),
+    ),
+)
+def test_the_setting_is_off_unless_it_is_exactly_true(settings: dict[str, object], expected: bool) -> None:
+    assert rejects_over_free_tier(settings) is expected

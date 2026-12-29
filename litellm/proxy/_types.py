@@ -3412,6 +3412,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="If True, responses carry x-litellm-app-customer-org-* and x-litellm-app-customer-member-* headers with the spend, max budget, remaining budget and reset time the calling app holds for the request's customer organization and member, one set per budget window. A key not pinned to one customer organization reads the budget of whichever organization it names.",
     )
+    reject_on_customer_free_tier_limit: bool | None = Field(
+        None,
+        description="If True, a request that names a customer organization or member the Customer Management free tier limit leaves unregistered (5 organizations, 5 teams per organization, 5 members per team, without a LiteLLM Enterprise license) is refused with a 403 instead of running without customer tracking and limits. Customers that are already tracked and licensed proxies are not affected. Default is False.",
+    )
     forward_client_headers_to_llm_api: bool | None = Field(
         None,
         description="If True, forwards client headers (e.g. Authorization) to the LLM API. Required for Claude Code with Max subscription.",

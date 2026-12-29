@@ -35431,6 +35431,11 @@ export interface components {
              */
             reject_clientside_metadata_tags?: boolean | null;
             /**
+             * Reject On Customer Free Tier Limit
+             * @description If True, a request that names a customer organization or member the Customer Management free tier limit leaves unregistered (5 organizations, 5 teams per organization, 5 members per team, without a LiteLLM Enterprise license) is refused with a 403 instead of running without customer tracking and limits. Customers that are already tracked and licensed proxies are not affected. Default is False.
+             */
+            reject_on_customer_free_tier_limit?: boolean | null;
+            /**
              * Reject Unregistered Guardrails
              * @description Return 400 for a request whose merged guardrails (request, key, team, project, policy and model level) name a guardrail that is not registered on the proxy, instead of serving it without that guardrail.
              * @default false
