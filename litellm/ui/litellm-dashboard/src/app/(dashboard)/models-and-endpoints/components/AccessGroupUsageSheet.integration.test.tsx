@@ -1,11 +1,12 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
+
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => ({ accessToken: "sk-test", userId: "admin", userRole: "Admin" }),
+  default: () => ({ accessToken: "test-token", userId: "admin", userRole: "Admin" }),
 }));
 
 const push = vi.hoisted(() => vi.fn());
@@ -104,19 +105,17 @@ function Host({ accessGroup }: { readonly accessGroup: string }) {
 }
 
 const renderSheet = (accessGroup: string) => {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const view = render(<Host accessGroup={accessGroup} />, {
-    wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
-  });
+  const view = renderWithProviders(<Host accessGroup={accessGroup} />);
   return {
     showGroup: (next: string) => view.rerender(<Host accessGroup={next} />),
-    refresh: () => queryClient.invalidateQueries(),
+    refresh: () => testQueryClient.invalidateQueries(),
   };
 };
 
 describe("AccessGroupUsageSheet", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    testQueryClient.clear();
     network.mockImplementation(serve(TEAMS, KEYS));
     vi.stubGlobal("fetch", network);
   });

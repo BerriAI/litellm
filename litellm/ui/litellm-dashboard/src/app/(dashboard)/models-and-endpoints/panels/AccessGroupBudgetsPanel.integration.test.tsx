@@ -1,9 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { NuqsTestingAdapter, type UrlUpdateEvent } from "nuqs/adapters/testing";
-import React from "react";
+import type { UrlUpdateEvent } from "nuqs/adapters/testing";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 
 const { GET, PUT, DELETE, userRole } = vi.hoisted(() => ({
   GET: vi.fn(),
@@ -14,7 +14,7 @@ const { GET, PUT, DELETE, userRole } = vi.hoisted(() => ({
 vi.mock("@/lib/http/api", () => ({ fetchClient: { GET, PUT, DELETE } }));
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => ({ accessToken: "sk-test", userRole: userRole.current }),
+  default: () => ({ accessToken: "test-token", userRole: userRole.current }),
 }));
 
 import AccessGroupBudgetsPanel from "./AccessGroupBudgetsPanel";
@@ -48,16 +48,8 @@ const lastUrlUpdate = () => {
   return { url: event?.queryString, history: event?.options.history };
 };
 
-const renderPanel = (searchParams = "") => {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <NuqsTestingAdapter searchParams={searchParams} onUrlUpdate={onUrlUpdate} hasMemory>
-      <QueryClientProvider client={queryClient}>
-        <AccessGroupBudgetsPanel />
-      </QueryClientProvider>
-    </NuqsTestingAdapter>,
-  );
-};
+const renderPanel = (searchParams = "") =>
+  renderWithProviders(<AccessGroupBudgetsPanel />, { searchParams, onUrlUpdate });
 
 const USAGE_TITLE = 'Teams and keys with "premium"';
 
@@ -68,6 +60,7 @@ const openActions = async (accessGroup: string) => {
 describe("AccessGroupBudgetsPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    testQueryClient.clear();
     userRole.current = "Admin";
     GET.mockResolvedValue({ data: { access_groups: [BUDGETED_GROUP, FREE_GROUP] } });
     PUT.mockResolvedValue({ data: { access_group: "shared", spend: 0, budget: null } });
