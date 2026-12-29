@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import json
+import math
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -244,6 +245,10 @@ def _wires_logging(wiring: "TeamCallbackWiring | None") -> bool:
 _SWEEP_NOW: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _creator(automation_id: str, upstream_url: str, payer: AgentsAutomationPayer) -> AgentsAutomationCreator:
     return AgentsAutomationCreator(
         automation_id=automation_id,
@@ -360,7 +365,9 @@ class PassThroughEndpointLogging:
         agents_automation_watches: AgentsAutomationWatchStore | None = None,
         agents_api_get: AgentsApiGet = live_agents_api_get,
         key_lookup: KeyLookup | None = None,
+        clock: Callable[[], datetime] = _utc_now,
     ):
+        self.clock: Final = clock
         self.creator_logging_wiring: Final = creator_logging_wiring
         self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
             agents_automation_creators
@@ -501,7 +508,9 @@ class PassThroughEndpointLogging:
                 _creator(created.automation_id, created.upstream_url, calling_key)
             )
         if changed is not None:
-            await self.agents_automation_creators.reassign(changed.automation_id, calling_key, _SWEEP_NOW)
+            await self.agents_automation_creators.reassign(
+                changed.automation_id, calling_key, int(start_time.timestamp()), _SWEEP_NOW
+            )
         if invoked is not None:
             await self.agents_automation_runs.track(invoked.automation_id, invoked.invocation_id, calling_key)
             await self.agents_automation_creators.next_sweep_at(invoked.automation_id, _SWEEP_NOW)
@@ -612,12 +621,17 @@ class PassThroughEndpointLogging:
         automation_ids: Final = await agent_created_automations(
             self.agents_api_get, turn_start, created_from, created_before
         )
-        if automation_ids is None:
-            return
         payer: Final = await self._turn_payer(turn_start, row)
-        for automation_id in automation_ids:
+        for automation_id in automation_ids or ():
             await self.agents_automation_creators.register(_creator(automation_id, turn_start.base_url, payer))
-        await self.agents_automation_watches.forget(_watch_id(turn_start, row))
+        await self.agents_automation_watches.recheck(
+            _watch_id(turn_start, row),
+            created_from,
+            int(created_before)
+            if math.isfinite(created_before)
+            else created_from + int(OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS),
+            self.clock() + timedelta(seconds=OPENAI_AGENTS_AUTOMATION_SWEEP_INTERVAL_SECONDS),
+        )
 
     async def _turn_payer(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> AgentsAutomationPayer:
         return await self._payer(

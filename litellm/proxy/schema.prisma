@@ -2544,13 +2544,15 @@ model LiteLLM_BackgroundResponseCreator {
 model LiteLLM_AgentsAutomationCreator {
   automation_id         String   @id
   upstream_url          String
+  upstream_origin       String
   create_context        Json
   last_invocation_id    String?
   scheduled_runs_done   Boolean  @default(false)
+  earlier_payers        Json     @default("[]")
   created_at            DateTime @default(now())
   poll_lease_expires_at DateTime @default(now())
 
-  @@index([poll_lease_expires_at], map: "idx_agents_automation_creator_poll_lease")
+  @@index([upstream_origin, poll_lease_expires_at], map: "idx_agents_automation_creator_due")
 }
 
 model LiteLLM_AgentsAutomationRun {
@@ -2568,13 +2570,14 @@ model LiteLLM_AgentsAutomationWatch {
   watch_id               String   @id
   session_id             String
   upstream_url           String
+  upstream_origin        String
   create_context         Json
   created_from           Int
   created_before         Int
   sweep_lease_expires_at DateTime
   created_at             DateTime @default(now())
 
-  @@index([sweep_lease_expires_at], map: "idx_agents_automation_watch_sweep_lease")
+  @@index([upstream_origin, sweep_lease_expires_at], map: "idx_agents_automation_watch_due")
 }
 
 model LiteLLM_Lens {

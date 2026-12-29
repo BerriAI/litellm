@@ -4,9 +4,11 @@ SET LOCAL lock_timeout = '10s';
 CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationCreator" (
     "automation_id" TEXT NOT NULL,
     "upstream_url" TEXT NOT NULL,
+    "upstream_origin" TEXT NOT NULL,
     "create_context" JSONB NOT NULL,
     "last_invocation_id" TEXT,
     "scheduled_runs_done" BOOLEAN NOT NULL DEFAULT false,
+    "earlier_payers" JSONB NOT NULL DEFAULT '[]',
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "poll_lease_expires_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -14,7 +16,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationCreator" (
 );
 
 -- CreateIndex
-CREATE INDEX IF NOT EXISTS "idx_agents_automation_creator_poll_lease" ON "LiteLLM_AgentsAutomationCreator"("poll_lease_expires_at");
+CREATE INDEX IF NOT EXISTS "idx_agents_automation_creator_due" ON "LiteLLM_AgentsAutomationCreator"("upstream_origin", "poll_lease_expires_at");
 
 -- CreateTable
 CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationRun" (
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationWatch" (
     "watch_id" TEXT NOT NULL,
     "session_id" TEXT NOT NULL,
     "upstream_url" TEXT NOT NULL,
+    "upstream_origin" TEXT NOT NULL,
     "create_context" JSONB NOT NULL,
     "created_from" INTEGER NOT NULL,
     "created_before" INTEGER NOT NULL,
@@ -48,4 +51,4 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationWatch" (
 );
 
 -- CreateIndex
-CREATE INDEX IF NOT EXISTS "idx_agents_automation_watch_sweep_lease" ON "LiteLLM_AgentsAutomationWatch"("sweep_lease_expires_at");
+CREATE INDEX IF NOT EXISTS "idx_agents_automation_watch_due" ON "LiteLLM_AgentsAutomationWatch"("upstream_origin", "sweep_lease_expires_at");

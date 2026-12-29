@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import posixpath
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -19,6 +18,8 @@ from litellm.constants import (
     OPENAI_AGENTS_AUTOMATION_FINISHED_SWEEP_INTERVAL_SECONDS,
     OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS,
     OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_SWEEP_BATCHES,
+    OPENAI_AGENTS_AUTOMATION_UNREADABLE_RETRY_SECONDS,
     OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP,
     OPENAI_AGENTS_LIST_PAGE_LIMIT,
 )
@@ -34,6 +35,8 @@ from .openai_agents_automation_store import (
     AgentsAutomationWatchStore,
     InvokerUnread,
     LeasedAgentsAutomation,
+    UnreadableRow,
+    upstream_origin,
 )
 from .openai_agents_turn_billing import AgentsApiGet, AgentsTurnStart
 
@@ -50,24 +53,6 @@ _GONE_STATUS_CODE: Final = 404
 _FETCH_ERRORS: Final = (httpx.HTTPError, openai.OpenAIError, LiteLLMOpenAIError)
 
 
-class _ContentPart(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    text: str | None = None
-
-
-class _TargetMessage(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    content: tuple[_ContentPart, ...] | str = ()
-
-    @property
-    def texts(self) -> tuple[str, ...]:
-        if isinstance(self.content, str):
-            return (self.content,) if self.content else ()
-        return tuple(part.text for part in self.content if part.text)
-
-
 class _TargetAgent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -78,12 +63,13 @@ class _Target(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
-    input: tuple[_TargetMessage, ...] = ()
     agent: _TargetAgent | None = None
 
-    @property
-    def input_texts(self) -> frozenset[str]:
-        return frozenset(itertools.chain.from_iterable(message.texts for message in self.input))
+
+class _SessionStart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    created_at: int
 
 
 class _Automation(BaseModel):
@@ -298,7 +284,7 @@ def changed_agents_automation(
     )
 
 
-_BodyT = TypeVar("_BodyT", _InvocationsPage, _Invocation, _Automation, _AutomationsPage)
+_BodyT = TypeVar("_BodyT", _InvocationsPage, _Invocation, _AutomationsPage, _SessionStart)
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,11 +315,6 @@ _AUTOMATION_GONE: Final = _AutomationGone()
 
 _InvocationsRead: TypeAlias = _InvocationsPage | _AutomationGone | _ReadFailed
 _Walk: TypeAlias = _WalkedTo | _AutomationGone
-
-
-def _origin(url: str) -> tuple[str, str, int | None]:
-    parsed: Final = httpx.URL(url)
-    return (parsed.scheme, parsed.host, parsed.port)
 
 
 def _now() -> datetime:
@@ -411,16 +392,14 @@ def _scheduled_one_time_run(invocation: _Invocation) -> bool:
 
 
 def _run_turn_start(
-    creator: AgentsAutomationCreator, session_id: str, created_at: int, target: _Target
+    creator: AgentsAutomationCreator, session_id: str, created_at: int, starts_new_session: bool
 ) -> AgentsTurnStart:
-    starts_new_session: Final = target.type == _NEW_SESSION_TARGET
     return AgentsTurnStart(
         base_url=creator.upstream_url,
         session_id=session_id,
         started_at=created_at,
         agent=None,
         scope_headers=MappingProxyType(dict(creator.scope_headers)),
-        input_texts=target.input_texts if starts_new_session else frozenset(),
         started_by_notification=not starts_new_session,
     )
 
@@ -440,6 +419,8 @@ class OpenAIAgentsAutomationSweep:
     delete_waits_seconds: tuple[float, ...] = OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS
     run_retention_seconds: float = OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS
     finished_sweep_interval_seconds: float = OPENAI_AGENTS_AUTOMATION_FINISHED_SWEEP_INTERVAL_SECONDS
+    unreadable_retry_seconds: float = OPENAI_AGENTS_AUTOMATION_UNREADABLE_RETRY_SECONDS
+    sweep_batches: int = OPENAI_AGENTS_AUTOMATION_SWEEP_BATCHES
 
     async def sweep(self) -> None:
         try:
@@ -450,7 +431,7 @@ class OpenAIAgentsAutomationSweep:
 
     async def bill_before_delete(self, automation_id: str) -> None:
         leased: Final = await self.creators.find(automation_id)
-        if leased is None or _origin(leased.creator.upstream_url) != _origin(self.api_base):
+        if leased is None or upstream_origin(leased.creator.upstream_url) != upstream_origin(self.api_base):
             return
         creator: Final = leased.creator
         listed: Final = await self._invocations_after(creator, leased.last_invocation_id)
@@ -506,27 +487,47 @@ class OpenAIAgentsAutomationSweep:
     async def _sweep(self) -> None:
         now: Final = self.now()
         await self.runs.prune(now - timedelta(seconds=self.run_retention_seconds))
-        api_origin: Final = _origin(self.api_base)
-        due: Final = await self.creators.due(now, self.automations_per_sweep)
-        here: Final = tuple(leased for leased in due if _origin(leased.creator.upstream_url) == api_origin)
-        until: Final = now + timedelta(seconds=self.lease_seconds)
-        taken: Final = await asyncio.gather(
-            *(self.creators.take_lease(leased.creator.automation_id, now, until) for leased in here)
-        )
-        _ = await asyncio.gather(
-            *(self._sweep_automation(leased) for leased, took in zip(here, taken, strict=True) if took)
-        )
-        await self._sweep_watches(now)
+        origin: Final = upstream_origin(self.api_base)
+        await self._sweep_automations(origin, self.sweep_batches)
+        await self._sweep_watches(origin, now)
 
-    async def _sweep_watches(self, now: datetime) -> None:
-        api_origin: Final = _origin(self.api_base)
-        due: Final = await self.watches.due(now, self.automations_per_sweep)
-        here: Final = tuple(watch for watch in due if _origin(watch.upstream_url) == api_origin)
-        until: Final = now + timedelta(seconds=self.lease_seconds)
-        taken: Final = await asyncio.gather(*(self.watches.take_lease(watch.watch_id, now, until) for watch in here))
+    async def _sweep_automations(self, origin: str, batches_left: int) -> None:
+        now: Final = self.now()
+        due: Final = await self.creators.due(origin, now, self.automations_per_sweep)
+        leases: Final = tuple(self._lease(row, now) for row in due)
+        taken: Final = await asyncio.gather(*(self.creators.take_lease(key, now, until) for key, until in leases))
         _ = await asyncio.gather(
-            *(self._record_watched(watch) for watch, took in zip(here, taken, strict=True) if took)
+            *(
+                self._sweep_automation(row)
+                for row, took in zip(due, taken, strict=True)
+                if took and isinstance(row, LeasedAgentsAutomation)
+            )
         )
+        if len(due) == self.automations_per_sweep and batches_left > 1:
+            await self._sweep_automations(origin, batches_left - 1)
+
+    async def _sweep_watches(self, origin: str, now: datetime) -> None:
+        due: Final = await self.watches.due(origin, now, self.automations_per_sweep)
+        leases: Final = tuple(self._lease(row, now) for row in due)
+        taken: Final = await asyncio.gather(*(self.watches.take_lease(key, now, until) for key, until in leases))
+        _ = await asyncio.gather(
+            *(
+                self._record_watched(row)
+                for row, took in zip(due, taken, strict=True)
+                if took and isinstance(row, AgentsAutomationWatch)
+            )
+        )
+
+    def _lease(
+        self, row: LeasedAgentsAutomation | AgentsAutomationWatch | UnreadableRow, now: datetime
+    ) -> tuple[str, datetime]:
+        match row:
+            case LeasedAgentsAutomation(creator=creator):
+                return creator.automation_id, now + timedelta(seconds=self.lease_seconds)
+            case AgentsAutomationWatch(watch_id=watch_id):
+                return watch_id, now + timedelta(seconds=self.lease_seconds)
+            case UnreadableRow(key=key):
+                return key, now + timedelta(seconds=self.unreadable_retry_seconds)
 
     async def _record_watched(self, watch: AgentsAutomationWatch) -> None:
         created: Final = await agent_created_automations(
@@ -640,16 +641,20 @@ class OpenAIAgentsAutomationSweep:
                 invocation.id,
             )
             return True
-        target: Final = await self._target(creator, invocation)
-        if target is None:
-            return False
+        match await self._starts_new_session(creator, invocation, session_id):
+            case None:
+                return False
+            case _AutomationGone():
+                return True
+            case bool() as starts_new_session:
+                pass
         payer: Final = await self._payer(creator, invocation)
         if payer is None:
             return False
         match await self.runs.claim(creator.automation_id, invocation.id):
             case Claimed():
                 return await self._bill_claimed(
-                    payer, _run_turn_start(payer, session_id, invocation.created_at, target), invocation
+                    payer, _run_turn_start(payer, session_id, invocation.created_at, starts_new_session), invocation
                 )
             case ClaimedBefore():
                 return True
@@ -658,11 +663,11 @@ class OpenAIAgentsAutomationSweep:
 
     async def _payer(self, creator: AgentsAutomationCreator, invocation: _Invocation) -> AgentsAutomationCreator | None:
         if invocation.source.type == _SCHEDULED_RUN_SOURCE:
-            return creator
+            return creator.payer_at(invocation.created_at)
         invoker: Final = await self.runs.invoker(invocation.id)
         if isinstance(invoker, InvokerUnread):
             return None
-        return creator if invoker is None else creator.billed_to(invoker)
+        return creator.payer_at(invocation.created_at) if invoker is None else creator.billed_to(invoker)
 
     async def _bill_claimed(
         self, creator: AgentsAutomationCreator, turn_start: AgentsTurnStart, invocation: _Invocation
@@ -689,21 +694,25 @@ class OpenAIAgentsAutomationSweep:
             return False
         return True
 
-    async def _target(self, creator: AgentsAutomationCreator, invocation: _Invocation) -> _Target | None:
+    async def _starts_new_session(
+        self, creator: AgentsAutomationCreator, invocation: _Invocation, session_id: str
+    ) -> bool | _AutomationGone | None:
         scheduled: Final = invocation.source.automation
         if invocation.source.type == _SCHEDULED_RUN_SOURCE and scheduled is not None:
-            return scheduled.target
-        read: Final = await self._read(creator, f"agents/automations/{creator.automation_id}", _Automation)
-        if isinstance(read, _Automation):
-            return read.target
-        verbose_proxy_logger.warning(
-            "OpenAI Agents passthrough: could not read the target of automation %s for run %s, a later sweep "
-            "retries: %s",
-            creator.automation_id,
-            invocation.id,
-            "the automation is gone" if isinstance(read, _AutomationGone) else read.reason,
-        )
-        return None
+            return scheduled.target.type == _NEW_SESSION_TARGET
+        match await self._read(creator, f"agents/sessions/{session_id}", _SessionStart):
+            case _SessionStart(created_at=created_at):
+                return created_at >= invocation.created_at
+            case _AutomationGone() as gone:
+                return gone
+            case _ReadFailed(reason=reason):
+                verbose_proxy_logger.warning(
+                    "OpenAI Agents passthrough: could not read session %s of run %s, a later sweep retries: %s",
+                    session_id,
+                    invocation.id,
+                    reason,
+                )
+                return None
 
     async def _invocations(self, creator: AgentsAutomationCreator, after: str | None) -> _InvocationsRead:
         cursor: Final = "" if after is None else f"&after={quote(after, safe='')}"

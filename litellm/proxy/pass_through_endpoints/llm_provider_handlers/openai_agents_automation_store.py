@@ -1,15 +1,19 @@
 import asyncio
-import itertools
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeVar
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+import httpx
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
+from litellm.constants import (
+    BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS,
+)
 from litellm.repositories.table_repositories import (
     AgentsAutomationCreatorRepository,
     AgentsAutomationRunRepository,
@@ -23,6 +27,17 @@ from ..background_response_settlement import CLAIM_UNRECORDED, CLAIMED, CLAIMED_
 
 _MAX_KEY_ROTATION_HOPS: Final = 16
 _PENDING_RUNS_READ: Final = 20
+_DEFAULT_PORTS: Final = MappingProxyType({"https": 443, "http": 80})
+
+
+def upstream_origin(url: str) -> str:
+    parsed: Final = httpx.URL(url)
+    return f"{parsed.scheme}://{parsed.host}:{parsed.port or _DEFAULT_PORTS.get(parsed.scheme, 0)}"
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadableRow:
+    key: str
 
 
 class AgentsAutomationPayer(BaseModel):
@@ -33,6 +48,16 @@ class AgentsAutomationPayer(BaseModel):
     key_id: str | None = None
 
 
+class EarlierPayer(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    until: int
+    payer: AgentsAutomationPayer
+
+
+_EARLIER_PAYERS: Final = TypeAdapter(tuple[EarlierPayer, ...])
+
+
 class AgentsAutomationCreator(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -41,10 +66,22 @@ class AgentsAutomationCreator(BaseModel):
     scope_headers: Mapping[str, str]
     context: BackgroundResponseCreateContext
     key_id: str | None = None
+    earlier_payers: tuple[EarlierPayer, ...] = ()
 
     @property
     def payer(self) -> AgentsAutomationPayer:
         return AgentsAutomationPayer(scope_headers=self.scope_headers, context=self.context, key_id=self.key_id)
+
+    def payer_at(self, created_at: int) -> "AgentsAutomationCreator":
+        earlier: Final = next(
+            (
+                earlier.payer
+                for earlier in sorted(self.earlier_payers, key=lambda earlier: earlier.until)
+                if created_at < earlier.until
+            ),
+            None,
+        )
+        return self if earlier is None else self.billed_to(earlier)
 
     def billed_to(self, payer: AgentsAutomationPayer) -> "AgentsAutomationCreator":
         return self.model_copy(
@@ -70,11 +107,14 @@ class _CreatorRow(Protocol):
     def last_invocation_id(self) -> str | None: ...
     @property
     def scheduled_runs_done(self) -> bool: ...
+    @property
+    def earlier_payers(self) -> object: ...
 
 
 class _NewCreatorRow(TypedDict):
     automation_id: ReadOnly[str]
     upstream_url: ReadOnly[str]
+    upstream_origin: ReadOnly[str]
     create_context: ReadOnly[object]
 
 
@@ -86,7 +126,8 @@ class _NotAfter(TypedDict):
     lte: ReadOnly[datetime]
 
 
-class _LeaseLapsed(TypedDict):
+class _DueCreators(TypedDict):
+    upstream_origin: ReadOnly[str]
     poll_lease_expires_at: ReadOnly[_NotAfter]
 
 
@@ -113,6 +154,7 @@ class _ScheduledRunsDone(TypedDict):
 
 class _Reassigned(TypedDict):
     create_context: ReadOnly[object]
+    earlier_payers: ReadOnly[object]
     scheduled_runs_done: ReadOnly[bool]
     poll_lease_expires_at: ReadOnly[datetime]
 
@@ -122,7 +164,7 @@ class AgentsAutomationCreatorTable(Protocol):
 
     def find_unique(self, *, where: _CreatorKey) -> Awaitable[_CreatorRow | None]: ...
 
-    def find_many(self, *, where: _LeaseLapsed, take: int, order: _LeaseOrder) -> Awaitable[Sequence[_CreatorRow]]: ...
+    def find_many(self, *, where: _DueCreators, take: int, order: _LeaseOrder) -> Awaitable[Sequence[_CreatorRow]]: ...
 
     def update_many(
         self, *, data: _Lease | _Cursor | _ScheduledRunsDone | _Reassigned, where: _CreatorKey | _UnleasedCreator
@@ -136,7 +178,7 @@ class AgentsAutomationCreatorStore(Protocol):
 
     async def find(self, automation_id: str) -> LeasedAgentsAutomation | None: ...
 
-    async def due(self, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation]: ...
+    async def due(self, origin: str, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation | UnreadableRow]: ...
 
     async def take_lease(self, automation_id: str, now: datetime, until: datetime) -> bool: ...
 
@@ -146,7 +188,9 @@ class AgentsAutomationCreatorStore(Protocol):
 
     async def mark_scheduled_runs_done(self, automation_id: str) -> None: ...
 
-    async def reassign(self, automation_id: str, payer: AgentsAutomationPayer, at: datetime) -> None: ...
+    async def reassign(
+        self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
+    ) -> None: ...
 
     async def retire(self, automation_id: str) -> None: ...
 
@@ -165,32 +209,38 @@ def _json(data: Mapping[str, object]) -> object:
     return Json(dict(data))
 
 
+def _json_list(data: Sequence[object]) -> object:
+    from prisma import Json  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
+
+    return Json(list(data))
+
+
 def _stored_payer(payer: AgentsAutomationPayer) -> object:
     return _json(payer.model_dump(mode="json"))
 
 
-def _leased(row: _CreatorRow) -> tuple[LeasedAgentsAutomation, ...]:
+def _leased(row: _CreatorRow) -> LeasedAgentsAutomation | UnreadableRow:
     try:
         stored: Final = AgentsAutomationPayer.model_validate(row.create_context)
+        earlier_payers: Final = _EARLIER_PAYERS.validate_python(row.earlier_payers)
     except ValidationError:
         verbose_proxy_logger.warning(
-            "OpenAI Agents passthrough: automation %s has a creator row this version cannot read, so its runs stay "
-            "unbilled",
+            "OpenAI Agents passthrough: automation %s has a creator row this version cannot read, so a later sweep "
+            "retries it",
             row.automation_id,
         )
-        return ()
-    return (
-        LeasedAgentsAutomation(
-            creator=AgentsAutomationCreator(
-                automation_id=row.automation_id,
-                upstream_url=row.upstream_url,
-                scope_headers=stored.scope_headers,
-                context=stored.context,
-                key_id=stored.key_id,
-            ),
-            last_invocation_id=row.last_invocation_id,
-            scheduled_runs_done=row.scheduled_runs_done,
+        return UnreadableRow(key=row.automation_id)
+    return LeasedAgentsAutomation(
+        creator=AgentsAutomationCreator(
+            automation_id=row.automation_id,
+            upstream_url=row.upstream_url,
+            scope_headers=stored.scope_headers,
+            context=stored.context,
+            key_id=stored.key_id,
+            earlier_payers=earlier_payers,
         ),
+        last_invocation_id=row.last_invocation_id,
+        scheduled_runs_done=row.scheduled_runs_done,
     )
 
 
@@ -206,6 +256,7 @@ class PrismaAgentsAutomationCreatorStore:
         new_row: Final = _NewCreatorRow(
             automation_id=creator.automation_id,
             upstream_url=creator.upstream_url,
+            upstream_origin=upstream_origin(creator.upstream_url),
             create_context=_stored_payer(creator.payer),
         )
         await self._query(
@@ -220,19 +271,20 @@ class PrismaAgentsAutomationCreatorStore:
             None,
             f"look up the creator of automation {automation_id}",
         )
-        return None if row is None else next(iter(_leased(row)), None)
+        leased: Final = None if row is None else _leased(row)
+        return leased if isinstance(leased, LeasedAgentsAutomation) else None
 
-    async def due(self, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation]:
+    async def due(self, origin: str, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation | UnreadableRow]:
         rows: Final = await self._query(
             lambda table: table.find_many(
-                where=_LeaseLapsed(poll_lease_expires_at=_NotAfter(lte=now)),
+                where=_DueCreators(upstream_origin=origin, poll_lease_expires_at=_NotAfter(lte=now)),
                 take=limit,
                 order=_LeaseOrder(poll_lease_expires_at="asc"),
             ),
             (),
             "list the automations whose runs are due a billing sweep",
         )
-        return tuple(itertools.chain.from_iterable(_leased(row) for row in rows))
+        return tuple(_leased(row) for row in rows)
 
     async def take_lease(self, automation_id: str, now: datetime, until: datetime) -> bool:
         taken: Final = await self._query(
@@ -272,11 +324,23 @@ class PrismaAgentsAutomationCreatorStore:
             f"record that automation {automation_id} has no scheduled run left",
         )
 
-    async def reassign(self, automation_id: str, payer: AgentsAutomationPayer, at: datetime) -> None:
+    async def reassign(self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime) -> None:
+        current: Final = await self.find(automation_id)
+        if current is None:
+            return
+        kept: Final = tuple(
+            earlier
+            for earlier in current.creator.earlier_payers
+            if earlier.until > changed_at - OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS
+        )
+        earlier_payers: Final = (*kept, EarlierPayer(until=changed_at, payer=current.creator.payer))
         await self._query(
             lambda table: table.update_many(
                 data=_Reassigned(
-                    create_context=_stored_payer(payer), scheduled_runs_done=False, poll_lease_expires_at=at
+                    create_context=_stored_payer(payer),
+                    earlier_payers=_json_list(tuple(earlier.model_dump(mode="json") for earlier in earlier_payers)),
+                    scheduled_runs_done=False,
+                    poll_lease_expires_at=at,
                 ),
                 where=_CreatorKey(automation_id=automation_id),
             ),
@@ -534,6 +598,7 @@ class _NewWatchRow(TypedDict):
     watch_id: ReadOnly[str]
     session_id: ReadOnly[str]
     upstream_url: ReadOnly[str]
+    upstream_origin: ReadOnly[str]
     create_context: ReadOnly[object]
     created_from: ReadOnly[int]
     created_before: ReadOnly[int]
@@ -544,7 +609,8 @@ class _WatchKey(TypedDict):
     watch_id: ReadOnly[str]
 
 
-class _WatchLeaseLapsed(TypedDict):
+class _DueWatches(TypedDict):
+    upstream_origin: ReadOnly[str]
     sweep_lease_expires_at: ReadOnly[_NotAfter]
 
 
@@ -561,14 +627,22 @@ class _WatchLease(TypedDict):
     sweep_lease_expires_at: ReadOnly[datetime]
 
 
+class _WatchRecheck(TypedDict):
+    created_from: ReadOnly[int]
+    created_before: ReadOnly[int]
+    sweep_lease_expires_at: ReadOnly[datetime]
+
+
 class AgentsAutomationWatchTable(Protocol):
     def create_many(self, data: Sequence[_NewWatchRow], *, skip_duplicates: bool) -> Awaitable[int]: ...
 
     def find_many(
-        self, *, where: _WatchLeaseLapsed, take: int, order: _WatchLeaseOrder
+        self, *, where: _DueWatches, take: int, order: _WatchLeaseOrder
     ) -> Awaitable[Sequence[_WatchRow]]: ...
 
-    def update_many(self, *, data: _WatchLease, where: _UnleasedWatch) -> Awaitable[int]: ...
+    def update_many(
+        self, *, data: _WatchLease | _WatchRecheck, where: _UnleasedWatch | _WatchKey
+    ) -> Awaitable[int]: ...
 
     def delete_many(self, *, where: _WatchKey) -> Awaitable[int]: ...
 
@@ -576,9 +650,11 @@ class AgentsAutomationWatchTable(Protocol):
 class AgentsAutomationWatchStore(Protocol):
     async def watch(self, watch: AgentsAutomationWatch, sweep_after: datetime) -> None: ...
 
-    async def due(self, now: datetime, limit: int) -> Sequence[AgentsAutomationWatch]: ...
+    async def due(self, origin: str, now: datetime, limit: int) -> Sequence[AgentsAutomationWatch | UnreadableRow]: ...
 
     async def take_lease(self, watch_id: str, now: datetime, until: datetime) -> bool: ...
+
+    async def recheck(self, watch_id: str, created_from: int, created_before: int, at: datetime) -> None: ...
 
     async def forget(self, watch_id: str) -> None: ...
 
@@ -591,25 +667,23 @@ def _proxy_watch_table() -> AgentsAutomationWatchTable | None:
     return AgentsAutomationWatchRepository(prisma_client).table
 
 
-def _watch(row: _WatchRow) -> tuple[AgentsAutomationWatch, ...]:
+def _watch(row: _WatchRow) -> AgentsAutomationWatch | UnreadableRow:
     try:
         payer: Final = AgentsAutomationPayer.model_validate(row.create_context)
     except ValidationError:
         verbose_proxy_logger.warning(
-            "OpenAI Agents passthrough: session %s has an automation watch this version cannot read, so the "
-            "automations its turn created stay unbilled",
+            "OpenAI Agents passthrough: session %s has an automation watch this version cannot read, so a later "
+            "sweep retries it",
             row.session_id,
         )
-        return ()
-    return (
-        AgentsAutomationWatch(
-            watch_id=row.watch_id,
-            session_id=row.session_id,
-            upstream_url=row.upstream_url,
-            payer=payer,
-            created_from=row.created_from,
-            created_before=row.created_before,
-        ),
+        return UnreadableRow(key=row.watch_id)
+    return AgentsAutomationWatch(
+        watch_id=row.watch_id,
+        session_id=row.session_id,
+        upstream_url=row.upstream_url,
+        payer=payer,
+        created_from=row.created_from,
+        created_before=row.created_before,
     )
 
 
@@ -623,6 +697,7 @@ class PrismaAgentsAutomationWatchStore:
             watch_id=watch.watch_id,
             session_id=watch.session_id,
             upstream_url=watch.upstream_url,
+            upstream_origin=upstream_origin(watch.upstream_url),
             create_context=_stored_payer(watch.payer),
             created_from=watch.created_from,
             created_before=watch.created_before,
@@ -635,17 +710,17 @@ class PrismaAgentsAutomationWatchStore:
             "leaves them unbilled",
         )
 
-    async def due(self, now: datetime, limit: int) -> Sequence[AgentsAutomationWatch]:
+    async def due(self, origin: str, now: datetime, limit: int) -> Sequence[AgentsAutomationWatch | UnreadableRow]:
         rows: Final = await self._query(
             lambda table: table.find_many(
-                where=_WatchLeaseLapsed(sweep_lease_expires_at=_NotAfter(lte=now)),
+                where=_DueWatches(upstream_origin=origin, sweep_lease_expires_at=_NotAfter(lte=now)),
                 take=limit,
                 order=_WatchLeaseOrder(sweep_lease_expires_at="asc"),
             ),
             (),
             "list the turns whose automations no worker recorded",
         )
-        return tuple(itertools.chain.from_iterable(_watch(row) for row in rows))
+        return tuple(_watch(row) for row in rows)
 
     async def take_lease(self, watch_id: str, now: datetime, until: datetime) -> bool:
         taken: Final = await self._query(
@@ -657,6 +732,16 @@ class PrismaAgentsAutomationWatchStore:
             f"take the sweep lease of automation watch {watch_id}",
         )
         return taken > 0
+
+    async def recheck(self, watch_id: str, created_from: int, created_before: int, at: datetime) -> None:
+        await self._query(
+            lambda table: table.update_many(
+                data=_WatchRecheck(created_from=created_from, created_before=created_before, sweep_lease_expires_at=at),
+                where=_WatchKey(watch_id=watch_id),
+            ),
+            0,
+            f"set automation watch {watch_id} to list its turn's automations again once OpenAI's list catches up",
+        )
 
     async def forget(self, watch_id: str) -> None:
         await self._query(
