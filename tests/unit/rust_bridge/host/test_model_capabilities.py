@@ -7,8 +7,8 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils.fallback_generalizations import get_fallback_generalization_rules
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, adopt_model_cost_map
-from litellm.litellm_core_utils.model_cost_table import changed_in_place
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.rust_bridge.host.model_capabilities import anthropic_model_capabilities, model_cost_document
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -187,30 +187,32 @@ def test_the_cache_key_holds_the_entries_it_names(monkeypatch: pytest.MonkeyPatc
     assert held != same_content
 
 
-class _CollectableTable(dict[str, object]):
+class _Collectable(dict[str, object]):
     pass
 
 
-def test_a_reloaded_model_map_frees_the_maps_it_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_reloaded_model_map_frees_the_maps_and_rows_it_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "claude-test-reloaded-map"
     monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
-    replaced: list[weakref.ref[_CollectableTable]] = []
+    tables: list[weakref.ref[_Collectable]] = []
+    rows: list[weakref.ref[_Collectable]] = []
     answers: list[object] = []
     reasoning_per_reload: Final = (True, False, True, False)
 
     for supports_reasoning in reasoning_per_reload:
-        table = _CollectableTable(
-            {model: {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": supports_reasoning}}
-        )
-        replaced.append(weakref.ref(table))
-        _ = adopt_model_cost_map(table)
-        del table
+        row = _Collectable(litellm_provider="anthropic", mode="chat", supports_reasoning=supports_reasoning)
+        table = _Collectable({model: row})
+        tables.append(weakref.ref(table))
+        rows.append(weakref.ref(row))
+        publish(table)
+        del table, row
         answers.append(anthropic_model_capabilities(model, "anthropic")["supports_reasoning"])
 
     _ = gc.collect()
 
     assert answers == list(reasoning_per_reload)
-    assert [ref() is not None for ref in replaced] == [False, False, False, True]
+    assert [ref() is not None for ref in tables] == [False, False, False, True]
+    assert [ref() is not None for ref in rows] == [False, False, False, True]
 
 
 def test_model_cost_document_carries_the_live_rows_and_the_active_rules(monkeypatch: pytest.MonkeyPatch) -> None:
