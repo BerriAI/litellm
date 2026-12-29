@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.env_utils import (
     get_env_float_in_range,
     get_env_float_or_none,
     get_env_int,
+    get_env_int_in_range,
     get_env_int_or_none,
 )
 
@@ -104,3 +105,33 @@ def test_float_in_range_keeps_values_inside_the_range_and_falls_back_otherwise(
     monkeypatch.setenv("ENV_UTILS_TEST_FRACTION", raw)
 
     assert get_env_float_in_range("ENV_UTILS_TEST_FRACTION", 0.25, 0.01, 1.0) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0", 0), ("4", 4), ("8", 8)],
+)
+def test_int_in_range_accepts_inclusive_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_log: pytest.LogCaptureFixture,
+    raw: str,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("ENV_UTILS_TEST_INT_RANGE", raw)
+
+    assert get_env_int_in_range("ENV_UTILS_TEST_INT_RANGE", 3, 0, 8) == expected
+    assert _logged_messages(litellm_log) == []
+
+
+@pytest.mark.parametrize("raw", ["-1", "9"])
+def test_int_in_range_rejects_out_of_range_values(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_log: pytest.LogCaptureFixture,
+    raw: str,
+) -> None:
+    monkeypatch.setenv("ENV_UTILS_TEST_INT_RANGE", raw)
+
+    assert get_env_int_in_range("ENV_UTILS_TEST_INT_RANGE", 3, 0, 8) == 3
+    assert _logged_messages(litellm_log) == [
+        f"ENV_UTILS_TEST_INT_RANGE={raw} is outside the supported range [0, 8]. Falling back to 3."
+    ]
