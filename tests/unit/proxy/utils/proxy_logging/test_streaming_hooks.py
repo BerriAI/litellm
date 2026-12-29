@@ -1272,7 +1272,7 @@ async def test_post_call_response_headers_hook_merges_callback_headers(
     out = await proxy_logging.post_call_response_headers_hook(
         data={}, user_api_key_dict=make_user_api_key_auth(), response=response
     )
-    assert out == {"X-One": "1", "X-Two": "2", "X-Common": "second", "X-Three": "3"}
+    assert out == {"x-one": "1", "x-two": "2", "x-common": "second", "x-three": "3"}
 
 
 @pytest.mark.asyncio

@@ -159,7 +159,9 @@ async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> M
         pytest.param({"x-cjk": "\u4e2d", "x-ok": "1"}, {"x-ok": "1"}, id="unencodable-dropped"),
         pytest.param({5: "a", b"x-bytes": "b", "x-ok": "1"}, {"x-ok": "1"}, id="non-string-names-dropped"),
         pytest.param(
-            {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-ok": "1"}, {"x-ok": "1"}, id="unsafe-names-dropped"
+            {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-ok": "1"},
+            {"x-ok": "1"},
+            id="unsafe-names-dropped",
         ),
         pytest.param({"X-Once": "1", "x-once": "2"}, {"x-once": "2"}, id="one-callback-two-spellings"),
     ],

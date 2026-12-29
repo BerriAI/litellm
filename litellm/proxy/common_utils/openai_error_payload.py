@@ -316,9 +316,7 @@ def callback_response_headers(
     returned: Mapping[str, object],
 ) -> dict[str, str]:  # mutable-ok: routes merge these into their own headers
     named: Final = {name.lower(): value for name, value in _string_named(returned).items()}
-    return {
-        name: value for name, value in sendable_headers(named).items() if name not in UNSAFE_PROXY_RESPONSE_HEADERS
-    }
+    return {name: value for name, value in sendable_headers(named).items() if name not in UNSAFE_PROXY_RESPONSE_HEADERS}
 
 
 def _is_sendable_header(name: str, value: str) -> bool:
