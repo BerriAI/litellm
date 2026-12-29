@@ -1140,6 +1140,39 @@ async def test_quick_requests_ahead_do_not_take_away_the_30s_owed_after_a_slow_c
 
 
 @pytest.mark.asyncio
+async def test_hung_request_sent_after_a_slow_call_ended_does_not_hold_the_next_one_past_30s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    lock: Final = asyncio.Lock()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    async with session_turn(lock, holders, "session", MCPHeaderDeadline()):
+        holders["session"].extend(240.0)
+        now[0] = 45.0
+
+    now[0] = 50.0
+    hung: Final = MCPHeaderDeadline()
+    now[0] = 50.5
+    async with session_turn(lock, holders, "session", hung):
+        now[0] = 52.0
+        queued: Final = MCPHeaderDeadline()
+
+        async def take_turn() -> float:
+            async with session_turn(lock, holders, "session", queued):
+                return queued.end
+
+        waiting: Final = asyncio.create_task(take_turn())
+        await asyncio.sleep(0)
+        assert (hung.end, queued.end) == (80.0, 82.0)
+        now[0] = 80.0
+    assert await waiting == 82.0
+
+
+@pytest.mark.asyncio
 async def test_waiting_behind_quick_requests_only_keeps_30s_from_arrival(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 

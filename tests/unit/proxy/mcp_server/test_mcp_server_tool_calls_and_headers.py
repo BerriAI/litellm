@@ -12775,7 +12775,9 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
         slow, _, _ = post(call("slow"))
         await asyncio.wait_for(slow_started.wait(), timeout=5)
         waiting, sent, upload = post(call(request_id, "x" * argument_size))
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(5):
+            while len(mcp_server._waiting_requests._waiting[session_id]) < 2:
+                await asyncio.sleep(0)
         cancel, _, _ = post({"method": "notifications/cancelled", "params": {"requestId": cancelled_id}})
         await asyncio.wait_for(cancel, timeout=5)
         assert upload.await_count == 1, "A waiting request must not be buffered in full"

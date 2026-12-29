@@ -65,7 +65,7 @@ class MCPHeaderDeadline:
         self._initial = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
         self._own_end = self._initial
         self._has_upstream_timeout = False
-        self._answered_in_time = False
+        self._holds_up_others = True
         self._slow_call_ended = float("-inf")
         self._holder: Callable[[], MCPHeaderDeadline | None] = lambda: None
 
@@ -78,7 +78,7 @@ class MCPHeaderDeadline:
 
     @property
     def extended(self) -> bool:
-        return not self._answered_in_time and self.end > self._initial
+        return self._holds_up_others and self.end > self._initial
 
     def extend(self, timeout: float, *, listing: bool = False) -> None:
         now: Final = asyncio.get_running_loop().time()
@@ -97,8 +97,14 @@ class MCPHeaderDeadline:
             self._own_end = now + _HEADER_TIMEOUT
         previous: Final = self._holder()
         if previous is not None:
-            self._slow_call_ended = now if previous.extended else previous._slow_call_ended
+            self._slow_call_ended = previous._slow_call_ended
         self._holder = lambda: None
+
+    def end_turn(self) -> None:
+        now: Final = asyncio.get_running_loop().time()
+        if self.extended and now >= self._initial:
+            self._slow_call_ended = now
+        self._holds_up_others = False
 
     async def wait(self, ready: asyncio.Future[_T]) -> _T:
         loop: Final = asyncio.get_running_loop()
@@ -108,7 +114,8 @@ class MCPHeaderDeadline:
                 raise asyncio.TimeoutError
             # The end can move while we sleep, but never to less than 30s from now.
             await asyncio.wait({ready}, timeout=min(remaining, _HEADER_TIMEOUT))
-        self._answered_in_time = loop.time() < self._initial
+        if loop.time() < self._initial:
+            self._holds_up_others = False
         return ready.result()
 
 
@@ -124,7 +131,10 @@ async def session_turn(
     async with lock:
         turn.start_turn()
         holders[session_id] = turn  # rebind-ok: records whose turn it is
-        yield
+        try:
+            yield
+        finally:
+            turn.end_turn()
 
 
 @dataclass(eq=False, slots=True)
