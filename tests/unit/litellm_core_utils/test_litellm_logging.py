@@ -21811,3 +21811,83 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_starts_in", ("async_logging_hook", "async_log_success_event"))
+@pytest.mark.parametrize("setting", ("global", "request", "off"))
+async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_logging_object(
+    monkeypatch: pytest.MonkeyPatch, setting: str, fallback_starts_in: str
+) -> None:
+    prompt: Final = [{"role": "user", "content": "made-up prompt"}]
+    delivered: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
+
+    def start_attempt() -> None:
+        logging_obj.update_environment_variables(
+            model="gpt-5.4-mini",
+            user="",
+            optional_params={},
+            litellm_params={"proxy_server_request": {"body": {"messages": prompt}}},
+        )
+        logging_obj.pre_call(input=prompt, api_key="made-up-key", additional_args={})
+
+    class StartsTheFallback(CustomLogger):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            if fallback_starts_in == "async_logging_hook":
+                start_attempt()
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, dict)
+            payload["end_user"] = "named-by-hook"
+            return {**{key: value for key, value in kwargs.items() if key != "dropped_by_hook"}, "hooked": True}, result
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            if fallback_starts_in == "async_log_success_event":
+                start_attempt()
+
+    class Records(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put(
+                json.dumps(
+                    {key: kwargs.get(key) for key in ("messages", "input", "litellm_params", "hooked")},
+                    default=str,
+                )
+            )
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", setting == "global")
+    logging_obj: Final = LitellmLogging(
+        model="claude-haiku-5-5",
+        messages=prompt,
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="refused-then-rescued",
+        function_id="refused-then-rescued",
+        dynamic_async_success_callbacks=[StartsTheFallback(), Records()],
+        kwargs={"turn_off_message_logging": True} if setting == "request" else {},
+    )
+    start_attempt()
+    logging_obj.model_call_details["dropped_by_hook"] = True
+
+    await logging_obj.async_success_handler(
+        result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=1, total_tokens=1)),
+        start_time=datetime.datetime.now(),
+        end_time=datetime.datetime.now(),
+    )
+
+    assert delivered.qsize() == 1
+    logged: Final = delivered.get_nowait()
+    assert json.loads(logged)["hooked"] is True
+    assert ("made-up prompt" in logged) is (setting == "off")
+    shared: Final = logging_obj.model_call_details
+    assert shared["messages"] == prompt
+    assert shared["hooked"] is True and "dropped_by_hook" not in shared
+    assert shared["standard_logging_object"]["end_user"] == "named-by-hook"
+    assert ("made-up prompt" in json.dumps(shared["standard_logging_object"], default=str)) is (setting == "off")

@@ -1,0 +1,168 @@
+import json
+import uuid
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Semaphore
+from typing import Final
+
+import pytest
+import yaml
+from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.openai_wire import responses_reply
+from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, Wire, wire_server
+from pydantic import JsonValue
+
+pytestmark: Final = pytest.mark.shares_worker_state
+
+_LOGGERS: Final = """
+import json
+import os
+
+import httpx
+
+from litellm.integrations.custom_logger import CustomLogger
+
+
+async def _post(path, body):
+    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+        (await client.post(os.environ["LOG_SINK_URL"] + path, content=json.dumps(body, default=str))).raise_for_status()
+
+
+class WaitsForTheFallback(CustomLogger):
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        await _post("/wait-for-fallback", {})
+
+
+class Records(CustomLogger):
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        await _post(
+            "/logged",
+            {
+                "messages": kwargs.get("messages"),
+                "input": kwargs.get("input"),
+                "request_body": ((kwargs.get("litellm_params") or {}).get("proxy_server_request") or {}).get("body"),
+                "standard_logging_object": kwargs.get("standard_logging_object"),
+            },
+        )
+
+
+waits = WaitsForTheFallback()
+records = Records()
+"""
+
+
+def _event(payload: Mapping[str, JsonValue]) -> bytes:
+    return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _refused_stream(model: str) -> Reply:
+    message: Final[dict[str, JsonValue]] = {
+        "id": f"msg_{uuid.uuid4().hex}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 11, "output_tokens": 1},
+    }
+    delta: Final[dict[str, JsonValue]] = {
+        "stop_reason": "refusal",
+        "stop_sequence": None,
+        "stop_details": {"type": "refusal", "category": None, "explanation": "declined"},
+    }
+    return Reply(
+        content_type="text/event-stream",
+        chunks=(
+            _event({"type": "message_start", "message": message}),
+            _event({"type": "message_delta", "delta": delta, "usage": {"output_tokens": 2}}),
+            _event({"type": "message_stop"}),
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Rig:
+    proxy: Gateway
+    provider: Wire
+    sink: Wire
+
+    def logged(self) -> tuple[Mapping[str, JsonValue], ...]:
+        return tuple(json.loads(request.body) for request in self.sink.drain() if request.target == "/logged")
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
+    directory: Final = tmp_path_factory.mktemp("fallback-message-redaction")
+    fallback_started: Final = Semaphore(0)
+
+    def answer(request: Request) -> Reply:
+        body: Final = json.loads(request.body)
+        if request.target == "/v1/messages":
+            return _refused_stream(body["model"])
+        fallback_started.release()
+        return responses_reply(uuid.uuid4().hex, body["model"], "answered by the fallback", stream=body["stream"])
+
+    def collect(request: Request) -> Reply:
+        if request.target == "/wait-for-fallback":
+            assert fallback_started.acquire(timeout=20)
+        return Reply()
+
+    with wire_server(answer) as provider, wire_server(collect) as sink, gateway_from_environment() as gateway:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["model_list"] = [
+            {
+                "model_name": name,
+                "litellm_params": {"model": model, "api_base": base, "api_key": "synthetic-provider-key"},
+            }
+            for name, model, base in (
+                ("refuses", "anthropic/claude-haiku-5-5", provider.url),
+                ("answers", "openai/gpt-5.4-mini", provider.url + "/v1"),
+            )
+        ]
+        config["litellm_settings"].update(
+            {"callbacks": ["fallback_loggers.waits", "fallback_loggers.records"], "no_log_mode": "redact"}
+        )
+        _ = (directory / "fallback_loggers.py").write_text(_LOGGERS)
+        path: Final = directory / "fallback-message-redaction.yaml"
+        _ = path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, directory, {"LOG_SINK_URL": sink.url}, config=path) as proxy:
+            yield _Rig(proxy=proxy, provider=provider, sink=sink)
+
+
+@pytest.mark.parametrize(
+    ("headers", "extra", "redacted"),
+    (
+        pytest.param({"x-litellm-enable-message-redaction": "true"}, {}, True, id="message-redaction"),
+        pytest.param({}, {"no-log": True}, True, id="no-log-redact-mode"),
+        pytest.param({}, {}, False, id="unredacted"),
+    ),
+)
+def test_a_stream_answered_by_a_content_policy_fallback_logs_the_request_as_configured(
+    rig: _Rig, headers: Mapping[str, str], extra: Mapping[str, JsonValue], redacted: bool
+) -> None:
+    for _ in range(3):
+        marker: Final = f"made-up-prompt-{uuid.uuid4().hex}"
+        response: Final = rig.proxy.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": "refuses",
+                "max_tokens": 64,
+                "stream": True,
+                "messages": [{"role": "user", "content": marker}],
+                "content_policy_fallbacks": [{"refuses": ["answers"]}],
+                **extra,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert "answered by the fallback" in response.text
+        sent: Final = tuple((request.target, marker in request.body.decode()) for request in rig.provider.drain())
+        assert sent == (("/v1/messages", True), ("/v1/responses", True))
+
+        events: Final = eventually(rig.logged, bool, seconds=30)
+        assert len(events) == 1, events
+        assert (marker not in json.dumps(events[0])) is redacted, events[0]

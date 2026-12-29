@@ -4254,6 +4254,23 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
+    def _redacted_stream_log(self) -> "Logging":
+        """A content policy fallback can take over a stream while its log is still being delivered, and it writes
+        its own request into the shared call details, so a redacted stream log is delivered from its own copy."""
+        redacts_stream: Final = self.stream is True and should_redact_message_logging(self.model_call_details)
+        return self.attempt_scoped_copy() if redacts_stream else self
+
+    def _share_log_changes(self, before: Mapping[str, object], log: "Logging") -> None:
+        """The sync and failure callbacks still read the shared call details after this log."""
+        if log is self:
+            return
+        after: Final = log._model_call_details_view
+        for key in before.keys() - after.keys():
+            self.model_call_details.pop(key, None)
+        self.model_call_details.update(
+            (key, value) for key, value in after.items() if key not in before or before[key] is not value
+        )
+
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
         logged_marker: Final = self._model_call_details_view.get("async_failure_logged_attempt")
@@ -6366,52 +6383,57 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         self._snapshot_held_sync_success()
+        delivery: Final = self._redacted_stream_log()
+        details_before_redaction: Final = MappingProxyType({**delivery.model_call_details})
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
-                model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
+                model_call_details=delivery.model_call_details,
                 result=result,
             )
         )
+        self._share_log_changes(details_before_redaction, delivery)
+        details_before_hooks: Final = MappingProxyType({**delivery.model_call_details})
 
         ## LOGGING HOOK ##
 
         hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
+        prepared: Final = _LogHookRun(details=delivery.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
-            self.model_call_details,
-            functools.partial(self._async_logging_hook_start, prepared),
+            delivery.model_call_details,
+            functools.partial(delivery._async_logging_hook_start, prepared),
             include_v2=include_v2,
-            owner=self,
+            owner=delivery,
             args=HookArgs(
-                request=self.model_call_details,
+                request=delivery.model_call_details,
                 result=result,
                 start_time=start_time,
                 end_time=end_time,
-                logging_obj=self,
+                logging_obj=delivery,
             ),
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
-        self.model_call_details = call_details_for_callbacks(self.model_call_details)
+        delivery.model_call_details = call_details_for_callbacks(delivery.model_call_details)
+        self._share_log_changes(details_before_hooks, delivery)
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
 
         await _deliver_attempt_ended(
             delivery_callbacks,
-            self.model_call_details,
-            functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
+            delivery.model_call_details,
+            functools.partial(delivery._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
             include_v2,
-            self,
+            delivery,
             HookArgs(
-                request=self.model_call_details,
+                request=delivery.model_call_details,
                 result=result,
                 start_time=start_time,
                 end_time=end_time,
                 outcome=Outcome.success,
-                logging_obj=self,
+                logging_obj=delivery,
             ),
         )
         if not self.stream:
