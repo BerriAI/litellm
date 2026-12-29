@@ -30,6 +30,10 @@ VERTEX_AI_LYRIA_MODELS: Final = (
     "vertex_ai_beta/lyria-3-clip-preview",
 )
 UNLISTED_GEMINI_MODEL: Final = "gemini/litellm-test-composer"
+HOUSE_JINGLE: Final = "house-jingle"
+HOUSE_JINGLE_MODEL: Final = "gemini/litellm-test-house-jingle"
+VERTEX_AI_HOUSE_JINGLE_MODEL: Final = "vertex_ai/gemini-litellm-test-house-jingle"
+TEXT_GEMINI_MODEL: Final = "gemini/gemini-3.8-flash"
 VOICE_MODEL: Final = "custom_openai/litellm-test-voice"
 UNLISTED_MODEL: Final = "custom_openai/litellm-test-unlisted"
 SPOKEN_REPLY: Final = {
@@ -133,6 +137,36 @@ ROUTER_SURFACES: Final = (
 
 def _router_serving(model: str) -> Router:
     return Router(model_list=[{"model_name": model, "litellm_params": {"model": model, "api_key": "test-key"}}])
+
+
+def _house_jingle_priced_through_model_info(model: str, base_model: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": HOUSE_JINGLE,
+                "litellm_params": {"model": model, "api_key": "test-key"},
+                "model_info": {"base_model": base_model},
+            }
+        ]
+    )
+
+
+def _house_jingle_priced_through_litellm_params(model: str, base_model: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": HOUSE_JINGLE,
+                "litellm_params": {"model": model, "api_key": "test-key", "base_model": base_model},
+            }
+        ]
+    )
+
+
+PricedRouter: TypeAlias = Callable[[str, str], Router]
+BASE_MODEL_SOURCES: Final = (
+    pytest.param(_house_jingle_priced_through_model_info, id="model_info-base_model"),
+    pytest.param(_house_jingle_priced_through_litellm_params, id="litellm_params-base_model"),
+)
 
 
 @pytest.fixture(autouse=True)
@@ -308,6 +342,75 @@ async def test_gemini_model_missing_from_the_cost_map_reaches_upstream_behind_a_
     router: Final = _router_serving("gemini/*")
 
     reply: Final = await bridge(router, model)
+
+    assert upstream.call_count == 1
+    assert "La la la" in str(reply)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(("bridge", "endpoint"), ROUTER_BRIDGES)
+@pytest.mark.parametrize("priced_router", BASE_MODEL_SOURCES)
+@pytest.mark.parametrize(
+    ("deployment_model", "base_model", "audio_endpoint"),
+    [
+        pytest.param(HOUSE_JINGLE_MODEL, LYRIA_MODEL, "/v1/chat/completions", id="gemini-lyria"),
+        pytest.param(HOUSE_JINGLE_MODEL, "lyria-3.5", "/v1/chat/completions", id="unprefixed-gemini-lyria"),
+        pytest.param(HOUSE_JINGLE_MODEL, TTS_MODEL, "/v1/chat/completions", id="gemini-tts"),
+        pytest.param(VERTEX_AI_HOUSE_JINGLE_MODEL, "vertex_ai/lyria-002", "/v1/audio/speech", id="vertex_ai-lyria"),
+        pytest.param(
+            "custom_openai/litellm-test-house-jingle",
+            LYRIA_MODEL,
+            "/v1/chat/completions",
+            id="openai-compatible-deployment-gemini-lyria",
+        ),
+    ],
+)
+async def test_deployment_billed_as_a_model_that_always_returns_audio_is_refused_before_any_upstream_call(
+    respx_mock: respx.MockRouter,
+    bridge: RouterBridge,
+    endpoint: str,
+    priced_router: PricedRouter,
+    deployment_model: str,
+    base_model: str,
+    audio_endpoint: str,
+) -> None:
+    upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
+    router: Final = priced_router(deployment_model, base_model)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as refusal:
+        await bridge(router, HOUSE_JINGLE)
+
+    assert refusal.value.status_code == 400
+    assert (
+        f"{deployment_model} returns audio, which {endpoint} cannot carry. Call {audio_endpoint} to get the audio."
+    ) in str(refusal.value)
+    assert upstream.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("priced_router", BASE_MODEL_SOURCES)
+async def test_chat_completions_still_returns_the_song_from_a_deployment_billed_as_lyria(
+    respx_mock: respx.MockRouter, priced_router: PricedRouter
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
+    router: Final = priced_router(HOUSE_JINGLE_MODEL, LYRIA_MODEL)
+
+    response: Final = await router.acompletion(model=HOUSE_JINGLE, messages=[{"role": "user", "content": "Sing"}])
+
+    assert upstream.call_count == 1
+    assert response.choices[0].message.audio is not None
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("bridge", ROUTER_SURFACES)
+@pytest.mark.parametrize("priced_router", BASE_MODEL_SOURCES)
+async def test_deployment_billed_as_a_text_gemini_model_reaches_upstream(
+    respx_mock: respx.MockRouter, bridge: RouterBridge, priced_router: PricedRouter
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
+    router: Final = priced_router(HOUSE_JINGLE_MODEL, TEXT_GEMINI_MODEL)
+
+    reply: Final = await bridge(router, HOUSE_JINGLE)
 
     assert upstream.call_count == 1
     assert "La la la" in str(reply)
