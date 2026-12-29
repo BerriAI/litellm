@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import {
   AlertDialog,
@@ -14,6 +15,8 @@ import { formatFullTimestamp } from "@/components/shared/table_cells";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
+import { useZodForm } from "@/lib/forms/useZodForm";
+import { changeReviewSchema } from "./change-review/schema";
 import { ChangeError, ChangeValue, ChangeWarning, Fold, Loading, StateBadge } from "./ChangeFeedback";
 import {
   type AgentName,
@@ -120,17 +123,19 @@ function useSavedVersions(resourceId: string, enabled: boolean) {
 
 function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen, onEdit }: BodyProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [note, setNote] = useState("");
+  const { control, handleSubmit } = useZodForm(changeReviewSchema, { defaultValues: { note: "" } });
+  const { field: note } = useController({ control, name: "note" });
   const noteId = useId();
   const action = useChangeAction(() => onAgentChanged(row.resource_id));
   const blocked = action.busy || Boolean(action.failure?.reloadFirst);
   const restorable = admin && row.status === "deployed" && row.config ? row.version : null;
   const stale = row.status === "proposed" && row.made_from !== row.current_version;
   const { versions, listed } = useSavedVersions(row.resource_id, restorable !== null);
-  const decide = (deploy: boolean) => {
-    const decision = { type: "decide", id: row.id, deploy, note } as const;
-    action.send(decision);
-  };
+  const decide = (deploy: boolean) =>
+    handleSubmit(({ note }) => {
+      const decision = { type: "decide", id: row.id, deploy, note } as const;
+      action.send(decision);
+    });
   const restore = (source: number, expected: number) => {
     const request = { type: "restore", agentId: row.resource_id, source, expected } as const;
     action.send(request, (restored) => onOpen(restored.id));
@@ -148,20 +153,14 @@ function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen,
         <>
           <Field className="gap-1">
             <FieldLabel htmlFor={noteId}>{t("note")}</FieldLabel>
-            <Textarea
-              id={noteId}
-              value={note}
-              maxLength={2000}
-              disabled={blocked}
-              onChange={(e) => setNote(e.target.value)}
-            />
+            <Textarea id={noteId} value={note.value} maxLength={2000} disabled={blocked} onChange={note.onChange} />
           </Field>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" disabled={blocked || !note.trim()} onClick={() => decide(false)}>
+            <Button variant="outline" disabled={blocked || !note.value.trim()} onClick={decide(false)}>
               {t("reject")}
             </Button>
             {row.actions.includes("deploy") && (
-              <Button disabled={blocked} onClick={() => decide(true)}>
+              <Button disabled={blocked} onClick={decide(true)}>
                 {action.busy ? t("sending") : t("deploy")}
               </Button>
             )}

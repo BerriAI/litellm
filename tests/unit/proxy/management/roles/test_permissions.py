@@ -15,7 +15,7 @@ TEMPLATES: Final = {
     "MCP Viewer": {"mcp.server.read"},
     "MCP Operator": {*INSPECTOR, "mcp.server.limits.update"},
     "MCP Auditor": {*INSPECTOR, "mcp.logs.read", "mcp.audit.read"},
-    "MCP Security Reviewer": {*INSPECTOR, "mcp.submission.read", "mcp.submission.decide"},
+    "MCP Security Reviewer": {*INSPECTOR, "mcp.submission.read", "mcp.submission.approve"},
     "MCP Admin": {
         *INSPECTOR,
         "mcp.server.limits.update",
@@ -23,9 +23,11 @@ TEMPLATES: Final = {
         "mcp.server.connection.update",
         "mcp.server.create",
         "mcp.server.delete",
-        "mcp.toolset.write",
+        "mcp.toolset.create",
+        "mcp.toolset.update",
+        "mcp.toolset.delete",
         "mcp.submission.read",
-        "mcp.submission.decide",
+        "mcp.submission.approve",
         "mcp.logs.read",
         "mcp.audit.read",
     },
@@ -41,11 +43,12 @@ def test_every_permission_is_described() -> None:
     assert all(info.description for info in PERMISSIONS.values())
 
 
-def test_permissions_that_can_reach_beyond_their_name_are_marked_trusted() -> None:
-    assert {permission.value for permission, info in PERMISSIONS.items() if info.trusted} == {
+def test_permissions_that_can_reach_beyond_their_name_are_marked_sensitive() -> None:
+    assert {permission.value for permission, info in PERMISSIONS.items() if info.sensitive} == {
         "mcp.server.connection.update",
         "mcp.server.create",
-        "mcp.toolset.write",
+        "mcp.toolset.create",
+        "mcp.toolset.update",
         "guardrail.test",
         "guardrail.create",
         "guardrail.update",
