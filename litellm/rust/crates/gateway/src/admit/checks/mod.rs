@@ -8,6 +8,7 @@
 #[macro_use]
 mod fields;
 
+mod api;
 mod body;
 mod caller;
 mod config;
@@ -22,8 +23,8 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) use body::{end_user_id, fields as body_fields};
-pub(super) use head::is_messages;
+pub(super) use api::Api;
+pub(super) use body::fields as body_fields;
 pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
@@ -46,15 +47,20 @@ impl Reason {
 pub(super) type Authentication = Result<Authenticated<RustRows>, litellm_gateway_auth::Error>;
 pub(super) type Fields = Map<String, Value>;
 
+/// The first stage: the API of a request whose config and head the Rust app reads as Python does.
+pub(super) fn head(admit: &Admit, request: &Parts) -> Result<Api, Reason> {
+    if let Some(reason) = config::settings(admit, request) {
+        return Err(reason);
+    }
+    let api = head::route(admit, request)?;
+    head::forwarded_for(admit, request)
+        .or_else(|| head::headers(admit, request, api))
+        .or_else(|| head::unsendable_forwarded_header(admit, request))
+        .map_or(Ok(api), Err)
+}
+
 type CallerCheck = fn(&Admit, &Parts, &Authentication) -> Option<Reason>;
 
-pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
-    config::settings,
-    head::route,
-    head::forwarded_for,
-    head::headers,
-    head::unsendable_forwarded_header,
-];
 /// A scrape of `/metrics` reads no caller and no body here, since the metrics app checks its
 /// allowlists and credential itself: in front of Python it goes to Python, and standalone it is
 /// put to the config and to the address its allowlist reads.
