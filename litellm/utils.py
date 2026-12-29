@@ -2681,7 +2681,6 @@ def _subscription_plan(args: tuple[object, ...], kwargs: Mapping[str, object]) -
 
 
 def _subscription_first(call: _LoggedCall) -> _LoggedCall:
-    @wraps(call)
     def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
         plan: Final = _subscription_plan(args, kwargs)
         return call(*args, **kwargs) if plan is None else plan.run(lambda request: call(*args, **request))
@@ -2692,7 +2691,6 @@ def _subscription_first(call: _LoggedCall) -> _LoggedCall:
 def _async_subscription_first(call: _LoggedCall) -> _LoggedCall:
     run: Final = cast("Callable[..., Awaitable[object]]", call)  # cast-ok: only decorates coroutine functions
 
-    @wraps(call)
     async def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
         plan: Final = _subscription_plan(args, kwargs)
         return await (run(*args, **kwargs) if plan is None else plan.arun(lambda request: run(*args, **request)))
@@ -2706,8 +2704,8 @@ def client(original_function):
     Rules: Final = litellm_utils.Rules
     rules_obj: Final = Rules()
 
-    @_subscription_first
     @wraps(original_function)
+    @_subscription_first
     def wrapper(*args, **kwargs):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
@@ -2991,8 +2989,8 @@ def client(original_function):
                 )  # DO NOT MAKE THREADED - router retry fallback relies on this!
             raise e
 
-    @_async_subscription_first
     @wraps(original_function)
+    @_async_subscription_first
     async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
