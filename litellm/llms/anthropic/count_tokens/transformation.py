@@ -8,7 +8,7 @@ import copy
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import chain, dropwhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -204,6 +204,10 @@ def _needs_chat_translation(translate_contentless_turns: bool, message: Mapping[
 
 def _is_system_role(message: Mapping[str, object]) -> bool:
     return message.get("role") == "system"
+
+
+def _has_system_turn_after_the_first_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(map(_is_system_role, dropwhile(_is_system_role, messages)))
 
 
 def _counts_blank_text_as_chat_sends_it(messages: Sequence[Mapping[str, object]]) -> bool:
@@ -422,6 +426,7 @@ def anthropic_fields_for_chat_tool_use(
     messages_are_converse_turns: bool = False,
     *,
     translate_contentless_turns: bool = True,
+    translate_later_system_turns: bool = False,
 ) -> AnthropicCountFields | ChatCountTranslationError | None:
     counted_tools: Final = tools or ()
     lifts_system: Final = messages_are_converse_turns and any(map(_is_system_role, messages))
@@ -431,6 +436,7 @@ def anthropic_fields_for_chat_tool_use(
         and not any(map(partial(_needs_chat_translation, translate_contentless_turns), messages))
         and (messages_are_converse_turns or not _counts_blank_text_as_chat_sends_it(messages))
         and not (lifts_system and all(map(_is_system_role, messages)))
+        and not (translate_later_system_turns and _has_system_turn_after_the_first_turn(messages))
     )
     if counts_untranslated:
         return _fields_with_system_lifted(messages, system, tools) if lifts_system else None
@@ -552,6 +558,7 @@ async def anthropic_count_fields(
     messages_are_converse_turns: bool = False,
     *,
     translate_contentless_turns: bool = True,
+    translate_later_system_turns: bool = False,
 ) -> AnthropicCountFields | ChatCountTranslationError | None:
     if messages_format != "openai":
         return None
@@ -564,6 +571,7 @@ async def anthropic_count_fields(
         chat_params,
         messages_are_converse_turns,
         translate_contentless_turns=translate_contentless_turns,
+        translate_later_system_turns=translate_later_system_turns,
     )
 
 

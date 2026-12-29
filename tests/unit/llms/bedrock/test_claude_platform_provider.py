@@ -1304,31 +1304,64 @@ def test_chat_completion_claude_platform_signs_in_the_region_its_host_names():
     assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
 
 
+_STRICT_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "strict": True,
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("claude_platform_count_env")
-async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_chat_sends():
+@pytest.mark.parametrize(
+    ("chat_messages", "tools"),
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "system", "content": "Answer in one sentence."},
+                {"role": "user", "content": "Go ahead."},
+            ],
+            [_STRICT_WEATHER_TOOL],
+            id="system-between-turns-with-strict-tool",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "system", "content": "Answer in one sentence."},
+                {"role": "user", "content": "Go ahead."},
+            ],
+            None,
+            id="system-between-turns-without-tools",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "user", "content": "Go ahead."},
+                {"role": "system", "content": "Answer in one sentence."},
+            ],
+            None,
+            id="system-last-without-tools",
+        ),
+    ],
+)
+async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_chat_sends(
+    chat_messages: list[dict], tools: list[dict] | None
+):
     import litellm
 
-    chat_messages: Final = [
-        {"role": "user", "content": "What is the weather in Lyon?"},
-        {"role": "assistant", "content": "Let me check."},
-        {"role": "system", "content": "Answer in one sentence."},
-        {"role": "user", "content": "Go ahead."},
-    ]
-    strict_tool: Final = {
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Get the weather for a city",
-            "strict": True,
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-        },
-    }
     chat_requests: list[dict] = []
     litellm.completion(
         model="bedrock/claude_platform/claude-sonnet-4-6",
         messages=chat_messages,
-        tools=[strict_tool],
+        **({"tools": tools} if tools else {}),
         max_tokens=10,
         client=_sync_gateway_client(chat_requests, lambda url, headers, data: _anthropic_response(url)),
         workspace_id="wrkspc_test",
@@ -1339,7 +1372,7 @@ async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_ch
         {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
         lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
         messages=chat_messages,
-        tools=[strict_tool],
+        tools=tools,
         messages_format="openai",
     )
 
@@ -1348,7 +1381,7 @@ async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_ch
     count_body: Final = count_requests[0]["body"]
     assert count_body["messages"] == chat_body["messages"]
     assert count_body.get("system") == chat_body.get("system")
-    assert count_body["tools"] == chat_body["tools"]
+    assert count_body.get("tools") == chat_body.get("tools")
 
 
 @pytest.mark.asyncio
