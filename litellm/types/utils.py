@@ -1347,6 +1347,10 @@ class ChoiceLogprobs(OpenAIObject):
         return getattr(self, key)
 
 
+class RebuiltStreamLogprobs(ChoiceLogprobs, frozen=True):
+    """Logprobs joined from a stream's chunks, which describe the provider's text and not a rewritten copy of it"""
+
+
 def _sdk_logprobs_as_dict(logprobs: object) -> object:
     if isinstance(logprobs, ChoiceLogprobs) or not isinstance(logprobs, BaseModel):
         return logprobs
@@ -3191,6 +3195,9 @@ class TranscriptionResponse(OpenAIObject):
 
     def set_audio_transcription_duration(self, duration: float) -> None:
         self._hidden_params["audio_transcription_duration"] = duration
+
+    def set_audio_transcription_billed_seconds(self, seconds: float) -> None:
+        self._hidden_params["audio_transcription_billed_seconds"] = seconds
 
     def report_duration_usage_when_provider_sent_none(self, duration: object) -> None:
         if self.usage is None and isinstance(duration, (int, float)) and duration > 0:

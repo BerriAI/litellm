@@ -99,9 +99,7 @@ def _deny(params: JsonRpc) -> Reply:
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     """One owned proxy per module: every F credential is registered at runtime with a fresh core."""
-    with canary_rig(
-        tmp_path_factory.mktemp("canary-mcp"), environment={"LITELLM_ENABLE_ROLES": "false"}, upstream=_tool_call
-    ) as value:
+    with canary_rig(tmp_path_factory.mktemp("canary-mcp"), upstream=_tool_call) as value:
         yield value
 
 

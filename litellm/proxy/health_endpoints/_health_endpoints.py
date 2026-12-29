@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_logger, verbose_proxy_logger
 from litellm.constants import HEALTH_CHECK_TIMEOUT_SECONDS, PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS
 from litellm.integrations.SlackAlerting.ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
@@ -64,6 +64,8 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    AWS_CREDENTIAL_AND_REGION_PARAMS,
+    STORED_CREDENTIAL_PARAM,
     VERTEX_TARGET_PARAMS,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -170,7 +172,10 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     param
     for param in _BANNED_REQUEST_BODY_PARAMS
-    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
+    if param not in VERTEX_TARGET_PARAMS
+    and param not in AWS_CREDENTIAL_AND_REGION_PARAMS
+    and param not in CustomPricingLiteLLMParams.model_fields
+    and param != STORED_CREDENTIAL_PARAM
 )
 
 
@@ -2074,7 +2079,7 @@ async def _database_status_within_probe_deadline(database: Database) -> Literal[
 async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
     unreachable: Final = await database.unreachable_pools(DB_READINESS_CHECK_TIMEOUT_SECONDS)
     for failure in unreachable:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "_db_health_readiness_check: the %s database pool is unreachable: %s", failure.pool, failure.cause
         )
     return "disconnected" if unreachable else "connected"
