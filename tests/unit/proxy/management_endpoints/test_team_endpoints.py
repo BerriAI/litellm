@@ -21627,6 +21627,7 @@ def _wire_team_move(
     stack: ExitStack,
     *,
     moved_tokens: Sequence[str] = (),
+    late_tokens: Sequence[str] = (),
     key_write_error: Exception | None = None,
     committed_after_read: Mapping[str, object] = MappingProxyType({}),
 ) -> _TeamRowStore:
@@ -21646,6 +21647,7 @@ def _wire_team_move(
         store, prisma.db.litellm_teamtable, moved_tokens, key_write_error
     )
     prisma.tx.return_value.__aexit__.return_value = None
+    prisma.writer_db.query_raw = AsyncMock(return_value=[{"token": token} for token in late_tokens])
     stack.enter_context(
         patch(  # test-quality-ok: update_team reads orgs through this module-level import; no seam to inject
             "litellm.proxy.management_endpoints.team_endpoints.get_org_object", AsyncMock(return_value=None)
@@ -21664,9 +21666,10 @@ async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_e
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     moved = ("moved-key", "key-storing-no-organization")
+    late = ("key-created-during-the-move",)
     handling, peer = UserApiKeyCache(), UserApiKeyCache()
     for cache in (handling, peer):
-        for token in (*moved, "key-of-another-team"):
+        for token in (*moved, *late, "key-of-another-team"):
             await cache.async_set_cache(
                 key=AuthObject.virtual_key(token), value=UserAPIKeyAuth(token=token, org_id="org-1"), ttl=60
             )
@@ -21674,7 +21677,7 @@ async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_e
     monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
 
     with ExitStack() as stack:
-        store = _wire_team_move(stack, moved_tokens=moved)
+        store = _wire_team_move(stack, moved_tokens=moved, late_tokens=late)
         stack.enter_context(patch.object(proxy_server, "user_api_key_cache", handling))
         await update_team(
             data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
@@ -21684,7 +21687,8 @@ async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_e
 
     assert store.row["organization_id"] is None
     for cache in (handling, peer):
-        assert [await cache.async_get_cache(key=AuthObject.virtual_key(token)) for token in moved] == [None, None]
+        for token in (*moved, *late):
+            assert await cache.async_get_cache(key=AuthObject.virtual_key(token)) is None
         assert await cache.async_get_cache(key=AuthObject.virtual_key("key-of-another-team")) is not None
 
 

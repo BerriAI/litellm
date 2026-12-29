@@ -249,8 +249,10 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 )
 from litellm.proxy.management_helpers.team_organization_move import (
     AuthorizedOrganization,
+    TeamKeysMoved,
     TeamOrganizationChange,
     TeamOrganizationMoved,
+    move_late_team_keys,
     move_team_keys,
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
@@ -1728,7 +1730,7 @@ def _team_update_tx(
 @dataclass(frozen=True, slots=True)
 class _WrittenTeam:
     row: "prisma_models.LiteLLM_TeamTable | None"
-    stale_key_tokens: tuple[str, ...] = ()
+    moved_keys: TeamKeysMoved | None = None
 
 
 def _raise_team_changed_during_update() -> NoReturn:
@@ -1760,7 +1762,7 @@ async def _write_team_update(
             moved: Final = (
                 await move_team_keys(locking_tx, team_id, organization_change)
                 if organization_change is not None
-                else ()
+                else None
             )
             if isinstance(moved, TeamOrganizationMoved):
                 _raise_team_changed_during_update()
@@ -1771,7 +1773,7 @@ async def _write_team_update(
             )
             return _WrittenTeam(
                 row=await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard),
-                stale_key_tokens=moved,
+                moved_keys=moved,
             )
     return _WrittenTeam(
         row=await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
@@ -3429,9 +3431,10 @@ async def update_team(
             else None,
         )
         team_row: Final = written_team.row
-        if written_team.stale_key_tokens:
+        moved_keys: Final = written_team.moved_keys
+        if moved_keys is not None and moved_keys.stale_tokens:
             await delete_cache_key_objects(
-                hashed_tokens=written_team.stale_key_tokens,
+                hashed_tokens=moved_keys.stale_tokens,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
             )
@@ -3453,6 +3456,17 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        late_key_tokens: Final = (
+            await move_late_team_keys(prisma_client.writer_db, data.team_id, moved_keys)
+            if moved_keys is not None
+            else ()
+        )
+        if late_key_tokens:
+            await delete_cache_key_objects(
+                hashed_tokens=late_key_tokens,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
         if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
             await evict_and_broadcast(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),

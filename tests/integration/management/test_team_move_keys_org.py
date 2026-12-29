@@ -253,7 +253,7 @@ def _release_with(holder: psycopg.Connection[tuple[object, ...]], team: str, org
     holder.commit()
 
 
-def _move(proxy: Gateway, team: str, organization: str, key: str | None = None) -> httpx.Response:
+def _move(proxy: Gateway, team: str, organization: str | None, key: str | None = None) -> httpx.Response:
     return proxy.request("POST", "/team/update", {"team_id": team, "organization_id": organization}, key=key)
 
 
@@ -303,6 +303,87 @@ def test_a_key_rotated_while_the_move_waits_for_it_still_moves(gateway: Gateway)
         assert _stored_organization(gateway, rotated) == new
 
 
+@contextmanager
+def _committed_move(
+    gateway: Gateway, pool: ThreadPoolExecutor, team: str, organization: str | None
+) -> Iterator[Future[httpx.Response]]:
+    """A move whose transaction has committed, which the team's advisory lock keeps from going on and answering."""
+    with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (team,))
+        move: Final = pool.submit(_move, gateway, team, organization)
+        eventually(lambda: _team_organization(gateway, team), lambda current: current == organization)
+        yield move
+
+
+def _store_organization(organization: str, *keys: str) -> None:
+    for key in keys:
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET organization_id = %s WHERE token = %s',
+            (organization, sha256(key.encode()).hexdigest()),
+        )
+
+
+@pytest.mark.parametrize("joins", (pytest.param(True, id="another-organization"), pytest.param(False, id="none")))
+def test_a_key_created_while_its_team_moves_follows_the_team(gateway: Gateway, peer: Gateway, joins: bool) -> None:
+    """Storing a key references the organization read from its team, so it waits for whoever holds that row."""
+    with gateway.scenario() as scenario, ThreadPoolExecutor(2) as pool:
+        model: Final = scenario.model()
+        old: Final = scenario.organization()
+        new: Final = scenario.organization() if joins else None
+        team: Final = scenario.team(organization_id=old)
+        charged_after_the_move: Final = (
+            new if joins else _charged_organization(gateway, _served_request(gateway, model, scenario.key()))
+        )
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            holder.execute('SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE organization_id = %s FOR UPDATE', (old,))
+            creation: Final = pool.submit(scenario.key, team_id=team)
+            eventually(lambda: _updates_waiting_on_a_lock(gateway), lambda waiting: waiting == 1)
+            with _committed_move(gateway, pool, team, new) as move:
+                holder.rollback()
+                key: Final = creation.result()
+                assert _stored_organization(gateway, key) == old
+                for proxy in (gateway, peer):
+                    _served_request(proxy, model, key)
+                assert not move.done()
+
+        assert move.result().status_code == 200, move.result().text
+        assert _stored_organization(gateway, key) == new
+        after: Final = tuple(
+            eventually(
+                lambda proxy=proxy: _charged_organization(gateway, _served_request(proxy, model, key)),
+                lambda organization: organization == charged_after_the_move,
+                seconds=_KEY_CACHE_OUTLIVES_SECONDS,
+                return_last_on_timeout=True,
+            )
+            for proxy in (gateway, peer)
+        )
+        assert after == (charged_after_the_move, charged_after_the_move)
+
+
+def test_keys_created_during_a_move_stay_when_the_team_has_moved_back(gateway: Gateway) -> None:
+    """The move waits for its destination here, and may hold neither the team nor the key while it does."""
+    with gateway.scenario() as scenario, ThreadPoolExecutor(1) as pool:
+        old: Final = scenario.organization()
+        new: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=old)
+        key: Final = scenario.key(team_id=team)
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            with _committed_move(gateway, pool, team, new) as move:
+                _store_organization(old, key)
+                holder.execute(
+                    'SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE organization_id = %s FOR UPDATE', (new,)
+                )
+            eventually(lambda: _updates_waiting_on_a_lock(gateway), lambda waiting: waiting == 1)
+            holder.execute('SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id = %s FOR UPDATE NOWAIT', (team,))
+            holder.execute('SELECT 1 FROM "LiteLLM_VerificationToken" WHERE team_id = %s FOR UPDATE NOWAIT', (team,))
+            _release_with(holder, team, old)
+
+        assert move.result().status_code == 200, move.result().text
+        assert (_team_organization(gateway, team), _stored_organization(gateway, key)) == (old, old)
+
+
 def test_a_move_waiting_for_its_destination_holds_no_team_or_key_locks(gateway: Gateway) -> None:
     """The budget reset locks organizations before keys, so a move that held keys while waiting for the
     organization would deadlock with it."""
@@ -324,7 +405,10 @@ def test_a_move_waiting_for_its_destination_holds_no_team_or_key_locks(gateway: 
         assert (_team_organization(gateway, team), _stored_organization(gateway, key)) == (new, new)
 
 
-def test_a_move_locks_keys_in_the_order_spend_writes_lock_them(gateway: Gateway) -> None:
+@pytest.mark.parametrize(
+    "created_during_the_move", (pytest.param(False, id="existing-keys"), pytest.param(True, id="late-keys"))
+)
+def test_a_move_locks_keys_in_the_order_spend_writes_lock_them(gateway: Gateway, created_during_the_move: bool) -> None:
     """Spend writes lock keys in token order. The key with the later token is created first, so that an update left
     to its own order would lock it first and deadlock with a spend write that holds the other one."""
     with gateway.scenario() as scenario, ThreadPoolExecutor(1) as pool:
@@ -338,8 +422,13 @@ def test_a_move_locks_keys_in_the_order_spend_writes_lock_them(gateway: Gateway)
         lock_key: Final = 'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = %s FOR UPDATE NOWAIT'
 
         with psycopg.connect(os.environ["DATABASE_URL"]) as spend_write:
-            spend_write.execute(lock_key, (sha256(earlier.encode()).hexdigest(),))
-            move: Final = pool.submit(_move, gateway, team, new)
+            if created_during_the_move:
+                with _committed_move(gateway, pool, team, new) as late_move:
+                    _store_organization(old, *keys)
+                    spend_write.execute(lock_key, (sha256(earlier.encode()).hexdigest(),))
+            else:
+                spend_write.execute(lock_key, (sha256(earlier.encode()).hexdigest(),))
+            move: Final = late_move if created_during_the_move else pool.submit(_move, gateway, team, new)
             eventually(lambda: _updates_waiting_on_a_lock(gateway), lambda waiting: waiting == 1)
             spend_write.execute(lock_key, (sha256(later.encode()).hexdigest(),))
             spend_write.rollback()

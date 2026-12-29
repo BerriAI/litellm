@@ -5,8 +5,10 @@ import pytest
 
 from litellm.proxy.management_helpers.team_organization_move import (
     AuthorizedOrganization,
+    TeamKeysMoved,
     TeamOrganizationChange,
     TeamOrganizationMoved,
+    move_late_team_keys,
     move_team_keys,
 )
 
@@ -39,7 +41,7 @@ async def test_keys_move_from_the_organization_read_under_the_lock(
     tx: Final = _Tx([{"organization_id": locked}])
 
     change: Final = TeamOrganizationChange(requested, authorized_from, auth_cache_ttl_seconds=90)
-    assert await move_team_keys(tx, "team", change) == ("first", "second")
+    assert await move_team_keys(tx, "team", change) == TeamKeysMoved(locked, requested, ("first", "second"))
     assert tx.key_moves == [("team", locked, requested, 90)]
 
 
@@ -65,5 +67,22 @@ async def test_nothing_moves_when_the_team_has_nowhere_to_go(team_rows: Sequence
     tx: Final = _Tx(team_rows)
 
     change: Final = TeamOrganizationChange("new", AuthorizedOrganization("old"), auth_cache_ttl_seconds=90)
-    assert await move_team_keys(tx, "team", change) == ()
+    assert await move_team_keys(tx, "team", change) is None
     assert tx.key_moves == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved_to", (pytest.param("new", id="joining-another"), pytest.param(None, id="leaving")))
+async def test_late_keys_move_between_the_same_organizations(moved_to: str | None) -> None:
+    db: Final = _Tx([])
+
+    assert await move_late_team_keys(db, "team", TeamKeysMoved("old", moved_to, ())) == ("first", "second")
+    assert db.key_moves == [("team", "old", moved_to)]
+
+
+@pytest.mark.asyncio
+async def test_a_team_that_had_no_organization_has_no_late_keys() -> None:
+    db: Final = _Tx([])
+
+    assert await move_late_team_keys(db, "team", TeamKeysMoved(None, "new", ("first",))) == ()
+    assert db.key_moves == []
