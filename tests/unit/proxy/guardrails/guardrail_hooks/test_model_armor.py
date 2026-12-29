@@ -5910,13 +5910,16 @@ class _RedactsPhoneNumbers(AsyncHTTPHandler):
         return httpx.Response(200, json=result, request=httpx.Request("POST", url))
 
 
-def _phone_redacting_guardrail(mask_request_content: bool) -> ModelArmorGuardrail:
+def _phone_redacting_guardrail(
+    mask_request_content: bool,
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks] = GuardrailEventHooks.pre_call,
+) -> ModelArmorGuardrail:
     return ModelArmorGuardrail(
         template_id="test-template",
         project_id="test-project",
         location="us-central1",
         guardrail_name="model-armor-block",
-        event_hook=GuardrailEventHooks.pre_call,
+        event_hook=event_hook,
         mask_request_content=mask_request_content,
         async_handler=_RedactsPhoneNumbers(),
         access_token_provider=_async_token_provider,
@@ -5924,8 +5927,14 @@ def _phone_redacting_guardrail(mask_request_content: bool) -> ModelArmorGuardrai
 
 
 @pytest.mark.asyncio
-async def test_apply_guardrail_masks_a_request_finding_when_request_masking_is_on() -> None:
-    guarded: Final = await _phone_redacting_guardrail(mask_request_content=True).apply_guardrail(
+@pytest.mark.parametrize(
+    "event_hook",
+    (GuardrailEventHooks.pre_call, [GuardrailEventHooks.pre_call, GuardrailEventHooks.pre_mcp_call]),
+)
+async def test_apply_guardrail_masks_a_request_finding_when_request_masking_is_on(
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
+) -> None:
+    guarded: Final = await _phone_redacting_guardrail(mask_request_content=True, event_hook=event_hook).apply_guardrail(
         inputs={"texts": ["call me at 555-123-4567", "refund order 4411"]},
         request_data={"metadata": {}},
         input_type="request",
@@ -6272,7 +6281,9 @@ async def test_apply_guardrail_does_not_mask_request_text():
 
     with pytest.raises(HTTPException) as exc_info:
         await guardrail.apply_guardrail(
-            inputs={"texts": ["ssn 078-05-1120"]}, request_data={"metadata": {}}, input_type="request"
+            inputs={"texts": ["ssn 078-05-1120"]},
+            request_data={"metadata": {}, "mcp_tool_name": "lookup_customer"},
+            input_type="request",
         )
 
     assert exc_info.value.status_code == 400

@@ -1516,7 +1516,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         mask: Final = (
             self.mask_response_content
             if input_type == "response"
-            else self.mask_request_content and not self._event_hook_is_event_type(GuardrailEventHooks.pre_mcp_call)
+            else self.mask_request_content and "mcp_tool_name" not in request_data
         ) and not logging_only
 
         async def scanned(text: str, *, rescan: bool = False) -> _ModelArmorResponse:
