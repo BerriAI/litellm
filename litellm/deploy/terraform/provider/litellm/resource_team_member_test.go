@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -115,6 +116,58 @@ func TestTeamMemberDeleteTreatsAlreadyRemovedMemberAsDeleted(t *testing.T) {
 			}
 			if d.Id() != "" {
 				t.Fatalf("expected ID cleared, got %q", d.Id())
+			}
+		})
+	}
+}
+
+// membersKeptByDelete applies the proxy's /team/member_delete rule: a member is
+// removed when the request carries its user_id or its email.
+func membersKeptByDelete(request map[string]interface{}, roster []teamRosterMember) []string {
+	if len(roster) == 0 {
+		return nil
+	}
+	member := roster[0]
+	rest := membersKeptByDelete(request, roster[1:])
+	userEmail, hasEmail := request["user_email"]
+	if request["user_id"] == member.UserID || (hasEmail && userEmail == member.UserEmail) {
+		return rest
+	}
+	return append([]string{member.UserID}, rest...)
+}
+
+func TestTeamMemberDeleteKeepsTeammatesWithTheSameEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stateEmail    string
+		teammateEmail string
+	}{
+		{"both emails empty", "", ""},
+		{"only the removed member has an email", "user@example.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := newTeamMemberDeleteServer(t, http.StatusOK, `{}`)
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+				"team_id":    "team-1",
+				"user_id":    "user-1",
+				"user_email": tc.stateEmail,
+				"role":       "user",
+			})
+			d.SetId("team-1:user-1")
+
+			if err := resourceLiteLLMTeamMemberDelete(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if len(*calls) != 1 {
+				t.Fatalf("member_delete calls = %v, want one", *calls)
+			}
+
+			kept := membersKeptByDelete((*calls)[0], []teamRosterMember{
+				{UserID: "user-1", UserEmail: "user@example.com", Role: "user"},
+				{UserID: "user-2", UserEmail: tc.teammateEmail, Role: "user"},
+			})
+			if len(kept) != 1 || kept[0] != "user-2" {
+				t.Fatalf("members left after removing user-1 = %v, want only user-2", kept)
 			}
 		})
 	}
@@ -727,5 +780,47 @@ func TestTeamMemberReadFailsOnAMalformedBudgetTable(t *testing.T) {
 	}
 	if got := d.Get("max_budget_in_team"); got != 25.0 {
 		t.Fatalf("max_budget_in_team = %v after a failed read, want 25 kept", got)
+	}
+}
+
+func TestTeamMemberUpdateOnlyWritesWhenASettingChanged(t *testing.T) {
+	res := resourceLiteLLMTeamMember()
+	cases := []struct {
+		name        string
+		stateFlag   cty.Value
+		old         string
+		budget      string
+		extraDiff   map[string]*terraform.ResourceAttrDiff
+		wantUpdates int
+	}{
+		{"state from before the flag existed", cty.NullVal(cty.Bool), "", "25", nil, 0},
+		{"older state and an explicit 0 budget", cty.NullVal(cty.Bool), "", "0", nil, 1},
+		{"an omitted budget became an explicit one", cty.False, "false", "25", nil, 1},
+		{"older state and a changed role", cty.NullVal(cty.Bool), "", "25", map[string]*terraform.ResourceAttrDiff{"role": {Old: "user", New: "admin"}}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := map[string]string{
+				"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": tc.budget,
+			}
+			if tc.old != "" {
+				attrs[memberBudgetConfiguredAttr] = tc.old
+			}
+			diffAttrs := map[string]*terraform.ResourceAttrDiff{memberBudgetConfiguredAttr: {Old: tc.old, New: "true"}}
+			for k, v := range tc.extraDiff {
+				diffAttrs[k] = v
+			}
+			budget, _ := strconv.ParseFloat(tc.budget, 64)
+			rawConfig := rawStateWithBudgetConfigured(res, cty.NullVal(cty.Bool)).AsValueMap()
+			rawConfig["max_budget_in_team"] = cty.NumberFloatVal(budget)
+			diff := &terraform.InstanceDiff{Attributes: diffAttrs, RawState: rawStateWithBudgetConfigured(res, tc.stateFlag), RawConfig: cty.ObjectVal(rawConfig)}
+			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{ID: "team-1:user-1", Attributes: attrs}, diff)
+			if err != nil {
+				t.Fatalf("building ResourceData returned error: %v", err)
+			}
+			if got := countMemberUpdates(t, resourceLiteLLMTeamMemberUpdate, d); got != tc.wantUpdates {
+				t.Errorf("member_update calls = %d, want %d", got, tc.wantUpdates)
+			}
+		})
 	}
 }
