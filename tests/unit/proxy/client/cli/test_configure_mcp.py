@@ -14,7 +14,8 @@ import requests
 import responses
 import tomlkit
 from click.testing import CliRunner
-from starlette.routing import compile_path
+from fastapi import FastAPI
+from starlette.routing import BaseRoute, Match, compile_path
 
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
 from litellm.proxy.client.cli.commands.claude_settings import (
@@ -25,6 +26,7 @@ from litellm.proxy.client.cli.commands.claude_settings import (
 from litellm.proxy.client.cli.commands.codex_settings import CodexSettingsError
 from litellm.proxy.client.cli.commands.configure_mcp import codex_login_refusal, configure_mcp_servers
 from litellm.proxy.client.cli.commands.configure_profiles import setup_locks
+from litellm.proxy._lazy_features import register_all_features
 from litellm.proxy.client.cli.main import cli
 from litellm.proxy.control_plane.proxy.allowlist import DataplaneRoute, load_route_table
 from tests.unit.litellm_core_utils.fake_secret_vault import FakeSecretVault
@@ -1700,7 +1702,7 @@ def test_a_refresh_keeps_every_other_codex_table_and_a_rerun_writes_the_same_byt
     assert tools.codex.read_bytes() == first
 
 
-@pytest.mark.parametrize("name", ["openai", "anthropic", "gemini", "cursor", "search", "langfuse", "eu.assemblyai"])
+@pytest.mark.parametrize("name", ["openai", "anthropic", "gemini", "cursor", "search", "eu.assemblyai"])
 def test_a_server_named_after_another_gateway_api_is_skipped_since_its_url_never_reaches_it(
     tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
@@ -1727,17 +1729,64 @@ def _names_another_route_answers(routes: Sequence[DataplaneRoute]) -> tuple[str,
     return tuple(sorted(first for first in firsts if any(other.match(f"/{first}/mcp") for other in others)))
 
 
-def test_no_entry_is_written_for_a_name_the_gateway_route_table_gives_to_another_api(
-    tools: _Tools, capsys: pytest.CaptureFixture[str]
+_MCP_ROUTE: Final = "/{mcp_server_name}/mcp"
+
+
+@pytest.fixture(scope="module")
+def gateway_routes() -> tuple[BaseRoute, ...]:
+    """Every route the gateway serves, in the order it matches them. Built on a scratch app, so the real one
+    keeps the table it had."""
+    from litellm.proxy.proxy_server import app
+
+    scratch: Final = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    scratch.router.routes[:] = app.router.routes
+    scratch.state.lazy_slots = app.state.lazy_slots
+    register_all_features(scratch)
+    return tuple(scratch.router.routes)
+
+
+def _routes_taking_a_post(routes: Sequence[BaseRoute], name: str) -> tuple[str, ...]:
+    """The paths of the routes that match a POST to `/<name>/mcp`, the one the gateway picks first."""
+    scope: Final = {"type": "http", "method": "POST", "path": f"/{name}/mcp", "root_path": "", "headers": []}
+    return tuple(getattr(route, "path", "") for route in routes if route.matches(scope)[0] is Match.FULL)
+
+
+def _matched_after_the_mcp_route(routes: Sequence[BaseRoute], name: str) -> bool:
+    taking: Final = _routes_taking_a_post(routes, name)
+    return taking[0] == _MCP_ROUTE and len(taking) > 1
+
+
+def test_no_entry_is_written_for_a_name_the_gateway_matches_to_another_api_before_the_mcp_route(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], gateway_routes: tuple[BaseRoute, ...]
 ) -> None:
-    answered_elsewhere: Final = _names_another_route_answers(load_route_table())
-    assert {"openai", "anthropic", "langfuse", "search"} <= set(answered_elsewhere)
+    answered_elsewhere: Final = tuple(
+        name
+        for name in _names_another_route_answers(load_route_table())
+        if not _matched_after_the_mcp_route(gateway_routes, name)
+    )
+    assert {"openai", "anthropic", "search"} <= set(answered_elsewhere)
 
     _refresh_docs_with_a_key((*answered_elsewhere, "docs"))
 
     assert list(tools.claude_servers()) == ["docs"]
     assert list(tools.codex_servers()) == ["docs"]
     assert f"Skipped {', '.join(answered_elsewhere)}, since the gateway serves another" in capsys.readouterr().out
+
+
+def test_a_name_another_api_also_matches_gets_its_entry_when_the_gateway_matches_the_mcp_route_first(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], gateway_routes: tuple[BaseRoute, ...]
+) -> None:
+    reaches_mcp: Final = tuple(
+        name
+        for name in _names_another_route_answers(load_route_table())
+        if _matched_after_the_mcp_route(gateway_routes, name)
+    )
+    assert {"langfuse", "a2a"} <= set(reaches_mcp)
+
+    _refresh_docs_with_a_key((*reaches_mcp, "docs"))
+
+    assert set(tools.claude_servers()) == set(tools.codex_servers()) == {*reaches_mcp, "docs"}
+    assert "Skipped" not in capsys.readouterr().out
 
 
 @dataclass(frozen=True)
