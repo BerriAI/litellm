@@ -2072,12 +2072,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 provider is None and model.startswith(("azure/", "azure_ai/"))
             )
             blocked_extra_body_params: Final = _RESERVED_EXTRA_BODY_PARAMS | (
-                _AZURE_AUTH_EXTRA_BODY_PARAMS if is_azure else frozenset()
+                _AZURE_AUTH_EXTRA_BODY_PARAMS if is_azure else frozenset[str]()
             )
             merged_extra_body: Final = {
                 key: value
-                for extra_body in (existing_extra_body, remaining_extra_body)
-                for key, value in (extra_body or {}).items()
+                for key, value in {**(existing_extra_body or {}), **(remaining_extra_body or {})}.items()
                 if key not in blocked_extra_body_params
             }
             if merged_extra_body:
