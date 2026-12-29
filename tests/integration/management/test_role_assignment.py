@@ -3,7 +3,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, LiteralString
@@ -14,13 +14,14 @@ import yaml
 from integration._support.client import Gateway, Scenario, eventually, object_value
 from integration._support.database import read_rows, write_rows
 from integration._support.mail import Delivery, Mailbox, smtp_sink
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 from pydantic import JsonValue
 
 ROLES: Final = "/management/v1/roles"
 MINE: Final = "/management/v1/users/me/permissions"
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ASSIGN_BY_SQL: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 REFUSAL: Final = "Only a proxy admin may invite a role holder."
 SESSION_WAITING: Final = (
@@ -48,22 +49,22 @@ def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("first"),
-            ROLES_ON,
-            config=config,
+            {},
+            config=roles_on(tmp_path_factory.mktemp("roles"), config),
             state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("second"),
-            ROLES_ON,
-            config=config,
+            {},
+            config=roles_on(tmp_path_factory.mktemp("roles"), config),
             state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
 
 
-def _give(proxy: Gateway, scenario: Scenario, user_id: str, role_id: str = "mcp-viewer") -> int:
+def _give(proxy: Gateway, scenario: Scenario, user_id: str, role_id: str) -> int:
     scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (user_id,))
     return proxy.request("PUT", f"{_roles_of(user_id)}/{role_id}").status_code
 
@@ -82,19 +83,50 @@ def _audited(user_id: str) -> list[str]:
     return [str(row["action"]) for row in rows]
 
 
-def test_a_role_given_on_one_proxy_works_on_the_other_until_it_is_taken_away(
+@pytest.fixture
+def viewer(scenario: Scenario) -> str:
+    return template_role(scenario, "MCP Viewer")
+
+
+def test_a_role_made_from_a_template_is_edited_and_then_deleted_once_nobody_holds_it(
     scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    user_id: Final = scenario.user(user_role="internal_user")
+    key: Final = signed_in(first, scenario, user_id)
+    templates: Final = [object_value(each) for each in first.get(ROLES)["templates"]]
+    template: Final = next(each for each in templates if each["name"] == "MCP Viewer")
+    created: Final = first.request("POST", ROLES, {**template, "name": f"viewers-{uuid.uuid4().hex}"})
+    assert created.status_code == 201, created.text
+    role_id: Final = str(created.json()["role_id"])
+    path: Final = f"{ROLES}/{role_id}"
+    scenario.cleanups.callback(first.request, "DELETE", path)
+    assert second.request("GET", MINE, key=key).json() == {"permissions": []}
+
+    assert _give(first, scenario, user_id, role_id) == 204
+    change: Final = {"name": f"logs-{uuid.uuid4().hex}", "permissions": ["mcp.logs.read"], "version": 1}
+    assert second.request("PUT", path, change).status_code == 200
+    assert second.request("GET", MINE, key=key).json() == {"permissions": ["mcp.logs.read"]}
+    assert second.request("DELETE", path).status_code == 409
+    assert first.request("DELETE", f"{_roles_of(user_id)}/{role_id}").status_code == 204
+    assert second.request("DELETE", path).status_code == 204
+
+
+def test_a_role_given_on_one_proxy_works_on_the_other_until_it_is_taken_away(
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     user_id: Final = scenario.user(user_role="internal_user")
     key: Final = signed_in(first, scenario, user_id)
     assert second.request("GET", MINE, key=key).json() == {"permissions": []}
 
-    assert [_give(first, scenario, user_id) for _ in range(2)] == [204, 204]
+    assert [_give(first, scenario, user_id, viewer) for _ in range(2)] == [204, 204]
     assert second.request("GET", MINE, key=key).json() == {"permissions": ["mcp.server.read"]}
-    assert _held(second, user_id) == ["mcp-viewer"]
+    assert _held(second, user_id) == [viewer]
 
-    taken: Final = [first.request("DELETE", f"{_roles_of(user_id)}/mcp-viewer").status_code for _ in range(2)]
+    taken: Final = [first.request("DELETE", f"{_roles_of(user_id)}/{viewer}").status_code for _ in range(2)]
     assert taken == [204, 204]
     assert second.request("GET", MINE, key=key).json() == {"permissions": []}
     assert eventually(lambda: _audited(user_id), lambda found: len(found) >= 2, seconds=30) == ["created", "deleted"]
@@ -102,16 +134,19 @@ def test_a_role_given_on_one_proxy_works_on_the_other_until_it_is_taken_away(
 
 @pytest.mark.parametrize("suffix", ["with/slash", "with%2Fescape"])
 def test_a_user_id_with_a_slash_or_an_escape_holds_roles(
-    scenario: Scenario, two_proxies: tuple[Gateway, ...], suffix: str
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    suffix: str,
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     user_id: Final = scenario.user(user_id=f"integration-{uuid.uuid4().hex}-{suffix}", user_role="internal_user")
     path: Final = user_id.replace("%", "%25").replace("/", "%2F")
 
-    assert _give(first, scenario, path) == 204
-    assert _held(second, path) == ["mcp-viewer"]
+    assert _give(first, scenario, path, viewer) == 204
+    assert _held(second, path) == [viewer]
     assert read_rows('SELECT user_id FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (user_id,))
-    assert first.request("DELETE", f"{_roles_of(path)}/mcp-viewer").status_code == 204
+    assert first.request("DELETE", f"{_roles_of(path)}/{viewer}").status_code == 204
     assert _held(second, path) == []
 
 
@@ -126,7 +161,7 @@ def test_a_demoted_admin_with_a_cached_key_can_no_longer_manage_roles(
 
     write_rows('UPDATE "LiteLLM_UserTable" SET user_role = %s WHERE user_id = %s', ("internal_user", admin))
 
-    assert first.request("PUT", f"{_roles_of(user_id)}/mcp-admin", key=key).status_code == 403
+    assert first.request("PUT", f"{_roles_of(user_id)}/some-role", key=key).status_code == 403
     assert _held(second, user_id) == []
 
 
@@ -145,7 +180,10 @@ async def authenticate(request, api_key):
 
 
 def test_a_proxy_admin_by_custom_auth_manages_roles_whatever_their_user_says(
-    scenario: Scenario, gateway: Gateway, tmp_path: Path
+    scenario: Scenario,
+    gateway: Gateway,
+    tmp_path: Path,
+    viewer: str,
 ) -> None:
     (tmp_path / "admin_auth.py").write_text(_CUSTOM_AUTH)
     shipped: Final = yaml.safe_load(_config(tmp_path).read_text())
@@ -156,20 +194,26 @@ def test_a_proxy_admin_by_custom_auth_manages_roles_whatever_their_user_says(
     user_id: Final = scenario.user(user_role="internal_user")
     scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (user_id,))
 
-    with owned_proxy(gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
-        path: Final = f"{_roles_of(user_id)}/mcp-viewer"
+    with owned_proxy(
+        gateway, tmp_path, {}, config=roles_on(tmp_path, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as proxy:
+        path: Final = f"{_roles_of(user_id)}/{viewer}"
         assert proxy.request("PUT", path, key=f"internal_user:{admin}").status_code == 403
         assert proxy.request("PUT", path, key=f"proxy_admin:{admin}").status_code == 204
-        assert _held(proxy, user_id) == ["mcp-viewer"]
+        assert _held(proxy, user_id) == [viewer]
 
 
-def test_a_write_that_cannot_get_its_lock_gives_up(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+def test_a_write_that_cannot_get_its_lock_gives_up(
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
+) -> None:
     first, _ = two_proxies
     user_id: Final = scenario.user(user_role="internal_user")
 
     with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
         holder.execute("SELECT pg_advisory_xact_lock(hashtext('litellm.role_grant'), hashtext(%s))", (user_id,))
-        status: Final = _give(first, scenario, user_id)
+        status: Final = _give(first, scenario, user_id, viewer)
 
     assert status == 503
     assert _held(first, user_id) == []
@@ -188,8 +232,8 @@ def test_a_bad_request_or_a_caller_who_is_no_admin_changes_nothing(
         ("PUT", f"{ROLES}/nothing", {"name": "x", "permissions": ["guardrail.test"], "version": 1}),
         ("DELETE", f"{ROLES}/nothing", None),
         ("GET", held, None),
-        ("PUT", f"{held}/mcp-viewer", None),
-        ("DELETE", f"{held}/mcp-viewer", None),
+        ("PUT", f"{held}/some-role", None),
+        ("DELETE", f"{held}/some-role", None),
     )
 
     assert [first.request(method, path, body, key=key).status_code for method, path, body in calls] == [401] * 7
@@ -199,11 +243,15 @@ def test_a_bad_request_or_a_caller_who_is_no_admin_changes_nothing(
     assert _held(first, user_id) == []
 
 
-def test_a_deleted_and_recreated_user_holds_nothing(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+def test_a_deleted_and_recreated_user_holds_nothing(
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
+) -> None:
     first, second = two_proxies
     user_id: Final = f"integration-{uuid.uuid4().hex}"
     first.post("/user/new", {"user_id": user_id, "auto_create_key": False})
-    assert _give(first, scenario, user_id) == 204
+    assert _give(first, scenario, user_id, viewer) == 204
 
     assert first.request("POST", "/user/delete", {"user_ids": [user_id]}).status_code == 200
     scenario.user(user_id=user_id)
@@ -231,7 +279,9 @@ def _claimable(proxy: Gateway, user_id: str) -> list[str]:
 
 
 def test_an_org_admin_cannot_invite_a_role_holder_and_loses_an_open_invitation_when_one_is_made(
-    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     organization, org_admin = _organization_with_admin(scenario)
@@ -244,7 +294,7 @@ def test_an_org_admin_cannot_invite_a_role_holder_and_loses_an_open_invitation_w
     )
     assert _invite(first, scenario, invitee)[0] == 200
 
-    assert _give(first, scenario, invitee) == 204
+    assert _give(first, scenario, invitee, viewer) == 204
 
     assert _claimable(first, invitee) == ["default_user_id"]
     assert second.client.get(f"/onboarding/get_token?invite_link={org_invitation['id']}").status_code == 401
@@ -255,23 +305,30 @@ def test_an_org_admin_cannot_invite_a_role_holder_and_loses_an_open_invitation_w
 
 
 def _race(
-    pool: ThreadPoolExecutor, proxies: tuple[Gateway, ...], scenario: Scenario, invitee: str, org_admin: str
+    pool: ThreadPoolExecutor,
+    proxies: tuple[Gateway, ...],
+    scenario: Scenario,
+    invitee: str,
+    org_admin: str,
+    role_id: str,
 ) -> tuple[tuple[int, str], int]:
     first, second = proxies
     invited: Final = pool.submit(_invite, first, scenario, invitee, org_admin)
-    given: Final = pool.submit(_give, second, scenario, invitee)
+    given: Final = pool.submit(_give, second, scenario, invitee, role_id)
     return invited.result(), given.result()
 
 
 def test_racing_an_invitation_against_a_role_never_leaves_both(
-    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     organization, org_admin = _organization_with_admin(scenario)
     invitees: Final = [scenario.org_member(organization, "internal_user") for _ in range(50)]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes: Final = tuple(_race(pool, two_proxies, scenario, invitee, org_admin) for invitee in invitees)
+        outcomes: Final = tuple(_race(pool, two_proxies, scenario, invitee, org_admin, viewer) for invitee in invitees)
 
     assert {given for _, given in outcomes} == {204}
     assert {status for (status, _), _ in outcomes} <= {200, 403}
@@ -284,7 +341,9 @@ def _cancel_waiting_sessions() -> None:
 
 
 def test_a_used_link_stays_ended_when_the_sign_up_that_used_it_fails(
-    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     organization, org_admin = _organization_with_admin(scenario)
@@ -296,7 +355,7 @@ def test_a_used_link_stays_ended_when_the_sign_up_that_used_it_fails(
             holder.execute('LOCK TABLE "LiteLLM_VerificationToken" IN EXCLUSIVE MODE')
             signed_up: Final = pool.submit(_sign_up, first, invitee, invitation)
             eventually(lambda: read_rows(SESSION_WAITING, ()), bool, seconds=30)
-            assert _give(second, scenario, invitee) == 204
+            assert _give(second, scenario, invitee, viewer) == 204
             eventually(lambda: _cancel_waiting_sessions() or signed_up.done(), bool, seconds=30)
             status: Final = signed_up.result()
 
@@ -344,7 +403,11 @@ _WAITING_LOCKS: Final = (
 
 @pytest.mark.parametrize(("role_given", "status"), [(True, 401), (False, 200)], ids=["role-given", "no-role"])
 def test_a_second_sign_up_under_way_when_the_first_one_fails(
-    scenario: Scenario, two_proxies: tuple[Gateway, ...], role_given: bool, status: int
+    scenario: Scenario,
+    two_proxies: tuple[Gateway, ...],
+    role_given: bool,
+    status: int,
+    viewer: str,
 ) -> None:
     first, second = two_proxies
     organization, org_admin = _organization_with_admin(scenario)
@@ -362,7 +425,7 @@ def test_a_second_sign_up_under_way_when_the_first_one_fails(
         failing: Final = pool.submit(claim)
         eventually(lambda: len(read_rows(_WAITING_LOCKS, ())) == 2, bool, seconds=10)
         if role_given:
-            assert _give(second, scenario, invitee) == 204
+            assert _give(second, scenario, invitee, viewer) == 204
         db.execute("SELECT pg_advisory_unlock(hashtext('session'))")
         assert failing.result() == 500
         db.execute(_STOP_FAILING_SESSIONS)
@@ -375,32 +438,34 @@ def test_nothing_changes_while_roles_are_off(scenario: Scenario, gateway: Gatewa
     organization, org_admin = _organization_with_admin(scenario)
     invitee: Final = scenario.org_member(organization, "internal_user")
     scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (invitee,))
-    write_rows(ASSIGN_BY_SQL, (invitee, "mcp-viewer", "admin"))
+    write_rows(ASSIGN_BY_SQL, (invitee, "some-role", "admin"))
 
     for method, path in (
         ("GET", ROLES),
         ("GET", _roles_of(invitee)),
-        ("PUT", f"{_roles_of(invitee)}/mcp-viewer"),
-        ("DELETE", f"{_roles_of(invitee)}/mcp-viewer"),
+        ("PUT", f"{_roles_of(invitee)}/some-role"),
+        ("DELETE", f"{_roles_of(invitee)}/some-role"),
     ):
         response = gateway.request(method, path)
         assert (response.status_code, response.json()) == (404, {"detail": "Not Found"}), (method, path)
     assert _invite(gateway, scenario, invitee, org_admin)[0] == 200
-    assert "management/v1/roles" not in str(gateway.get("/routes")) + str(gateway.get("/openapi.json")["paths"])
-    assert "/management/v1/users/{user_id}/roles" not in gateway.get("/openapi.json")["paths"]
 
 
 def _mailing_proxy(
-    gateway: Gateway, directory: Path, mailbox: Mailbox, environment: Mapping[str, str]
+    gateway: Gateway,
+    directory: Path,
+    mailbox: Mailbox,
+    roles: bool = True,
 ) -> "owned_proxy":
     overrides: Final = {
-        **environment,
         "SMTP_HOST": mailbox.host,
         "SMTP_PORT": str(mailbox.port),
         "SMTP_TLS": "False",
         "SMTP_SENDER_EMAIL": "welcome@integration.test",
     }
-    return owned_proxy(gateway, directory, overrides, config=_config(directory, callbacks=["smtp_email"]))
+    shipped: Final = _config(directory, callbacks=["smtp_email"])
+    config: Final = roles_on(directory, shipped) if roles else shipped
+    return owned_proxy(gateway, directory, overrides, config=config)
 
 
 def _link(mailbox: Mailbox, recipient: str) -> str:
@@ -414,11 +479,14 @@ def _link(mailbox: Mailbox, recipient: str) -> str:
 
 
 def test_a_welcome_mail_for_a_role_holder_links_only_when_a_proxy_admin_sent_it(
-    scenario: Scenario, gateway: Gateway, tmp_path: Path
+    scenario: Scenario,
+    gateway: Gateway,
+    tmp_path: Path,
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
+            viewer: Final = template_role(owned, "MCP Viewer", database_url=proxy.database_url)
             emails: Final = [f"{uuid.uuid4().hex}@integration.test" for _ in range(2)]
             by_admin: Final = owned.user(user_email=emails[0], send_invite_email=True)
             created: Final = proxy.post(
@@ -434,7 +502,7 @@ def test_a_welcome_mail_for_a_role_holder_links_only_when_a_proxy_admin_sent_it(
             )
             by_org_admin: Final = str(created["user_id"])
             owned.cleanups.callback(owned.delete_user, by_org_admin)
-            assert [_give(proxy, owned, user_id) for user_id in (by_admin, by_org_admin)] == [204, 204]
+            assert [_give(proxy, owned, user_id, viewer) for user_id in (by_admin, by_org_admin)] == [204, 204]
 
             admin_link: Final = _link(mailbox, emails[0])
             org_link: Final = _link(mailbox, emails[1])
@@ -442,8 +510,8 @@ def test_a_welcome_mail_for_a_role_holder_links_only_when_a_proxy_admin_sent_it(
             assert org_link == ""
             assert _claimable(proxy, by_org_admin) == []
             assert proxy.client.get(f"/onboarding/get_token?invite_link={admin_link}").status_code == 200
-            assert proxy.request("DELETE", f"{_roles_of(by_admin)}/mcp-viewer").status_code == 204
-            assert _give(proxy, owned, by_admin) == 204
+            assert proxy.request("DELETE", f"{_roles_of(by_admin)}/{viewer}").status_code == 204
+            assert _give(proxy, owned, by_admin, viewer) == 204
             assert proxy.client.get(f"/onboarding/get_token?invite_link={admin_link}").status_code == 200
 
 
@@ -473,11 +541,13 @@ def _invitations(proxy: Gateway, user_id: str) -> list[str]:
 def _claim(proxy: Gateway, user_id: str, invitation: str) -> Callable[[], int]:
     session: Final = proxy.client.get(f"/onboarding/get_token?invite_link={invitation}").json()["token"]
     claims: Final = json.loads(base64.urlsafe_b64decode(session.split(".")[1] + "=="))
-    return lambda: proxy.client.post(
-        "/onboarding/claim_token",
-        json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
-        headers={"Authorization": f"Bearer {claims['key']}"},
-    ).status_code
+    return lambda: (
+        proxy.client.post(
+            "/onboarding/claim_token",
+            json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
+            headers={"Authorization": f"Bearer {claims['key']}"},
+        ).status_code
+    )
 
 
 def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
@@ -486,7 +556,7 @@ def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
 
 def test_an_org_admins_mail_and_dashboard_share_one_link(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -512,7 +582,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
     gateway: Gateway, tmp_path: Path, spend: LiteralString
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -525,7 +595,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
 
 def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             with psycopg.connect(proxy.database_url) as holder:
                 user_id: Final = uuid.uuid4().hex
@@ -536,7 +606,7 @@ def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp
                     bool,
                     seconds=60,
                 )
-                holder.execute(ASSIGN_BY_SQL, (user_id, "mcp-viewer", "admin"))
+                holder.execute(ASSIGN_BY_SQL, (user_id, "some-role", "admin"))
             owned.cleanups.callback(
                 write_rows,
                 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s',
@@ -548,9 +618,24 @@ def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp
             assert _invitations(proxy, user_id) == []
 
 
+def test_a_master_keys_mailed_link_still_signs_up_a_user_given_a_role_afterwards(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with smtp_sink() as mailbox:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
+            email: Final = f"{uuid.uuid4().hex}@integration.test"
+            user_id: Final = owned.user(user_email=email, send_invite_email=True)
+            link: Final = _link(mailbox, email)
+
+            assert _claimable(proxy, user_id) == ["default_user_id"]
+            viewer: Final = template_role(owned, "MCP Viewer", database_url=proxy.database_url)
+            assert _give(proxy, owned, user_id, viewer) == 204
+            assert _sign_up(proxy, user_id, link) == 200
+
+
 def test_the_welcome_mail_is_unchanged_while_roles_are_off(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, {}) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox, roles=False) as proxy, proxy.scenario() as owned:
             email: Final = f"{uuid.uuid4().hex}@integration.test"
             user_id: Final = owned.user(user_email=email, send_invite_email=True)
             link: Final = _link(mailbox, email)

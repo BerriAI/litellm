@@ -11605,6 +11605,22 @@ def test_transcription_cost_bills_the_seconds_the_provider_billed(
     assert cost == pytest.approx(0.01 * 3)
 
 
+def test_transcription_cost_bills_the_seconds_the_provider_metered_over_the_reported_audio_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcription: Final = _per_second_transcription(
+        monkeypatch, "openai", "whisper-fake", {"usage": {"type": "duration", "seconds": 3}, "duration": 3}
+    )
+    transcription.set_audio_transcription_billed_seconds(7.0)
+
+    cost: Final = completion_cost(
+        completion_response=transcription, model="openai/whisper-fake", call_type="atranscription"
+    )
+
+    assert transcription.usage is not None and transcription.usage.seconds == 3
+    assert cost == pytest.approx(0.01 * 7)
+
+
 @pytest.mark.parametrize(
     ("measured", "expected_seconds"),
     [({"_audio_transcription_duration": 2.4}, 2.4), ({"duration": 2.4}, 2.4), ({}, 0.0)],
@@ -16738,6 +16754,43 @@ def test_openai_speech_bills_whitespace_characters(call_type: str) -> None:
     per_character: Final = litellm.model_cost["tts-1"]["input_cost_per_character"]
     assert len(text) > litellm.utils.count_characters(text=text)
     assert cost == pytest.approx(len(text) * per_character)
+
+
+@pytest.mark.parametrize("call_type", ["speech", "aspeech"])
+def test_openai_speech_ignores_a_cost_header_from_its_upstream(call_type: str) -> None:
+    text: Final = "Speech sent through a gateway that states its own cost."
+    response: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"})
+    )
+    response.hidden_params["additional_headers"] = {"llm_provider-x-litellm-response-cost": "1000"}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="tts-1",
+        custom_llm_provider="openai",
+        call_type=call_type,
+        prompt=text,
+    )
+
+    assert cost == pytest.approx(len(text) * litellm.model_cost["tts-1"]["input_cost_per_character"])
+
+
+@pytest.mark.parametrize("provider", ["opencode", None])
+def test_opencode_speech_bills_the_cost_opencode_stated(provider: str | None) -> None:
+    response: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"})
+    )
+    response.hidden_params["additional_headers"] = {"llm_provider-x-litellm-response-cost": 0.125}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="opencode/kokoro-82m",
+        custom_llm_provider=provider,
+        call_type="speech",
+        prompt="Speech whose cost OpenCode stated.",
+    )
+
+    assert cost == 0.125
 
 
 _JAMBA_ROW: Final = "jamba-1.5-large"

@@ -919,11 +919,14 @@ def test_an_error_after_audio_was_processed_keeps_the_session_a_billed_success()
 
 
 def _usage_after_five_seconds(
-    transcription: dict[str, object], options: SonioxRealtimeOptions | None = None
+    transcription: dict[str, object], options: SonioxRealtimeOptions | None = None, *, processed_ms: int = 4000
 ) -> tuple[RealtimeInputAudioTranscriptionUsage | None, RealtimeInputAudioTranscriptionUsage | None]:
     now = [100.0]
     config = SonioxRealtimeConfig(options=options, clock=lambda: now[0])
     config.transform_realtime_request(_session_update({"transcription": transcription}), MODEL)
+    config.transform_realtime_response(
+        _response([], total_audio_proc_ms=processed_ms), MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT
+    )
     now[0] = 105.0
     return config.unbilled_usage_on_session_close(MODEL), config.unbilled_usage_on_session_close(MODEL)
 
@@ -956,6 +959,12 @@ def test_a_client_context_is_billed_once_at_close_near_the_text_tokens_soniox_lo
     assert usage["seconds"] == 5.0
     assert usage["input_text_tokens"] == pytest.approx(soniox_tokens, rel=0.15)
     assert second_close is None
+
+
+def test_a_session_closed_before_soniox_processes_any_audio_does_not_bill_its_context():
+    usage, _ = _usage_after_five_seconds({"prompt": SENTENCE * 80}, processed_ms=0)
+
+    assert usage == {"type": "duration", "seconds": 5.0}, "Soniox charges for context only once it processes audio"
 
 
 def test_deployment_context_and_client_prompt_are_both_billed():

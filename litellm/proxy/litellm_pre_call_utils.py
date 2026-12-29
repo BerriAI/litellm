@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
@@ -128,6 +129,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
+    caller_aws_field_paths,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -2042,7 +2044,8 @@ def bind_v2_request_scope(
     scope: Final = enter_request_scope(
         RequestSelection(
             caller_opt_outs=_dynamically_disabled_backends(user_api_key_dict, request_headers),
-            no_log=data.get("no-log") is True and not litellm.global_disable_no_log_param,
+            no_log=(data.get("no-log") is True and not litellm.global_disable_no_log_param)
+            or is_redacted_no_log_call(data),
         )
     )
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2360,8 +2363,8 @@ def clean_headers(
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
             if header_lower == "authorization":
                 continue
-            # Never forward x-litellm-api-key (it's for proxy auth only)
-            if header_lower == "x-litellm-api-key":
+            # Never forward the litellm key or the Claude Code connection token (proxy auth only)
+            if header_lower in ("x-litellm-api-key", "x-litellm-claude-connection-token"):
                 continue
             clean_headers[header] = value
         elif header_lower not in _SPECIAL_HEADERS_CACHE:
@@ -3675,7 +3678,8 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
+        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
@@ -3828,7 +3832,10 @@ async def add_litellm_data_to_request(
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _redacts_no_log: Final = redacts_no_log_request(as_str_mapping(_DECODED_JSON.validate_python(data)))
+    _allow_client_message_redaction_opt_out = (
+        not _redacts_no_log and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
     drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
@@ -4013,6 +4020,9 @@ async def add_litellm_data_to_request(
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
     caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
+    data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
+        _REQUEST_FIELDS.validate_python(data)
+    )
 
     ## Cache Controls
     cache_control_header: Final[str | None] = _headers.get("cache-control")
@@ -4323,6 +4333,7 @@ async def add_litellm_data_to_request(
         {
             **key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
             **_response_cache_fields(_DECODED_JSON.validate_python(data), user_api_key_dict),
+            **({"no-log": False, "turn_off_message_logging": True} if _redacts_no_log else {}),
         }
     )
 
@@ -5630,7 +5641,7 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override)
+        context, PolicyMatcher.policy_applies(context, policies_override), PolicyMatcher.policy_hooks(policies_override)
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5860,10 +5871,16 @@ _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     )
 )
 _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
-    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value)
+    (
+        LlmProviders.AZURE_AI.value,
+        LlmProviders.DATABRICKS.value,
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    )
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
 def forwarded_client_headers_stamp(
@@ -5904,6 +5921,9 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    opencode_session_headers: Final = {
+        header: value for header, value in headers.items() if header.lower() == "x-opencode-session" and value.strip()
+    }
 
     scoped_headers: Final = [
         scoped_header
@@ -5928,6 +5948,7 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.TYPESAFE.value, extra_headers=typesafe_danger_zone_headers
             ),
+            ProviderSpecificHeader(custom_llm_provider=_OPENCODE_PROVIDERS, extra_headers=opencode_session_headers),
             ProviderSpecificHeader(
                 custom_llm_provider=_CHATGPT_OAUTH_CREDENTIAL_PROVIDERS,
                 extra_headers=chatgpt_oauth_credential_headers,

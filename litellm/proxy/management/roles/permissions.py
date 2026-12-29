@@ -1,4 +1,4 @@
-"""What a role can contain, which roles ship with LiteLLM, and what an operation asks of a caller. No I/O."""
+"""What a role can contain, which templates a role can start from, and what an operation asks of a caller. No I/O."""
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -19,9 +19,11 @@ class Permission(str, Enum):
     MCP_SERVER_CONNECTION_UPDATE = "mcp.server.connection.update"
     MCP_SERVER_CREATE = "mcp.server.create"
     MCP_SERVER_DELETE = "mcp.server.delete"
-    MCP_TOOLSET_WRITE = "mcp.toolset.write"
+    MCP_TOOLSET_CREATE = "mcp.toolset.create"
+    MCP_TOOLSET_UPDATE = "mcp.toolset.update"
+    MCP_TOOLSET_DELETE = "mcp.toolset.delete"
     MCP_SUBMISSION_READ = "mcp.submission.read"
-    MCP_SUBMISSION_DECIDE = "mcp.submission.decide"
+    MCP_SUBMISSION_APPROVE = "mcp.submission.approve"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
     GUARDRAIL_READ = "guardrail.read"
@@ -29,18 +31,18 @@ class Permission(str, Enum):
     GUARDRAIL_CREATE = "guardrail.create"
     GUARDRAIL_UPDATE = "guardrail.update"
     GUARDRAIL_DELETE = "guardrail.delete"
-    GUARDRAIL_APPROVE = "guardrail.approve"
+    GUARDRAIL_SUBMISSION_READ = "guardrail.submission.read"
+    GUARDRAIL_SUBMISSION_APPROVE = "guardrail.submission.approve"
 
 
 @dataclass(frozen=True, slots=True)
 class PermissionInfo:
     description: str
-    trusted: bool = False
+    sensitive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class BuiltInRole:
-    role_id: str
+class RoleTemplate:
     name: str
     description: str
     permissions: frozenset[Permission]
@@ -74,23 +76,26 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_LIMITS_UPDATE: PermissionInfo("Change a server's rate and concurrency limits"),
         Permission.MCP_SERVER_METADATA_UPDATE: PermissionInfo("Change a server's description, logo and tool labels"),
         Permission.MCP_SERVER_CONNECTION_UPDATE: PermissionInfo(
-            "Change a server's allowed tools, instructions, timeout and protocol settings", trusted=True
+            "Change a server's allowed tools, instructions, timeout and protocol settings", sensitive=True
         ),
         Permission.MCP_SERVER_CREATE: PermissionInfo(
-            "Add and import remote servers, and test any address the gateway can reach", trusted=True
+            "Add and import remote servers, and test any address the gateway can reach", sensitive=True
         ),
         Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
-        Permission.MCP_TOOLSET_WRITE: PermissionInfo("Create, change and delete toolsets", trusted=True),
+        Permission.MCP_TOOLSET_CREATE: PermissionInfo("Create a toolset", sensitive=True),
+        Permission.MCP_TOOLSET_UPDATE: PermissionInfo("Change a toolset's name, description and tools", sensitive=True),
+        Permission.MCP_TOOLSET_DELETE: PermissionInfo("Delete a toolset"),
         Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers and their addresses"),
-        Permission.MCP_SUBMISSION_DECIDE: PermissionInfo("Approve or reject a server someone else submitted"),
+        Permission.MCP_SUBMISSION_APPROVE: PermissionInfo("Approve or reject a server someone else submitted"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
-        Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail and submission, without settings"),
-        Permission.GUARDRAIL_TEST: PermissionInfo("Run any saved guardrail", trusted=True),
-        Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
-        Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
+        Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail, without settings"),
+        Permission.GUARDRAIL_TEST: PermissionInfo("Run any saved guardrail", sensitive=True),
+        Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", sensitive=True),
+        Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", sensitive=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),
-        Permission.GUARDRAIL_APPROVE: PermissionInfo("Approve or reject a guardrail someone else submitted"),
+        Permission.GUARDRAIL_SUBMISSION_READ: PermissionInfo("See submitted guardrails and their addresses"),
+        Permission.GUARDRAIL_SUBMISSION_APPROVE: PermissionInfo("Approve or reject a guardrail someone else submitted"),
     }
 )
 
@@ -101,37 +106,26 @@ _INSPECTOR: Final = _VIEWER | {
     Permission.MCP_SERVER_HEALTH_RUN,
 }
 
-BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
-    {
-        role.role_id: role
-        for role in (
-            BuiltInRole("mcp-viewer", "MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
-            BuiltInRole(
-                "mcp-operator",
-                "MCP Operator",
-                "Watches servers and tunes their limits",
-                _INSPECTOR | {Permission.MCP_SERVER_LIMITS_UPDATE},
-            ),
-            BuiltInRole(
-                "mcp-auditor",
-                "MCP Auditor",
-                "Reads tool calls and the history of changes",
-                _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
-            ),
-            BuiltInRole(
-                "mcp-security-reviewer",
-                "MCP Security Reviewer",
-                "Approves or rejects submitted servers",
-                _INSPECTOR | {Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE},
-            ),
-            BuiltInRole(
-                "mcp-admin",
-                "MCP Admin",
-                "Manages everything in MCP that does not need a proxy admin",
-                frozenset(permission for permission in Permission if permission.value.startswith("mcp.")),
-            ),
-        )
-    }
+ROLE_TEMPLATES: Final = (
+    RoleTemplate("MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
+    RoleTemplate(
+        "MCP Operator", "Watches servers and tunes their limits", _INSPECTOR | {Permission.MCP_SERVER_LIMITS_UPDATE}
+    ),
+    RoleTemplate(
+        "MCP Auditor",
+        "Reads tool calls and the history of changes",
+        _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
+    ),
+    RoleTemplate(
+        "MCP Security Reviewer",
+        "Approves or rejects submitted servers",
+        _INSPECTOR | {Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_APPROVE},
+    ),
+    RoleTemplate(
+        "MCP Admin",
+        "Manages everything in MCP that does not need a proxy admin",
+        frozenset(permission for permission in Permission if permission.value.startswith("mcp.")),
+    ),
 )
 
 _BY_NAME: Final = MappingProxyType({permission.value: permission for permission in Permission})

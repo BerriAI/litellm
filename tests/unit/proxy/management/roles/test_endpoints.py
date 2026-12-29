@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED, Denied, decide
+from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED, Allowed, Denied, decide
 from litellm.proxy.management.roles.permissions import Permission
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 MINE: Final = "/management/v1/users/me/permissions"
 EVERY_PERMISSION: Final = sorted(permission.value for permission in Permission)
@@ -43,7 +44,7 @@ class FakeDatabase:
 
 @pytest.fixture
 def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     caller: Final = [
         UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER, jwt_claims={"sub": "someone"})
     ]
@@ -63,7 +64,9 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]
 def test_a_person_reads_their_own_permissions(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, held: list[str]
 ) -> None:
-    monkeypatch.setattr(proxy_server, "prisma_client", FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}]))
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
+    )
     signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role, jwt_claims={"sub": "someone"})
 
     response: Final = TestClient(proxy_server.app).get(MINE)
@@ -84,15 +87,15 @@ def test_roles_that_cannot_be_read_add_nothing(
 def test_the_route_does_not_exist_while_roles_are_off(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database: Final = FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}])
+    database: Final = FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
 
     response: Final = TestClient(proxy_server.app).get(MINE)
 
     assert (response.status_code, response.json(), database.reads) == (404, {"detail": "Not Found"}, [])
 
 
-@pytest.mark.parametrize("method", ["GET", "HEAD"])
-def test_the_control_plane_does_not_pass_the_route_on_before_release(method: str) -> None:
-    assert decide(method, MINE) == Denied(MINE, NOT_SERVED)
+def test_the_control_plane_allows_the_route_only_behind_the_dataplanes_switch() -> None:
+    assert decide("GET", MINE) == Allowed(MINE, frozenset({"enable_roles"}))
+    assert decide("HEAD", MINE) == Denied(MINE, NOT_SERVED)

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::{
     Failed, FallbackChain, FallbackHop, Level, LevelFailures, Lists, Target, Tried,
     context_window_refusal, counting, ends_call, failed_in_order_levels, fallback_lookup,
-    group_members, refused_by_provider, retry_deployment_count,
+    group_members, refused_by_provider, retry_deployment_count, retry_skips,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -258,7 +258,7 @@ fn names(chain: Option<Vec<FallbackTarget>>) -> Option<Vec<String>> {
 fn content_policy_targets(lists: &Lists<'_>, lookup: &[&str]) -> Option<Option<Vec<String>>> {
     lists
         .content_policy
-        .map(|list| names(list.lookup_groups(lookup, lists.keys)))
+        .map(|list| names(list.lookup_groups(lookup, &lists.keys)))
 }
 
 /// The router's `default_fallbacks`, which Python folds into its `fallbacks` as `{"*": [...]}`: a
@@ -281,7 +281,7 @@ fn regular_targets(
     names(
         lists
             .fallbacks
-            .and_then(|list| list.lookup_groups(lookup, lists.keys)),
+            .and_then(|list| list.lookup_groups(lookup, &lists.keys)),
     )
     .or_else(|| (!defaults.is_empty()).then(|| defaults.to_vec()))
 }
@@ -507,6 +507,14 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
+        let mut benched_ids: Vec<String> = Vec::new();
+        if let Some(id) = refused_by
+            && self.pod_cooling(&failure).await
+        {
+            benched_ids.push(id.to_owned());
+        }
+        inputs.skipped_ids =
+            retry_skips(&[], &benched_ids, &healthy_deployments, &inputs.failed_ids);
         let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
@@ -572,6 +580,14 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 inputs.failed_ids.push(id.clone());
             }
+            if let Some(id) = failed_on
+                && !benched_ids.contains(id)
+                && self.pod_cooling(failure).await
+            {
+                benched_ids.push(id.clone());
+            }
+            inputs.skipped_ids =
+                retry_skips(&[], &benched_ids, &healthy_deployments, &inputs.failed_ids);
             level.failures.record(&failed);
             let refused = refuses(failure);
             if refused {
@@ -809,7 +825,7 @@ fn regular_fallback_available(
     }
     if lists
         .fallbacks
-        .is_some_and(|list| list.is_client_side(lists.keys))
+        .is_some_and(|list| list.is_client_side(&lists.keys))
     {
         return true;
     }
@@ -863,7 +879,7 @@ fn context_window_takeover_available(
     let lookup = origin.lookup(snapshot, request);
     let matched = lists
         .context_window
-        .and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        .and_then(|list| list.lookup_groups(&lookup, &lists.keys));
     let chain = match matched {
         Some(chain) => chain,
         None => {
@@ -874,9 +890,9 @@ fn context_window_takeover_available(
                         .unwrap_or(snapshot.settings.max_fallbacks);
             }
             match lists.fallbacks {
-                Some(list) if list.is_client_side(lists.keys) => list.as_chain(),
+                Some(list) if list.is_client_side(&lists.keys) => list.as_chain(),
                 Some(list) => list
-                    .lookup_groups(&lookup, lists.keys)
+                    .lookup_groups(&lookup, &lists.keys)
                     .unwrap_or_else(|| default_targets(snapshot, request)),
                 None => default_targets(snapshot, request),
             }
@@ -904,7 +920,7 @@ fn context_window_fallback_available(
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
     lists.context_window.is_some_and(|list| {
-        origin.has_unattempted(request, names(list.lookup_groups(&lookup, lists.keys)))
+        origin.has_unattempted(request, names(list.lookup_groups(&lookup, &lists.keys)))
     })
 }
 
