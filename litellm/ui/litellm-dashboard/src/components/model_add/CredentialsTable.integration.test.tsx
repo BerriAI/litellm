@@ -197,6 +197,20 @@ describe("CredentialsTable", () => {
     expect(mockOnDelete).not.toHaveBeenCalled();
   });
 
+  it("prevents editing a local Claude login as an API key but allows removing it", async () => {
+    const user = userEvent.setup();
+    const personal: CredentialItem = {
+      credential_name: "personal",
+      source: "db",
+      credential_values: { anthropic_auth_type: "claude_code_per_user" },
+      credential_info: { custom_llm_provider: "anthropic" },
+    };
+    render(<CredentialsTable {...defaultProps} credentials={[personal]} />);
+    await user.click(screen.getByTestId("credential-actions-personal"));
+    expect(await screen.findByTestId("credential-action-edit")).toHaveAttribute("data-disabled");
+    expect(screen.getByTestId("credential-action-delete")).not.toHaveAttribute("data-disabled");
+  });
+
   it("should keep editing enabled for a DB credential", async () => {
     const user = userEvent.setup();
     const credentials: CredentialItem[] = [
@@ -302,5 +316,34 @@ describe("CredentialsTable", () => {
       expect(screen.getByText("No credentials configured")).toBeInTheDocument();
       expect(screen.queryByText("No matching credentials")).not.toBeInTheDocument();
     });
+  });
+
+  it("shows when a Claude subscription expires and offers its commands on that row only", async () => {
+    const user = userEvent.setup();
+    const subscription = (name: string, expiresAt: string): CredentialItem => ({
+      credential_name: name,
+      credential_values: { anthropic_auth_type: "claude_subscription" },
+      credential_info: { custom_llm_provider: "anthropic", claude_subscription_expires_at: expiresAt },
+    });
+    render(
+      <CredentialsTable
+        {...defaultProps}
+        credentials={[
+          ...mockCredentials,
+          subscription("current", "9999-06-15T12:00:00+00:00"),
+          subscription("lapsed", "2000-06-15T12:00:00+00:00"),
+        ]}
+      />,
+    );
+    expect(screen.getByRole("row", { name: /current/ })).toHaveTextContent("Expires by Jun 15, 9999");
+    expect(screen.getByRole("row", { name: /lapsed/ })).toHaveTextContent("Expired, reconnect");
+
+    await user.click(screen.getByTestId("credential-actions-lapsed"));
+    await user.click(await screen.findByRole("menuitem", { name: "Copy reconnect command" }));
+    expect(await navigator.clipboard.readText()).toMatch(/^lite --base-url \S+ claude reconnect lapsed$/);
+
+    await user.click(screen.getByTestId("credential-actions-a-azure-key"));
+    expect(await screen.findByRole("menuitem", { name: "Copy credential name" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Copy reconnect command" })).not.toBeInTheDocument();
   });
 });

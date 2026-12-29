@@ -1,6 +1,7 @@
 import json
+from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import Final
 
 import httpx
 
@@ -16,16 +17,6 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
-
-if TYPE_CHECKING:
-    from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-
-    from ..success_handler import PassThroughEndpointLogging
-else:
-    PassThroughEndpointLogging = Any
-    EndpointType = Any
-
-from abc import ABC, abstractmethod
 
 
 class BasePassthroughLoggingHandler(ABC):
@@ -172,50 +163,3 @@ class BasePassthroughLoggingHandler(ABC):
         - Converts generic chunks to litellm chunks (OpenAI format)
         - Builds complete response from litellm chunks
         """
-
-    def _handle_logging_llm_collected_chunks(
-        self,
-        litellm_logging_obj: LiteLLMLoggingObj,
-        passthrough_success_handler_obj: PassThroughEndpointLogging,
-        url_route: str,
-        request_body: dict,
-        endpoint_type: EndpointType,
-        start_time: datetime,
-        all_chunks: list[str],
-        end_time: datetime,
-    ) -> PassThroughEndpointLoggingTypedDict:
-        """
-        Takes raw chunks from Anthropic passthrough endpoint and logs them in litellm callbacks
-
-        - Builds complete response from chunks
-        - Creates standard logging object
-        - Logs in litellm callbacks
-        """
-
-        model: Final = request_body.get("model", "")
-        complete_streaming_response: Final = self._build_complete_streaming_response(
-            all_chunks=all_chunks,
-            litellm_logging_obj=litellm_logging_obj,
-            model=model,
-        )
-        if complete_streaming_response is None:
-            verbose_proxy_logger.error(
-                "Unable to build complete streaming response for Anthropic passthrough endpoint, not logging..."
-            )
-            return {
-                "result": None,
-                "kwargs": {},
-            }
-        kwargs: Final = self._create_response_logging_payload(
-            litellm_model_response=complete_streaming_response,
-            model=model,
-            kwargs={},
-            start_time=start_time,
-            end_time=end_time,
-            logging_obj=litellm_logging_obj,
-        )
-
-        return {
-            "result": complete_streaming_response,
-            "kwargs": kwargs,
-        }

@@ -12,7 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
 from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
@@ -443,7 +443,8 @@ def _output_line_cost(
         ),
         *(
             batch_cost_calculator(usage=advisor_usage, model=advisor, custom_llm_provider=custom_llm_provider)
-            if model_info is None and is_priced(advisor, custom_llm_provider)
+            if (model_info is None or model_info.get("batch_pricing_from_base_model"))
+            and is_priced(advisor, custom_llm_provider)
             else batch_cost_calculator(
                 usage=advisor_usage, model=cost_model, custom_llm_provider=custom_llm_provider, model_info=model_info
             )

@@ -382,7 +382,9 @@ def initialize_callbacks_on_proxy(
                 prompt_injection_params = None
                 if "prompt_injection_params" in litellm_settings:
                     prompt_injection_params_in_config = litellm_settings["prompt_injection_params"]
-                    prompt_injection_params = LiteLLMPromptInjectionParams(**prompt_injection_params_in_config)
+                    prompt_injection_params = LiteLLMPromptInjectionParams.model_validate(
+                        prompt_injection_params_in_config
+                    )
 
                 prompt_injection_detection_obj = OPTIONAL_PromptInjectionDetection(
                     prompt_injection_params=prompt_injection_params,

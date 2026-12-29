@@ -55,7 +55,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
             "google/gemma-2-9b-it",
             "gemma-2-9b-it",
         ]:
-            return ["stream", "temperature", "top_p", "max_tokens", "stop", "seed"]
+            return ["stream", "temperature", "top_p", "max_tokens", "stop", "seed", "max_retries"]
         elif model == "nvidia/nemotron-4-340b-instruct":
             return [
                 "stream",
@@ -63,10 +63,12 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
                 "top_p",
                 "max_tokens",
                 "max_completion_tokens",
+                "max_retries",
             ]
         elif model == "nvidia/nemotron-4-340b-reward":
             return [
                 "stream",
+                "max_retries",
             ]
         elif model in ["google/codegemma-1.1-7b"]:
             # most params - but no 'seed' :(
@@ -79,6 +81,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
                 "max_tokens",
                 "max_completion_tokens",
                 "stop",
+                "max_retries",
             ]
         else:
             # DEFAULT Case - The vast majority of Nvidia NIM Models lie here
@@ -117,6 +120,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
                 "tool_choice",
                 "parallel_tool_calls",
                 "response_format",
+                "max_retries",
                 *(("logprobs", "top_logprobs") if _serves_logprobs(model) else ()),
             ]
 

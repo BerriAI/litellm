@@ -1,6 +1,6 @@
 """Destructive migrations: SQL files the proxy runs after startup, not ``prisma migrate deploy``.
 
-Each one lives at ``destructive_migrations/<name>/migration.sql``. The proxy runs a file once, after every
+Each one lives at ``destructive_migrations/<name>.sql``. The proxy runs a file once, after every
 live worker has reported the same newest migration for the quiet window, and records its name in
 ``LiteLLM_DestructiveMigration``. See "Destructive Migrations" in ``migration_runbook.md``.
 """
@@ -31,7 +31,4 @@ def shipped_destructive_migrations(
     """Every destructive migration this build ships as ``(name, statements)``, in the order they run."""
     if not destructive_dir.is_dir():
         return ()
-    return tuple(
-        (path.parent.name, split_statements(path.read_text()))
-        for path in sorted(destructive_dir.glob("*/migration.sql"))
-    )
+    return tuple((path.stem, split_statements(path.read_text())) for path in sorted(destructive_dir.glob("*.sql")))

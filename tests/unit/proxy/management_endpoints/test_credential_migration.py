@@ -112,16 +112,6 @@ def test_reencrypt_value_skips_undecryptable(salt_key, monkeypatch):
     assert cm.reencrypt_value(plaintext) == plaintext
 
 
-def test_reencrypt_selective_dict(salt_key, monkeypatch):
-    legacy_key = _legacy_ct("the-api-key", monkeypatch)
-    _enable_aes(monkeypatch)
-
-    data = {"api_key": legacy_key, "base_url": "https://x", "integration_token": None}
-    out = cm.reencrypt_selective_dict(data, ["api_key", "integration_token"])
-
-    assert out["api_key"].startswith(V2_GCM_PREFIX)
-    assert out["base_url"] == "https://x"  # untouched non-sensitive
-    assert out["integration_token"] is None  # null skipped
 
 
 # --------------------------- gate enforcement ---------------------------

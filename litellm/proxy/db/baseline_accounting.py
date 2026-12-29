@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from typing_extensions import Self
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.integrations.otel.runtime import background_job_span
 from litellm.proxy.db.autorouter_session_rollup import (
     AutoRouterTurnTransaction,
@@ -29,6 +29,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
     merge_by_conflict_key,
 )
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.spend_tracking.baseline_accounting import (
     BaselineEstimate,
@@ -417,7 +418,11 @@ async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
             for target in change.daily.targets
             if target.entity == entity
         ):
-            statement, values = build_bulk_upsert(table, merge_by_conflict_key(table, adjustments))
+            statement, values = build_bulk_upsert(
+                table,
+                merge_by_conflict_key(table, adjustments),
+                destructive_migration_runner.defaulted_key_columns(table.name),
+            )
             await db.execute_raw(statement, *values)
     await db.execute_raw(_UPDATE_PUBLICATIONS, serialized)
 
@@ -430,11 +435,15 @@ class BaselineAccountingStore:
     def for_client(cls, client: PrismaClient) -> BaselineAccountingStore:
         @asynccontextmanager
         async def transaction() -> AsyncGenerator[SupportsRawQueries]:
-            async with (
-                db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
-                _primary_transaction(client) as db,
-            ):
-                yield db
+            try:
+                async with (
+                    db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
+                    _primary_transaction(client) as db,
+                ):
+                    yield db
+            except Exception as write_error:
+                await destructive_migration_runner.refresh_after_key_mismatch(write_error, client)
+                raise
 
         return cls(transaction)
 
@@ -521,7 +530,7 @@ class BaselineAccountingStore:
                     )
             return "recorded"
         except Exception:  # noqa: BLE001  # accounting failure must not change inference or actual billing
-            verbose_proxy_logger.warning("Auto-router baseline observation could not be persisted")
+            verbose_db_logger.warning("Auto-router baseline observation could not be persisted")
             return "unavailable"
 
     async def _pages(
@@ -623,7 +632,7 @@ class BaselineAccountingStore:
                 )
             return "published"
         except Exception:  # noqa: BLE001  # rollback leaves the durable revision dirty for a later flush
-            verbose_proxy_logger.warning("Auto-router baseline projection remains pending")
+            verbose_db_logger.warning("Auto-router baseline projection remains pending")
             return "unavailable"
 
 
@@ -708,4 +717,4 @@ async def _flush_baseline_batch(
                 client.baseline_accounting_recovery_due_at = 0.0  # rebind-ok: a full claim may have more work ready
             request_spend_log_flush(client)
     except Exception:  # noqa: BLE001  # durable dirty comparisons remain eligible after the retry interval
-        verbose_proxy_logger.warning("Auto-router baseline projection will retry on a later spend flush")
+        verbose_db_logger.warning("Auto-router baseline projection will retry on a later spend flush")

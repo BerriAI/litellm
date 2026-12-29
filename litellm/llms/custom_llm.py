@@ -8,9 +8,10 @@
 - async_streaming
 """
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
+    TypeAlias,
     Union,
 )
 
@@ -26,8 +27,11 @@ from .base import BaseLLM
 if TYPE_CHECKING:
     from litellm import CustomStreamWrapper
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
     from litellm.types.google_genai.main import GenerateContentResponse
     from litellm.types.router import GenericLiteLLMParams
+
+    _AsyncGenerateContentChunks: TypeAlias = AsyncIterator[GenerateContentResponse | Mapping[str, object]]
 
 
 class CustomLLMError(Exception):  # use this for all your exceptions
@@ -44,6 +48,10 @@ class CustomLLMError(Exception):  # use this for all your exceptions
 class CustomLLM(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
+
+    def decisions_config(self, model: str) -> "BaseDecisionsConfig | None":
+        """The config that serves `/v1/systemone` and `/v1/decisions` for `model`, or None when it has none."""
+        return None
 
     def generate_content(
         self,
@@ -73,6 +81,36 @@ class CustomLLM(BaseLLM):
         api_base: str | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> "GenerateContentResponse | Mapping[str, object]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
+    def generate_content_stream(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "Iterator[GenerateContentResponse | Mapping[str, object]]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
+    def agenerate_content_stream(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "_AsyncGenerateContentChunks | Awaitable[_AsyncGenerateContentChunks]":
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     def completion(
