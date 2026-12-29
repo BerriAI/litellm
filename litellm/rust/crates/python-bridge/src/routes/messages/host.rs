@@ -10,7 +10,8 @@ use litellm_host_python::{
 };
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
-    UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    UnencodableHeader, UnsendableUrl, VertexShaping, filters_beta_headers, litellm_params,
+    messages_body,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -774,14 +775,9 @@ impl MessagesPythonHost {
             .map(|value| python_timeout_seconds(py, value.unbind()))
             .transpose()?
             .flatten();
-        let filters_beta: bool = py
-            .import(ROUTE_HOST_MODULE)?
-            .getattr("filters_beta_headers")?
-            .call1((&model, custom_llm_provider.as_deref(), api_base.as_deref()))?
-            .extract()?;
         install_loaded_beta_headers_config(py)?;
         let settled_headers = SettledHeaders {
-            filters_beta,
+            filters_beta: filters_beta_headers(&model, custom_llm_provider.as_deref()),
             replaces_labels: custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER)
                 && !vertex_label_fields(py)?.is_empty(),
         };
@@ -811,7 +807,11 @@ impl MessagesPythonHost {
                 argument("model_info")?,
             )?,
             None if bedrock => {
-                let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
+                let requested = super::model_catalog::mapped_capabilities(
+                    py,
+                    &model,
+                    custom_llm_provider.as_deref(),
+                )?;
                 MessagesModelCapabilities {
                     bedrock: with_invoke_flags(
                         super::model_catalog::bedrock_capabilities(
@@ -825,7 +825,11 @@ impl MessagesPythonHost {
                     ..requested
                 }
             }
-            None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
+            None => super::model_catalog::mapped_capabilities(
+                py,
+                &model,
+                custom_llm_provider.as_deref(),
+            )?,
         };
         let capabilities = MessagesModelCapabilities {
             supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
@@ -949,19 +953,6 @@ impl MessagesPythonHost {
             ascii_headers(&scoped, unencodable, settled)?;
         }
         from_py(&ascii_scoped_headers(&value, settled)?).map(Some)
-    }
-
-    fn capabilities(
-        &self,
-        py: Python<'_>,
-        model: &str,
-        custom_llm_provider: Option<&str>,
-    ) -> PyResult<MessagesModelCapabilities> {
-        from_py(
-            &py.import(MODEL_CAPABILITIES_MODULE)?
-                .getattr("anthropic_model_capabilities")?
-                .call1((model, custom_llm_provider))?,
-        )
     }
 
     /// The model Python's handler logs a refused `bedrock/claude_platform/` call under.
