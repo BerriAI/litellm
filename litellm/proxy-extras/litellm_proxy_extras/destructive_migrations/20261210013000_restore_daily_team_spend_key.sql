@@ -14,7 +14,11 @@ BEGIN
         (array_agg("id" ORDER BY "created_at", "id"))[1] AS "kept_id",
         "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint",
         MAX("model_group") AS "model_group",
-        CASE WHEN COUNT(DISTINCT COALESCE("user_id", '')) = 1 THEN MAX("user_id") ELSE '' END AS "user_id",
+        CASE
+            WHEN COUNT(DISTINCT COALESCE("user_id", '')) FILTER (WHERE "api_requests" > 0 OR "spend" > 0) = 1
+            THEN MAX("user_id") FILTER (WHERE "api_requests" > 0 OR "spend" > 0)
+            ELSE ''
+        END AS "user_id",
         SUM("prompt_tokens") AS "prompt_tokens",
         SUM("completion_tokens") AS "completion_tokens",
         SUM("cache_read_input_tokens") AS "cache_read_input_tokens",

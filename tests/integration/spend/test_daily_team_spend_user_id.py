@@ -1,0 +1,76 @@
+import os
+from collections.abc import Iterator, Mapping
+from typing import Final
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
+
+TEAM_TABLE: Final = DAILY_SPEND_TABLES["team"]
+QUEUED_BY_AN_OLDER_RELEASE: Final[Mapping[str, object]] = {"api_requests": 1}
+SAVINGS_ADJUSTMENT: Final[Mapping[str, object]] = {"api_requests": 0, "autorouter_savings_spend": 0.5}
+ALICE: Final[Mapping[str, object]] = {"user_id": "alice", "api_requests": 1}
+BOB: Final[Mapping[str, object]] = {"user_id": "bob", "api_requests": 1}
+NO_USER: Final[Mapping[str, object]] = {"user_id": "", "api_requests": 1}
+STORED: Final = 'SELECT user_id, api_requests FROM "LiteLLM_DailyTeamSpend" WHERE team_id = $1'
+WRITTEN_BY_AN_OLDER_RELEASE: Final = """
+    INSERT INTO "LiteLLM_DailyTeamSpend"
+        (id, team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, spend,
+         api_requests, updated_at)
+    VALUES (gen_random_uuid()::text, $1, '2026-12-28', 'one-key', '', '', '', '', 100, 1, now())
+"""
+
+
+@pytest.fixture
+def database() -> Iterator[psycopg.Connection]:
+    with psycopg.connect(os.environ["DATABASE_URL"], cursor_factory=psycopg.RawCursor) as connection:
+        yield connection
+        connection.rollback()
+
+
+def _row(team: str, write: Mapping[str, object]) -> Mapping[str, object]:
+    return {"team_id": team, "date": "2026-12-28", "api_key": "one-key", **write}
+
+
+def _flush(database: psycopg.Connection, *rows: Mapping[str, object]) -> None:
+    statement, params = build_bulk_upsert(TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, rows))
+    database.execute(statement, params)
+
+
+@pytest.mark.parametrize("in_one_flush", [True, False], ids=["one_flush", "a_flush_each"])
+@pytest.mark.parametrize(
+    ("writes", "stored"),
+    [
+        ((ALICE, ALICE), "alice"),
+        ((ALICE, BOB), ""),
+        ((ALICE, BOB, ALICE), ""),
+        ((NO_USER, ALICE), ""),
+        ((ALICE, NO_USER), ""),
+        ((QUEUED_BY_AN_OLDER_RELEASE, ALICE), ""),
+        ((ALICE, QUEUED_BY_AN_OLDER_RELEASE), ""),
+        ((ALICE, SAVINGS_ADJUSTMENT), "alice"),
+        ((SAVINGS_ADJUSTMENT, ALICE), "alice"),
+        ((SAVINGS_ADJUSTMENT,), None),
+    ],
+)
+def test_a_stored_row_names_a_user_only_while_all_of_its_usage_is_theirs(
+    database: psycopg.Connection, writes: tuple[Mapping[str, object], ...], stored: str | None, in_one_flush: bool
+) -> None:
+    team: Final = f"team-{uuid4().hex}"
+    rows: Final = tuple(_row(team, write) for write in writes)
+    for flush in (rows,) if in_one_flush else tuple((row,) for row in rows):
+        _flush(database, *flush)
+
+    assert database.execute(STORED, (team,)).fetchall() == [
+        (stored, sum(int(str(write["api_requests"])) for write in writes))
+    ]
+
+
+def test_a_user_never_takes_over_the_usage_an_older_release_stored(database: psycopg.Connection) -> None:
+    team: Final = f"team-{uuid4().hex}"
+    database.execute(WRITTEN_BY_AN_OLDER_RELEASE, (team,))
+    _flush(database, _row(team, ALICE))
+
+    assert database.execute(STORED, (team,)).fetchall() == [("", 2)]

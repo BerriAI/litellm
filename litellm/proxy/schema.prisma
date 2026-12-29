@@ -1394,7 +1394,7 @@ model LiteLLM_DailyAgentSpend {
 model LiteLLM_DailyTeamSpend {
   id                  String   @id @default(uuid())
   team_id             String?
-  // NULL when a release without this column wrote the row, "" when the row has no user or more than one
+  // Set only while every request on the row is this user's. NULL when a release without this column wrote the row
   user_id             String?
   date                String
   api_key             String   

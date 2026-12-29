@@ -37,6 +37,9 @@ class DailySpendTable:
     # The user is not part of the unique key, because pods of an older release name that key
     # in their upserts. A row that several users share therefore records no user at all.
     carries_user_id: bool = False
+    # Usage recorded without a user keeps the row nameless, since a user who comes later
+    # would otherwise be shown everything another user of the key spent before them.
+    unnamed_usage_stays_unnamed: bool = False
     parent_id_columns: tuple[str, ...] = ()
     # The customer table arbitrates on a bounded hash of its identity (model group
     # included) stored in ``id``, so three long customer ids never exceed an index entry
@@ -55,7 +58,12 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             records_cache_cost=True,
         ),
         "user": DailySpendTable(name="LiteLLM_DailyUserSpend", entity_id_column="user_id"),
-        "team": DailySpendTable(name="LiteLLM_DailyTeamSpend", entity_id_column="team_id", carries_user_id=True),
+        "team": DailySpendTable(
+            name="LiteLLM_DailyTeamSpend",
+            entity_id_column="team_id",
+            carries_user_id=True,
+            unnamed_usage_stays_unnamed=True,
+        ),
         "org": DailySpendTable(
             name="LiteLLM_DailyOrganizationSpend",
             entity_id_column="organization_id",
@@ -185,9 +193,19 @@ def hashed_row_id(table: DailySpendTable, key: tuple[str, ...]) -> str:
     return sha256(dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _only_user_id(rows: Sequence[SpendRow]) -> str | None:
+def _recorded_user_id(table: DailySpendTable, row: SpendRow) -> str | None:
+    user_id: Final = row.get("user_id")
+    if user_id is not None:
+        return _as_text(user_id)
+    has_usage: Final = _as_int(row.get("api_requests")) > 0 or _as_float(row.get("spend")) > 0
+    return "" if table.unnamed_usage_stays_unnamed and has_usage else None
+
+
+def _only_user_id(table: DailySpendTable, rows: Sequence[SpendRow]) -> str | None:
     """The one user behind the rows, '' when they have none or several, None when no row says."""
-    recorded: Final = frozenset(_as_text(row["user_id"]) for row in rows if row.get("user_id") is not None)
+    recorded: Final = frozenset(
+        user_id for user_id in (_recorded_user_id(table, row) for row in rows) if user_id is not None
+    )
     if not recorded:
         return None
     return next(iter(recorded)) if len(recorded) == 1 else ""
@@ -208,7 +226,7 @@ def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
             if table.records_cache_cost
             else {}
         ),
-        **({"user_id": _only_user_id(group)} if table.carries_user_id else {}),
+        **({"user_id": _only_user_id(table, group)} if table.carries_user_id else {}),
     }
 
 
@@ -249,7 +267,7 @@ def _row_params(
             else ()
         ),
         *((None if request_id is None else _as_text(request_id),) if table.carries_request_id else ()),
-        *((_only_user_id((transaction,)),) if table.carries_user_id else ()),
+        *((_only_user_id(table, (transaction,)),) if table.carries_user_id else ()),
     )
 
 
@@ -305,8 +323,14 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    unnamed_usage: Final = (
+        f'WHEN {quoted_table}."user_id" IS NULL '
+        f'AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
+        if table.unnamed_usage_stays_unnamed
+        else ""
+    )
     user_id_update: Final = (
-        f', "user_id" = CASE WHEN EXCLUDED."user_id" IS NULL THEN {quoted_table}."user_id" '
+        f', "user_id" = CASE WHEN EXCLUDED."user_id" IS NULL THEN {quoted_table}."user_id" {unnamed_usage}'
         f'WHEN COALESCE({quoted_table}."user_id", EXCLUDED."user_id") = EXCLUDED."user_id" '
         "THEN EXCLUDED.\"user_id\" ELSE '' END"
         if table.carries_user_id

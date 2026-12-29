@@ -6,15 +6,9 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from psycopg import sql
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 
-from litellm.proxy.db.daily_spend_bulk_upsert import (
-    DAILY_SPEND_TABLES,
-    DailySpendTable,
-    build_bulk_upsert,
-    merge_by_conflict_key,
-)
-
+TAG_TABLE: Final = DAILY_SPEND_TABLES["tag"]
 OLDER_RELEASE: Final[Mapping[str, str]] = {}
 ALICE: Final[Mapping[str, str]] = {"user_id": "alice"}
 BOB: Final[Mapping[str, str]] = {"user_id": "bob"}
@@ -28,7 +22,6 @@ def database() -> Iterator[psycopg.Connection]:
         connection.rollback()
 
 
-@pytest.mark.parametrize("table", [DAILY_SPEND_TABLES["tag"], DAILY_SPEND_TABLES["team"]], ids=["tag", "team"])
 @pytest.mark.parametrize(
     ("writes", "stored"),
     [
@@ -43,18 +36,19 @@ def database() -> Iterator[psycopg.Connection]:
         ((OLDER_RELEASE, ALICE, BOB), ""),
     ],
 )
-def test_a_stored_row_keeps_its_user_until_another_one_uses_the_same_key(
-    database: psycopg.Connection, table: DailySpendTable, writes: tuple[Mapping[str, str], ...], stored: str | None
+def test_a_stored_tag_row_keeps_its_user_until_another_one_uses_the_same_key(
+    database: psycopg.Connection, writes: tuple[Mapping[str, str], ...], stored: str | None
 ) -> None:
-    entity: Final = f"entity-{uuid4().hex}"
+    tag: Final = f"tag-{uuid4().hex}"
     for write in writes:
-        row = {table.entity_id_column: entity, "date": "2026-12-28", "api_key": "one-key", "api_requests": 1, **write}
-        statement, params = build_bulk_upsert(table, merge_by_conflict_key(table, (row,)))
-        database.execute(statement, params)
+        sql, params = build_bulk_upsert(
+            TAG_TABLE,
+            merge_by_conflict_key(
+                TAG_TABLE, ({"tag": tag, "date": "2026-12-28", "api_key": "one-key", "api_requests": 1, **write},)
+            ),
+        )
+        database.execute(sql, params)
 
     assert database.execute(
-        sql.SQL("SELECT user_id, api_requests FROM {} WHERE {} = $1").format(
-            sql.Identifier(table.name), sql.Identifier(table.entity_id_column)
-        ),
-        (entity,),
+        'SELECT user_id, api_requests FROM "LiteLLM_DailyTagSpend" WHERE tag = $1', (tag,)
     ).fetchall() == [(stored, len(writes))]
