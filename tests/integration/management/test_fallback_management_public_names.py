@@ -386,10 +386,10 @@ def test_malformed_requests_are_rejected_and_the_proxy_stays_up(gateway: Gateway
         assert listed.status_code == 200, listed.text
 
 
-def test_team_key_is_forbidden_on_create_and_delete(gateway: Gateway) -> None:
+def test_team_key_is_forbidden_on_create_read_and_delete(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         team: Final = scenario.team()
-        model: Final = scenario.model(model=f"openai/c5-{uuid.uuid4().hex}", model_info={"team_id": team})
+        model: Final = scenario.model(name=f"provider/c5-{uuid.uuid4().hex}", model_info={"team_id": team})
         fallback: Final = scenario.model(model=f"openai/c5f-{uuid.uuid4().hex}", model_info={"team_id": team})
         team_key: Final = scenario.key(team_id=team)
         creating: Final = gateway.request("POST", "/fallback", _fallback_body(model, [fallback]), key=team_key)
@@ -397,6 +397,8 @@ def test_team_key_is_forbidden_on_create_and_delete(gateway: Gateway) -> None:
         assert model not in _covered_models(_stored_fallbacks())
         admitted: Final = _create_fallback(gateway, scenario, model, [fallback])
         assert admitted.status_code == 200, admitted.text
+        reading: Final = gateway.request("GET", f"/fallback/{model}", key=team_key)
+        assert reading.status_code in REFUSED, reading.text
         deleting: Final = gateway.request(
             "DELETE", f"/fallback/{model}", params={"fallback_type": "general"}, key=team_key
         )

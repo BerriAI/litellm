@@ -93,6 +93,23 @@ def test_sarvam_fields_require_a_key_and_suggest_the_default_base() -> None:
     assert provider.default_model_placeholder.startswith("sarvam/")
 
 
+def test_ollama_fields_offer_the_same_optional_api_key_as_ollama_chat() -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    providers: Final = TypeAdapter(list[ProviderCreateInfo]).validate_python(response.json())
+    api_keys: Final = {
+        provider.litellm_provider: next((f for f in provider.credential_fields if f.key == "api_key"), None)
+        for provider in providers
+        if provider.litellm_provider in ("ollama", "ollama_chat")
+    }
+    assert api_keys["ollama"] is not None
+    assert api_keys["ollama"] == api_keys["ollama_chat"]
+    assert api_keys["ollama"].required is False
+    assert api_keys["ollama"].field_type == "password"
+
+
 def test_fuse_presets_route_serves_the_shared_catalog_without_authentication() -> None:
     app: Final = FastAPI()
     app.include_router(router)

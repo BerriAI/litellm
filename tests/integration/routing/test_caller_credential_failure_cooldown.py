@@ -57,7 +57,18 @@ OPERATOR_PROJECT: Final = "operator-project"
 CALLER_PROJECT: Final = "rejected-caller-project"
 REJECTED_PROFILE: Final = "rejected-caller-profile"
 AWS_REGION: Final = "us-east-1"
-OPT_IN_FIELDS: Final = frozenset({"api_key", "azure_ad_token", "aws_profile_name", "vertex_credentials"})
+OPT_IN_FIELDS: Final = frozenset(
+    {
+        "api_key",
+        "azure_ad_token",
+        "aws_profile_name",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "aws_region_name",
+        "vertex_credentials",
+    }
+)
 
 
 Endpoint = Literal["chat", "messages"]

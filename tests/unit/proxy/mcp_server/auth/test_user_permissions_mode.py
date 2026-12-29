@@ -3,14 +3,15 @@
 import asyncio
 import itertools
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
+from mcp.types import ListToolsRequest
 from starlette.requests import Request
 
 import litellm
@@ -22,9 +23,10 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_headers
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.mcp_server import rest_endpoints
+from litellm.proxy.mcp_server import catalog, rest_endpoints
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.proxy.mcp_server.operations import prepare_context
 from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 from litellm.proxy.mcp_server.ui_session_utils import acting_user_auth, can_access_mcp_server, granted_toolset_ids
 from litellm.types.agents import AgentResponse
@@ -1614,3 +1616,246 @@ async def test_who_a_dashboard_session_acts_as_when_a_header_names_a_user(
 
 async def _allowed(auth: UserAPIKeyAuth) -> list[str]:
     return await global_mcp_server_manager.get_allowed_mcp_servers(auth)
+
+
+_WIDE: Final = tuple(f"wide{index}" for index in range(6))
+
+
+def _finder(toolsets: Mapping[str, Mapping[str, str]]) -> Callable[..., Awaitable[list[SimpleNamespace]]]:
+    """``find_many`` over ``toolset id -> server id -> the one tool it grants there``."""
+
+    async def find(*, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[SimpleNamespace]:
+        return [
+            SimpleNamespace(
+                model_dump=lambda i=i: {
+                    "toolset_id": i,
+                    "toolset_name": i,
+                    "tools": [{"server_id": server, "tool_name": tool} for server, tool in toolsets[i].items()],
+                }
+            )
+            for i in where["toolset_id"]["in"]
+            if i in toolsets
+        ]
+
+    return find
+
+
+def _toolsets(toolsets: Mapping[str, Mapping[str, str]]) -> None:
+    for client in (proxy_server.prisma_client.db, proxy_server.prisma_client.writer_db):
+        client.litellm_mcptoolsettable.find_many.side_effect = _finder(toolsets)
+
+
+def _toolset_reads() -> int:
+    return sum(
+        client.litellm_mcptoolsettable.find_many.await_count
+        for client in (proxy_server.prisma_client.db, proxy_server.prisma_client.writer_db)
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "holders"),
+    [
+        pytest.param(None, ("key",), id="key"),
+        pytest.param(None, ("team",), id="team"),
+        pytest.param(None, ("key", "team"), id="key-and-team"),
+        pytest.param("additive", ("user",), id="user"),
+        pytest.param("additive", ("user", "team"), id="user-and-team"),
+    ],
+)
+async def test_a_listing_reads_a_toolset_once(world: World, mode: str | None, holders: tuple[str, ...]) -> None:
+    world.mode(mode, **_CONFIG_SERVERS_ONLY)
+    _serve_tools(world, *_WIDE)
+    _toolsets({"wide": dict.fromkeys(_WIDE, "t1")})
+    granted: Final = {"mcp_toolsets": ["wide"]}
+    world.team_row(**(granted if "team" in holders else {"mcp_servers": [] if "key" in holders else list(_WIDE)}))
+    world.user("alice", "nogrant", teams=["team"])
+    if "user" in holders:
+        world.user("alice", "toolset", teams=["team"])
+        world.permission("perm-alice", **granted)
+    if "key" in holders:
+        world.permission("perm-key", **granted)
+    key_row: Final = _permission("perm-key", **granted) if "key" in holders else None
+    auth: Final = _key(
+        team_id="team",
+        object_permission=key_row,
+        object_permission_id=None if key_row is None else "perm-key",
+    )
+
+    # ``/mcp`` itself marks this caller fresh: its policy names a toolset.
+    listed: Final = await catalog.list_gateway_catalog(
+        prepare_context(user_api_key_auth=auth), ListToolsRequest(), log_list_tools_to_spendlogs=False
+    )
+
+    # A team that lists every server leaves the user's toolset nothing to narrow.
+    tools: Final = ALL if holders == ("user",) else {"t1"}
+    assert {tool.name for tool in listed.tools if tool.name.startswith("wide")} == {
+        f"{server}-{tool}" for server, tool in itertools.product(_WIDE, tools)
+    }
+    assert _toolset_reads() == 1
+
+
+@pytest.mark.parametrize(
+    ("team_ids", "user_ids"),
+    [(["one"], ["two"]), (["one", "two"], ["one,two"])],
+    ids=["different-toolsets", "a-comma-in-an-id"],
+)
+async def test_a_listing_keeps_toolset_sets_apart(world: World, team_ids: list[str], user_ids: list[str]) -> None:
+    _toolsets({"one": {"a": "t1"}, "two": {"b": "t2"}, "one,two": {"c": "t3"}})
+    world.team_row(mcp_toolsets=team_ids)
+    world.user("alice", "toolset", teams=["team"])
+    world.permission("perm-alice", mcp_toolsets=user_ids)
+    auth: Final = _key(team_id="team").model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+
+    with CatalogEntitlements().bind():
+        reach: Final = await _reach(auth)
+
+    expected: Final = {("a", "t1"), ("b", "t2")} if "two" in user_ids else {("a", "t1"), ("b", "t2"), ("c", "t3")}
+    assert reach == expected
+    assert _toolset_reads() == 2
+
+
+async def test_a_listing_keeps_fresh_and_cached_toolset_reads_apart(world: World) -> None:
+    proxy_server.prisma_client.db.litellm_mcptoolsettable.find_many.side_effect = _finder({"toolset-x": {"x": "t1"}})
+    writer: Final = proxy_server.prisma_client.writer_db.litellm_mcptoolsettable.find_many
+    writer.side_effect = _finder({"toolset-x": {"x": "t2"}})
+    world.team_row(mcp_toolsets=["toolset-x"])
+    cached: Final = _key(team_id="team")
+    fresh: Final = cached.model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+
+    with CatalogEntitlements().bind():
+        tools: Final = [await _tools("x", cached), await _tools("x", fresh)]
+
+    assert tools == [{"t1"}, {"t2"}]
+
+
+async def test_a_failed_toolset_read_is_not_shared(world: World) -> None:
+    writer: Final = proxy_server.prisma_client.writer_db.litellm_mcptoolsettable.find_many
+    working: Final = writer.side_effect
+    world.team_row(mcp_toolsets=["toolset-team"])
+    auth: Final = _key(team_id="team").model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+
+    async def fail_once(**query: object) -> object:
+        writer.side_effect = working
+        raise RuntimeError("blip")
+
+    writer.side_effect = fail_once
+    with CatalogEntitlements().bind():
+        denied: Final = await _servers(auth)
+        retried: Final = await _servers(auth)
+        tools: Final = await _tools("a", auth)
+
+    assert (denied, retried, tools) == (set(), {"a"}, {"t1"})
+    assert _toolset_reads() == 2
+
+
+async def test_each_call_outside_a_listing_reads_the_toolset(world: World) -> None:
+    world.team_row(mcp_toolsets=["toolset-team"])
+    auth: Final = _key(team_id="team").model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+
+    assert await _tools("a", auth) == {"t1"}
+    first: Final = _toolset_reads()
+    assert await _tools("a", auth) == {"t1"}
+    assert _toolset_reads() == 2 * first > 0
+
+
+async def test_a_toolset_route_listing_reads_it_once(world: World) -> None:
+    _toolsets({"wide": dict.fromkeys(SERVERS, "t1")})
+    world.user("alice", "servers")
+    row: Final = {"mcp_servers": list(SERVERS)}
+    world.permission("perm-alice", **row)
+    auth: Final = _session("servers", row, mcp_toolset_id="wide", requires_fresh_policy=True)
+
+    with CatalogEntitlements().bind():
+        reach: Final = await _reach(auth)
+
+    assert reach == {(server, "t1") for server in SERVERS}
+    assert _toolset_reads() == 1
+
+
+def _toolset_caller(world: World, holder: str, toolset_id: str, *, fresh: bool = False) -> UserAPIKeyAuth:
+    """A team key whose key or team holds ``toolset_id``."""
+    granted: Final = {"mcp_toolsets": [toolset_id]}
+    world.team_row(**(granted if holder == "team" else {"mcp_servers": list(SERVERS)}))
+    if holder == "key":
+        world.permission("perm-key", **granted)
+    own: Final = (
+        {"object_permission": _permission("perm-key", **granted), "object_permission_id": "perm-key"}
+        if holder == "key"
+        else {}
+    )
+    # Server-only fields are dropped on validation, so this one is set afterwards.
+    return _key(team_id="team", **own).model_copy(update=MappingProxyType({"requires_fresh_policy": fresh}))
+
+
+async def test_a_cancelled_listing_stops_its_toolset_read(world: World) -> None:
+    auth: Final = _toolset_caller(world, "key", "toolset-team", fresh=True)
+    started: Final = asyncio.Event()
+    stopped: Final = asyncio.Event()
+
+    async def hang(**_: object) -> list[object]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        return []
+
+    proxy_server.prisma_client.writer_db.litellm_mcptoolsettable.find_many.side_effect = hang
+
+    async def listing() -> None:
+        with CatalogEntitlements().bind():
+            await _servers(auth)
+
+    running: Final = asyncio.create_task(listing())
+    await asyncio.wait_for(started.wait(), timeout=10)  # a guard, so a listing that never reads fails
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert stopped.is_set()
+
+
+def _uncached_toolsets() -> None:
+    """As after an eviction: every cached toolset read goes back to the database."""
+    proxy_server.mcp_state_cache.in_memory_cache.max_size_in_memory = 0  # the test's own cache, from World.fresh
+
+
+async def _tools_of_every_server(auth: UserAPIKeyAuth, together: bool) -> list[frozenset[str]]:
+    with CatalogEntitlements().bind():
+        await _servers(auth)
+        if together:
+            return await asyncio.gather(*(_tools(server, auth) for server in SERVERS))
+        return [await _tools(server, auth) for server in SERVERS]
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one-by-one", "together"])
+@pytest.mark.parametrize("holder", ["key", "team"])
+async def test_a_listing_reads_again_after_a_swallowed_toolset_fault(world: World, holder: str, together: bool) -> None:
+    _toolsets({"wide": dict.fromkeys(SERVERS, "t1")})
+    find_many: Final = proxy_server.prisma_client.db.litellm_mcptoolsettable.find_many
+    working: Final = find_many.side_effect
+
+    async def fail_once(**_: object) -> list[object]:
+        find_many.side_effect = working
+        raise RuntimeError("blip")
+
+    find_many.side_effect = fail_once
+    _uncached_toolsets()
+
+    assert await _tools_of_every_server(_toolset_caller(world, holder, "wide"), together) == [{"t1"}] * len(SERVERS)
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one-by-one", "together"])
+@pytest.mark.parametrize("toolset_id", ["deleted", "hollow"])
+@pytest.mark.parametrize(("holder", "expected"), [("key", ALL), ("team", frozenset())])
+@pytest.mark.parametrize("fresh", [False, True], ids=["cached", "fresh"])
+async def test_a_toolset_that_grants_nothing(
+    world: World, holder: str, expected: frozenset[str], toolset_id: str, together: bool, fresh: bool
+) -> None:
+    _toolsets({"hollow": {}})
+    auth: Final = _toolset_caller(world, holder, toolset_id, fresh=fresh)
+
+    assert await _tools_of_every_server(auth, together) == [expected] * len(SERVERS)

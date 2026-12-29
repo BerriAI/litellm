@@ -886,6 +886,27 @@ def test_sanitize_strips_effort_for_haiku_45():
     assert data["output_config"] == {"effort": "high"}
 
 
+def test_vertex_anthropic_custom_name_keeps_an_effort_level_its_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    base_model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+    body: Final = VertexAIAnthropicConfig().transform_request(
+        model="claude-house-opus",
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params={"max_tokens": 16, "anthropic_version": "vertex-2023-10-16", "output_config": {"effort": "xhigh"}},
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+
+    assert body.get("output_config") == {"effort": "xhigh"}
+
+
 _STRUCTURED_FORMAT: Final = {
     "type": "json_schema",
     "schema": {"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},

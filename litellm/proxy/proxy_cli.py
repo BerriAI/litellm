@@ -25,6 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
+from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -251,6 +252,7 @@ def _empty_as_none(value: object) -> object:
 
 class _ConfigStartupOutputSettings(TypedDict, total=False):
     litellm_settings: ReadOnly[Annotated[StartupOutputSettings | None, BeforeValidator(_empty_as_none)]]
+    logging_settings: ReadOnly[object]
 
 
 _CONFIG_STARTUP_OUTPUT_SETTINGS: Final = TypeAdapter(_ConfigStartupOutputSettings)
@@ -277,6 +279,7 @@ def _apply_config_logging_settings(litellm_settings: StartupOutputSettings | Non
 
 WORKER_APP: Final = "litellm_cli.main:proxy_worker_app"
 WORKER_LOG_CONFIG_ENV: Final = "LITELLM_WORKER_LOG_CONFIG"
+WORKER_LOGGING_SETTINGS_ENV: Final = "LITELLM_WORKER_LOGGING_SETTINGS"
 _LOG_CONFIG: Final = TypeAdapter[str | Mapping[str, object]](str | Mapping[str, object])
 _LOG_CONFIG_FILE: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _GENERAL_SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
@@ -529,6 +532,22 @@ class ProxyInitializationHelpers:
         return MappingProxyType({"app": WORKER_APP, "factory": True, "log_config": None})
 
     @staticmethod
+    def configure_logging_facilities_for_workers(raw_settings: object) -> None:
+        settings: Final = configure_logging_facilities(raw_settings)
+        os.environ[WORKER_LOGGING_SETTINGS_ENV] = settings.model_dump_json(exclude_defaults=True)
+
+    @staticmethod
+    def apply_worker_logging_settings(environ: Mapping[str, str]) -> None:
+        logging_settings: Final = environ.get(WORKER_LOGGING_SETTINGS_ENV)
+        if logging_settings is not None:
+            configure_logging_facilities(LoggingSettings.model_validate_json(logging_settings))
+
+    @staticmethod
+    def debug_server_logs(environ: Mapping[str, str]) -> bool:
+        logging_settings: Final = environ.get(WORKER_LOGGING_SETTINGS_ENV)
+        return logging_settings is not None and server_logs_debug(LoggingSettings.model_validate_json(logging_settings))
+
+    @staticmethod
     def apply_worker_log_config(environ: Mapping[str, str]) -> None:
         log_config: Final = environ.get(WORKER_LOG_CONFIG_ENV)
         if log_config is not None:
@@ -572,6 +591,8 @@ class ProxyInitializationHelpers:
             uvicorn_args["log_config"] = _get_uvicorn_json_log_config()
         elif litellm_log := os.environ.get("LITELLM_LOG"):
             uvicorn_args["log_level"] = resolve_log_level(litellm_log)
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            uvicorn_args["log_level"] = logging.DEBUG
         uvicorn_args["timeout_keep_alive"] = (
             DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS if keepalive_timeout is None else keepalive_timeout
         )
@@ -740,6 +761,8 @@ class ProxyInitializationHelpers:
         print_startup_message(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Hypercorn\033[0m\n")
         config: Final = Config()
         config.bind = [f"{host}:{port}"]
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            config.loglevel = "DEBUG"
 
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
             print_startup_message(
@@ -793,6 +816,8 @@ class ProxyInitializationHelpers:
             "interface": Interfaces.ASGI,
             "websockets": True,
         }
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            kwargs["log_level"] = "debug"
         if granian_runtime_threads is not None:
             kwargs["runtime_threads"] = granian_runtime_threads
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
@@ -914,6 +939,7 @@ class ProxyInitializationHelpers:
             "accesslog": "-",  # Log to stdout
             "timeout": 600,  # default to very high number, bedrock/anthropic.claude-v2:1 can take 30+ seconds for the 1st chunk to come in
             "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s',
+            "loglevel": "debug" if ProxyInitializationHelpers.debug_server_logs(os.environ) else None,
             **gunicorn_overrides(private_listener),
         }
 
@@ -1369,7 +1395,12 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     default=False,
     help="Use prisma db push instead of prisma migrate for database schema updates",
 )
-@click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Zero-config DB-free local mode on 127.0.0.1: auto-discovers provider API keys in env and local Ollama models.",
+)
 @click.option(
     "--skip_server_startup",
     is_flag=True,
@@ -1652,6 +1683,62 @@ def run_server(
         )
         return
 
+    if local and not utility_command and not skip_server_startup:
+        from litellm.proxy.local_mode import (
+            DEFAULT_LOCAL_HOST,
+            LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_CONFIG_ENV_VARS,
+            LOCAL_MODE_IGNORED_DB_ENV_VARS,
+            LocalModeError,
+            discover_local_providers,
+            format_local_banner,
+            generate_ephemeral_local_token,
+            is_loopback_host,
+            validate_local_host,
+            write_ephemeral_local_config,
+            write_local_proxy_rendezvous,
+        )
+
+        host_source: Final = ctx.get_parameter_source("host")
+        if host_source is not click.core.ParameterSource.COMMANDLINE:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback unless --host is passed
+        master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
+        try:
+            validate_local_host(host, master_key_env)
+        except LocalModeError as err:
+            raise click.ClickException(str(err)) from None
+
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(
+                f"Port {port} is already in use. Pass `--port <other>` or `--local-port <other>`."
+            )
+        resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
+        port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(f"Port {port} is already in use.")
+
+        os.environ[LOCAL_MODE_ENV_VAR] = "true"
+        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
+        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
+        if is_loopback_host(host):
+            if local_banner_api_key is not None:
+                os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+                write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+            else:
+                try:
+                    write_local_proxy_rendezvous(host=host, port=port, token="")
+                except OSError:
+                    pass
+        if config is None:
+            for ignored_env_var in (*LOCAL_MODE_IGNORED_DB_ENV_VARS, *LOCAL_MODE_IGNORED_CONFIG_ENV_VARS):
+                os.environ.pop(ignored_env_var, None)
+            try:
+                discovery: Final = discover_local_providers(os.environ)
+                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+            except LocalModeError as err:
+                raise click.ClickException(str(err)) from None
+            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
+
     from pydantic import ValidationError
 
     from litellm.proxy.rust_forward.mode import (
@@ -1809,11 +1896,11 @@ def run_server(
         ):
             import asyncio
 
-            _apply_config_suppress_startup_output(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
-                    asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
-                ).get("litellm_settings")
+            env_config: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
+                asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
             )
+            _apply_config_suppress_startup_output(env_config.get("litellm_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(env_config.get("logging_settings"))
         if config is not None:
             """
             Allow user to pass in db url via config
@@ -1831,8 +1918,10 @@ def run_server(
 
             ### LITELLM SETTINGS ###
             litellm_settings = _config.get("litellm_settings", None)
-            _apply_config_logging_settings(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config).get("litellm_settings")
+            startup_settings: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config)
+            _apply_config_logging_settings(startup_settings.get("litellm_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(
+                startup_settings.get("logging_settings")
             )
             if held_prisma_notice is not None:
                 held_prisma_notice()

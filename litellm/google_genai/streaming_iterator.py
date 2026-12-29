@@ -102,6 +102,51 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         )
         self._hidden_params: dict[str, object] = hidden_params or {}
         self._stream_logging_task: asyncio.Task[object] | None = None
+        self._stream_failed: bool = False
+
+    def _stream_failure(self, chunk: bytes, provider_config: BaseGoogleGenAIGenerateContentConfig) -> Exception | None:
+        """The mapped error of a failure event in this stream, which is logged and raised instead of a success."""
+        error: Final = None if self._stream_failed else provider_config.stream_event_error(chunk)
+        if not isinstance(error, Exception):
+            return None
+        self._stream_failed = True
+        self._record_partial_usage()
+        return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider)
+
+    def _count_request_prompt_tokens(self) -> int:
+        """The prompt's token count from the request, for a stream that failed before upstream reported one."""
+        from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
+        from litellm.litellm_core_utils.token_counter import token_counter
+
+        request: Final = generate_content_body_to_completion(self.request_body or {}, self.model)
+        if request is None:
+            return 0
+        tools: Final = request.get("tools")
+        tools_tokens: Final = token_counter(model=self.model, text=json.dumps(tools, default=str)) if tools else 0
+        return token_counter(model=self.model, messages=request["messages"]) + tools_tokens
+
+    def _record_partial_usage(self) -> None:
+        """The failure log bills the events the caller received before the failure event, the last one collected."""
+        bodies: Final = [
+            body
+            for body in (chunk.decode().strip().removeprefix("data:").strip() for chunk in self.collected_chunks[:-1])
+            if body
+        ]
+        if not bodies:
+            return
+        try:
+            partial_response: Final = VertexPassthroughLoggingHandler.build_gemini_stream_response(
+                _bodies_billing_prompt_tokens(bodies, self._count_request_prompt_tokens),
+                self.litellm_logging_obj,
+                count_prompt_tokens=self._count_request_prompt_tokens,
+            )
+            usage: Final[object] = getattr(partial_response, "usage", None)
+            if isinstance(usage, Usage):
+                self.litellm_logging_obj.record_partial_usage_for_failure(
+                    usage, self.litellm_logging_obj.response_cost_calculator(result=partial_response) or 0.0
+                )
+        except Exception as recover_error:  # noqa: BLE001  # billing the sent events must never mask the stream's own error
+            verbose_logger.debug("could not recover partial usage for failed native stream: %s", recover_error)
 
     def _start_stream_logging(self) -> asyncio.Task[object]:
         from litellm.proxy.pass_through_endpoints.streaming_handler import (
@@ -129,7 +174,7 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
     async def log_collected_stream(self) -> bool:
         """Finish success logging for the chunks collected so far, which runs at most once per stream.
         Returns whether a success event was dispatched for this stream."""
-        if self._stream_logging_task is None and not self.collected_chunks:
+        if self._stream_failed or (self._stream_logging_task is None and not self.collected_chunks):
             return False
         _ = await asyncio.shield(self._start_stream_logging())
         return self.litellm_logging_obj.model_call_details.get("has_dispatched_final_stream_success") is True
@@ -138,7 +183,8 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         self,
     ):
         """Handle the logging after all chunks have been collected."""
-        _ = self._start_stream_logging()
+        if not self._stream_failed:
+            _ = self._start_stream_logging()
 
 
 class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContentStreamingIterator):
@@ -180,6 +226,15 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
         with self.sync_stream_cleanup.close_on_iteration_end(self.close):
             chunk: Final = _next_google_genai_sse_chunk(self.stream_iterator)
             self.collected_chunks.append(chunk)
+            failure: Final = self._stream_failure(chunk, self.generate_content_provider_config)
+            if failure is not None:
+                _ = executor.submit(
+                    contextvars.copy_context().run,
+                    self.litellm_logging_obj.failure_handler,
+                    failure,
+                    "".join(traceback.format_exception(failure)),
+                )
+                raise failure
             return chunk
 
     def close(self) -> None:
@@ -284,6 +339,16 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
             if self.litellm_logging_obj.completion_start_time is None:
                 self.litellm_logging_obj.update_completion_start_time(completion_start_time=datetime.now())
             self.collected_chunks.append(chunk)
+            failure: Final = self._stream_failure(chunk, self.generate_content_provider_config)
+            if failure is not None:
+                _ = spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.litellm_logging_obj.dispatch_failure_handlers(
+                        failure, "".join(traceback.format_exception(failure)), prefer_async_handlers=True
+                    ),
+                    task_name="Google GenAI stream failure log",
+                )
+                raise failure
             return chunk
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()

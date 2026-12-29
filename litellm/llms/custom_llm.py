@@ -27,6 +27,7 @@ from .base import BaseLLM
 if TYPE_CHECKING:
     from litellm import CustomStreamWrapper
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
     from litellm.types.google_genai.main import GenerateContentResponse
     from litellm.types.router import GenericLiteLLMParams
 
@@ -47,6 +48,10 @@ class CustomLLMError(Exception):  # use this for all your exceptions
 class CustomLLM(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
+
+    def decisions_config(self, model: str) -> "BaseDecisionsConfig | None":
+        """The config that serves `/v1/systemone` and `/v1/decisions` for `model`, or None when it has none."""
+        return None
 
     def generate_content(
         self,

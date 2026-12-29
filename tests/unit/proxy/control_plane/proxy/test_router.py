@@ -291,6 +291,19 @@ def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_swit
     assert forwarded_headers is not None and forwarded_headers["x-litellm-own-route-only"] == "true"
 
 
+@pytest.mark.parametrize(("reported", "status"), [(True, 200), (False, 403), ("true", 403), (None, 403)])
+def test_a_roles_call_is_forwarded_only_to_a_dataplane_that_reports_roles_on(reported: object, status: int) -> None:
+    path: Final = "/management/v1/users/me/permissions"
+    client, transport, minter = rig(
+        {f"{EU}/get/ui_settings": [response(200, {"enable_roles": reported})] * 3, f"{EU}{path}": [response(200, {})]}
+    )
+
+    result: Final = client.get(f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE))
+
+    assert result.status_code == status
+    assert [call[0] for call in transport.calls][-1] == (f"{EU}{path}" if status == 200 else f"{EU}/get/ui_settings")
+
+
 def test_a_route_without_a_switch_is_forwarded_without_the_own_route_only_header() -> None:
     client, transport, minter = rig({f"{EU}/key/list": [response(200, {"keys": []})]})
 

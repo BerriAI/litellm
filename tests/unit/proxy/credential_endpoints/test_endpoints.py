@@ -2250,6 +2250,7 @@ def test_user_connections_lists_per_user_credentials_with_connection_state(monke
                 "connected": True,
                 "github_login": "octo",
                 "connected_at": "2026-01-01T00:00:00+00:00",
+                "auth_type": None,
             }
         ]
     }
@@ -3922,6 +3923,75 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
     )
 
     assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
+
+
+def _claude_route(name: str = "personal") -> CredentialItem:
+    return CredentialItem(
+        credential_name=name,
+        credential_values={"anthropic_auth_type": "claude_subscription_per_user"},
+        credential_info={"custom_llm_provider": "Anthropic"},
+    )
+
+
+def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkeypatch):
+    table = _patch_user_connection_env(monkeypatch, [_claude_route(), _per_user_credential()])
+    path = "/credentials/personal/user_connection"
+    for data in ({"user_id": "someone"}, {"access_token": "unexpected"}):
+        assert _call_as("POST", path, json_body=data, auth=_as_user()).status_code == 400
+    assert _call_as("POST", path + "/start", auth=_as_user()).status_code == 404
+    assert _call_as("POST", "/credentials/copilot-cred/user_connection", auth=_as_user()).status_code == 404
+    assert _call_as("POST", path, auth=_as_admin).status_code == 403
+    table.upsert.assert_not_awaited()
+    response = _call_as("POST", path, json_body={}, auth=_as_user())
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    token = response.json()["connection_token"]
+    assert response.json()["base_path"] == "/anthropic/claude-code/personal"
+    row = table.upsert.await_args.kwargs["data"]["create"]
+    assert row["user_id"] == "user-a" and row["provider"] == "anthropic"
+    raw = decrypt_value_helper(value=row["credential_b64"], key="user_provider_credential")
+    assert raw and token not in raw
+    assert set(json.loads(raw)) == {"grant_hash", "user_id", "credential_name"}
+    table.find_many.return_value = [SimpleNamespace(**row, updated_at=_connection_row().updated_at)]
+    own = _call_as("GET", "/credentials/user_connections", auth=_as_user())
+    assert token not in own.text and row["credential_b64"] not in own.text
+    assert [(item["provider"], item["connected"]) for item in own.json()["connections"]] == [
+        ("github_copilot", False),
+        ("anthropic", True),
+    ]
+    other = _call_as("GET", "/credentials/user_connections", auth=_as_user("user-b"))
+    assert not any(item["connected"] for item in other.json()["connections"])
+    assert _call_as("DELETE", path, auth=_as_user("user-b")).status_code == 200
+    table.delete_many.assert_awaited_once_with(where={"credential_name": "personal", "user_id": "user-b"})
+
+
+def test_claude_grant_randomness_comes_from_the_openssl_provider_in_fips_mode(monkeypatch):
+    _patch_user_connection_env(monkeypatch, [_claude_route()])
+    drawn: list[int] = []
+
+    def provider_bytes(count: int) -> bytes:
+        drawn.append(count)
+        return bytes(range(count))
+
+    def bypasses_the_module(*_: object) -> str:
+        raise AssertionError("secrets bypasses the validated module")
+
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.fips_mode_active", lambda: True)
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.ssl.RAND_bytes", provider_bytes)
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.secrets.token_urlsafe", bypasses_the_module)
+    response = _call_as("POST", "/credentials/personal/user_connection", json_body={}, auth=_as_user())
+    assert response.status_code == 200, response.text
+    assert drawn == [32]
+    assert response.json()["connection_token"] == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+
+
+@pytest.mark.parametrize("field", ["api_key", "api_base", "github_copilot_auth_type"])
+def test_personal_claude_route_rejects_shared_credentials(monkeypatch, field):
+    item = _claude_route()
+    item.credential_values[field] = "override"
+    table = _patch_user_connection_env(monkeypatch, [item])
+    assert _call_as("POST", "/credentials/personal/user_connection", auth=_as_user()).status_code == 400
+    table.upsert.assert_not_awaited()
 
 
 @pytest.mark.parametrize("own_key", ["the-models-own-key", "secret-read-through-the-reference"])

@@ -26,6 +26,7 @@ from litellm.types.llms.oci import (
     OCIImageContentPart,
     OCIImageUrl,
     OCIMessage,
+    OCIResponseUsage,
     OCIRoles,
     OCIStreamChunk,
     OCITextContentPart,
@@ -39,6 +40,7 @@ from litellm.types.utils import (
     Delta,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
 )
@@ -307,6 +309,29 @@ def adapt_tools_to_openai_standard(
 # ---------------------------------------------------------------------------
 
 
+def _usage_from_oci(oci_usage: OCIResponseUsage) -> Usage:
+    reported_completion_tokens: Final = oci_usage.completionTokens or 0
+    reasoning_tokens: Final = (
+        oci_usage.completionTokensDetails.reasoningTokens if oci_usage.completionTokensDetails else None
+    )
+    # OCI leaves reasoning out of completionTokens for xAI and Google models but not for gpt-oss
+    unreported_reasoning_tokens: Final = (
+        reasoning_tokens
+        if reasoning_tokens
+        and oci_usage.totalTokens >= oci_usage.promptTokens + reported_completion_tokens + reasoning_tokens
+        else 0
+    )
+    completion_tokens: Final = reported_completion_tokens + unreported_reasoning_tokens
+    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
+    return Usage(
+        prompt_tokens=oci_usage.promptTokens,
+        completion_tokens=completion_tokens,
+        total_tokens=oci_usage.totalTokens,
+        reasoning_tokens=reasoning_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens else None,
+    )
+
+
 def handle_generic_response(
     json_data: dict,
     model: str,
@@ -352,16 +377,7 @@ def handle_generic_response(
 
     model_response.choices[0].finish_reason = normalize_oci_finish_reason(response_choice.finishReason)
 
-    oci_usage: Final = completion_response.chatResponse.usage
-    reasoning_tokens: int | None = None
-    if oci_usage.completionTokensDetails and oci_usage.completionTokensDetails.reasoningTokens is not None:
-        reasoning_tokens = oci_usage.completionTokensDetails.reasoningTokens
-    model_response.usage = Usage(
-        prompt_tokens=oci_usage.promptTokens,
-        completion_tokens=oci_usage.completionTokens or 0,
-        total_tokens=oci_usage.totalTokens,
-        reasoning_tokens=reasoning_tokens,
-    )
+    model_response.usage = _usage_from_oci(completion_response.chatResponse.usage)
 
     return model_response
 

@@ -1294,7 +1294,7 @@ class TestMCPServerManager:
             "client_id": "interactive",
             "client_secret": "<INTERACTIVE_SECRET>",
         }
-        await manager.load_servers_from_config({"tickets": {**interactive, "additional_auth": [profile]}})
+        await manager.load_servers_from_config({"tickets": {**interactive, "auth_profiles": [profile]}})
         server: Final = manager.config_mcp_servers["tickets"]
         grant: Final = ({"tickets": "reader"},)
         selected: Final = select_auth_profile(server, grant)
@@ -1307,7 +1307,7 @@ class TestMCPServerManager:
             "https://idp.example.com/machine",
         )
         assert server.needs_user_oauth_token and select_auth_profile(server, ()) is None
-        assert _redacted_registry_dump({"tickets": server})["tickets"]["additional_auth"] == "**REDACTED**"
+        assert _redacted_registry_dump({"tickets": server})["tickets"]["auth_profiles"] == "**REDACTED**"
 
         await manager.load_servers_from_config({"tickets": interactive})
         plain: Final = manager.config_mcp_servers["tickets"]
@@ -1363,7 +1363,7 @@ class TestMCPServerManager:
                 "oauth2_flow": "authorization_code",
                 "authorization_url": "https://idp.example.com/authorize",
                 "token_url": "https://idp.example.com/token",
-                "additional_auth": [profile, {**profile, "id": "Writer", **overrides}],
+                "auth_profiles": [profile, {**profile, "id": "Writer", **overrides}],
                 **host,
             },
         )
@@ -24435,7 +24435,7 @@ def test_the_debug_registry_dump_hides_the_credentials_of_a_servers_profiles(sec
     )
     assert isinstance(profiles, tuple)
     server: Final = MCPServer(
-        server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=profiles
+        server_id="tickets", name="tickets", transport=MCPTransport.http, auth_profiles=profiles
     )
 
     assert secret not in json.dumps(_redacted_registry_dump({"tickets": server}))
@@ -24849,7 +24849,7 @@ _NOT_A_HOST: Final = "HTTP or SSE"
 @pytest.mark.parametrize(
     "host, overrides, message",
     [
-        ({"server_id": None}, {}, "additional_auth requires a pinned server_id"),
+        ({"server_id": None}, {}, "auth_profiles requires a pinned server_id"),
         ({"transport": "stdio"}, {}, _NOT_A_HOST),
         ({"transport": "unknown"}, {}, _NOT_A_HOST),
         ({"spec_path": "example.yaml"}, {}, _NOT_A_HOST),
@@ -24871,7 +24871,7 @@ async def test_profile_config_refusals(
             "server_id": "tickets",
             "url": "https://example.com/mcp",
             "auth_type": MCPAuth.oauth2,
-            "additional_auth": [_REFUSED_PROFILE, {**_REFUSED_PROFILE, "id": "Writer", **overrides}],
+            "auth_profiles": [_REFUSED_PROFILE, {**_REFUSED_PROFILE, "id": "Writer", **overrides}],
             **host,
         },
     )

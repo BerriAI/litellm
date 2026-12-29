@@ -11,7 +11,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.google_genai import agenerate_content, agenerate_content_stream
+from litellm.google_genai import agenerate_content, agenerate_content_stream, generate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
@@ -560,6 +560,96 @@ async def test_gemini_stream_preserves_reported_cost(
         pieces: Final = [piece async for piece in stream]
     assert route.called
     assert "".join(piece.choices[0].delta.content or "" for piece in pieces if piece.choices) == "hello"
+    assert await logged_cost(cost_recorder) == pytest.approx(expected_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_gemini_stream_bills_the_price_set_on_the_request_over_the_reported_cost(
+    opencode_catalog: None, cost_recorder: CostRecorder, provider: str
+) -> None:
+    chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "hello"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 15,
+            "cost": 0.0022,
+            "opencode": {"billing_source": "balance", "list_cost": 0.00412},
+        },
+    }
+    with respx.mock(using="httpx") as transport:
+        transport.post(url__regex=r"https://opencode\.ai/inference/.*streamGenerateContent.*").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(chunk))
+        )
+        stream: Final = await litellm.acompletion(
+            model=f"{provider}/fixture-gemini",
+            api_key="console-key",
+            messages=[{"role": "user", "content": "hello"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
+        pieces: Final = [piece async for piece in stream]
+    assert pieces
+    assert await logged_cost(cost_recorder) == pytest.approx(10 * 0.001 + 5 * 0.002)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "deployment_price_wins", "expected_cost"),
+    [
+        ("opencode", True, 10 * 0.001 + 5 * 0.002),
+        ("opencode_go", True, 10 * 0.001 + 5 * 0.002),
+        ("opencode", False, 0.0022),
+        ("opencode_go", False, 0.00412),
+    ],
+)
+async def test_gemini_stream_bills_the_deployment_price_only_when_the_operator_lets_it_beat_the_reported_cost(
+    opencode_catalog: None,
+    cost_recorder: CostRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    deployment_price_wins: bool,
+    expected_cost: float,
+) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", deployment_price_wins)
+    chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "hello"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 15,
+            "cost": 0.0022,
+            "opencode": {"billing_source": "balance", "list_cost": 0.00412},
+        },
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-gemini",
+                "litellm_params": {
+                    "model": f"{provider}/fixture-gemini",
+                    "api_key": "console-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+    with respx.mock(using="httpx") as transport:
+        transport.post(url__regex=r"https://opencode\.ai/inference/.*streamGenerateContent.*").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(chunk))
+        )
+        stream: Final = await router.acompletion(
+            model="priced-gemini",
+            messages=[{"role": "user", "content": "hello"}],
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        pieces: Final = [piece async for piece in stream]
+    assert pieces
     assert await logged_cost(cost_recorder) == pytest.approx(expected_cost)
 
 
@@ -1588,6 +1678,488 @@ async def test_native_generate_content_only_sends_a_session_the_caller_supplied(
     assert route.calls.last.request.headers.get("x-opencode-session") == expected
 
 
+class FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[str] = []  # mutable-ok: test probe accumulates logged failures
+        self.successes: list[object] = []  # mutable-ok: test probe accumulates logged successes
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+        self.failures.append(str(kwargs.get("exception")))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+        self.successes.append(response_obj)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+async def test_native_generate_content_signs_only_the_first_unsigned_function_call_of_a_model_turn(
+    opencode_catalog: None, provider: str
+) -> None:
+    placeholder: Final = base64.b64encode(b"skip_thought_signature_validator").decode()
+    unsigned_turn: Final = {
+        "role": "model",
+        "parts": [
+            {"functionCall": {"name": "lookup", "args": {"q": "a"}}},
+            {"functionCall": {"name": "lookup", "args": {"q": "b"}}},
+        ],
+    }
+    signed_turn: Final = {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "c2ln"}],
+    }
+    user_turn: Final = {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}]}
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=NATIVE_GEMINI_REPLY))
+        await agenerate_content(
+            model=f"{provider}/fixture-gemini",
+            contents=[unsigned_turn, user_turn, signed_turn, user_turn],
+            api_key="console-key",
+        )
+    assert json.loads(route.calls.last.request.content) == {
+        "contents": [
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "lookup", "args": {"q": "a"}}, "thoughtSignature": placeholder},
+                    {"functionCall": {"name": "lookup", "args": {"q": "b"}}},
+                ],
+            },
+            user_turn,
+            signed_turn,
+            user_turn,
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_repeat_is_answered_from_the_response_cache(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    call: Final = {
+        "model": "opencode_go/fixture-gemini",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "api_key": "console-key",
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        first: Final = await agenerate_content(**call)
+        for _ in range(100):
+            if litellm.cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.02)
+        second: Final = await agenerate_content(**call)
+    assert route.call_count == 1
+    assert first["candidates"][0]["content"]["parts"] == [{"text": "hello"}]
+    assert second["candidates"][0]["content"]["parts"] == [{"text": "hello"}]
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_reply_from_another(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    call: Final = {
+        "model": "opencode_go/fixture-gemini",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "api_key": "console-key",
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(**call, cache={"namespace": "tenant-a"})
+        for _ in range(100):
+            if litellm.cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.02)
+        await agenerate_content(**call, cache={"namespace": "tenant-a"})
+        calls_for_one_tenant: Final = route.call_count
+        await agenerate_content(**call, cache={"namespace": "tenant-b"})
+    assert calls_for_one_tenant == 1
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native_only",
+    [
+        {"config": {"thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}}},
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}},
+        {"cachedContent": "cachedContents/abc"},
+        {"safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"}]},
+        {"systemInstruction": {"parts": [{"text": "Answer in French"}, {"text": "Answer in one word"}]}},
+        {"config": {"seed": 7}},
+        {"config": {"topK": 5}},
+        {"labels": {"team": "search"}},
+        {"tools": [{"googleSearch": {}}]},
+        {"tools": [{"functionDeclarations": [{"name": "lookup", "response": {"type": "OBJECT"}}]}]},
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": "aGk="}}, {"text": "describe"}],
+                }
+            ]
+        },
+        {"toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}},
+        {
+            "contents": [
+                {"role": "user", "parts": [{"text": "add 2 and 2 with code"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"executableCode": {"language": "PYTHON", "code": "print(2 + 2)"}},
+                        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4"}},
+                    ],
+                },
+                {"role": "user", "parts": [{"text": "now double it"}]},
+            ]
+        },
+        {
+            "contents": [
+                {"role": "user", "parts": [{"text": "look it up"}]},
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "c2ln"}],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}]},
+            ]
+        },
+        {"extra_body": {"cachedContent": "cachedContents/abc"}},
+    ],
+)
+async def test_opencode_go_generate_content_with_a_native_only_control_stays_native_when_the_cache_is_on(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, native_only: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=NATIVE_GEMINI_REPLY))
+        replies: Final = [
+            await agenerate_content(
+                model="opencode_go/fixture-gemini",
+                api_key="console-key",
+                **{"contents": [{"role": "user", "parts": [{"text": "ping"}]}], **native_only},
+            )
+            for _ in range(2)
+        ]
+    assert route.call_count == 2
+    assert [reply.model_dump(by_alias=True, exclude_none=True) for reply in replies] == [NATIVE_GEMINI_REPLY] * 2
+
+
+def test_opencode_go_synchronous_stream_stays_native_and_readable_with_for_when_the_cache_is_on(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    tools: Final = [{"functionDeclarations": [{"name": "lookup", "parameters": {"type": "object"}}]}]
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content=f"data: {json.dumps(NATIVE_GEMINI_REPLY)}\n\n".encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        chunks: Final = [
+            json.loads(chunk.decode().removeprefix("data: "))
+            for chunk in generate_content_stream(
+                model="opencode_go/fixture-gemini",
+                contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+                tools=tools,
+                api_key="console-key",
+            )
+            if chunk.strip()
+        ]
+    assert chunks == [NATIVE_GEMINI_REPLY]
+    assert json.loads(route.calls.last.request.content)["tools"] == tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+@pytest.mark.parametrize(
+    "events_before_error",
+    [(), ({"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]},)],
+)
+async def test_native_stream_that_fails_inside_a_200_reply_raises_and_is_logged_as_one_failure_and_no_success(
+    opencode_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    events_before_error: tuple[Mapping[str, object], ...],
+) -> None:
+    recorder: Final = FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    events: Final = (*events_before_error, error)
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in events).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model=f"{provider}/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="console-key",
+        )
+        relayed: Final[list[object]] = []  # mutable-ok: collects the events the caller received before the failure
+
+        async def read_stream() -> None:
+            async for chunk in stream:
+                relayed.append(json.loads(chunk.decode().removeprefix("data: ")))
+
+        with pytest.raises(litellm.ServiceUnavailableError, match=r"The model is overloaded\."):
+            await read_stream()
+        for _ in range(100):
+            if recorder.failures:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.2)
+    assert relayed == list(events_before_error)
+    assert len(recorder.failures) == 1, recorder.failures
+    assert "The model is overloaded." in recorder.failures[0]
+    assert recorder.successes == []
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_repeat_with_settings_the_chat_path_keeps_is_served_from_the_cache(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    call: Final = {
+        "model": "opencode_go/fixture-gemini",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "config": {"temperature": 0.2, "maxOutputTokens": 64, "topP": 0.9, "stopSequences": ["END"]},
+        "api_key": "console-key",
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(**call)
+        for _ in range(100):
+            if litellm.cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.02)
+        await agenerate_content(**call)
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls.last.request.content)["generationConfig"]
+    assert sent == {"max_output_tokens": 64, "stop_sequences": ["END"], "temperature": 0.2, "top_p": 0.9}, sent
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_served_through_the_cache_path_keeps_the_callers_timeout(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="console-key",
+            timeout=7.5,
+        )
+    assert route.calls.last.request.extensions["timeout"]["read"] == 7.5
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_prompt_from_the_request(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping " * 50}]}],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert usage.prompt_tokens >= 50, usage
+    assert usage.completion_tokens >= 1, usage
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_tool_definitions_in_the_prompt(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            tools=[
+                {
+                    "functionDeclarations": [
+                        {"name": "lookup", "description": "weather " * 300, "parameters": {"type": "OBJECT"}}
+                    ]
+                }
+            ],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert usage.prompt_tokens >= 300, usage
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_with_an_image_in_the_request_does_not_bill_the_image_bytes_as_text(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    image: Final = base64.b64encode(bytes(range(256)) * 400).decode()
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": image}}, {"text": "describe this"}],
+                }
+            ],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert 0 < usage.prompt_tokens < 2000, (usage, len(image))
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_async_stream_stays_native_and_repeats_reach_upstream_when_the_cache_is_on(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content=f"data: {json.dumps(NATIVE_GEMINI_REPLY)}\n\n".encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        streams: Final = [
+            [
+                json.loads(chunk.decode().removeprefix("data: "))
+                async for chunk in await agenerate_content_stream(
+                    model="opencode_go/fixture-gemini",
+                    contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+                    api_key="console-key",
+                )
+                if chunk.strip()
+            ]
+            for _ in range(2)
+        ]
+    assert streams == [[NATIVE_GEMINI_REPLY]] * 2
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_after_sending_text_bills_the_tokens_the_caller_received(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    sent: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}],
+        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3, "totalTokenCount": 10},
+    }
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert (usage.prompt_tokens, usage.completion_tokens) == (7, 3)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
 async def test_native_generate_content_on_a_chat_format_model_still_goes_through_chat_completions(
@@ -1680,8 +2252,13 @@ def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_returned(
-    opencode_catalog: None, stream: bool
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode/fixture-chat",
+        {**litellm.model_cost["opencode/fixture-chat"], "opencode_supports_thinking_content_parts": True},
+    )
     with respx.mock(using="httpx") as transport:
         route: Final = transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(
             return_value=httpx.Response(200, json=_BLOCK_CONTENT_REPLY)
@@ -1717,6 +2294,44 @@ def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_r
     }
     assert sent[3] == {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"}
     assert sent[5]["content"] == "from another model"
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_chat_model_without_thinking_content_parts_gets_replayed_reasoning_as_the_caller_sent_it(
+    opencode_catalog: None, provider: str
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": "42",
+        "reasoning_content": "41 plus one is 42",
+        "thinking_blocks": [{"type": "thinking", "thinking": "41 plus one is 42", "signature": "mistral"}],
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post(url__regex=r"https://opencode\.ai/inference/.*/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "fixture-chat",
+                    "choices": [
+                        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "52"}}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        litellm.completion(
+            model=f"{provider}/fixture-chat",
+            messages=[
+                {"role": "user", "content": "My number is 41, plus one?"},
+                reasoning_turn,
+                {"role": "user", "content": "Add ten"},
+            ],
+            api_key="opencode-key",
+        )
+    sent: Final = json.loads(route.calls.last.request.content)["messages"][1]
+    assert (sent["content"], sent["reasoning_content"]) == ("42", "41 plus one is 42"), sent
 
 
 @pytest.mark.asyncio

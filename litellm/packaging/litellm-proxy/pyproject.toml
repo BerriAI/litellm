@@ -1,13 +1,14 @@
 [project]
 name = "litellm-proxy"
-version = "1.116.0"
+version = "1.117.0"
 description = "Opt-in Rust HTTP forwarding server for the LiteLLM Python proxy"
 requires-python = ">=3.10, <3.16"
 license = "MIT"
 
 [build-system]
 requires = ["maturin==1.15.0"]
-build-backend = "maturin"
+build-backend = "build_backend"
+backend-path = ["."]
 
 [tool.maturin]
 manifest-path = "../../rust/crates/gateway/Cargo.toml"

@@ -291,6 +291,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_deployment_total_requests",
     "litellm_deployment_success_responses",
     "litellm_deployment_cooled_down",
+    "litellm_deployment_pod_cooled_down",
     "litellm_pod_lock_manager_size",
     "litellm_in_memory_daily_spend_update_queue_size",
     "litellm_redis_daily_spend_update_queue_size",
@@ -345,6 +346,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_check_batch_cost_jobs_processed_total",
     "litellm_check_batch_cost_errors_total",
     "litellm_check_batch_cost_last_run_timestamp",
+    "litellm_event_loop_lag_seconds",
     # MCP tool call metrics
     "litellm_mcp_tool_calls_total",
     "litellm_mcp_tool_call_spend_metric",
@@ -735,6 +737,8 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.EXCEPTION_STATUS.value,
     ]
 
+    litellm_deployment_pod_cooled_down = litellm_deployment_cooled_down
+
     litellm_deployment_successful_fallbacks = [
         UserAPIKeyLabelNames.REQUESTED_MODEL.value,
         UserAPIKeyLabelNames.FALLBACK_MODEL.value,
@@ -1039,6 +1043,7 @@ class PrometheusMetricLabels:
     litellm_check_batch_cost_errors_total: list[str] = []  # label: error_type (custom)
 
     litellm_check_batch_cost_last_run_timestamp: list[str] = []
+    litellm_event_loop_lag_seconds: tuple[str, ...] = ()
 
     # MCP tool call metrics
     litellm_mcp_tool_calls_total: list[str] = [

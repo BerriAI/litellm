@@ -135,13 +135,16 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
     }
   };
 
+  const savedAllowedIPs = async (token: string, saved: string[] | null | undefined) => {
+    const ips = saved === undefined ? await getAllowedIPs(token) : saved;
+    return ips && ips.length > 0 ? ips : [all_ip_address_allowed];
+  };
+
   const handleAddIP = async (values: { ip: string }) => {
     try {
       if (accessToken) {
-        await addAllowedIP(accessToken, values.ip);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs);
+        const { allowed_ips } = await addAllowedIP(accessToken, values.ip);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.addIpSuccess"));
       }
     } catch (error) {
@@ -160,10 +163,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   const confirmDeleteIP = async () => {
     if (ipToDelete && accessToken) {
       try {
-        await deleteAllowedIP(accessToken, ipToDelete);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs.length > 0 ? updatedIPs : [all_ip_address_allowed]);
+        const { allowed_ips } = await deleteAllowedIP(accessToken, ipToDelete);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.deleteIpSuccess"));
       } catch (error) {
         console.error("Error deleting IP:", error);
@@ -341,6 +342,12 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
                 <span className="text-sm text-foreground">
                   <Trans i18nKey="adminPanel.page.deleteIp.message" components={{ ip: <>{ipToDelete}</> }} />
                 </span>
+                {allowedIPs.length === 1 && allowedIPs[0] === ipToDelete && (
+                  <Alert variant="warning">
+                    <TriangleAlert />
+                    <AlertDescription>{t("adminPanel.page.deleteIp.lastIpWarning")}</AlertDescription>
+                  </Alert>
+                )}
                 <DialogFooter>
                   <Button className="mx-1" onClick={() => confirmDeleteIP()}>
                     {t("adminPanel.page.deleteIp.confirm")}

@@ -1,5 +1,6 @@
 import itertools
 import json
+import os
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -15,13 +16,15 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, Scenario, eventually, held, object_value, string_value
 from integration._support.database import read_rows, scratch_database, write_rows
-from integration._support.otlp_sink import Span, configure_sink, owned_sinks, recorded_spans
+from integration._support.otlp_sink import Span, configure_sink, decode_spans, owned_sinks, recorded_spans
 from integration._support.process import graceful_stop_seconds, owned_proxy, owned_proxy_process
 from integration._support.prometheus_series import Sample, scrape
 from integration._support.timing import assert_not_delayed_by, timed
 from integration._support.upstream import ScenarioHandle, delete_scenario, register_scenario
 from integration._support.wire import Reply, Request, wire_server
 from integration.cost_calculation.cost_tracking_case import RoutedResponse, SseResponse
+from integration.security._callback_traffic import langfuse_sink
+from integration.security._sinks import Recorder
 from integration.spend._background_responses import (
     INPUT_COST_PER_TOKEN,
     MANAGED_READ_MARKER,
@@ -240,6 +243,58 @@ def test_with_the_cost_poll_off_the_first_finished_read_bills_the_creator_once_a
                 lambda: _spans_of(sinks.operator, key), lambda found: len(found) >= READS + 3, seconds=30
             )
             assert [_span_cost(span) for span in spans if _span_cost(span) > 0] == pytest.approx([PRICE])
+
+
+def _keys_billed_in_langfuse(langfuse: Recorder, keys: Mapping[str, str]) -> tuple[str, ...]:
+    exports: Final = tuple(export for export in langfuse.requests() if export.target.endswith("/otel/v1/traces"))
+    observations: Final = tuple(
+        itertools.chain.from_iterable(
+            decode_spans(export.body, export.headers.get("content-type", "")) for export in exports
+        )
+    )
+    billed: Final = tuple(
+        observation["attributes"]["langfuse.observation.metadata.user_api_key_hash"]
+        for observation in observations
+        if float(observation["attributes"].get("langfuse.observation.metadata.litellm_response_cost", 0)) > 0
+    )
+    names: Final = {hashed(key): name for name, key in keys.items()}
+    return tuple(sorted(names[key_hash] for key_hash in billed))
+
+
+@pytest.mark.timeout(OWNED_PROXY_SECONDS + 120)
+def test_a_billed_background_response_skips_the_proxy_callback_its_creating_key_disabled(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: disabling callbacks is enterprise only"
+    with _scripted(background_routes("queued"), count=2) as handles, wire_server(langfuse_sink) as wire:
+        langfuse: Final = Recorder(wire)
+        config: Final = _config(tmp_path, handles, litellm_settings={"success_callback": ["langfuse"]})
+        overrides: Final = {
+            **POLL_OFF,
+            "LANGFUSE_HOST": wire.url,
+            "LANGFUSE_PUBLIC_KEY": "public",
+            "LANGFUSE_SECRET_KEY": "secret",
+            "LANGFUSE_FLUSH_INTERVAL": "1",
+        }
+        with (
+            _scratch_proxy(gateway, tmp_path, monkeypatch, config, overrides) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            keys: Final = {
+                "disabled": scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse"]}),
+                "control": scenario.key(),
+            }
+            responses: Final = tuple(
+                (key, create_background_response(scenario, key, handle.scenario_id))
+                for key, handle in zip(keys.values(), handles, strict=True)
+            )
+            _rescript(handles, background_routes("completed"))
+            for key, response_id in responses:
+                assert read_response(proxy, key, response_id) == settling_reads("completed", 1)[0]
+            assert_charged_exactly(lambda: sum(map(key_spend, keys.values())), PRICE * len(keys))
+            for key in keys.values():
+                _assert_each_billed_once_as_background_cost(key, 1)
+            held(lambda: _keys_billed_in_langfuse(langfuse, keys), lambda names: names == ("control",), holding=5)
 
 
 JWT_KEY_ID: Final = "integration-jwt-signing-key"

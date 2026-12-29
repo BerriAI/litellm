@@ -10,6 +10,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.permissions import Permission
 from tests.unit.proxy.management.roles.fake_database import FakeDatabase, problem
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 ROLES: Final = "/management/v1/roles"
 NAMES: Final = sorted(permission.value for permission in Permission)
@@ -21,7 +22,7 @@ ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="l
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> FakeDatabase:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     fake: Final = FakeDatabase()
     monkeypatch.setattr(proxy_server, "prisma_client", fake)
     monkeypatch.setattr(proxy_server, "premium_user", True)

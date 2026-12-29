@@ -2,6 +2,7 @@ import asyncio
 import base64
 import concurrent.futures
 import importlib
+import itertools
 import logging
 import os
 import shutil
@@ -151,6 +152,7 @@ run_in_utc()
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
 import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
+from litellm._logging_facilities import FACILITY_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
@@ -190,10 +192,15 @@ from litellm.router_rust.surface.replay import (  # noqa: E402  # same import-ti
     _live_registries as live_router_registries,  # pyright: ignore[reportPrivateUsage]  # the routers the model-cost replay reaches
 )
 from litellm.router_utils.global_callback_holders import (  # noqa: E402  # same import-time dependency
+    live_check_owners,
     routers_holding_global_callbacks,
 )
 
 LOOPBACK_HOSTS: Final = ["127.0.0.1", "::1", "localhost"]
+ISOLATED_LOGGERS: Final = (
+    *ALL_LOGGERS,
+    *(logging.getLogger(name) for name in itertools.chain.from_iterable(FACILITY_LOGGERS.values())),
+)
 AMBIENT_AZURE_CREDENTIAL_ENV_VARS: Final = (
     "AZURE_AD_TOKEN",
     "AZURE_TENANT_ID",
@@ -498,6 +505,7 @@ def isolate_exception_hooks() -> Iterator[None]:
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
+    original_check_owners: Final = frozenset(live_check_owners)
     original_reset: Final = {name: getattr(litellm, name) for name in RESET_TO_NONE_GLOBALS}
     original_restored: Final = {name: getattr(litellm, name) for name in RESTORED_GLOBALS if hasattr(litellm, name)}
     original_clients: Final = {
@@ -505,7 +513,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     }
     original_loggers: Final = {
         logger: (logger.level, logger.disabled, logger.propagate, list(logger.handlers), list(logger.filters))
-        for logger in ALL_LOGGERS
+        for logger in ISOLATED_LOGGERS
     }
     original_tool_policy_registry: Final = tool_registry_writer_module._tool_policy_registry
     _flush_client_caches()
@@ -513,6 +521,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     for name in CALLBACK_LISTS:
         setattr(litellm, name, [])
     routers_holding_global_callbacks.clear()
+    live_check_owners.clear()
     for name in RESET_TO_NONE_GLOBALS:
         setattr(litellm, name, None)
     for name in MODULE_LEVEL_CLIENTS:
@@ -533,6 +542,8 @@ def isolate_litellm_globals() -> Iterator[None]:
         setattr(litellm, name, value)
     routers_holding_global_callbacks.clear()
     routers_holding_global_callbacks.update(original_callback_holders)
+    live_check_owners.clear()
+    live_check_owners.update(original_check_owners)
     for logger, (level, disabled, propagate, handlers, filters) in original_loggers.items():
         logger.setLevel(level)
         logger.disabled = disabled

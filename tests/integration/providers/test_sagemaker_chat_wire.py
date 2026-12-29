@@ -366,11 +366,16 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
         "caller-aws-custom-flag-empty": _caller_flag(""),
         "caller-aws-custom-flag-5kb": _caller_flag("x" * 5120),
         "caller-aws-region-name": _Shape(
-            "sagemaker_chat", {}, {"aws_region_name": "us-west-2"}, {}, ACCESS_KEY, "us-west-2"
+            "sagemaker_chat",
+            {"configurable_clientside_auth_params": ["aws_region_name"]},
+            {"aws_region_name": "us-west-2"},
+            {},
+            ACCESS_KEY,
+            "us-west-2",
         ),
         "caller-own-credentials": _Shape(
             "sagemaker_chat",
-            {},
+            {"configurable_clientside_auth_params": ["aws_access_key_id", "aws_secret_access_key"]},
             {"aws_access_key_id": _CALLER_ACCESS_KEY, "aws_secret_access_key": _CALLER_SECRET_KEY},
             {},
             _CALLER_ACCESS_KEY,
@@ -424,8 +429,9 @@ def test_sagemaker_chat_failed_health_check_shows_no_deployment_aws_credentials(
     assert [JSON_OBJECT.validate_json(probe.body) for probe in probes] == [shown_body], probes
 
 
-def test_transform_request_preview_of_a_sagemaker_chat_call_shows_no_aws_credentials(gateway: Gateway) -> None:
-    prompt: Final = marked_prompt()
+def test_transform_request_preview_of_a_sagemaker_chat_call_rejects_caller_aws_credentials_without_showing_them(
+    gateway: Gateway,
+) -> None:
     response: Final = gateway.request(
         "POST",
         "/utils/transform_request",
@@ -433,20 +439,44 @@ def test_transform_request_preview_of_a_sagemaker_chat_call_shows_no_aws_credent
             "call_type": "completion",
             "request_body": {
                 "model": f"sagemaker_chat/{ENDPOINT}",
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [{"role": "user", "content": marked_prompt()}],
                 "aws_access_key_id": _CALLER_ACCESS_KEY,
                 "aws_secret_access_key": _CALLER_SECRET_KEY,
                 "aws_region_name": REGION,
             },
         },
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 400, response.text
+    assert "is not allowed in request body" in response.text, response.text
+    assert _CALLER_ACCESS_KEY not in response.text
     assert _CALLER_SECRET_KEY not in response.text
-    payload: Final = JSON_OBJECT.validate_json(response.content)
-    assert payload["raw_request_body"] == {"model": ENDPOINT, "messages": [{"role": "user", "content": prompt}]}, (
-        response.text
-    )
-    assert string_value(payload["raw_request_api_base"]).endswith(f"/endpoints/{ENDPOINT}/invocations"), response.text
+
+
+@pytest.mark.parametrize(
+    ("deployment", "caller"),
+    (
+        pytest.param({}, {"aws_region_name": "us-west-2"}, id="caller-aws-region-name"),
+        pytest.param(
+            {"configurable_clientside_auth_params": ["aws_region_name"]},
+            {"aws_access_key_id": _CALLER_ACCESS_KEY, "aws_secret_access_key": _CALLER_SECRET_KEY},
+            id="caller-own-credentials-past-a-region-only-opt-in",
+        ),
+        pytest.param({}, {"aws_access_key_id": None, "aws_secret_access_key": None}, id="caller-null-credentials"),
+    ),
+)
+def test_sagemaker_chat_rejects_caller_aws_credentials_and_region_the_deployment_did_not_opt_into(
+    gateway: Gateway, deployment: Mapping[str, JsonValue], caller: Mapping[str, JsonValue]
+) -> None:
+    prompt: Final = marked_prompt()
+
+    with wire_server(lambda _request: container_reply("unused", False)) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, wire, deployment)
+        response: Final = _chat(gateway, model, prompt, caller)
+        reached: Final = wire.drain()
+    assert response.status_code == 401, response.text
+    assert "is not allowed in request body" in response.text, response.text
+    assert _CALLER_SECRET_KEY not in response.text
+    assert not reached, reached
 
 
 def test_sagemaker_chat_container_error_reaches_the_caller_after_one_attempt_without_credentials(

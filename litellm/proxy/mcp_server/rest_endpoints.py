@@ -898,7 +898,7 @@ if MCP_AVAILABLE:
 
     async def list_server_tools_for_management(
         registered: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth, include_disabled_tools: bool
-    ) -> Sequence[object]:
+    ) -> Sequence[ListMCPToolsRestAPIResponseObject]:
         """The tools a server serves, whatever the caller's own grants, for someone who manages servers.
 
         Built-in servers narrow their definitions to a caller's grants, so they are asked for no caller. Looking at a
@@ -1756,7 +1756,7 @@ if MCP_AVAILABLE:
         )
 
         # A test on the default credential would look like it tried the accounts.
-        refuse_accounts(new_mcp_server_request.additional_auth)
+        refuse_accounts(new_mcp_server_request.auth_profiles)
 
         saved_server: Final = (
             global_mcp_server_manager.get_mcp_server_by_id(new_mcp_server_request.server_id)
