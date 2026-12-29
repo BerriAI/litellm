@@ -201,7 +201,7 @@ const mergeStoredStatus = (
   if (!current) return stored;
   const hasNewerStoredResult = stored.lastCheck !== "None" && (current.finishedAt ?? 0) <= requestedAt;
   if (!hasNewerStoredResult || isBlocking(current)) return current;
-  return { ...stored, loading: current.loading, canRerun: current.canRerun, checkId: current.checkId };
+  return current.loading ? { ...stored, loading: true, canRerun: true, checkId: current.checkId } : stored;
 };
 
 const allowRerunOfUnfinishedChecks = (statuses: HealthStatusMap): HealthStatusMap =>
@@ -270,6 +270,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   useEffect(() => {
     if (!accessToken || !modelData?.data) return;
 
+    let isSuperseded = false;
     const initializeHealthStatuses = async () => {
       const requestedAt = Date.now();
       const healthStatusMap: HealthStatusMap = {};
@@ -324,6 +325,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         console.warn("Failed to load health check history (using default states):", healthError);
       }
 
+      if (isSuperseded) return;
       setModelHealthStatuses((prev) => ({
         ...prev,
         ...Object.fromEntries(
@@ -336,6 +338,9 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     };
 
     initializeHealthStatuses();
+    return () => {
+      isSuperseded = true;
+    };
   }, [accessToken, modelData, setModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(

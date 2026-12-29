@@ -637,6 +637,42 @@ describe("HealthCheckComponent", () => {
       expect(screen.getByText("healthy")).toBeInTheDocument();
     });
 
+    it.each([
+      ["the first load of stored results", "table refresh", 0],
+      ["the first load of stored results", "tab return", 0],
+      ["the load after a finished check", "tab return", 1],
+    ])("ignores %s when it arrives after a newer one from a %s", async (_name, trigger, heldLoad) => {
+      const queryClient = new QueryClient();
+      const modelData = () => ({ data: [makeModel("id-alpha")] });
+      const props = { allModelsOnProxy: ["id-alpha"] };
+      let finishHeldLoad = () => {};
+      const held = new Promise((resolve) => {
+        finishHeldLoad = () => resolve({ latest_health_checks: { "id-alpha": failure } });
+      });
+      const newest = { latest_health_checks: { "id-alpha": storedHealthy } };
+      const replies = heldLoad === 0 ? [held] : [{ latest_health_checks: {} }, held];
+      replies.forEach((reply) => mockLatestHealthChecksCall.mockImplementationOnce(async () => reply));
+      mockLatestHealthChecksCall.mockResolvedValue(newest);
+      const view = await renderHealthCheck({ ...props, modelData: modelData() }, queryClient);
+      if (heldLoad === 1) await userEvent.setup().click(screen.getByTestId("run-health-check-btn"));
+      await waitFor(() => expect(mockLatestHealthChecksCall).toHaveBeenCalledTimes(replies.length));
+      await new Promise((r) => setTimeout(r, 5));
+
+      if (trigger === "table refresh") {
+        await act(async () => view.rerender(<Harness {...props} modelData={modelData()} />));
+      } else {
+        view.unmount();
+        await renderHealthCheck({ ...props, modelData: modelData() }, queryClient);
+      }
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+      await act(async () => {
+        finishHeldLoad();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      expect(screen.getByText("healthy")).toBeInTheDocument();
+    });
+
     it("shows a newer stored result when the server clock is ahead of the browser", async () => {
       const queryClient = new QueryClient();
       const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
