@@ -38,8 +38,9 @@ async def test_keys_move_from_the_organization_read_under_the_lock(
 ) -> None:
     tx: Final = _Tx([{"organization_id": locked}])
 
-    assert await move_team_keys(tx, "team", TeamOrganizationChange(requested, authorized_from)) == ("first", "second")
-    assert tx.key_moves == [("team", locked, requested)]
+    change: Final = TeamOrganizationChange(requested, authorized_from, auth_cache_ttl_seconds=90)
+    assert await move_team_keys(tx, "team", change) == ("first", "second")
+    assert tx.key_moves == [("team", locked, requested, 90)]
 
 
 @pytest.mark.asyncio
@@ -47,7 +48,9 @@ async def test_keys_move_from_the_organization_read_under_the_lock(
 async def test_a_caller_authorized_for_a_past_organization_moves_nothing(locked: str | None) -> None:
     tx: Final = _Tx([{"organization_id": locked}])
 
-    result: Final = await move_team_keys(tx, "team", TeamOrganizationChange("new", AuthorizedOrganization("old")))
+    result: Final = await move_team_keys(
+        tx, "team", TeamOrganizationChange("new", AuthorizedOrganization("old"), auth_cache_ttl_seconds=90)
+    )
 
     assert result == TeamOrganizationMoved()
     assert tx.key_moves == []
@@ -61,5 +64,6 @@ async def test_a_caller_authorized_for_a_past_organization_moves_nothing(locked:
 async def test_nothing_moves_when_the_team_has_nowhere_to_go(team_rows: Sequence[object]) -> None:
     tx: Final = _Tx(team_rows)
 
-    assert await move_team_keys(tx, "team", TeamOrganizationChange("new", AuthorizedOrganization("old"))) == ()
+    change: Final = TeamOrganizationChange("new", AuthorizedOrganization("old"), auth_cache_ttl_seconds=90)
+    assert await move_team_keys(tx, "team", change) == ()
     assert tx.key_moves == []

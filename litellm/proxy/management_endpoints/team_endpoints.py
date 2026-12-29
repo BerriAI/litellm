@@ -156,7 +156,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_window_reset_fields,
     keeps_budget_reset,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -3423,6 +3423,7 @@ async def update_team(
                 authorized_from=None
                 if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
                 else AuthorizedOrganization(existing_team.organization_id),
+                auth_cache_ttl_seconds=get_management_object_ttl(user_api_key_cache),
             )
             if "organization_id" in team_update_data
             else None,

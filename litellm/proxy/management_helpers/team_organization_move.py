@@ -32,7 +32,7 @@ WITH moved AS (
 SELECT token FROM affected
 UNION ALL
 SELECT token FROM "LiteLLM_DeprecatedVerificationToken"
-WHERE revoke_at > (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 hour'
+WHERE revoke_at > (NOW() AT TIME ZONE 'UTC') - make_interval(secs => $4::double precision)
   AND active_token_id IN (SELECT token FROM affected)
 """
 
@@ -69,6 +69,7 @@ class TeamOrganizationChange:
 
     organization_id: str | None
     authorized_from: AuthorizedOrganization | None
+    auth_cache_ttl_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +82,7 @@ async def move_team_keys(
 ) -> tuple[str, ...] | TeamOrganizationMoved:
     """Moves the keys that store the team's organization and returns every token auth may have cached with it, which
     includes keys that store none, since auth caches the team's organization for them, and the previous tokens of
-    rotated keys that are in their grace period, or left it so recently that auth may still have them cached.
+    rotated keys that are in their grace period, or left it within the auth cache's TTL.
 
     Rows are locked organization first, then team, then keys, as the budget reset and the model rename lock them. The
     keys are locked by their own statement so that the update sees a key that was rotated while this waited for it.
@@ -95,5 +96,7 @@ async def move_team_keys(
     if change.authorized_from is not None and change.authorized_from.organization_id != current:
         return TeamOrganizationMoved()
     _ = await tx.query_raw(_LOCK_KEYS_SQL, team_id, current)
-    rows: Final = await tx.query_raw(_MOVE_KEYS_SQL, team_id, current, change.organization_id)
+    rows: Final = await tx.query_raw(
+        _MOVE_KEYS_SQL, team_id, current, change.organization_id, change.auth_cache_ttl_seconds
+    )
     return tuple(row.token for row in _KeyTokens.validate_python(rows))
