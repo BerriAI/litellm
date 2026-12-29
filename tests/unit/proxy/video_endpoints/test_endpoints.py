@@ -38,7 +38,7 @@ import pytest
 
 import litellm.proxy.proxy_server as proxy_server
 import litellm.proxy.video_endpoints.endpoints as endpoints
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
@@ -754,6 +754,41 @@ async def test_list__named_model_follows_the_keys_or_teams_router_settings_alias
 
     assert harness.processor_data()["model"] == "seedance-video"
     assert harness.processor_pinned() == PinnedDeployment("dep-seedance-b", "seedance-b", "volcengine", "seedance-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "names_the_missing_deployment"),
+    [
+        pytest.param("my-video-provider", True, id="no-deployment-the-key-may-use"),
+        pytest.param("volcengine", False, id="listed-with-a-deployment"),
+    ],
+)
+async def test_list__a_failed_list_without_a_deployment_names_the_params_that_pick_one(
+    harness, monkeypatch, custom_llm_provider, names_the_missing_deployment
+):
+    monkeypatch.setattr(proxy_server, "llm_router", _seedance_router())
+    harness.provider_from_query.return_value = custom_llm_provider
+    harness.base_process.side_effect = AttributeError("'NoneType' object has no attribute 'rstrip'")
+    harness.handle_exc.side_effect = ProxyException(
+        message="litellm.APIConnectionError: 'NoneType' object has no attribute 'rstrip'",
+        type="invalid_request_error",
+        param=None,
+        code=400,
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await call_list(harness)
+
+    assert refused.value.code == "400"
+    assert refused.value.type == "invalid_request_error"
+    assert refused.value.message.startswith("litellm.APIConnectionError: 'NoneType' object has no attribute 'rstrip'")
+    assert (f"No {custom_llm_provider} video deployment this key may use was found" in refused.value.message) is (
+        names_the_missing_deployment
+    )
+    assert ("`model` query param or the `x-litellm-model` header" in refused.value.message) is (
+        names_the_missing_deployment
+    )
 
 
 def _seedance_router() -> Router:

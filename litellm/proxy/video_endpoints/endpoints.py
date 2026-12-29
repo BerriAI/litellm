@@ -32,6 +32,7 @@ from litellm.proxy.video_endpoints.utils import (
     get_custom_provider_from_data,
     routable_model_name,
     stamp_listed_video_ids,
+    video_list_failure,
     video_list_target,
     video_reference_to_id,
 )
@@ -229,12 +230,15 @@ async def video_list(
             version=version,
         )
     except Exception as e:
-        raise await processor.handle_llm_api_exception(
-            e=e,
-            user_api_key_dict=user_api_key_dict,
-            proxy_logging_obj=proxy_logging_obj,
-            version=version,
-        )
+        try:
+            raise await processor.handle_llm_api_exception(
+                e=e,
+                user_api_key_dict=user_api_key_dict,
+                proxy_logging_obj=proxy_logging_obj,
+                version=version,
+            )
+        except ProxyException as answered:
+            raise video_list_failure(answered, target, custom_llm_provider) from e
     else:
         return stamp_listed_video_ids(listed, processor.dispatched)
 

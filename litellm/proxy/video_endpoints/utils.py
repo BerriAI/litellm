@@ -7,8 +7,8 @@ import meteorjson
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import video_access_group
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import MODEL_ROUTING_HEADER_NAME, video_access_group
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     authorize_model_for_caller,
@@ -219,6 +219,27 @@ async def video_list_target(
         llm_router, user_api_key_dict, provider, request_kwargs
     )
     return VideoListTarget() if deployment is None else VideoListTarget(pinned=_pinned(deployment))
+
+
+def video_list_failure(
+    error: ProxyException, target: VideoListTarget, custom_llm_provider: str | None
+) -> ProxyException:
+    if target.pinned is not None or not custom_llm_provider:
+        return error
+    return ProxyException(
+        message=(
+            f"{error.message.rstrip('.')}. No {custom_llm_provider} video deployment this key may use was found, so "
+            "the list was sent without a deployment's key and URL. Name a video model this key may use with the "
+            f"`model` query param or the `{MODEL_ROUTING_HEADER_NAME}` header"
+        ),
+        type=error.type,
+        param=error.param,
+        code=error.code,
+        headers=error.headers,
+        openai_code=None if error.openai_code is None else str(error.openai_code),
+        provider_specific_fields=error.provider_specific_fields,
+        keep_status=True,
+    )
 
 
 def _video_id_with_deployment(video_id: object, listed_with: PinnedDeployment) -> object:
