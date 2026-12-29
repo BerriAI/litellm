@@ -77,6 +77,8 @@ from litellm.types.semantic_cache import SemanticCacheParams
 from litellm.types.utils import BudgetConfig
 
 if TYPE_CHECKING:
+    from prisma import Prisma
+
     from litellm.proxy._types import NewProjectRequest, UpdateProjectRequest
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
@@ -562,14 +564,37 @@ class _RawStatements(Protocol):
 
 
 async def add_missing_organization_memberships(db: _RawStatements, team_id: str, user_ids: Sequence[str]) -> None:
-    """Make users an identity provider puts on a team members of its organization, when strict membership is on.
+    """Make users of a team members of the organization the team is in, when strict membership is on.
 
     A user already in the organization keeps their role and budget. Call it in the transaction that holds the
-    team's lock, so the organization it reads is the one the team is in when the roster is written.
+    team's lock, so the organization it reads is the one the team is in when that transaction commits.
     """
     if user_ids and strict_org_membership_enabled():
         _ = await db.execute_raw(
             _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL, team_id, list(user_ids), LitellmUserRoles.INTERNAL_USER.value
+        )
+
+
+async def refuse_add_to_a_moved_team(
+    tx: "Prisma",
+    prisma_client: "PrismaClient",
+    team_id: str,
+    checked_organization_id: str | None,
+) -> None:
+    """Refuse a roster write when the team joined another organization after its members were checked.
+
+    The caller holds the team's advisory lock on ``tx``. A move under strict membership takes the same lock, so
+    none can land between this read and the caller's commit.
+    """
+    if not strict_org_membership_enabled():
+        return
+    organization_id: Final = await TeamRepository(prisma_client).get_organization_id_locked(tx, team_id)
+    if organization_id is not None and organization_id != checked_organization_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": f"Team={team_id} moved to another organization while this member add was running. Try again."
+            },
         )
 
 

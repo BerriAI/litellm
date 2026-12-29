@@ -1,6 +1,6 @@
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -875,6 +875,128 @@ def test_strict_new_user_with_an_organization_and_its_team_joins_both_and_logs_n
         assert user_id in _team_membership_user_ids(team)
         logged: Final = strict_membership_proxy.log.read_text(errors="replace")[logged_before:]
         assert "Error adding member to organization" not in logged, logged
+
+
+@contextmanager
+def _holding_team_lock(team_id: str) -> Iterator[Callable[[int], None]]:
+    """Holds the team's lock and yields a wait for the given number of requests to queue behind it."""
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+        _ = connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (team_id,))
+        holder: Final = str(connection.info.backend_pid)
+
+        def _queued() -> int:
+            return len(
+                read_rows(
+                    "SELECT waiting.pid FROM pg_locks held JOIN pg_locks waiting "
+                    "USING (locktype, database, classid, objid, objsubid) "
+                    "WHERE held.pid = %s::int AND held.locktype = 'advisory' AND held.granted AND NOT waiting.granted",
+                    (holder,),
+                )
+            )
+
+        def _wait_for(requests: int) -> None:
+            _ = eventually(_queued, lambda queued: queued == requests)
+
+        yield _wait_for
+
+
+def _team_organization(team_id: str) -> JsonValue:
+    (row,) = read_rows('SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,))
+    return row["organization_id"]
+
+
+@_STRICT_GROUP
+def test_strict_member_add_to_a_team_that_moves_before_the_write_is_refused_and_lands_when_sent_again(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        team: Final = actors.team_in_org_a
+        add: Final = {"team_id": team, "member": {"role": "user", "user_id": actors.newcomer}}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with _holding_team_lock(team) as wait_for_queued:
+                racing: Final = pool.submit(strict_membership_gateway.request, "POST", "/team/member_add", add)
+                wait_for_queued(1)
+                move: Final = pool.submit(
+                    gateway.request, "POST", "/team/update", {"team_id": team, "organization_id": actors.org_b}
+                )
+                _ = eventually(lambda: _team_organization(team), lambda organization: organization == actors.org_b)
+            refused: Final = racing.result()
+            assert move.result().status_code == 200, move.result().text
+        assert refused.status_code == 409, refused.text
+        assert "moved to another organization" in refused.text
+        assert actors.newcomer not in _team_membership_user_ids(team)
+
+        again: Final = strict_membership_gateway.request("POST", "/team/member_add", add)
+        assert again.status_code == 200, again.text
+        assert actors.newcomer in _team_membership_user_ids(team)
+        assert actors.newcomer in _org_member_ids(actors.org_b)
+
+
+@_STRICT_GROUP
+def test_strict_team_move_brings_along_somebody_who_joined_after_it_was_checked(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        team: Final = actors.team_in_org_a
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with _holding_team_lock(team) as wait_for_queued:
+                add: Final = pool.submit(
+                    gateway.request,
+                    "POST",
+                    "/team/member_add",
+                    {"team_id": team, "member": {"role": "user", "user_id": actors.newcomer}},
+                )
+                wait_for_queued(1)
+                move: Final = pool.submit(
+                    strict_membership_gateway.request,
+                    "POST",
+                    "/team/update",
+                    {"team_id": team, "organization_id": actors.org_b},
+                )
+                wait_for_queued(2)
+            assert add.result().status_code == 200, add.result().text
+            assert move.result().status_code == 200, move.result().text
+        assert _team_organization(team) == actors.org_b
+        assert actors.newcomer in _org_member_ids(actors.org_b)
+
+
+@_STRICT_GROUP
+def test_strict_team_move_changes_nothing_when_a_member_cannot_join_the_new_organization(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        members: Final = {scenario.member(actors.team_in_org_a), scenario.member(actors.team_in_org_a)}
+        in_org_b: Final = _org_member_ids(actors.org_b)
+        move: Final = {"team_id": actors.team_in_org_a, "organization_id": actors.org_b}
+        with _refusing_organization_memberships_for(max(members)):
+            refused: Final = strict_membership_gateway.request("POST", "/team/update", move)
+        assert refused.status_code == 500, refused.text
+        assert _team_organization(actors.team_in_org_a) == actors.org_a
+        assert _org_member_ids(actors.org_b) == in_org_b
+
+        again: Final = strict_membership_gateway.request("POST", "/team/update", move)
+        assert again.status_code == 200, again.text
+        assert members <= _org_member_ids(actors.org_b)
+
+
+@_STRICT_GROUP
+def test_strict_team_move_keeps_the_role_a_member_already_has_in_the_new_organization(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        org_admin: Final = scenario.org_member(actors.org_b, "org_admin")
+        gateway.post(
+            "/team/member_add", {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_id": org_admin}}
+        )
+        moved: Final = strict_membership_gateway.request(
+            "POST", "/team/update", {"team_id": actors.team_in_org_a, "organization_id": actors.org_b}
+        )
+        assert moved.status_code == 200, moved.text
+        assert {"user_id": org_admin, "user_role": "org_admin"} in _membership_rows(actors.org_b)
 
 
 @_STRICT_GROUP

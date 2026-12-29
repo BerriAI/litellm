@@ -186,11 +186,13 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    add_missing_organization_memberships,
     caller_org_admin_scope,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
     member_budget_patch,
+    refuse_add_to_a_moved_team,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
     strict_org_membership_enabled,
@@ -228,6 +230,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_IDS_ADVISORY_LOCK_SQL,
+    USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL,
     USER_ROWS_LOCK_SQL,
     AccessGroupSyncTx,
     invalidate_access_group_caches,
@@ -1707,13 +1710,77 @@ class _OrgAllocation:
     data: UpdateTeamRequest
 
 
-_ORG_ALLOCATION_TX_TIMEOUT: Final = timedelta(seconds=30)
+_TEAM_UPDATE_LOCK_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 
-def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation | None") -> "TransactionManager":
-    """Saves of one organization's teams queue on its allocation lock inside the transaction, so that wait must
-    fit in the transaction's timeout or the save fails with a 500."""
-    return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
+def _team_update_tx(prisma_client: PrismaClient, waits_for_a_lock: bool) -> "TransactionManager":
+    """Saves of one organization's teams queue on its allocation lock inside the transaction, and a strict save
+    that names an organization queues on the team's lock, so that wait must fit in the transaction's timeout or
+    the save fails with a 500."""
+    return prisma_client.tx(timeout=_TEAM_UPDATE_LOCK_TX_TIMEOUT) if waits_for_a_lock else prisma_client.tx()
+
+
+@dataclass(frozen=True, slots=True)
+class _StrictOrganizationUpdate:
+    """An update that names an organization under strict membership.
+
+    ``checked_organization_id`` is the organization the team was in when the update was checked. A proxy admin's
+    update adds whoever is missing to the organization. Anybody else's move needs the whole roster in it already,
+    so ``checked_user_ids`` holds the users that was checked for.
+    """
+
+    checked_organization_id: str | None
+    adds_missing_members: bool
+    checked_user_ids: frozenset[str] | None
+
+
+def _organization_member_ids(roster: Iterable[Member]) -> frozenset[str]:
+    return frozenset(
+        member.user_id
+        for member in roster
+        if member.user_id and member.user_id != SpecialProxyStrings.default_user_id.value
+    )
+
+
+def _strict_organization_update(
+    data: UpdateTeamRequest, existing_team: LiteLLM_TeamTable, user_api_key_dict: UserAPIKeyAuth
+) -> _StrictOrganizationUpdate | None:
+    if data.organization_id is None or not strict_org_membership_enabled():
+        return None
+    is_proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    moves: Final = data.organization_id != existing_team.organization_id
+    return _StrictOrganizationUpdate(
+        checked_organization_id=existing_team.organization_id,
+        adds_missing_members=is_proxy_admin,
+        checked_user_ids=_organization_member_ids(existing_team.members_with_roles)
+        if moves and not is_proxy_admin
+        else None,
+    )
+
+
+async def _roster_locked_for_its_organization(
+    tx: "Prisma", prisma_client: PrismaClient, team_id: str, update: _StrictOrganizationUpdate
+) -> frozenset[str]:
+    """The team's users, read under its advisory lock, which is held until ``tx`` ends so a member add waits for
+    the update and then sees it. Refuses when the team changed organization, or when somebody the caller may not
+    add to the new one joined, after the update was checked. The rows of users about to join an organization are
+    locked in the order every other writer takes them, so none can wait on another in a cycle."""
+    await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+    teams: Final = TeamRepository(prisma_client)
+    if await teams.get_organization_id_locked(tx, team_id) != update.checked_organization_id:
+        moved: Final[_ErrorDetail] = {
+            "error": "The team's organization changed during this update. Reload the team and try again."
+        }
+        raise HTTPException(status_code=409, detail=moved)
+    user_ids: Final = _organization_member_ids(await teams.get_members_with_roles_locked(tx, team_id) or ())
+    if update.checked_user_ids is not None and not user_ids <= update.checked_user_ids:
+        joined: Final[_ErrorDetail] = {
+            "error": f"Somebody joined team={team_id} while it was moving to another organization. Try again."
+        }
+        raise HTTPException(status_code=409, detail=joined)
+    if update.adds_missing_members and user_ids:
+        await tx.query_raw(USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL, sorted(user_ids))
+    return user_ids
 
 
 async def _write_team_update(
@@ -1723,11 +1790,19 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
+    strict_update: _StrictOrganizationUpdate | None = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
+    waits_for_a_lock: Final = org_allocation is not None or strict_update is not None
+    if (rebases_windows or waits_for_a_lock) and prisma_client is not None:
+        async with _team_update_tx(prisma_client, waits_for_a_lock) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+            # Before the organization's allocation lock, so a wait for one team never holds up the others
+            roster: Final[frozenset[str]] = (
+                await _roster_locked_for_its_organization(tx_ctx, prisma_client, team_id, strict_update)
+                if strict_update is not None
+                else frozenset()
+            )
             if org_allocation is not None:
                 await _recheck_org_guaranteed_throughput_locked(
                     cast("_OrgAllocationTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
@@ -1739,7 +1814,10 @@ async def _write_team_update(
                 if rebases_windows
                 else team_update_data
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+            written: Final = await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+            if strict_update is not None and strict_update.adds_missing_members:
+                await add_missing_organization_memberships(tx_ctx, team_id, sorted(roster))
+            return written
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 
@@ -2818,7 +2896,8 @@ async def fetch_and_validate_organization(
         is_proxy_admin=is_proxy_admin,
     )
 
-    if is_proxy_admin:
+    # Under strict membership the team write adds them in its own transaction
+    if is_proxy_admin and not strict_org_membership_enabled():
         await _auto_add_team_members_to_organization(
             team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
             organization=organization,
@@ -3105,9 +3184,9 @@ async def update_team(
             premium_user=premium_user,
         )
 
-        existing_team_row = await _raw_team_db(TeamRepository(prisma_client)).find_unique(
-            where={"team_id": data.team_id}
-        )
+        existing_team_row = await _raw_team_db(
+            TeamRepository(prisma_client, use_writer=strict_org_membership_enabled())
+        ).find_unique(where={"team_id": data.team_id})
 
         if existing_team_row is None:
             # Non-proxy-admins get the same 403 as an access denial so /team/update
@@ -3557,6 +3636,7 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            _strict_organization_update(data, existing_team, user_api_key_dict),
         )
 
         if team_row is None or team_row.team_id is None:
@@ -4047,6 +4127,7 @@ async def _add_team_members_to_team(
         locked_members: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, data.team_id)
         if locked_members is None:
             raise HTTPException(status_code=404, detail=gone_detail)
+        await refuse_add_to_a_moved_team(tx, prisma_client, data.team_id, complete_team_data.organization_id)
         complete_team_data.members_with_roles = locked_members
         await _lock_requested_member_rows(tx, (data.member,) if isinstance(data.member, Member) else data.member)
 

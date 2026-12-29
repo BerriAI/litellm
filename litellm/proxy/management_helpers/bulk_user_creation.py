@@ -46,6 +46,7 @@ from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_utils import (
     caller_org_admin_scope,
     opted_out_global_guardrails_denial,
+    refuse_add_to_a_moved_team,
     strict_org_membership_enabled,
     validate_budget_duration,
 )
@@ -710,6 +711,7 @@ async def _write_team_roster(
             roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team.team_id)
             if roster is None:
                 raise ValueError(f"Team id={team.team_id} does not exist")
+            await refuse_add_to_a_moved_team(tx, prisma_client, team.team_id, team.organization_id)
             already_present: Final = frozenset(member.user_id for member in roster if member.user_id)
             new_members: Final = tuple(member for member in members if member.user_id not in already_present)
             default_budget_id: Final = _default_member_budget_id(team)

@@ -249,6 +249,8 @@ class _Tx:
         team = self.litellm_teamtable.rows.get(str(args[0]))
         if team is None:
             return []
+        if "organization_id" in sql:
+            return [{"organization_id": team.organization_id}]
         return [{"members_with_roles": [m.model_dump() for m in team.members_with_roles]}]
 
 
@@ -1003,6 +1005,29 @@ async def test_strict_bulk_create_uses_the_organization_a_team_moved_into_before
 
     assert [(row.success, row.teams, row.error) for row in response.data] == [(True, ("t-a",), None)]
     assert prisma.writer_db.litellm_organizationmembership.saved() == {("u1", "org-a", "internal_user")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_strict_bulk_create_adds_nobody_to_a_team_that_moved_after_the_rows_were_checked(
+    monkeypatch: pytest.MonkeyPatch, strict: bool
+) -> None:
+    prisma: Final = _FakePrisma(teams=[_org_team()], organization_ids=frozenset({"org-a", "org-b"}))
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    save_users: Final = prisma.db.litellm_usertable.create_many
+
+    async def _save_users_while_the_team_moves(**kwargs: object) -> object:
+        prisma.db.litellm_teamtable.rows["t-a"].organization_id = "org-b"
+        return await save_users(**kwargs)
+
+    monkeypatch.setattr(prisma.db.litellm_usertable, "create_many", _save_users_while_the_team_moves)
+
+    response: Final = await _run(prisma, [{"user_id": "u1", "teams": ["t-a"]}])
+
+    (row,) = response.data
+    roster: Final = [member.user_id for member in prisma.db.litellm_teamtable.rows["t-a"].members_with_roles]
+    assert (roster, row.teams) == (([], ()) if strict else (["u1"], ("t-a",)))
+    assert ("moved to another organization" in (row.error or "")) is strict
 
 
 @pytest.mark.asyncio
