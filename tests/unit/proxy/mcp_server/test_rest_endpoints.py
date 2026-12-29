@@ -3,7 +3,9 @@ import inspect
 import json
 import logging
 import sys
+from collections import UserDict
 from datetime import datetime
+from itertools import count
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,12 +24,14 @@ from starlette.requests import Request
 from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import rest_endpoints
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.auth import (
@@ -50,6 +54,7 @@ from tests._support.mcp_auth_profiles import (
     stored_caller_granted,
     tickets_server,
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, RustStoreRows, install_rust_auth_stores
 
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
 
@@ -5448,19 +5453,34 @@ async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_publ
     assert (response.status_code, response.json()["detail"]["error"]) == expected
 
 
+class _GrantsReadableOnce(UserDict[str, LiteLLM_ObjectPermissionTable]):
+    def __init__(self, rows: dict[str, LiteLLM_ObjectPermissionTable]) -> None:
+        super().__init__(rows)
+        self._reads: Final = count(1)
+
+    def get(self, key: str, default: object = None) -> object:
+        if next(self._reads) > 1:
+            raise ConnectionError("the grants database went away")
+        return super().get(key, default)
+
+
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("grants_database")
 async def test_an_unknown_tool_stays_a_server_error_when_the_grants_cannot_be_read_again_to_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    install_profile_manager(monkeypatch, profile_manager(plain_server(), ProfileUpstream(), warm=False))
-    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
-    monkeypatch.setattr(
-        mcp_operations, "_get_allowed_mcp_servers", AsyncMock(side_effect=HTTPException(503, "database unavailable"))
+    grants: Final = _GrantsReadableOnce(
+        {"perm-1": LiteLLM_ObjectPermissionTable(object_permission_id="perm-1", mcp_servers=["plain"])}
     )
+    install_rust_auth_stores(monkeypatch, RustAuthStores(object_permission=RustStoreRows(reader=grants, writer=grants)))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0))
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: False)
+    server: Final = plain_server().model_copy(update={"allow_all_keys": False})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream(), warm=False))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", object_permission_id="perm-1")
 
     response: Final = await _rest(
-        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
+        caller, ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
     )
 
     assert (response.status_code, response.json()["detail"]) == (
