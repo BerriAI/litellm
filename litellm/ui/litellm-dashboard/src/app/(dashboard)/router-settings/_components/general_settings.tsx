@@ -1,4 +1,4 @@
-import { PageContent } from "@/components/shared/Page";
+import { PageContent, PageTabs, PageTabsContent, PageTabsList, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import React, { useEffect } from "react";
 import { useController } from "react-hook-form";
@@ -10,7 +10,6 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getGeneralSettingsCall, updateConfigFieldSetting, deleteConfigFieldSetting } from "@/components/networking";
 import { Route, Trash2 } from "lucide-react";
 import { StatusBadge } from "@/components/shared/table_cells";
@@ -327,27 +326,33 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
         </PageHeaderTitle>
         <PageHeaderDescription>{t("shell.pageDescriptions.routerSettings")}</PageHeaderDescription>
       </PageHeader>
-      <Tabs defaultValue="loadbalancing" className="w-full gap-6">
-        <TabsList variant="line" className="max-w-full justify-start overflow-x-auto">
-          <TabsTrigger value="loadbalancing">{t("routerSettings.generalSettings.tabs.loadbalancing")}</TabsTrigger>
-          <TabsTrigger value="routing-groups">{t("routerSettings.generalSettings.tabs.routingGroups")}</TabsTrigger>
-          <TabsTrigger value="fallbacks">{t("routerSettings.generalSettings.tabs.fallbacks")}</TabsTrigger>
-          <TabsTrigger value="prompt-caching">{t("routerSettings.generalSettings.tabs.promptCaching")}</TabsTrigger>
-          <TabsTrigger value="general">{t("routerSettings.generalSettings.tabs.general")}</TabsTrigger>
-        </TabsList>
-        <TabsContent value="loadbalancing" keepMounted>
+      <PageTabs defaultValue="loadbalancing">
+        <PageTabsList>
+          <PageTabsTrigger value="loadbalancing">
+            {t("routerSettings.generalSettings.tabs.loadbalancing")}
+          </PageTabsTrigger>
+          <PageTabsTrigger value="routing-groups">
+            {t("routerSettings.generalSettings.tabs.routingGroups")}
+          </PageTabsTrigger>
+          <PageTabsTrigger value="fallbacks">{t("routerSettings.generalSettings.tabs.fallbacks")}</PageTabsTrigger>
+          <PageTabsTrigger value="prompt-caching">
+            {t("routerSettings.generalSettings.tabs.promptCaching")}
+          </PageTabsTrigger>
+          <PageTabsTrigger value="general">{t("routerSettings.generalSettings.tabs.general")}</PageTabsTrigger>
+        </PageTabsList>
+        <PageTabsContent value="loadbalancing" keepMounted>
           <RouterSettings accessToken={accessToken} userRole={userRole} userID={userID} />
-        </TabsContent>
-        <TabsContent value="routing-groups" keepMounted>
+        </PageTabsContent>
+        <PageTabsContent value="routing-groups" keepMounted>
           <RoutingGroups />
-        </TabsContent>
-        <TabsContent value="fallbacks" keepMounted>
+        </PageTabsContent>
+        <PageTabsContent value="fallbacks" keepMounted>
           <Fallbacks accessToken={accessToken} userRole={userRole} userID={userID} />
-        </TabsContent>
-        <TabsContent value="prompt-caching" keepMounted>
+        </PageTabsContent>
+        <PageTabsContent value="prompt-caching" keepMounted>
           <PromptCachingPanel accessToken={accessToken} settings={generalSettings} onChange={handleInputChange} />
-        </TabsContent>
-        <TabsContent value="general" keepMounted>
+        </PageTabsContent>
+        <PageTabsContent value="general" keepMounted>
           <Card>
             <CardContent>
               <Table>
@@ -414,8 +419,8 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
               </Table>
             </CardContent>
           </Card>
-        </TabsContent>
-      </Tabs>
+        </PageTabsContent>
+      </PageTabs>
     </PageContent>
   );
 };

@@ -26,13 +26,12 @@ export const getAvailablePages = (): PageMetadata[] => {
 
   menuGroups.forEach((group) => {
     group.items.forEach((item) => {
-      // Add top-level items (skip parent containers like 'tools', 'experimental', 'settings')
+      // Add top-level items (skip parent containers like 'tools', 'experimental')
       // Also skip items that internal users cannot access
       if (
         item.page &&
         item.page !== "tools" &&
         item.page !== "experimental" &&
-        item.page !== "settings" &&
         isPageGovernedByVisibilitySetting(item)
       ) {
         pages.push({

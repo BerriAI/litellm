@@ -1,5 +1,5 @@
 import { Bell } from "lucide-react";
-import { PageContent } from "@/components/shared/Page";
+import { PageContent, PageTabs, PageTabsContent, PageTabsList, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import type { TFunction } from "i18next";
 import React, { useEffect, useState } from "react";
@@ -22,7 +22,6 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import EmailSettings from "./email_settings";
 import MSTeamsSettings from "./MSTeamsSettings";
 import { Logo } from "@/components/molecules/logo/Logo";
@@ -626,16 +625,22 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
           </PageHeaderTitle>
           <PageHeaderDescription>{t("shell.pageDescriptions.loggingAndAlerts")}</PageHeaderDescription>
         </PageHeader>
-        <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as SettingsTab)} className="gap-6">
-          <TabsList variant="line" className="max-w-full justify-start overflow-x-auto">
-            <TabsTrigger value="logging-callbacks">{t("loggingAndAlerts.page.tabs.loggingCallbacks")}</TabsTrigger>
-            <TabsTrigger value="cloudzero-cost-tracking">{t("loggingAndAlerts.page.tabs.cloudZero")}</TabsTrigger>
-            <TabsTrigger value="alerting-types">{t("loggingAndAlerts.page.tabs.alertingTypes")}</TabsTrigger>
-            <TabsTrigger value="alerting-settings">{t("loggingAndAlerts.page.tabs.alertingSettings")}</TabsTrigger>
-            <TabsTrigger value="email-alerts">{t("loggingAndAlerts.page.tabs.emailAlerts")}</TabsTrigger>
-            <TabsTrigger value="ms-teams-alerts">{t("loggingAndAlerts.page.tabs.msTeamsAlerts")}</TabsTrigger>
-          </TabsList>
-          <TabsContent value="logging-callbacks" keepMounted>
+        <PageTabs value={activeTab} onValueChange={(value) => setActiveTab(value as SettingsTab)}>
+          <PageTabsList>
+            <PageTabsTrigger value="logging-callbacks">
+              {t("loggingAndAlerts.page.tabs.loggingCallbacks")}
+            </PageTabsTrigger>
+            <PageTabsTrigger value="cloudzero-cost-tracking">
+              {t("loggingAndAlerts.page.tabs.cloudZero")}
+            </PageTabsTrigger>
+            <PageTabsTrigger value="alerting-types">{t("loggingAndAlerts.page.tabs.alertingTypes")}</PageTabsTrigger>
+            <PageTabsTrigger value="alerting-settings">
+              {t("loggingAndAlerts.page.tabs.alertingSettings")}
+            </PageTabsTrigger>
+            <PageTabsTrigger value="email-alerts">{t("loggingAndAlerts.page.tabs.emailAlerts")}</PageTabsTrigger>
+            <PageTabsTrigger value="ms-teams-alerts">{t("loggingAndAlerts.page.tabs.msTeamsAlerts")}</PageTabsTrigger>
+          </PageTabsList>
+          <PageTabsContent value="logging-callbacks" keepMounted>
             <LoggingCallbacksTable
               callbacks={callbacks}
               availableCallbacks={allCallbacks}
@@ -655,13 +660,13 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                 }
               }}
             />
-          </TabsContent>
-          <TabsContent value="cloudzero-cost-tracking" keepMounted>
+          </PageTabsContent>
+          <PageTabsContent value="cloudzero-cost-tracking" keepMounted>
             <div className="p-8">
               <CloudZeroCostTracking />
             </div>
-          </TabsContent>
-          <TabsContent value="alerting-types" keepMounted>
+          </PageTabsContent>
+          <PageTabsContent value="alerting-types" keepMounted>
             <Card className="p-6">
               <p className="my-2">
                 <Trans
@@ -739,17 +744,17 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                 {t("loggingAndAlerts.alertTypes.testAlerts")}
               </Button>
             </Card>
-          </TabsContent>
-          <TabsContent value="alerting-settings" keepMounted>
+          </PageTabsContent>
+          <PageTabsContent value="alerting-settings" keepMounted>
             <AlertingSettings accessToken={accessToken} premiumUser={premiumUser} />
-          </TabsContent>
-          <TabsContent value="email-alerts" keepMounted>
+          </PageTabsContent>
+          <PageTabsContent value="email-alerts" keepMounted>
             <EmailSettings accessToken={accessToken} premiumUser={premiumUser} alerts={alerts} />
-          </TabsContent>
-          <TabsContent value="ms-teams-alerts" keepMounted>
+          </PageTabsContent>
+          <PageTabsContent value="ms-teams-alerts" keepMounted>
             <MSTeamsSettings accessToken={accessToken} userID={userID} userRole={userRole} alerts={alerts} />
-          </TabsContent>
-        </Tabs>
+          </PageTabsContent>
+        </PageTabs>
       </PageContent>
 
       <Dialog open={showAddCallbacksModal} onOpenChange={(open) => !open && closeAddCallbackModal()}>

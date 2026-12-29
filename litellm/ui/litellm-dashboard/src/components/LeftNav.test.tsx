@@ -379,7 +379,6 @@ describe("Sidebar (leftnav)", () => {
       "Budgets",
       "AI Hub",
       "Experimental",
-      "Settings",
     ];
 
     topLevelLabels.forEach((label) => {
@@ -412,15 +411,25 @@ describe("Sidebar (leftnav)", () => {
     });
   });
 
-  it("keeps Router Settings as a single Settings child", () => {
+  it("lists the Settings pages directly in the Settings section", () => {
+    renderWithProviders(<Sidebar {...defaultProps} />);
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    ["Router Settings", "Logging & Alerts", "Admin Settings", "Lens Settings", "Cost Tracking", "UI Theme"].forEach(
+      (label) => {
+        expect(screen.getByRole("link", { name: label })).toBeVisible();
+      },
+    );
+  });
+
+  it("keeps Router Settings in a single Settings placement", () => {
     // Router Settings is admin-only, so getAvailablePages() filters it out entirely and the
     // page_utils duplicate-key guard cannot see it. Walk menuGroups directly, otherwise a
     // stray duplicate placement ships silently.
-    expect(placementsOf("router-settings")).toEqual(["SETTINGS > settings"]);
+    expect(placementsOf("router-settings")).toEqual(["SETTINGS"]);
   });
 
   it("keeps Lens Settings under Settings for admins, next to Lens for internal users, and Lens opening Lens", () => {
-    expect(placementsOf("lens-settings")).toEqual(["OBSERVABILITY", "SETTINGS > settings"]);
+    expect(placementsOf("lens-settings")).toEqual(["OBSERVABILITY", "SETTINGS"]);
     expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
   });
 
@@ -938,7 +947,7 @@ describe("Sidebar (leftnav)", () => {
 
   it("never links a leaf to the legacy ?page= switch", () => {
     renderWithProviders(<Sidebar {...defaultProps} />);
-    for (const group of ["Agentic", "Tools", "Experimental", "Settings"]) {
+    for (const group of ["Agentic", "Tools", "Experimental"]) {
       act(() => {
         fireEvent.click(screen.getByText(group));
       });
