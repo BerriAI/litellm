@@ -71,6 +71,7 @@ async def _backend_lifespan(
     async with lifespan(app_) as state:
         app_.router.routes = [r for r in app_.router.routes if _is_backend_route(r)]
         limit_lazy_paths(app_, _serves_lazy_path)
+        app_.openapi_schema = None  # rebind-ok: a schema cached during startup predates the trim
         yield state if state is not None else {}
 
 

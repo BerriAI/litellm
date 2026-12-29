@@ -202,7 +202,9 @@ def test_backend_documents_no_lazy_inference_routes(
     application: Final = _lazy_application(component_lifespan)
     gateway_paths: Final = frozenset({"/v1/messages", "/v1/evals", "/anthropic/{endpoint}"})
     backend_paths: Final = frozenset({"/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list", "/mcp"})
+    application.openapi_schema = {"paths": {"/v1/messages": {}}}
     with TestClient(application):
+        assert ("/v1/messages" in application.openapi()["paths"]) is serves_inference, "schema cached during startup"
         schema: Final = inject_lazy_stubs({}, loaded_lazy_modules(application), serves=lazy_path_filter(application))
         documented: Final = frozenset(schema["paths"])
         assert documented & gateway_paths == (gateway_paths if serves_inference else frozenset())
