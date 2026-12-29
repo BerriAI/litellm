@@ -81,6 +81,7 @@ class _PrismaWriterClientView(Protocol):
 
 _MEMBERS_WITH_ROLES_ADAPTER: Final = TypeAdapter(list[Member])
 _RAW_COLUMN: Final = TypeAdapter(object)
+_ORGANIZATION_ID: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _JSON_ENCODED_TEAM_FIELDS: Final = (
     "metadata",
     "model_spend",
@@ -155,6 +156,15 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         if not parsed:
             return []
         return _MEMBERS_WITH_ROLES_ADAPTER.validate_python(parsed)
+
+    async def get_organization_id_locked(self, tx: "Prisma", team_id: str) -> str | None:
+        """Return the organization the team is in, or ``None`` for a team in no organization or a team that is gone.
+        The caller must already hold ``TEAM_ADVISORY_LOCK_SQL`` for this team_id on ``tx`` before calling this."""
+        rows: Final = await tx.query_raw(
+            'SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = $1',
+            team_id,
+        )
+        return _ORGANIZATION_ID.validate_python(rows[0]["organization_id"]) if rows else None
 
     async def find_by_id(self, team_id: str, id_field: str = "team_id") -> LiteLLM_TeamTable | None:
         return await super().find_by_id(team_id, id_field)

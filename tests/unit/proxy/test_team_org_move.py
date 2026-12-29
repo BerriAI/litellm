@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     Member,
     OrgMember,
     SpecialProxyStrings,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
     _auto_add_team_members_to_organization,
@@ -230,3 +231,27 @@ class TestAutoAddTeamMembersToOrg:
             )
         finally:
             te.add_member_to_organization = original
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("strict", [True, False])
+    async def test_strict_membership_leaves_adding_the_members_to_the_team_write(
+        self, monkeypatch: pytest.MonkeyPatch, strict: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints import team_endpoints
+
+        add = AsyncMock()
+        prisma_client = MagicMock()
+        prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=_make_org(members=[]))
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+        monkeypatch.setattr(team_endpoints, "add_member_to_organization", add)
+
+        await team_endpoints.fetch_and_validate_organization(
+            organization_id="org-1",
+            existing_team_row=_make_team(member_ids=["u1"]),
+            llm_router=MagicMock(),
+            prisma_client=prisma_client,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+        assert add.await_count == (0 if strict else 1)

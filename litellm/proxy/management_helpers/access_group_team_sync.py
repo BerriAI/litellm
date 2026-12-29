@@ -38,6 +38,14 @@ USER_ROWS_LOCK_SQL: Final = (
     'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 
+# The same rows in the same order, for a transaction that also adds organization memberships. FOR UPDATE would
+# hold up the foreign key check of anyone else inserting the same membership, while this transaction's own insert
+# waits for that row to commit. This lock lets the check through and still keeps other writers of the row waiting.
+USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL: Final = (
+    'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[])'
+    ' ORDER BY user_id COLLATE "C" FOR NO KEY UPDATE'
+)
+
 # USER_ROWS_LOCK_SQL can only lock rows that already exist. A member add also creates the rows
 # that are missing, so it takes these per-user-id advisory locks first, in key order: a second
 # add naming the same new user then waits here until the first has committed the row, and its
