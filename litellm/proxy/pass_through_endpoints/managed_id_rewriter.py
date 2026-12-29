@@ -31,6 +31,7 @@ untouched (deliberate opt-out for raw OpenAI IDs).
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from itertools import pairwise
@@ -54,7 +55,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
     resolve_resource_owner_id,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.proxy._types import DB_CONNECTION_ERROR_TYPES, UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.repositories.chunked_in import count_in
@@ -278,7 +279,10 @@ def _managed_id_matches_provider(unified_id: str, provider: str) -> bool:
 #   /azure_ai/openai/files        -> /files
 _PASSTHROUGH_PREFIX_RE: Final = re.compile(r"^/(?:azure(?:_ai)?/)?openai(?:_passthrough)?(?=/|$)")
 _AZURE_API_BASE_RELATIVE_RESPONSES_RE: Final = re.compile(r"^/azure(?:_ai)?(?:/v1)?(?=/responses(?:/|$))")
-_REPEATED_SLASHES_RE: Final = re.compile(r"/{2,}")
+
+
+def _normalized_path(path: str) -> str:
+    return posixpath.normpath("/" + path.lstrip("/"))
 
 
 def _canonical_path(route: str) -> str:
@@ -291,11 +295,12 @@ def _canonical_path(route: str) -> str:
       /azure/openai/files            -> /v1/files   (Azure omits /v1/)
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
       /azure/responses               -> /v1/responses   (api_base already ends in /openai or /openai/v1)
-      /openai_passthrough/v1//responses -> /v1/responses
+      /openai_passthrough/v1//responses -> /v1/responses   (empty and dot segments resolved)
     """
-    collapsed: Final = _REPEATED_SLASHES_RE.sub("/", route)
     stripped: Final = (
-        _AZURE_API_BASE_RELATIVE_RESPONSES_RE.sub("", _PASSTHROUGH_PREFIX_RE.sub("", collapsed, count=1), count=1)
+        _AZURE_API_BASE_RELATIVE_RESPONSES_RE.sub(
+            "", _PASSTHROUGH_PREFIX_RE.sub("", _normalized_path(route), count=1), count=1
+        )
         or "/"
     )
     return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
@@ -485,7 +490,7 @@ async def _guard_raw_provider_id(
 
 
 def _addressed_raw_response_ids(path: str, body: Mapping[str, object]) -> frozenset[str]:
-    segments: Final = tuple(unquote(seg) for seg in path.split("/"))
+    segments: Final = tuple(_normalized_path(unquote(path)).split("/"))
     path_ids: Final = frozenset(
         seg for parent, seg in pairwise(segments) if parent == "responses" and seg.startswith(_RESPONSE_ID_PREFIX)
     )
@@ -505,8 +510,6 @@ async def addressed_response_id_issuance(
     provider: str,
     prisma_client: PrismaClient | None,
 ) -> ResponseIdIssuance:
-    from prisma.errors import PrismaError
-
     if prisma_client is None:
         return "issued"
     object_ids: Final = tuple(f"passthrough:{provider}:{raw_id}" for raw_id in _addressed_raw_response_ids(path, body))
@@ -514,7 +517,7 @@ async def addressed_response_id_issuance(
         return "issued"
     try:
         issued_count: Final = await count_in(_object_table(prisma_client), "model_object_id", object_ids)
-    except (PrismaError, *DB_CONNECTION_ERROR_TYPES):
+    except Exception:  # noqa: BLE001  # fail closed: a lookup that cannot answer refuses with a retryable 503
         verbose_proxy_logger.warning("managed_id_rewriter: response id ownership lookup failed", exc_info=True)
         return "unverified"
     return "issued" if issued_count == len(object_ids) else "unissued"

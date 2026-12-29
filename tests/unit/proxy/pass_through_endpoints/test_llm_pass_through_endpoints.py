@@ -10742,8 +10742,19 @@ class TestAzureRouterRelayManagedIds:
             ),
             ("GET", f"gpt-5.4/openai/v1/responses/{_VENDOR_RESPONSE_ID}", {}),
             ("POST", "gpt-5.4/openai/v1/responses/compact", {"previous_response_id": _VENDOR_RESPONSE_ID}),
+            ("GET", f"gpt-5.4/openai/v1/responses//{_VENDOR_RESPONSE_ID}", {}),
+            ("GET", f"gpt-5.4/openai/v1/responses/./{_VENDOR_RESPONSE_ID}", {}),
+            ("DELETE", f"gpt-5.4/openai/v1/responses//{_VENDOR_RESPONSE_ID}", {}),
         ],
-        ids=["body_model_create", "path_model_create", "path_model_retrieve", "path_model_compact"],
+        ids=[
+            "body_model_create",
+            "path_model_create",
+            "path_model_retrieve",
+            "path_model_compact",
+            "empty_segment_retrieve",
+            "dot_segment_retrieve",
+            "empty_segment_delete",
+        ],
     )
     async def test_router_relay_refuses_a_response_id_the_pass_through_never_issued(
         self, monkeypatch, method, endpoint, body

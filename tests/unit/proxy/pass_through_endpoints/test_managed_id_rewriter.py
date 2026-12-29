@@ -685,6 +685,10 @@ class TestRewriteResponseIds:
             ("azure", "GET", "/azure/responses/resp_abc"),
             ("openai", "POST", "/openai_passthrough/v1//responses"),
             ("openai", "POST", "/openai//responses"),
+            ("openai", "POST", "/openai/./responses"),
+            ("azure", "POST", "/azure/./openai/v1/responses"),
+            ("azure", "POST", "/azure/openai/v1/responses/"),
+            ("openai", "POST", "/openai_passthrough/v1/responses/"),
         ],
     )
     async def test_a_response_on_any_route_form_its_upstream_serves_gets_an_owned_id(self, provider, method, route):
@@ -1846,6 +1850,12 @@ class TestAddressedResponseIdIssuance:
             (f"/v1/responses/{UNISSUED_RESPONSE_ID}/input_items", {}),
             (f"/v1/responses/{UNISSUED_RESPONSE_ID}/cancel", {}),
             (f"/openai/responses/{UNISSUED_RESPONSE_ID}", {}),
+            (f"/openai/responses//{UNISSUED_RESPONSE_ID}", {}),
+            (f"/openai/responses/./{UNISSUED_RESPONSE_ID}", {}),
+            (f"/openai/responses/%2E/{UNISSUED_RESPONSE_ID}", {}),
+            (f"/openai/responses/other/../{UNISSUED_RESPONSE_ID}", {}),
+            (f"/openai/responses/{UNISSUED_RESPONSE_ID}/", {}),
+            (f"azure-mini/openai/v1/responses//{UNISSUED_RESPONSE_ID}", {}),
             ("/v1/responses/compact", {"model": "gpt-5.6", "previous_response_id": UNISSUED_RESPONSE_ID}),
             ("/v1/responses", {"model": "gpt-5.6", "previous_response_id": UNISSUED_RESPONSE_ID}),
             (
@@ -1920,7 +1930,14 @@ class TestAddressedResponseIdIssuance:
         pc.db.litellm_managedobjecttable.count.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("lookup_error", [httpx.ConnectError("db down"), PrismaError("query failed")])
+    @pytest.mark.parametrize(
+        "lookup_error",
+        [
+            httpx.ConnectError("db down"),
+            PrismaError("query failed"),
+            AttributeError("'NoneType' object has no attribute 'get'"),
+        ],
+    )
     async def test_failed_lookup_is_unverified_rather_than_issued_or_unissued(self, lookup_error):
         pc = _prisma_client_passthrough_managed()
         pc.db.litellm_managedobjecttable.count = AsyncMock(side_effect=lookup_error)
@@ -2063,6 +2080,19 @@ class TestListPassthroughIdsFromDb:
 
     def test_is_passthrough_list_route_azure_ai_prefix(self):
         assert is_passthrough_list_route("azure", "GET", "/azure_ai/openai/files") is True
+
+    @pytest.mark.parametrize(
+        ("provider", "route"),
+        [
+            ("openai", "/openai_passthrough/v1/./files"),
+            ("openai", "/openai_passthrough/v1//files"),
+            ("openai", "/openai/v1/files/"),
+            ("openai", "/openai/v1/batches/../files"),
+            ("azure", "/azure/openai//batches"),
+        ],
+    )
+    def test_a_list_on_any_path_form_the_upstream_serves_is_answered_from_the_database(self, provider, route):
+        assert is_passthrough_list_route(provider, "GET", route) is True
 
     def test_is_passthrough_list_route_azure_path_already_carrying_v1(self):
         assert is_passthrough_list_route("azure", "GET", "/azure/openai/v1/files") is True
