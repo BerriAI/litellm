@@ -5,12 +5,10 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
-import httpx
 import pytest
 
 import litellm
 from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.endpoints.speech.speech_to_completion_bridge.transformation import (
     SpeechToCompletionBridgeTransformationHandler,
 )
@@ -231,22 +229,13 @@ def test_gemini_tts_wav_response_keeps_audio_that_is_already_wav_as_is(response_
     assert response.response.headers["content-type"] == "audio/wav"
 
 
-def test_speech_reports_missing_audio_when_gemini_tts_returns_a_candidate_without_content(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reply_without_audio: Final = {
-        "candidates": [{"finishReason": "OTHER", "index": 0}],
-        "usageMetadata": {"promptTokenCount": 2, "totalTokenCount": 2},
-        "modelVersion": "gemini-2.5-pro-preview-tts",
-    }
-
-    def post(_self: HTTPHandler, url: str, **_kwargs: object) -> httpx.Response:
-        return httpx.Response(200, json=reply_without_audio, request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(HTTPHandler, "post", post)
+def test_gemini_tts_reply_without_audio_reports_that_no_audio_came_back() -> None:
+    reply_without_audio: Final = ModelResponse(model=GEMINI_TTS_MODEL, choices=[Choices(message=Message(content=None))])
 
     with pytest.raises(ValueError, match="No audio part found in the response"):
-        litellm.speech(model="gemini/gemini-2.5-pro-preview-tts", input=" ", voice="Kore", api_key="<API_KEY>")
+        SpeechToCompletionBridgeTransformationHandler().transform_response(
+            model_response=reply_without_audio, model=GEMINI_TTS_MODEL, response_format=None
+        )
 
 
 def test_non_gemini_response_keeps_original_bytes_and_mpeg_content_type() -> None:
