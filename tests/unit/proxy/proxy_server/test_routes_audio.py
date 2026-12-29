@@ -923,6 +923,27 @@ def test_a_form_extra_body_that_is_not_a_json_object_is_rejected_as_a_bad_reques
     assert not onprem_transcription_upstream.called
 
 
+@pytest.mark.parametrize("raw", ["", " "])
+def test_a_blank_form_extra_body_is_served_as_if_none_was_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    raw: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "num_speakers": "2", "extra_body": raw},
+        )
+
+    assert response.status_code == 200, response.text
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("model", "stt-model"),
+        ("num_speakers", "2"),
+    ]
+
+
 def test_drop_params_drops_a_form_extra_body_that_is_not_a_json_object(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],

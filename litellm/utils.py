@@ -5432,6 +5432,19 @@ def _get_non_default_params(
 _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS: Final = frozenset(("languages", "keywords", "stream"))
 
 
+def _keeps_transcription_extra_body(extra_body: object, drops_unsupported_params: bool) -> bool:
+    if extra_body is None or isinstance(extra_body, Mapping):
+        return True
+    if isinstance(extra_body, str) and not extra_body.strip():
+        return False
+    if drops_unsupported_params:
+        return False
+    raise UnsupportedParamsError(
+        status_code=400,
+        message="`extra_body` must be a JSON object. To drop it from the call, set `litellm.drop_params = True`.",
+    )
+
+
 def get_optional_params_transcription(
     model: str,
     custom_llm_provider: str,
@@ -5505,13 +5518,7 @@ def get_optional_params_transcription(
             message="`stream` must be a boolean. To drop it from the call, set `litellm.drop_params = True`.",
         )
 
-    passed_extra_body: Final = passed_params.get("extra_body")
-    if passed_extra_body is not None and not isinstance(passed_extra_body, Mapping):
-        if not drops_unsupported_params:
-            raise UnsupportedParamsError(
-                status_code=400,
-                message="`extra_body` must be a JSON object. To drop it from the call, set `litellm.drop_params = True`.",
-            )
+    if not _keeps_transcription_extra_body(passed_params.get("extra_body"), drops_unsupported_params):
         passed_params.pop("extra_body")
 
     gnani_stream_off: Final = custom_llm_provider == "gnani" and transcription_stream_flag(stream) is False
