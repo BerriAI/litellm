@@ -112,7 +112,10 @@ it("keeps a value typed before the page's own field list arrives", async () => {
   expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
 });
 
-const openSavedJudgeGuardrail = async (criterion: { name: string; weight: number | string; description: string }) => {
+const openSavedJudgeGuardrail = async (
+  criterion: { name: string; weight: number | string; description: string },
+  overallThreshold: number | string = 80,
+) => {
   const providerParams = { llm_as_a_judge: { ui_friendly_name: "LiteLLM LLM as a Judge" } };
   populateGuardrailProviderMap(providerParams);
   vi.mocked(networking.updateGuardrailCall).mockClear();
@@ -123,7 +126,7 @@ const openSavedJudgeGuardrail = async (criterion: { name: string; weight: number
     guardrail: "llm_as_a_judge",
     mode: "post_call",
     judge_model: "judge-stored",
-    overall_threshold: 80,
+    overall_threshold: overallThreshold,
     on_failure: "block",
     criteria: [criterion],
   };
@@ -163,5 +166,23 @@ it("saves another judge model when a saved criterion has no description and the 
   await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
   expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
     litellm_params: { judge_model: "judge-new" },
+  });
+});
+
+it("keeps a minimum score saved as text and recounts the weight total as the admin types", async () => {
+  const user = await openSavedJudgeGuardrail({ name: "Politeness", weight: 100, description: "Polite." }, "70");
+
+  const minimumScore = screen.getByLabelText(/Minimum Score/);
+  expect(minimumScore).toHaveValue(70);
+  fireEvent.blur(minimumScore);
+  fireEvent.change(screen.getByDisplayValue("100"), { target: { value: "60" } });
+  expect(await screen.findByText(/60%/)).toBeInTheDocument();
+  fireEvent.change(screen.getByDisplayValue("60"), { target: { value: "100" } });
+  fireEvent.change(screen.getByDisplayValue("Polite."), { target: { value: "Kind." } });
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { criteria: [{ name: "Politeness", weight: 100, description: "Kind." }] },
   });
 });

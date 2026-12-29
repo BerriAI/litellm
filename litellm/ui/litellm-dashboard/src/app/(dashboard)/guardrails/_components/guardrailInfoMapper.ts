@@ -80,11 +80,18 @@ const isLlmJudge = (storedParams: Record<string, unknown> | undefined): boolean 
 const storedCriteria = (storedParams: Record<string, unknown> | undefined): GuardrailCriterion[] =>
   Array.isArray(storedParams?.criteria) ? storedParams.criteria : [];
 
+const storedThreshold = (storedParams: Record<string, unknown> | undefined): unknown => {
+  const threshold = storedParams?.overall_threshold;
+  return typeof threshold === "string" && threshold.trim() !== "" && !Number.isNaN(Number(threshold))
+    ? Number(threshold)
+    : threshold;
+};
+
 const llmJudgeFormValues = (storedParams: Record<string, unknown> | undefined): GuardrailFormValues =>
   isLlmJudge(storedParams)
     ? {
         judge_model: storedParams?.judge_model,
-        overall_threshold: storedParams?.overall_threshold,
+        overall_threshold: storedThreshold(storedParams),
         on_failure: storedParams?.on_failure,
         criteria: storedCriteria(storedParams),
       }
@@ -97,7 +104,7 @@ export const llmJudgeUpdate = (
   if (!isLlmJudge(storedParams)) return {};
   const saved: Record<string, unknown> = {
     judge_model: storedParams?.judge_model,
-    overall_threshold: storedParams?.overall_threshold ?? 80,
+    overall_threshold: storedThreshold(storedParams) ?? 80,
     on_failure: storedParams?.on_failure ?? "block",
     criteria: toStoredCriteria(storedCriteria(storedParams)),
   };
