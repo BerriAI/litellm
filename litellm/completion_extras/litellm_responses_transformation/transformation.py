@@ -647,6 +647,14 @@ def _replayable_reasoning_item(
     return {**item, "encrypted_content": encrypted_content.removeprefix(target.origin)}
 
 
+def _replayable_items(
+    items: Sequence[Mapping[str, object]], target: ReasoningReplayTarget | None
+) -> Sequence[Mapping[str, object]]:
+    if target is None:
+        return items
+    return tuple(kept for item in items if (kept := _replayable_reasoning_item(item, target)) is not None)
+
+
 _TOOL_SEARCH_ITEM_TYPES: Final = frozenset({"tool_search_call", "tool_search_output"})
 _TOOL_SEARCH_REPLAY_ITEM_TYPES: Final = frozenset({"reasoning", *_TOOL_SEARCH_ITEM_TYPES})
 _TOOL_SEARCH_ITEMS_KEY: Final = "tool_search_items"
@@ -1609,7 +1617,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             tool_call_id = msg.get("tool_call_id")
 
             if (replayed_turn := replayed_turns[index]) is not None:
-                input_items.extend(replayed_turn.items)
+                input_items.extend(_replayable_items(replayed_turn.items, replay_to))
             elif role == "system":
                 if preserve_system_instructions and isinstance(content, str) and index < leading_system_count:
                     if instructions:
