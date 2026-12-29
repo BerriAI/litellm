@@ -12,6 +12,7 @@ import { transformModelData } from "@/app/(dashboard)/models-and-endpoints/utils
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 
 const HEALTH_PAGE_SIZE = 50;
+const LIST_MODELS_TIMEOUT_MS = 60_000;
 
 export default function HealthStatusPanel() {
   const { accessToken, userId, userRole } = useAuthorized();
@@ -40,7 +41,10 @@ export default function HealthStatusPanel() {
 
   const fetchAllModelIds = async (): Promise<string[]> => {
     if (!accessToken || !userId || !userRole) return [];
-    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole, { suppressToast: true });
+    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole, {
+      suppressToast: true,
+      signal: AbortSignal.timeout(LIST_MODELS_TIMEOUT_MS),
+    });
     return deployments.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
   };
 

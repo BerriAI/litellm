@@ -213,7 +213,7 @@ export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
-  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean; signal?: AbortSignal },
 ): Promise<AutoRouterDeployment[]> => {
   const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
     options === undefined

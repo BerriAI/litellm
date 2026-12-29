@@ -1720,7 +1720,12 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
+  options: {
+    useStoredParams?: boolean;
+    includeTeamModels?: boolean;
+    suppressToast?: boolean;
+    signal?: AbortSignal;
+  } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1770,6 +1775,7 @@ export const modelInfoCall = async (
 
     const response = await fetch(url, {
       method: "GET",
+      signal: options.signal,
       headers: {
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
