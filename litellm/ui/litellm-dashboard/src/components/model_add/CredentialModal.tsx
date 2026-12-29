@@ -4,20 +4,19 @@ import { SearchSelect, type SearchSelectOption } from "@/components/shared/Searc
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
-import { FormProvider, useForm, type UseFormReturn } from "react-hook-form";
+import { FormProvider } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { authTypeFieldKeys } from "../add_model/provider_auth_types";
 import ProviderSpecificFields from "../add_model/provider_specific_fields";
 import { requiredRule } from "../common_components/formRules";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
-import { useMountRegistry, type MountedFormValues } from "../common_components/MountedFormField";
+import { useMountRegistry } from "../common_components/MountedFormField";
 import {
   DeploymentMountedField as MountedFormField,
   DeploymentMountedProvider,
   useDeploymentForm,
 } from "../add_model/deployment-form/DeploymentMountedField";
 import { readDeploymentDraft } from "../add_model/deployment-form/mapper";
-import type { FieldValidation } from "../add_model/deployment-form/schema";
 import { CredentialItem } from "../networking";
 import { getProviderLogoAndName, Providers } from "../provider_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
@@ -29,6 +28,7 @@ import {
   type CredentialSubmission,
 } from "./credential_form_helpers";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import ClaudeSubscriptionCommand from "./ClaudeSubscriptionCommand";
 import FederationFields from "./FederationFields";
 import InternalIssuerJwks from "./InternalIssuerJwks";
 import { DEFAULT_IDENTITY_SOURCE, inferIdentitySource, type IdentitySourceId } from "./anthropic_federation";
@@ -76,23 +76,7 @@ interface CredentialModalProps {
 const sameProvider = (left: string | null | undefined, right: string | null | undefined): boolean =>
   (left ?? "").toLowerCase() === (right ?? "").toLowerCase();
 
-export default function CredentialModal(props: CredentialModalProps) {
-  return props.mode === "edit" ? <EditCredentialModal {...props} /> : <CreateCredentialModal {...props} />;
-}
-
-function CreateCredentialModal(props: CredentialModalProps) {
-  const initialValues = initialFormValues(props.existingCredential, props.initialProvider);
-  const { form, rules } = useDeploymentForm(initialValues);
-  return <CredentialModalForm {...props} form={form} rules={rules} initialValues={initialValues} />;
-}
-
-function EditCredentialModal(props: CredentialModalProps) {
-  const initialValues = initialFormValues(props.existingCredential, props.initialProvider);
-  const form = useForm<MountedFormValues>({ mode: "onChange", defaultValues: initialValues });
-  return <CredentialModalForm {...props} form={form} rules={null} initialValues={initialValues} />;
-}
-
-function CredentialModalForm({
+export default function CredentialModal({
   open,
   onCancel,
   onSubmit,
@@ -102,15 +86,10 @@ function CredentialModalForm({
   initialAuthMethod,
   initialAuthTypeId,
   providerLocked = false,
-  form,
-  rules,
-  initialValues,
-}: CredentialModalProps & {
-  form: UseFormReturn<MountedFormValues>;
-  rules: Map<string, FieldValidation> | null;
-  initialValues: MountedFormValues | undefined;
-}) {
+}: CredentialModalProps) {
   const { t } = useTranslation();
+  const initialValues = initialFormValues(existingCredential, initialProvider);
+  const { form, rules } = useDeploymentForm(initialValues);
   const isEdit = mode === "edit";
   const [selectedProvider, setSelectedProvider] = useState<string | null>(
     (existingCredential?.credential_info.custom_llm_provider as Providers) ?? initialProvider ?? Providers.OpenAI,
@@ -119,6 +98,7 @@ function CredentialModalForm({
     federatedProviderOf(selectedProvider) === "anthropic"
       ? [
           ...defaultAuthMethods,
+          { value: "claude_subscription_per_user", labelKey: "modelAdd.userConnectionsPanel.claudeCode" },
           { value: "claude_subscription", labelKey: "addModel.providerAuthTypes.claudeSubscription.label" },
         ]
       : defaultAuthMethods;
@@ -307,13 +287,21 @@ function CredentialModalForm({
                 </div>
               )}
 
-              <ProviderSpecificFields
-                selectedProvider={selectedProvider}
-                hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
-                initialAuthTypeId={initialAuthTypeId}
-                subscription={selection.authMethod === "claude_subscription"}
-                fieldValidators={providerFieldValidators(selection)}
-              />
+              {selection.authMethod === "claude_subscription" && (
+                <ClaudeSubscriptionCommand existingCredential={existingCredential} />
+              )}
+
+              {selection.authMethod === "claude_subscription_per_user" ? (
+                <p className="text-sm text-muted-foreground">{t("modelAdd.userConnectionsPanel.markerHelp")}</p>
+              ) : (
+                <ProviderSpecificFields
+                  selectedProvider={selectedProvider}
+                  hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
+                  initialAuthTypeId={initialAuthTypeId}
+                  subscription={selection.authMethod === "claude_subscription"}
+                  fieldValidators={providerFieldValidators(selection)}
+                />
+              )}
 
               {selection.authMethod === "federation" && (
                 <FederationFields

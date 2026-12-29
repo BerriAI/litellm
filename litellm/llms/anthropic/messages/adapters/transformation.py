@@ -148,6 +148,7 @@ from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingCho
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     anthropic_inline_document,
+    is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -362,14 +363,27 @@ def openai_thinking_routes_to_responses(
     return model_info is None or model_info.get("supports_reasoning") is not False
 
 
+def _reasoning_effort_level(reasoning_effort: str | Mapping[str, object] | None) -> object:
+    return reasoning_effort.get("effort") if isinstance(reasoning_effort, Mapping) else reasoning_effort
+
+
 def _keeps_encrypted_reasoning_for_responses(
     model: str | None,
     custom_llm_provider: str | None,
     deployment_model_info: Mapping[str, object] | None,
     route: ChatRouteInputs,
 ) -> bool:
+    from litellm.llms.bedrock.common_utils import bedrock_request_bridges_to_responses
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
+    if model and bedrock_request_bridges_to_responses(
+        custom_llm_provider,
+        model,
+        {"tools": route.tools, "reasoning_effort": _reasoning_effort_level(route.reasoning_effort)},
+        None,
+        deployment_model_info,
+    ):
+        return True
     return openai_thinking_routes_to_responses(
         model, custom_llm_provider, route.thinking, deployment_model_info, route.api_base
     ) or chat_completion_ends_in_responses_api(
@@ -1123,7 +1137,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
@@ -1962,14 +1975,24 @@ class LiteLLMAnthropicMessagesAdapter:
             case "text":
                 text: Final = tool_result_text_part(block)
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
-            case "image" | "document":
+            case "image":
                 return self._source_image_url_part(block.get("source"))
+            case "document":
+                return self._tool_result_document_part(block)
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
                     type="tool_reference", tool_name=str(block.get("tool_name") or "")
                 )
             case _:
                 return None
+
+    def _tool_result_document_part(
+        self, document: Mapping[str, object]
+    ) -> ChatCompletionFileObject | ChatCompletionImageObject | None:
+        part: Final = self._translate_anthropic_document_to_openai(document)
+        if part is None or part["type"] == "image_url" or is_pdf_file_part(part):
+            return part
+        return self._source_image_url_part(document.get("source"))
 
     def _translate_anthropic_document_to_openai(
         self, document: Mapping[str, object]

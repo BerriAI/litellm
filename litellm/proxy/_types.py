@@ -37,6 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
+from litellm._logging_facilities import LoggingSettings
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
@@ -828,6 +829,7 @@ class LiteLLMRoutes(enum.Enum):
         "/spend/logs/v2",
         "/spend/logs/ui",
         "/spend/logs/ui/{request_id}",
+        "/spend/logs/ui/{request_id:path}",
         "/spend/logs/session/ui",
         "/key/spend/report",
         "/user/spend/report",
@@ -1588,7 +1590,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
     # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1712,7 +1714,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -3363,6 +3365,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
     )
+    mcp_user_permissions_mode: Literal["additive", "restrictive"] | None = Field(
+        None,
+        description="How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin sees every server, unless their key or sign-in session is limited to a team or to specific servers. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.",
+    )
     require_key_mcp_access_defined: bool | None = Field(
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
@@ -3518,6 +3524,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
+    enable_roles: bool = Field(
+        default=False,
+        description="Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.",
+    )
     agent_access_default_deny: bool = Field(
         False,
         description=(
@@ -3578,6 +3588,10 @@ class ConfigYAML(LiteLLMPydanticObjectBase):
     router_settings: UpdateRouterConfig | None = Field(
         None,
         description="litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5",
+    )
+    logging_settings: LoggingSettings | None = Field(
+        None,
+        description="Log levels per facility (access, database, proxy, router, sdk, server). Unset keeps today's levels",
     )
 
     model_config = ConfigDict(protected_namespaces=())
@@ -4568,6 +4582,11 @@ class ProxyErrorTypes(str, enum.Enum):
     team_member_already_in_team = "team_member_already_in_team"
     """
     Team member is already in team
+    """
+
+    organization_member_already_in_organization = "organization_member_already_in_organization"
+    """
+    Organization member is already in organization
     """
 
     tool_access_denied = "tool_access_denied"

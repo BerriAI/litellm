@@ -1,4 +1,6 @@
 import asyncio
+import codecs
+import io
 import os
 import posixpath
 from collections.abc import Awaitable, Mapping
@@ -39,6 +41,11 @@ class SyncBucketObjectReader(Protocol):
 
 class BucketReadErrorLog(Protocol):
     def __call__(self, msg: str, /, *args: object) -> None: ...
+
+
+def config_file_text(raw: io.BufferedReader) -> io.TextIOWrapper:
+    starts_with_bom: Final = raw.peek(len(codecs.BOM_UTF8)).startswith(codecs.BOM_UTF8)
+    return io.TextIOWrapper(raw, encoding="utf-8-sig" if starts_with_bom else None)
 
 
 def _parsed_config(object_key: str, file_contents: str, log_error: BucketReadErrorLog | None) -> object | None:

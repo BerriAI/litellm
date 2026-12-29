@@ -68,6 +68,7 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+REASONING_ORIGIN_PREFIX: Final = "litellm_reasoning_origin:"
 TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
 
@@ -444,9 +445,16 @@ def responses_reasoning_items_from_thinking_blocks(
 def responses_input_items_from_thinking_blocks(
     thinking_blocks: Iterable[Mapping[str, object]],
 ) -> tuple[Mapping[str, object], ...]:
+    """Reasoning tagged with an origin was minted on the chat bridge by one provider and model, and no
+    other backend can decrypt it, so this path, which never serves that origin, leaves it out."""
+    replayable: Final = (
+        block
+        for block in thinking_blocks
+        if not (encrypted_content_of_block(block) or "").startswith(REASONING_ORIGIN_PREFIX)
+    )
     groups: Final = (
         tuple(block for _, block in group)
-        for _, group in groupby(enumerate(thinking_blocks), key=_reasoning_replay_group_key)
+        for _, group in groupby(enumerate(replayable), key=_reasoning_replay_group_key)
     )
     return tuple(chain.from_iterable(_input_items_of_block_group(group) for group in groups))
 

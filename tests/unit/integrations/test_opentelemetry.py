@@ -2301,6 +2301,59 @@ class TestOpenTelemetry(unittest.TestCase):
         mock_tracer.start_span.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_fields", "dynamic_params", "prompt_is_exported"),
+    [
+        pytest.param(
+            "redact", {"no-log": True}, {"turn_off_message_logging": True}, False, id="redacted-no-log-request"
+        ),
+        pytest.param(
+            "redact", {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-the-span"
+        ),
+        pytest.param("redact", {}, {}, True, id="plain-request-keeps-the-span"),
+        pytest.param(
+            "skip", {"no-log": True}, {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"
+        ),
+    ],
+)
+def test_raw_provider_span_is_left_out_for_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_fields: dict[str, object],
+    dynamic_params: dict[str, object],
+    prompt_is_exported: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    spans: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    otel: Final = OpenTelemetry()
+    otel.message_logging = True
+    otel.tracer = provider.get_tracer(__name__)
+    messages: Final = [{"role": "user", "content": "VERMILION-42"}]
+
+    otel._maybe_log_raw_request(
+        {
+            "litellm_params": {
+                "metadata": {},
+                "custom_llm_provider": "openai",
+                "proxy_server_request": {"body": {"model": "gpt-5.6", "messages": messages, **client_fields}},
+            },
+            "standard_callback_dynamic_params": dynamic_params,
+            "additional_args": {"complete_input_dict": {"messages": messages}},
+        },
+        {},
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1),
+        otel.tracer.start_span("litellm_request"),
+    )
+
+    exported: Final = json.dumps([dict(span.attributes or {}) for span in spans.get_finished_spans()], default=str)
+    assert ("VERMILION-42" in exported) is prompt_is_exported
+
+
 class TestOpenTelemetryToNs(unittest.TestCase):
     """``_to_ns`` converts a span boundary to epoch nanoseconds. Service spans now
     feed it real float/datetime windows, and a missing boundary arrives as
@@ -3805,6 +3858,42 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
                 {"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": "not json"},
             ],
         )
+
+    def test_system_instructions_that_are_not_content_blocks_do_not_stop_later_attributes(self):
+        span = MagicMock()
+        OpenTelemetry().set_attributes(
+            span=span,
+            kwargs={
+                "model": "claude-opus-5-5",
+                "system": ["be nice"],
+                "optional_params": {},
+                "litellm_params": {"custom_llm_provider": "anthropic"},
+                "standard_logging_object": {"id": "test-id", "call_type": "acompletion", "metadata": {}},
+            },
+            response_obj={"model": "claude-opus-5-5"},
+        )
+
+        attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+        self.assertIn("gen_ai.operation.name", attributes)
+        self.assertNotIn("gen_ai.system_instructions", attributes)
+
+    def test_embedding_token_array_input_does_not_stop_later_attributes(self):
+        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], [{"role": "user", "content": "hi"}, [1, 2, 3]]):
+            with self.subTest(tokens=tokens):
+                span = MagicMock()
+                kwargs = {
+                    "model": "text-embedding-3-small",
+                    "messages": tokens,
+                    "optional_params": {},
+                    "litellm_params": {"custom_llm_provider": "openai"},
+                    "standard_logging_object": {"id": "test-id", "call_type": "aembedding", "metadata": {}},
+                }
+
+                OpenTelemetry().set_attributes(span=span, kwargs=kwargs, response_obj={"model": "text-embedding-3-small"})
+
+                attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+                self.assertIn("gen_ai.operation.name", attributes)
+                self.assertNotIn("gen_ai.input.messages", attributes)
 
     def test_usage_tokens_use_new_naming_convention(self):
         """
@@ -8867,6 +8956,39 @@ def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_
     assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
         {"role": "user", "parts": exported_messages[0]["content"]}
     ]
+
+
+def test_sdk_message_objects_are_still_recorded_once_strip_base64_files_from_logs_converts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    assistant_turn: Final = ResponseOutputMessage(
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        type="message",
+        content=[ResponseOutputText(type="output_text", text="blue", annotations=[])],
+    )
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "a color"}, assistant_turn, {"role": "user", "content": "why"}],
+                "standard_logging_object": {"id": "multi-turn", "call_type": "aresponses", "metadata": {}},
+            },
+            {"model": "gpt-4o-mini", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    recorded: Final = json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value])
+    assert [message["role"] for message in recorded] == ["user", "assistant", "user"], recorded
 
 
 @pytest.mark.parametrize(("strip", "exported_parts"), [(True, [_CHART_QUESTION_PART]), (False, [_CHART_QUESTION_PART, _CHART_IMAGE])])
