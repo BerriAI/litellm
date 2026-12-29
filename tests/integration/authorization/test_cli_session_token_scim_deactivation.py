@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway
 from integration._support.database import read_rows
+from integration._support.process import proxy_salt_key
 from pydantic import JsonValue
 
 from litellm.proxy._types import LiteLLM_UserTable
@@ -22,7 +23,10 @@ def _set_scim_active(gateway: Gateway, user_id: str, active: bool, *, key: str |
 
 
 @pytest.mark.parametrize("user_role", ["proxy_admin", "internal_user"])
-def test_a_scim_deactivated_users_cli_session_token_is_refused(gateway: Gateway, user_role: str) -> None:
+def test_a_scim_deactivated_users_cli_session_token_is_refused(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, user_role: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", proxy_salt_key())
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         user_id: Final = scenario.user(user_role=user_role)
