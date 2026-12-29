@@ -2237,9 +2237,9 @@ def _get_wrapper_timeout(kwargs: Mapping[str, object]) -> object:
     return kwargs.get("timeout") if stream_timeout is None else stream_timeout
 
 
-def _add_retry_context(error: Exception, kwargs: Mapping[str, object]) -> None:
+def _add_retry_context(error: Exception, kwargs: Mapping[str, object], *, records_retries: bool = True) -> None:
     deployment_num_retries: Final = kwargs.get("num_retries")
-    if deployment_num_retries is not None:
+    if records_retries and deployment_num_retries is not None:
         setattr(error, "num_retries", deployment_num_retries)
     setattr(error, "timeout", _get_wrapper_timeout(kwargs=kwargs))
 
@@ -3457,7 +3457,11 @@ def client(original_function):
                     else:
                         return result
 
-            _add_retry_context(e, kwargs)
+            _add_retry_context(
+                e,
+                kwargs,
+                records_retries=call_type != CallTypes.acompletion.value or is_acompletion_litellm_router_call,
+            )
             raise
 
         finally:

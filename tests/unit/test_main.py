@@ -16451,6 +16451,33 @@ async def test_a_num_retries_that_is_not_a_positive_count_keeps_the_provider_err
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "retried_note"),
+    [
+        pytest.param(lambda: [_provider_error(401)], None, id="401-not-retried"),
+        pytest.param(
+            lambda: [_provider_error(429, {"retry-after": "0"}) for _ in range(3)],
+            "LiteLLM Retried: 2 times",
+            id="429-retried",
+        ),
+    ],
+)
+async def test_an_async_error_says_it_was_retried_only_when_a_retry_ran(
+    retry_upstream: respx.MockRouter, responses: Callable[[], list[httpx.Response]], retried_note: str | None
+):
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(side_effect=responses())
+
+    with patch("asyncio.sleep", new_callable=AsyncMock), pytest.raises(APIError) as raised:
+        await _completion_with_retries_kwargs(False, _ANTHROPIC, num_retries=2)
+
+    assert route.call_count == len(responses())
+    if retried_note is None:
+        assert "LiteLLM Retried" not in str(raised.value)
+    else:
+        assert retried_note in str(raised.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
 async def test_completion_num_retries_still_retries_when_the_caller_sends_an_initial_exception_key(
     retry_upstream: respx.MockRouter, sync_mode: bool
