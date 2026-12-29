@@ -94,7 +94,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           gate=litellm/scripts/ci_cd/launch_tests_gate.py
-          # TODO: Drop this check after the gate lands on main.
+          mkdir -p "$(dirname "$gate")" && git show "$HEAD_SHA:$gate" > "$gate"
           if [ -f "$gate" ]; then
             uv run --no-project python "$gate" --base "$MERGE_BASE" --head "$HEAD_SHA" --head-ref "$HEAD_REF" \
               --head-repo "$HEAD_REPO" --repo "$GITHUB_REPOSITORY" --timeout-minutes 320
