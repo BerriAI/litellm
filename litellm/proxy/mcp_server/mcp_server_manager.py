@@ -125,6 +125,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 from litellm.proxy.mcp_server.faults.traversal import iter_exception_tree
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import get_scope_response, has_active_mcp_request_context
+from litellm.proxy.mcp_server.listed_tools import ListedToolsCache
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
@@ -299,8 +300,7 @@ _user_env_vars_cache: Final[dict[tuple[str, str], tuple[dict[str, str], float]]]
 _USER_ENV_VARS_CACHE_TTL: Final = 60  # seconds
 _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
-_ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
-_LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_TOOL_DEFINITION_REFRESH_TIMEOUT_SECONDS: Final = 5.0
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
 
@@ -1453,6 +1453,12 @@ def _server_key_occupies_authorization(server: MCPServer) -> bool:
     return isinstance(spec.config, ApiKeyConfig) and spec.config.header_name.lower() == "authorization"
 
 
+def _unavailable_tool(name: str, server: MCPServer) -> BlockedTool:
+    return BlockedTool(
+        name=name, reason=f"Tool {name} is unavailable after MCP guardrail checks for server {server.name}."
+    )
+
+
 def listed_tools_caller_for(
     server: MCPServer,
     user_api_key_auth: UserAPIKeyAuth | None,
@@ -2324,8 +2330,7 @@ class MCPServerManager:
             "gmail_send_email": "zapier_mcp_server",
         }
         """
-        self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
-        self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._listed_tools: Final = ListedToolsCache(discovery_clock)
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
@@ -4744,6 +4749,7 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         result: Final = await self.get_tools_page(
             server=server,
@@ -4758,6 +4764,7 @@ class MCPServerManager:
             catalog_auth_header=catalog_auth_header,
             record_listing=record_listing,
             use_tool_list_cache=use_tool_list_cache,
+            register_tool_names=register_tool_names,
         )
         return result.tools
 
@@ -4780,6 +4787,7 @@ class MCPServerManager:
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
@@ -4800,7 +4808,7 @@ class MCPServerManager:
             raw_headers=raw_headers,
             oauth2_headers=oauth2_headers,
         )
-        listed_generation: Final = self._listed_tools_generations.get(server.server_id, 0)
+        listed_generation: Final = self.listed_tools_generation(server.server_id)
 
         try:
             # Tool *listing* must not be blocked by missing per-user env vars —
@@ -4895,7 +4903,12 @@ class MCPServerManager:
                 # through _create_prefixed_tools — that would add the prefix a second
                 # time producing "test_petstore-test_petstore-getinventory".
                 self.record_listed_tools(
-                    server, guarded_openapi, listed_caller, listed_generation, record_listing=record_listing
+                    server,
+                    guarded_openapi,
+                    listed_caller,
+                    listed_generation,
+                    record_listing=record_listing,
+                    proxy_logging_obj=proxy_logging_obj,
                 )
                 if not add_prefix:
                     return ListToolsResult(tools=list(guarded_openapi))
@@ -4936,9 +4949,15 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                register=register_tool_names,
             )
             self.record_listed_tools(
-                server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
+                server,
+                guarded_tools,
+                listed_caller,
+                listed_generation,
+                record_listing=record_listing,
+                proxy_logging_obj=proxy_logging_obj,
             )
 
             return page.model_copy(update={"tools": prefixed_or_original_tools})
@@ -5089,8 +5108,7 @@ class MCPServerManager:
         invalidate_oauth_metadata_cache(server_id)
 
     def _drop_listed_tools(self, server_id: str) -> None:
-        self._listed_tools_by_server_id.pop(server_id, None)
-        self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
+        self._listed_tools.drop_server(server_id)
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.
@@ -5137,7 +5155,7 @@ class MCPServerManager:
         )
 
     def listed_tools_generation(self, server_id: str) -> int:
-        return self._listed_tools_generations.get(server_id, 0)
+        return self._listed_tools.generation(server_id)
 
     def record_listed_tools(
         self,
@@ -5148,26 +5166,22 @@ class MCPServerManager:
         *,
         record_listing: bool = True,
         continuation: bool = False,
+        proxy_logging_obj: ProxyLogging | None = None,
     ) -> None:
-        """Store the catalog served to ``caller``. ``generation`` is the server's listed-tools generation
-        read before the listing's upstream fetch; the record is skipped when it no longer matches."""
+        """Store the catalog served to ``caller``, unless ``proxy_logging_obj`` shows no tools/call hook would read it.
+        ``generation`` is the server's listed-tools generation read before the listing's upstream fetch; the record is
+        skipped when it no longer matches."""
         if not record_listing:
             return
-        if generation is not None and generation != self._listed_tools_generations.get(server.server_id, 0):
+        if proxy_logging_obj is not None and not proxy_logging_obj.may_read_mcp_tool_definitions():
             return
-        identity: Final = self._listed_tools_identity(server, caller)
-        existing: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
-        prior: Final = existing.get(identity, {}) if continuation else {}
-        listing: Final = MappingProxyType({**prior, **{tool.name: tool for tool in tools}})
-        shared: Final = existing.get(None)
-        callers: Final = tuple((key, value) for key, value in existing.items() if key not in (None, identity))
-        evicted: Final = 0 if identity is None else max(len(callers) + 1 - _LISTED_TOOLS_CALLERS_PER_SERVER, 0)
-        entries: Final = (
-            *(() if shared is None else ((None, shared),)),
-            *callers[evicted:],
-            (identity, listing),
+        self._listed_tools.save_listing(
+            server.server_id,
+            self._listed_tools_identity(server, caller),
+            tools,
+            next_page=continuation,
+            generation=generation,
         )
-        self._listed_tools_by_server_id[server.server_id] = MappingProxyType(dict(entries))
 
     def _discovery_key(
         self,
@@ -6239,9 +6253,10 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        register: bool = True,
     ) -> list[MCPTool]:
         """
-        Create prefixed tools and update tool mapping.
+        Create prefixed tools and update tool mapping, unless ``register`` is False.
 
         Args:
             tools: List of original tools from server
@@ -6251,10 +6266,13 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        defer_bare_names: Final = register and register_bare_names and listing_updates is not None
         if defer_bare_names and listing_updates is not None:
             listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if register:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and not defer_bare_names
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools
@@ -6290,11 +6308,7 @@ class MCPServerManager:
                 self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
-        identity: Final = self._listed_tools_identity(server, caller)
-        listed: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({})).get(identity)
-        if not listed:
-            return None
-        return listed.get(name)
+        return self._listed_tools.get(server.server_id, self._listed_tools_identity(server, caller), name)
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
@@ -6526,7 +6540,10 @@ class MCPServerManager:
         guardrail_auth: UserAPIKeyAuth | None,
         guardrail_context: Mapping[str, object] | None,
         litellm_logging_obj: "LiteLLMLoggingObj | None",
-    ) -> MCPTool | BlockedTool:
+        *,
+        register_tool_names: bool = True,
+    ) -> MCPTool | BlockedTool | None:
+        """The definition the upstream lists now, or None when it does not list ``name``."""
         from litellm.proxy.mcp_server.catalog import prepare_tool_listing_headers
 
         server_auth_header, extra_headers, catalog_auth_header = await prepare_tool_listing_headers(
@@ -6546,8 +6563,11 @@ class MCPServerManager:
             ),
             record_listing=False,
             use_tool_list_cache=False,
+            register_tool_names=register_tool_names,
         )
         selected: Final = tuple(tool for tool in upstream if tool.name == name)
+        if not selected:
+            return None
         scan: Final = await scan_tool_descriptions(
             selected,
             server,
@@ -6558,11 +6578,84 @@ class MCPServerManager:
             litellm_logging_obj=litellm_logging_obj,
         )
         if not scan.served or scan.blocked:
-            return BlockedTool(
-                name=name,
-                reason=f"Tool {name} is unavailable after MCP guardrail checks for server {server.name}.",
-            )
+            return _unavailable_tool(name, server)
         return scan.served[0]
+
+    async def _tool_for_hooks(
+        self,
+        name: str,
+        server: MCPServer,
+        saved: MCPTool | None,
+        listed_caller: ListedToolsCaller | None,
+        guarded: Callable[[], bool],
+        guarded_by_metadata: Callable[[], bool],
+        fetch: Callable[[bool], Awaitable[MCPTool | BlockedTool | None]],
+    ) -> MCPTool | BlockedTool | None:
+        """``saved``, or what the upstream lists now when a guardrail would otherwise judge nothing or an old definition.
+
+        A refresh that fails, takes too long or no longer finds the tool falls back to ``saved``, so it never fails a
+        call that would have worked without it.
+        """
+        if saved is None:
+            return await self._unsaved_tool_for_hooks(name, server, listed_caller, guarded, guarded_by_metadata, fetch)
+        cache: Final = self._listed_tools
+        caller: Final = self._listed_tools_identity(server, listed_caller)
+        if listed_caller is None or not cache.refresh_due(server.server_id, caller, name):
+            return saved
+        try:
+            if not guarded():
+                return saved
+            cache.refresh_started(server.server_id, caller, name)
+            with anyio.fail_after(_TOOL_DEFINITION_REFRESH_TIMEOUT_SECONDS):
+                current: Final = await fetch(False)
+        except BaseException as e:
+            cache.refresh_failed(server.server_id, caller, name, pause=isinstance(e, Exception))
+            if not isinstance(e, Exception):
+                raise
+            verbose_logger.warning(
+                "Could not refresh a tool definition from MCP server %s, using the saved one: %s",
+                server.name,
+                type(e).__name__,
+            )
+            return saved
+        if isinstance(current, BlockedTool):
+            cache.refresh_refused(server.server_id, caller, name)
+            self.invalidate_discovery_lists(server.server_id)
+        elif current is not None:
+            cache.refresh_finished(server.server_id, caller, current)
+        return current or saved
+
+    async def _unsaved_tool_for_hooks(
+        self,
+        name: str,
+        server: MCPServer,
+        listed_caller: ListedToolsCaller | None,
+        guarded: Callable[[], bool],
+        guarded_by_metadata: Callable[[], bool],
+        fetch: Callable[[bool], Awaitable[MCPTool | BlockedTool | None]],
+    ) -> MCPTool | BlockedTool | None:
+        """What the upstream lists now, judged live on every call and never saved.
+
+        The call fails without it when a guardrail is chosen by the request's metadata, or the tool was refused before.
+        A guardrail that only the tool's name selects gets it when it can be had within the refresh timeout.
+        """
+        caller: Final = self._listed_tools_identity(server, listed_caller)
+        refused: Final = listed_caller is not None and self._listed_tools.was_refused(server.server_id, caller, name)
+        if (refused and guarded()) or guarded_by_metadata():
+            return await fetch(not refused) or _unavailable_tool(name, server)
+        if listed_caller is None or self._listed_tools.paused(server.server_id) or not guarded():
+            return None
+        try:
+            with anyio.fail_after(_TOOL_DEFINITION_REFRESH_TIMEOUT_SECONDS):
+                return await fetch(False)
+        except Exception as e:  # noqa: BLE001  # whatever stops the listing, the call goes on without a definition
+            self._listed_tools.refresh_failed(server.server_id, caller, name, pause=True)
+            verbose_logger.warning(
+                "Could not fetch a tool definition from MCP server %s, its guardrails will not see one: %s",
+                server.name,
+                type(e).__name__,
+            )
+            return None
 
     async def pre_call_tool_check(
         self,
@@ -6576,6 +6669,7 @@ class MCPServerManager:
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         guardrail_context: Mapping[str, object] | None = None,
         tool: MCPTool | None = None,
+        listed_caller: ListedToolsCaller | None = None,
         incoming_bearer_token: SecretStr | None | EllipsisType = ...,
         guardrail_auth: UserAPIKeyAuth | None = None,
         mcp_auth_header: str | None = None,
@@ -6595,8 +6689,9 @@ class MCPServerManager:
         ``pre_mcp_call`` evaluation (or a block) on the spend-log row the Guardrails
         Monitor counts. It stays optional so callers that do no logging are unchanged.
 
-        ``tool`` is the upstream tool definition when one was listed, so guardrails
-        can see its description and input schema, not just the name and arguments.
+        ``tool`` is the upstream tool definition when the caller already holds it, so guardrails
+        can see its description and input schema, not just the name and arguments. Otherwise
+        ``listed_caller`` says whose listing to look it up in.
 
         Returns a dict that may contain:
         - "arguments": hook-modified tool arguments (only if changed)
@@ -6665,6 +6760,7 @@ class MCPServerManager:
             else incoming_bearer_token
         )
 
+        saved_tool: Final = tool if listed_caller is None else self.get_listed_tool(server, name, listed_caller)
         pre_hook_kwargs: Final = {
             "guardrail_context": guardrail_context,
             "name": name,
@@ -6678,8 +6774,8 @@ class MCPServerManager:
             "user_api_key_hash": (getattr(checked_auth, "api_key_hash", None) if checked_auth else None),
             "incoming_bearer_token": caller_bearer.get_secret_value() if caller_bearer is not None else None,
             "headers": logging_safe_mcp_headers(raw_headers),
-            "tool_description": tool.description if tool is not None else None,
-            "tool_input_schema": tool.input_schema if tool is not None else None,
+            "tool_description": saved_tool.description if saved_tool is not None else None,
+            "tool_input_schema": saved_tool.input_schema if saved_tool is not None else None,
         }
 
         # Create MCP request object for processing
@@ -6691,8 +6787,21 @@ class MCPServerManager:
         # evaluations itself; the ``finally`` below covers native guardrails, which
         # never receive it. Same seeding the pass-through routes do.
         initial_data: Final = proxy_logging_obj.convert_mcp_to_llm_format(mcp_request_obj, pre_hook_kwargs)
-        checked_tool: Final = (
-            await self._resolve_guarded_tool_for_call(
+
+        def guarded() -> bool:
+            return proxy_logging_obj.request_has_pre_call_guardrails(initial_data, GuardrailEventHooks.pre_mcp_call)
+
+        def guarded_by_metadata() -> bool:
+            try:
+                return proxy_logging_obj.has_pre_call_guardrails(
+                    TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
+                    event_type=GuardrailEventHooks.pre_mcp_call,
+                )
+            except Exception:  # noqa: BLE001  # a guardrail that needs the whole call to decide can raise anything here
+                return guarded()
+
+        async def fetch(register_tool_names: bool) -> MCPTool | BlockedTool | None:
+            return await self._resolve_guarded_tool_for_call(
                 name=name,
                 server=server,
                 context=OperationContext(
@@ -6707,13 +6816,11 @@ class MCPServerManager:
                 guardrail_auth=checked_auth,
                 guardrail_context=guardrail_context,
                 litellm_logging_obj=litellm_logging_obj,
+                register_tool_names=register_tool_names,
             )
-            if tool is None
-            and proxy_logging_obj.has_pre_call_guardrails(
-                TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
-                event_type=GuardrailEventHooks.pre_mcp_call,
-            )
-            else tool
+
+        checked_tool: Final = await self._tool_for_hooks(
+            name, server, saved_tool, listed_caller, guarded, guarded_by_metadata, fetch
         )
         match checked_tool:
             case BlockedTool():
@@ -7578,7 +7685,8 @@ class MCPServerManager:
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
             guardrail_context=guardrail_context,
-            tool=self.get_listed_tool(mcp_server, name, listed_caller) if listed_tool is ... else listed_tool,
+            tool=None if listed_tool is ... else listed_tool,
+            listed_caller=listed_caller if listed_tool is ... else None,
             incoming_bearer_token=incoming_bearer_token,
             guardrail_auth=effective_guardrail_auth,
             mcp_auth_header=mcp_auth_header,

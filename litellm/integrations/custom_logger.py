@@ -1206,6 +1206,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         return filtered_messages
 
 
+LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+
+
 @cache
 def subclass_overrides_hook(cls: type, hook_name: str, base: type = CustomLogger) -> bool:
     below_base: Final = takewhile(lambda klass: klass is not base, cls.__mro__)
