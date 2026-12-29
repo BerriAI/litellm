@@ -6,10 +6,11 @@ import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # narrows the .headers a callback set freely
 
 from litellm._logging import redact_internal_details_from_client_message
 from litellm.constants import (
@@ -17,6 +18,8 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.exceptions import LITELLM_EXCEPTION_TYPES
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import error_status_code
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
@@ -28,6 +31,7 @@ from litellm.llms.openai.common_utils import CreatedResource, create_may_already
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
@@ -258,10 +262,34 @@ class ProxyHeadersHTTPException(HTTPException):
     pass
 
 
+_LITELLM_EXCEPTIONS: Final = tuple(LITELLM_EXCEPTION_TYPES)
+
+
+class _CarriesRaisedHeaders(Protocol):
+    @property
+    def headers(self) -> object: ...
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, (HTTPException, ProxyException)) or not exc.headers:
+    if isinstance(exc, (HTTPException, ProxyException)):
+        return relayable_headers(exc.headers) if exc.headers else {}
+    if not isinstance(exc, _LITELLM_EXCEPTIONS) or not has_attributes(exc, _CarriesRaisedHeaders, "headers"):
         return {}
-    return relayable_headers(exc.headers)
+    return {
+        name: value
+        for name, value in relayable_headers(_string_named(exc.headers)).items()
+        if name.lower() != LITELLM_CALL_ID_HEADER
+    }
+
+
+def _string_named(headers: object) -> dict[str, object]:  # mutable-ok: fed to relayable_headers
+    if not _is_mapping(headers):
+        return {}
+    return {name: value for name, value in headers.items() if isinstance(name, str)}
+
+
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: a callback sets .headers freely
+    return isinstance(value, Mapping)
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
@@ -337,14 +365,68 @@ _CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyTy
     }
 )
 
+_UNLISTED_CREATE_NOTICES: Final[Mapping[tuple[Literal["file", "batch"], Literal["user", "admin"]], str]] = (
+    MappingProxyType(
+        {
+            ("file", "user"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so it will not show in your file list. Send it again to get a file id you can use"
+            ),
+            ("batch", "user"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list and you cannot cancel it here. "
+                "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+            ("file", "admin"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so your file list here may not show it. Check the provider's own file list before you send it again"
+            ),
+            ("batch", "admin"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list. Look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+        }
+    )
+)
+
+
+def _unlisted_reader(
+    managed_files_hook: object | None, user_api_key_dict: UserAPIKeyAuth
+) -> Literal["user", "admin"] | None:
+    if managed_files_hook is None:
+        return None
+    if user_api_key_has_admin_view(user_api_key_dict):
+        return "admin"
+    return "user"
+
 
 def with_notice_when_the_create_may_exist(
     exc: ProxyException, error: BaseException, created: CreatedResource
 ) -> ProxyException:
+    return _with_create_notice(exc, error, _CREATE_MAY_EXIST_NOTICES[created])
+
+
+def with_notice_when_the_file_or_batch_create_may_exist(
+    exc: ProxyException,
+    error: BaseException,
+    created: Literal["file", "batch"],
+    managed_files_hook: object | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> ProxyException:
+    reader: Final = _unlisted_reader(managed_files_hook, user_api_key_dict)
+    notice: Final = (
+        _CREATE_MAY_EXIST_NOTICES[created] if reader is None else _UNLISTED_CREATE_NOTICES[(created, reader)]
+    )
+    return _with_create_notice(exc, error, notice)
+
+
+def _with_create_notice(exc: ProxyException, error: BaseException, notice: str) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
     return ProxyException(
-        message=f"{exc.message}\n\n{_CREATE_MAY_EXIST_NOTICES[created]}",
+        message=f"{exc.message}\n\n{notice}",
         type=exc.type,
         param=exc.param,
         code=exc.code,

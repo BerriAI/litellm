@@ -1,10 +1,12 @@
 """Unit tests for the AdaptiveRouterPostCallHook."""
 
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import litellm
 from litellm.llms.anthropic.messages.utils import proxy_sub_call_metadata
 from litellm.router_strategy.adaptive_router.config import (
     ADAPTIVE_ROUTER_CHOSEN_MODEL_KEY,
@@ -239,6 +241,25 @@ async def test_hook_never_records_a_sub_call_as_a_turn_of_the_parent_session_it_
     )
     await hook.async_log_success_event(kwargs, _resp_with_content("summary"), 0.0, 1.0)
     hook.adaptive_router.record_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "recorded"),
+    [("redact", {"no-log": True}, False), ("redact", {}, True), ("skip", {"no-log": True}, True)],
+    ids=["no-log-in-redact-mode", "plain-in-redact-mode", "skip-mode"],
+)
+async def test_hook_never_learns_from_a_no_log_turn_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, client_body: dict[str, object], recorded: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    hook: Final = _make_hook()
+    kwargs: Final = _kwargs(
+        chosen="smart",
+        extra_litellm_params={"litellm_session_id": "sess", "proxy_server_request": {"body": client_body}},
+    )
+    await hook.async_log_success_event(kwargs, _resp_with_content("redacted-by-litellm"), 0.0, 1.0)
+    assert hook.adaptive_router.record_turn.await_count == int(recorded)
 
 
 @pytest.mark.asyncio

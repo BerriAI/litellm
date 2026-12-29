@@ -11,7 +11,7 @@ import httpx
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import SupportsGet
-from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials, str_param
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.secret_managers.main import get_secret_str
@@ -118,6 +118,13 @@ def with_foundry_project_scope(params: GenericLiteLLMParams, api_base: str | Non
     return params.model_copy(
         update={"azure_scope": params.azure_scope or os.getenv("AZURE_SCOPE") or AZURE_AI_AGENTS_SCOPE}
     )
+
+
+def with_foundry_agent_scope(params: GenericLiteLLMParams) -> GenericLiteLLMParams:
+    """For an agent's own login. A server AZURE_SCOPE set for Azure OpenAI gets a token Foundry agents refuse."""
+    server_scope: Final = os.getenv("AZURE_SCOPE")
+    usable_scope: Final = server_scope if server_scope and "cognitiveservices." not in server_scope else None
+    return params.model_copy(update={"azure_scope": params.azure_scope or usable_scope or AZURE_AI_AGENTS_SCOPE})
 
 
 AZURE_ENTRA_CREDENTIAL_PARAM_KEYS: Final = frozenset({"azure_ad_token", "client_secret", "azure_password"})
@@ -228,6 +235,32 @@ def get_azure_ai_agent_entra_token(litellm_params: Mapping[str, object]) -> str:
 async def resolve_azure_ai_agent_auth_header(litellm_params: Mapping[str, object]) -> Mapping[str, str]:
     token: Final = await asyncio.to_thread(get_azure_ai_agent_entra_token, litellm_params)
     return MappingProxyType({"Authorization": f"Bearer {token}"})
+
+
+def agent_own_azure_ad_token(params: SupportsGet) -> str | None:
+    """
+    The bearer for an agent that logs in with `azure_ad_token`, so the server's AZURE_* env vars cannot replace it.
+    None when the agent has no token, or has a provider or service principal that already wins.
+    """
+    token: Final = str_param(params, "azure_ad_token")
+    tenant_id: Final = str_param(params, "tenant_id")
+    client_id: Final = str_param(params, "client_id")
+    if not token or params.get("azure_ad_token_provider") is not None:
+        return None
+    if tenant_id and client_id and str_param(params, "client_secret"):
+        return None
+    if not token.startswith("oidc/"):
+        return token
+    if not (tenant_id and client_id):
+        return None
+    from litellm.llms.azure.common_utils import get_azure_ad_token_from_oidc
+
+    return get_azure_ad_token_from_oidc(
+        azure_ad_token=token,
+        azure_client_id=client_id,
+        azure_tenant_id=tenant_id,
+        scope=str_param(params, "azure_scope") or AZURE_AI_AGENTS_SCOPE,
+    )
 
 
 def get_azure_ai_auth_headers(

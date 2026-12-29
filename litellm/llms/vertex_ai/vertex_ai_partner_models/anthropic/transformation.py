@@ -188,7 +188,11 @@ class VertexAIAnthropicConfig(AnthropicConfig):
 
         data.pop("model", None)  # vertex anthropic doesn't accept 'model' parameter
 
-        sanitize_vertex_anthropic_output_params(data, model)
+        sanitize_vertex_anthropic_output_params(
+            data,
+            model,
+            accepts_effort="output_config" in data and self.effort_accepted_after_transform(model, litellm_params),
+        )
 
         tools: Final = optional_params.get("tools")
         tool_search_used: Final = self.is_tool_search_used(tools)
@@ -261,6 +265,9 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             )
             is True
         )
+
+    def forwards_strict_tools(self, model: str) -> bool:
+        return self.uses_native_structured_output(model)
 
     def map_openai_params(
         self,

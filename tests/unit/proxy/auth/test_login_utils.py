@@ -19,6 +19,8 @@ import httpx
 import pytest
 import respx
 
+import litellm
+
 if TYPE_CHECKING:
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
@@ -51,6 +53,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.login_utils import (
     LoginResult,
     authenticate_user,
+    create_ui_token_object,
     get_ui_credentials,
     is_env_credential_login_enabled,
     screen_login_password_for_breach,
@@ -448,26 +451,6 @@ async def test_authenticate_user_admin_login_with_non_ascii_characters():
                     assert result.user_id == LITELLM_PROXY_ADMIN_NAME
                     assert result.key == "test-token-123"
                     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
-
-
-def test_authenticate_user_non_ascii_direct_comparison():
-    """Test that non-ASCII characters can be compared directly (unit test for fix)"""
-    import secrets
-
-    # This test verifies the fix handles non-ASCII by encoding to bytes
-    username = "admin£test"
-    password = "pass£word"
-
-    # This would fail without encoding:
-    # secrets.compare_digest(username, username)  # TypeError!
-
-    # But works with the fix:
-    result = secrets.compare_digest(username.encode("utf-8"), username.encode("utf-8"))
-    assert result is True
-
-    # And correctly returns False for different passwords
-    result = secrets.compare_digest(password.encode("utf-8"), "different£pass".encode("utf-8"))
-    assert result is False
 
 
 @pytest.mark.asyncio
@@ -2587,3 +2570,34 @@ async def test_standard_login_past_the_throttle_keeps_its_answer_when_its_user_g
     result: Final = await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _SCRYPT_ROW)
 
     assert result.key == "sk-ui"
+
+
+@pytest.mark.parametrize(
+    ("user_role", "forced_to_custom_key"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN.value, False),
+        (LitellmUserRoles.PROXY_ADMIN, False),
+        (LitellmUserRoles.INTERNAL_USER.value, True),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, True),
+    ],
+)
+def test_ui_session_disables_personal_keys_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch, user_role: str, forced_to_custom_key: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+
+    session: Final = create_ui_token_object(
+        login_result=LoginResult(
+            user_id="user-1",
+            key="ui-session-key",
+            user_email="user@example.com",
+            user_role=user_role,
+            login_method="username_password",
+        ),
+        general_settings={},
+        premium_user=False,
+    )
+
+    assert session["disabled_non_admin_personal_key_creation"] is forced_to_custom_key, session
