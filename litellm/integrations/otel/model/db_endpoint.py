@@ -99,7 +99,7 @@ def _first(values: Sequence[str] | None) -> str:
 
 
 def _port(from_query: str, from_netloc: int | None) -> int:
-    return int(from_query) if from_query.isdigit() else (from_netloc or _DEFAULT_POSTGRES_PORT)
+    return int(from_query) if from_query.isascii() and from_query.isdigit() else (from_netloc or _DEFAULT_POSTGRES_PORT)
 
 
 def _namespace(database: str, schema: str) -> str | None:

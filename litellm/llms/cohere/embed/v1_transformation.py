@@ -39,7 +39,7 @@ def _embed_response_body(response_json: object) -> Mapping[str, object]:
 
 def _bedrock_billed_input_tokens(response: httpx.Response) -> int | None:
     count: Final = header_value(response.headers, "x-amzn-bedrock-input-token-count")
-    return int(count) if count is not None and count.isdigit() else None
+    return int(count) if count is not None and count.isascii() and count.isdigit() else None
 
 
 class CohereEmbeddingConfig:

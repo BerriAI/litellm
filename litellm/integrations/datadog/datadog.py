@@ -340,7 +340,7 @@ class DataDogLogger(
             )
             _code: Final = error_information.get("error_code") or ""
             status_code: int | None = None
-            if _code and str(_code).strip().isdigit():
+            if _code and str(_code).strip().isascii() and str(_code).strip().isdigit():
                 status_code = int(_code)
 
             # Use project-standard sanitized user context when running in proxy

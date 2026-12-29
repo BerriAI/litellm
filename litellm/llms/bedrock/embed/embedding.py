@@ -136,7 +136,7 @@ def _invoke_result(response: httpx.Response) -> _InvokeResult:
     count: Final = header_value(response.headers, "x-amzn-bedrock-input-token-count")
     return (
         _JSON_OBJECT.validate_python(response.json()),
-        int(count) if isinstance(count, str) and count.isdigit() else None,
+        int(count) if isinstance(count, str) and count.isascii() and count.isdigit() else None,
     )
 
 

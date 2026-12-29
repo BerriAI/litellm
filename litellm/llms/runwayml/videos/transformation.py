@@ -76,7 +76,7 @@ def _ratio_to_resolution(ratio: object) -> str | None:
     if not isinstance(ratio, str) or ":" not in ratio:
         return None
     width_str, _, height_str = ratio.partition(":")
-    if not (width_str.isdigit() and height_str.isdigit()):
+    if not (width_str.isascii() and width_str.isdigit() and height_str.isascii() and height_str.isdigit()):
         return None
     area: Final = int(width_str) * int(height_str)
     return next((label for threshold, label in _RESOLUTION_AREA_TIERS if area < threshold), "4k")

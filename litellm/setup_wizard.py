@@ -503,7 +503,7 @@ class SetupWizard:
             port_raw = _styled_input(f"  {blue('❯')} Port {grey('[4000]')}: ")
             if not port_raw:
                 break
-            if port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
+            if port_raw.isascii() and port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
                 port = int(port_raw)
                 break
             print(grey("  Enter a valid port number (1–65535)."))

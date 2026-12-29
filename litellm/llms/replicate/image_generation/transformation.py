@@ -44,7 +44,11 @@ def _aspect_ratio(size: object) -> Mapping[str, str]:
     if not isinstance(size, str) or size.lower().count("x") != 1:
         return MappingProxyType({})
     width_text, height_text = size.lower().split("x")
-    if not (width_text.isdigit() and height_text.isdigit()) or int(width_text) <= 0 or int(height_text) <= 0:
+    if (
+        not (width_text.isascii() and width_text.isdigit() and height_text.isascii() and height_text.isdigit())
+        or int(width_text) <= 0
+        or int(height_text) <= 0
+    ):
         return MappingProxyType({})
     divisor: Final = math.gcd(int(width_text), int(height_text))
     return MappingProxyType({"aspect_ratio": f"{int(width_text) // divisor}:{int(height_text) // divisor}"})

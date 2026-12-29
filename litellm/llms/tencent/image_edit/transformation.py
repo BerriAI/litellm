@@ -35,7 +35,7 @@ def _form_scalar(value: object) -> object:
     match value:
         case str() if value.lower() in _FORM_BOOLEANS:
             return _FORM_BOOLEANS[value.lower()]
-        case str() if value.removeprefix("-").isdigit():
+        case str() if value.isascii() and value.removeprefix("-").isdigit():
             return int(value)
         case _:
             return value

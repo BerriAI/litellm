@@ -164,9 +164,9 @@ class BitBucketTemplateManager:
                 # Try to parse value as appropriate type
                 if value.lower() in ["true", "false"]:
                     result[key] = value.lower() == "true"
-                elif value.isdigit():
+                elif value.isascii() and value.isdigit():
                     result[key] = int(value)
-                elif value.replace(".", "").isdigit():
+                elif value.isascii() and value.replace(".", "").isdigit():
                     result[key] = float(value)
                 else:
                     result[key] = value.strip("\"'")

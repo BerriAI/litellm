@@ -7581,7 +7581,7 @@ async def virtual_key_max_budget_alert_check(
         if isinstance(alert_email_config, dict) and alert_email_config:
             # New path: only create task if spend has crossed the lowest threshold
             min_pct: Final = min(
-                (int(k) for k in alert_email_config if k.isdigit()),
+                (int(k) for k in alert_email_config if k.isascii() and k.isdigit()),
                 default=None,
             )
             if min_pct is None or valid_token.spend < valid_token.max_budget * (min_pct / 100.0):

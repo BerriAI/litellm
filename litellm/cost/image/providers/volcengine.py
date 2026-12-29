@@ -31,7 +31,7 @@ def _pixels(size: object) -> int | None:
     if not isinstance(size, str):
         return None
     width, separator, height = size.partition("x")
-    if not separator or not width.isdigit() or not height.isdigit():
+    if not separator or not (width.isascii() and width.isdigit()) or not (height.isascii() and height.isdigit()):
         return None
     return int(width) * int(height)
 

@@ -221,7 +221,14 @@ def _normalized_api_base(api_base: str) -> str:
 def _ratio_from_size(size: str) -> str | None:
     ratio_width_str, ratio_separator, ratio_height_str = size.partition(":")
     if ratio_separator:
-        return size if ratio_width_str.isdigit() and ratio_height_str.isdigit() else None
+        return (
+            size
+            if ratio_width_str.isascii()
+            and ratio_width_str.isdigit()
+            and ratio_height_str.isascii()
+            and ratio_height_str.isdigit()
+            else None
+        )
     width, height = _size_dimensions(size) or (0, 0)
     if not width or not height:
         return None
@@ -234,7 +241,9 @@ def _ratio_from_size(size: str) -> str | None:
 
 def _size_dimensions(size: str) -> tuple[int, int] | None:
     width_str, separator, height_str = size.partition("x")
-    if not separator or not (width_str.isdigit() and height_str.isdigit()):
+    if not separator or not (
+        width_str.isascii() and width_str.isdigit() and height_str.isascii() and height_str.isdigit()
+    ):
         return None
     return int(width_str), int(height_str)
 
@@ -460,7 +469,7 @@ def _size_from_usage(usage: _TaskUsage | None) -> str | None:
     if not usage.ratio or ":" not in usage.ratio:
         return None
     width_str, _, height_str = usage.ratio.partition(":")
-    if not (width_str.isdigit() and height_str.isdigit()):
+    if not (width_str.isascii() and width_str.isdigit() and height_str.isascii() and height_str.isdigit()):
         return None
     ratio_width: Final = int(width_str)
     ratio_height: Final = int(height_str)

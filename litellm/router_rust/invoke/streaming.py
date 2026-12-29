@@ -2261,7 +2261,7 @@ def _stream_raised_error_status(error: Exception) -> int | None:
     raw_status: Final = getattr(error, "status_code", None)
     if isinstance(raw_status, int):
         return raw_status
-    if isinstance(raw_status, str) and raw_status.isdigit():
+    if isinstance(raw_status, str) and raw_status.isascii() and raw_status.isdigit():
         return int(raw_status)
     response_status: Final = getattr(getattr(error, "response", None), "status_code", None)
     return response_status if isinstance(response_status, int) else None

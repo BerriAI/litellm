@@ -215,7 +215,9 @@ def _normalized_api_base(api_base: str) -> str:
 
 def _size_dimensions(size: str) -> tuple[int, int] | None:
     width_str, separator, height_str = size.partition("x")
-    if not separator or not (width_str.isdigit() and height_str.isdigit()):
+    if not separator or not (
+        width_str.isascii() and width_str.isdigit() and height_str.isascii() and height_str.isdigit()
+    ):
         return None
     if not int(width_str) or not int(height_str):
         return None
@@ -385,7 +387,9 @@ def _size_from_geometry(resolution: str | None, ratio: str | None, model: str | 
         return listed
     shortest_side: Final = _RESOLUTION_SHORTEST_SIDE.get(tier)
     width_str, _, height_str = normalized_ratio.partition(":")
-    if shortest_side is None or not (width_str.isdigit() and height_str.isdigit()):
+    if shortest_side is None or not (
+        width_str.isascii() and width_str.isdigit() and height_str.isascii() and height_str.isdigit()
+    ):
         return None
     ratio_width: Final = int(width_str)
     ratio_height: Final = int(height_str)

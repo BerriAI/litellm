@@ -310,7 +310,7 @@ class SAMLAuthHandler:
         Bounds both Content-Length-declared and chunked requests so an unauthenticated
         caller cannot force unbounded buffering while decoding the SAMLResponse."""
         declared: Final = request.headers.get("content-length")
-        if declared is not None and declared.isdigit() and int(declared) > _SAML_MAX_POST_BYTES:
+        if declared is not None and declared.isascii() and declared.isdigit() and int(declared) > _SAML_MAX_POST_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail="SAML response exceeds the maximum allowed size.",

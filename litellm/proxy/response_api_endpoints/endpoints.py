@@ -2385,7 +2385,11 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     if isinstance(failure, EndpointNotSupportedByModelError):
         return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
     proxy_exception: Final = handle_exception_on_proxy(failure)
-    status: Final = int(proxy_exception.code) if str(proxy_exception.code).isdigit() else 500
+    status: Final = (
+        int(proxy_exception.code)
+        if str(proxy_exception.code).isascii() and str(proxy_exception.code).isdigit()
+        else 500
+    )
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 

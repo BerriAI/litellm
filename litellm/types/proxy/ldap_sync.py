@@ -19,7 +19,7 @@ def _parse_posix_weekday(token: str, *, allow_sunday_seven: bool) -> int:
     lower: Final = token.lower()
     if lower in POSIX_WEEKDAY_NUMBERS:
         return 7 if allow_sunday_seven and lower == "sun" else POSIX_WEEKDAY_NUMBERS[lower]
-    if token.isdigit():
+    if token.isascii() and token.isdigit():
         number: Final = int(token)
         if 0 <= number <= 7:
             return number
@@ -47,7 +47,7 @@ def _parse_posix_weekday_part(part: str) -> tuple[str, ...]:
     if len(pieces) > 2:
         raise ValueError(f"Invalid day_of_week expression: {part!r}")
     has_step: Final = len(pieces) == 2
-    if has_step and (not pieces[1].isdigit() or int(pieces[1]) <= 0):
+    if has_step and (not (pieces[1].isascii() and pieces[1].isdigit()) or int(pieces[1]) <= 0):
         raise ValueError(f"Invalid day_of_week step: {part!r}")
     step: Final = int(pieces[1]) if has_step else 1
     days: Final = _parse_posix_weekday_numbers(pieces[0], step=step, has_step=has_step)

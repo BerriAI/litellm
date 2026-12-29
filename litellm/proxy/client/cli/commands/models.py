@@ -173,7 +173,7 @@ def list_models(ctx: click.Context, output_format: Literal["table", "json"], sor
             entry = require_get(model)
             created = entry.get("created")
             # Convert string timestamp to integer if needed
-            if isinstance(created, str) and created.isdigit():
+            if isinstance(created, str) and created.isascii() and created.isdigit():
                 created = int(created)
 
             table.add_row(
