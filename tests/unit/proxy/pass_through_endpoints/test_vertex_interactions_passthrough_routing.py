@@ -34,7 +34,7 @@ from litellm.proxy.utils import InternalUsageCache
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY
 from litellm.types.utils import CredentialItem
 
-_MODEL: Final = "gemini-omni-flash-preview"
+_MODEL: Final = "gemini-omni-1.2-flash"
 _SHORT: Final = "/vertex_ai/v1beta1/interactions"
 _FULL: Final = "/vertex-ai/v1beta1/projects/placeholder/locations/global/interactions"
 _UPSTREAM: Final = "https://aiplatform.googleapis.com/v1beta1/projects/origin/locations/global/interactions"

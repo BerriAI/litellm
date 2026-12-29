@@ -10197,7 +10197,7 @@ async def test_startup_registers_vertex_passthrough_with_only_a_named_credential
 model_list:
   - model_name: video
     litellm_params:
-      model: vertex_ai/gemini-omni-flash-preview
+      model: vertex_ai/gemini-omni-1.2-flash
       use_in_pass_through: true
       litellm_credential_name: video
 """
