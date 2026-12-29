@@ -33,7 +33,7 @@ describe("applyServerErrors", () => {
       fieldMap: { target: "target", timeout: "timeout" },
     });
 
-    expect(result).toEqual({ fieldErrorCount: 2, rootError: null });
+    expect(result).toEqual({ fieldErrorCount: 2, mappedFields: ["target", "timeout"], rootError: null });
     expect(setError).toHaveBeenCalledWith("target", { type: "server", message: "Invalid target URL" });
     expect(setError).toHaveBeenCalledWith("timeout", { type: "server", message: "Input should be a valid number" });
     expect(setFocus).toHaveBeenCalledWith("target");
@@ -53,7 +53,7 @@ describe("applyServerErrors", () => {
       fieldMap: { model_name: "name" },
     });
 
-    expect(result).toEqual({ fieldErrorCount: 1, rootError: null });
+    expect(result).toEqual({ fieldErrorCount: 1, mappedFields: ["name"], rootError: null });
     expect(setError).toHaveBeenCalledWith("name", { type: "server", message: "The router cannot select itself" });
     expect(setFocus).toHaveBeenCalledWith("name");
   });
@@ -69,7 +69,7 @@ describe("applyServerErrors", () => {
       fallbackMessage: "Unable to save",
     });
 
-    expect(result).toEqual({ fieldErrorCount: 0, rootError: "Database unavailable" });
+    expect(result).toEqual({ fieldErrorCount: 0, mappedFields: [], rootError: "Database unavailable" });
     expect(setError).toHaveBeenCalledWith("root.serverError", {
       type: "server",
       message: "Database unavailable",
@@ -92,6 +92,7 @@ describe("applyServerErrors", () => {
 
     expect(result).toEqual({
       fieldErrorCount: 1,
+      mappedFields: ["target"],
       rootError: "unknown_field: Extra inputs are not permitted",
     });
     expect(setError).toHaveBeenCalledWith("target", { type: "server", message: "Target must be HTTPS" });

@@ -42,6 +42,15 @@ const SWITCHYARD_SERVER_FIELD_MAP: Readonly<Record<string, FieldPath<SwitchyardE
   "litellm_params.switchyard_router_config.classifier.recent_turn_window": "config.classifier.recent_turn_window",
 };
 
+const ADVANCED_FIELD_NAMES = new Set<FieldPath<SwitchyardEditInput>>([
+  "config.options.recent_window",
+  "toolSemanticsText",
+  "config.classifier.cutoff",
+  "config.classifier.base_threshold",
+  "config.classifier.threshold_step",
+  "config.classifier.max_output_tokens",
+  "config.classifier.recent_turn_window",
+]);
 const firstAdvancedErrorField = (
   errors: FieldErrors<SwitchyardEditInput>,
 ): FieldPath<SwitchyardEditInput> | null => {
@@ -202,10 +211,17 @@ export default function SwitchyardRouterForm({ accessToken, onSuccess, initial }
           switchyard_router_config: payload.litellm_params.switchyard_router_config,
         });
       } catch (failure) {
-        applyServerErrors(failure, form, {
+        const result = applyServerErrors(failure, form, {
           fieldMap: SWITCHYARD_SERVER_FIELD_MAP,
           fallbackMessage: t("addModel.switchyardRouterForm.saveFailed"),
         });
+        const firstAdvanced = result.mappedFields.find((field) => ADVANCED_FIELD_NAMES.has(field));
+        if (firstAdvanced) {
+          setAdvancedOpen(true);
+          if (result.mappedFields[0] === firstAdvanced) {
+            requestAnimationFrame(() => form.setFocus(firstAdvanced));
+          }
+        }
       }
     },
     [form, initial.modelId, onSuccess, patchModel, t],

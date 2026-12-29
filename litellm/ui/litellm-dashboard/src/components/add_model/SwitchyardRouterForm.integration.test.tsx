@@ -159,4 +159,27 @@ describe("SwitchyardRouterForm", () => {
     expect(await screen.findByText("Database write failed")).toBeInTheDocument();
     expect(nameInput).toHaveValue("kept-name");
   });
+
+  it("auto-opens Advanced settings and focuses the field when a server 422 maps to an Advanced field", async () => {
+    apiPatch.mockRejectedValueOnce(
+      new ApiError("validation failed", 422, {
+        detail: [
+          {
+            loc: ["body", "litellm_params", "switchyard_router_config", "options", "recent_window"],
+            msg: "Recent window must be at most 100",
+          },
+        ],
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderWithProviders(<SwitchyardRouterForm accessToken="token" initial={VALID_INITIAL} onSuccess={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText("Recent window must be at most 100")).toBeVisible();
+    const recentWindowInput = screen.getByLabelText("Recent window");
+    expect(recentWindowInput).toHaveAttribute("aria-invalid", "true");
+    await waitFor(() => expect(recentWindowInput).toHaveFocus());
+  });
 });

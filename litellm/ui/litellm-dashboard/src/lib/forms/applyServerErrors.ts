@@ -10,8 +10,9 @@ export interface ApplyServerErrorsOptions<TFieldValues extends FieldValues> {
   fallbackMessage?: string;
 }
 
-export interface ApplyServerErrorsResult {
+export interface ApplyServerErrorsResult<TFieldValues extends FieldValues = FieldValues> {
   fieldErrorCount: number;
+  mappedFields: FieldPath<TFieldValues>[];
   rootError: string | null;
 }
 
@@ -63,9 +64,8 @@ const applyValidationDetails = <
   details: ValidationDetailItem[],
   form: UseFormReturn<TFieldValues, TContext, TTransformedValues>,
   fieldMap?: ServerFieldResolver<TFieldValues>,
-): ApplyServerErrorsResult => {
-  let firstField: FieldPath<TFieldValues> | null = null;
-  let fieldErrorCount = 0;
+): ApplyServerErrorsResult<TFieldValues> => {
+  const mappedFields: FieldPath<TFieldValues>[] = [];
   const unmapped: string[] = [];
 
   for (const item of details) {
@@ -75,24 +75,23 @@ const applyValidationDetails = <
     const mappedField = serverPath ? resolveField(serverPath, fieldMap) : undefined;
     if (mappedField) {
       form.setError(mappedField, { type: "server", message: msg });
-      if (firstField === null) firstField = mappedField;
-      fieldErrorCount += 1;
+      mappedFields.push(mappedField);
     } else {
       unmapped.push(serverPath ? `${serverPath}: ${msg}` : msg);
     }
   }
 
-  if (firstField !== null) {
-    form.setFocus(firstField);
+  if (mappedFields.length > 0) {
+    form.setFocus(mappedFields[0]);
   }
 
   if (unmapped.length > 0) {
     const rootError = unmapped.join("; ");
     form.setError("root.serverError", { type: "server", message: rootError });
-    return { fieldErrorCount, rootError };
+    return { fieldErrorCount: mappedFields.length, mappedFields, rootError };
   }
 
-  return { fieldErrorCount, rootError: null };
+  return { fieldErrorCount: mappedFields.length, mappedFields, rootError: null };
 };
 
 export function applyServerErrors<
@@ -103,7 +102,7 @@ export function applyServerErrors<
   error: unknown,
   form: UseFormReturn<TFieldValues, TContext, TTransformedValues>,
   options: ApplyServerErrorsOptions<TFieldValues> = {},
-): ApplyServerErrorsResult {
+): ApplyServerErrorsResult<TFieldValues> {
   const { fieldMap, fallbackMessage = "Request failed" } = options;
 
   if (error instanceof ApiError && isRecord(error.body)) {
@@ -122,11 +121,11 @@ export function applyServerErrors<
       const message = proxyParam.message || extractProxyErrorMessage(error) || fallbackMessage;
       form.setError(mappedField, { type: "server", message });
       form.setFocus(mappedField);
-      return { fieldErrorCount: 1, rootError: null };
+      return { fieldErrorCount: 1, mappedFields: [mappedField], rootError: null };
     }
   }
 
   const rootError = extractProxyErrorMessage(error).trim() || fallbackMessage;
   form.setError("root.serverError", { type: "server", message: rootError });
-  return { fieldErrorCount: 0, rootError };
+  return { fieldErrorCount: 0, mappedFields: [], rootError };
 }
