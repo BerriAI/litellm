@@ -1021,7 +1021,9 @@ def convert_to_model_response_object(
                             list[ChatCompletionAnnotation] | None, annotations
                         ),
                         images=_normalize_images_for_message(
-                            choice["message"].get("images", None) or list(flattened.images) or None
+                            choice["message"]["images"]
+                            if choice["message"].get("images") is not None
+                            else list(flattened.images) or None
                         ),
                     )
                     finish_reason = choice.get("finish_reason", None)

@@ -3777,6 +3777,13 @@ def test_image_parts_come_back_as_message_images() -> None:
     assert [image["image_url"]["url"] for image in message.images] == ["https://example.com/a.png"]
 
 
+@pytest.mark.parametrize(
+    "content", [pytest.param("Hi.", id="string content"), pytest.param([{"type": "text", "text": "Hi."}], id="content list")]
+)
+def test_an_empty_images_list_the_provider_sent_comes_back_empty(content: object) -> None:
+    assert _message_from_provider({"content": content, "images": []}).images == []
+
+
 def test_dropped_content_parts_are_logged_by_type(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="LiteLLM"):
         message: Final = _message_from_provider({"content": [{"type": "input_audio", "input_audio": {}}, "stray", *_CITED_CONTENT]})
