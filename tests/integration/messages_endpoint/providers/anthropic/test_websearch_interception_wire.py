@@ -60,7 +60,6 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
             return Reply(body=json.dumps({"query": "query-0", "results": [SEARCH_RESULT]}).encode())
         assert request.target == INVOKE_TARGET
         assert request.headers["authorization"] == "Bearer synthetic-bedrock-token"
-        assert [tool["name"] for tool in body["tools"]] == ["litellm_web_search"], body["tools"]
         assert "stream" not in body, body
         depth: Final = sum(
             1
@@ -77,6 +76,14 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                     "content": "Title: Synthetic result\nURL: https://example.test/result\nSnippet: the snippet text",
                 }
             ], body["messages"]
+        capped: Final = depth == 2
+        if capped:
+            refused: Final = body["messages"][-1]["content"]
+            assert [block["tool_use_id"] for block in refused] == ["toolu_1"], refused
+            assert "max_uses_exceeded" in json.dumps(refused), refused
+            assert "tools" not in body and "tool_choice" not in body, body
+        else:
+            assert [tool["name"] for tool in body["tools"]] == ["litellm_web_search"], body["tools"]
         return Reply(
             body=json.dumps(
                 {
@@ -84,7 +91,9 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                     "type": "message",
                     "role": "assistant",
                     "model": BEDROCK_MODEL,
-                    "content": [
+                    "content": [{"type": "text", "text": "answer from query-0"}]
+                    if capped
+                    else [
                         {"type": "text", "text": f"turn-{depth}"},
                         {
                             "type": "tool_use",
@@ -93,7 +102,7 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                             "input": {"query": f"query-{depth}"},
                         },
                     ],
-                    "stop_reason": "tool_use",
+                    "stop_reason": "end_turn" if capped else "tool_use",
                     "stop_sequence": None,
                     "usage": {"input_tokens": 10, "output_tokens": 4},
                 }
@@ -185,13 +194,18 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                     for name, event in events
                     if name == "content_block_delta" and event["delta"]["type"] == "text_delta"
                 )
-                == "turn-1"
+                == "answer from query-0"
             ), response.text
             assert [event["delta"]["stop_reason"] for name, event in events if name == "message_delta"] == [
                 "end_turn"
             ], response.text
             assert "litellm_web_search" not in response.text, response.text
-            assert [request.target for request in wire.drain()] == [INVOKE_TARGET, SEARCH_TARGET, INVOKE_TARGET]
+            assert [request.target for request in wire.drain()] == [
+                INVOKE_TARGET,
+                SEARCH_TARGET,
+                INVOKE_TARGET,
+                INVOKE_TARGET,
+            ]
 
 
 import threading
@@ -603,9 +617,7 @@ def test_streamed_websearch_fallback_from_intercepted_to_non_intercepted_streams
         assert targets == (INVOKE_TARGET, "/v1/messages"), targets
 
 
-def test_streamed_websearch_retry_within_mixed_group_streams_once(
-    gateway: Gateway, tmp_path: Path
-) -> None:
+def test_streamed_websearch_retry_within_mixed_group_streams_once(gateway: Gateway, tmp_path: Path) -> None:
     def respond(request: Request) -> Reply:
         parts: Final = urlsplit(request.target)
         if parts.path == INVOKE_TARGET:
