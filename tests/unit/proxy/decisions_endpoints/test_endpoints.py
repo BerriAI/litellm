@@ -3698,8 +3698,10 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
         {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
         {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
         {"type": "image", "data": "AA=="},
+        {"type": "audio", "data": "AA=="},
+        {"type": "video", "data": "AA=="},
     ),
-    ids=("image", "document", "video", "image_of_no_known_type"),
+    ids=("image", "document", "video", "image_of_no_known_type", "audio_without_mime_type", "video_without_mime_type"),
 )
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
 def test_a_google_block_the_proxy_cannot_read_never_reaches_gemini(

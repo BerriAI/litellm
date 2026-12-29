@@ -201,7 +201,7 @@ def _unscreened(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None
         return None
     if _has_non_http_uri(block):
         return f"{block.type} block `uri` that is not an http(s) URL"
-    return _untranslatable(block) if block.type == "image" and block.data is not None else None
+    return _untranslatable(block) if block.data is not None else None
 
 
 def _unscreened_blocks(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
@@ -217,9 +217,8 @@ def _input_without_unscreened(
 
 
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
-    return tuple(
-        f"{owner} field `{name}`" for name, value in (model.model_extra or {}).items() if value not in (None, [], {})
-    )
+    extra: Final = _JSON_OBJECT.validate_python(model.model_extra or {})
+    return tuple(f"{owner} field `{name}`" for name, value in extra.items() if value not in (None, [], {}))
 
 
 def _unsupported(body: GoogleDecisionsRequestBody) -> tuple[str, ...]:
