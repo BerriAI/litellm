@@ -401,12 +401,17 @@ fn effort_decides_thinking(
     request: &MessagesRequest,
     capabilities: &MessagesModelCapabilities,
 ) -> bool {
-    matches!(
-        request.params.reasoning_effort,
-        Some(Recognized::Known(effort)) if effort != ReasoningEffort::None
-    ) || (known_effort(request).is_some()
-        && !capabilities.supports_adaptive_thinking
-        && !supports_effort_param(capabilities))
+    request
+        .params
+        .reasoning_effort
+        .as_ref()
+        .is_some_and(|effort| match effort {
+            Recognized::Known(effort) => *effort != ReasoningEffort::None,
+            Recognized::Unrecognized(value) => !value.is_null(),
+        })
+        || (known_effort(request).is_some()
+            && !capabilities.supports_adaptive_thinking
+            && !supports_effort_param(capabilities))
 }
 
 fn translate_reasoning_effort(
