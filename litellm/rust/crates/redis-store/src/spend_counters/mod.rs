@@ -2,6 +2,7 @@ mod keys;
 mod types;
 
 use std::{
+    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc,
@@ -48,6 +49,11 @@ pub const RESET_FENCE_TTL: Duration = Duration::from_secs(2 * FLOOR_TTL.as_secs(
 
 const RESET_FENCE: &str = "reset_fence";
 
+/// How soon a spend reset Redis refused is sent again, the wait doubling up to
+/// [`RESET_RETRY_MAX`].
+const RESET_RETRY_FIRST: Duration = Duration::from_secs(1);
+const RESET_RETRY_MAX: Duration = Duration::from_secs(30);
+
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
 /// stays fixed however many counters the process sees.
@@ -74,6 +80,10 @@ impl SeedLocks<'_> {
 pub struct SpendCounters {
     cache: DualCache<Number>,
     counter_ttl_millis: AtomicU64,
+    /// The newest spend reset this process sent for each counter whose reset Redis has not taken
+    /// yet, so a retry of an older reset never overwrites a newer one.
+    pending_resets: std::sync::Mutex<HashMap<String, u64>>,
+    reset_generation: AtomicU64,
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
     seed_locks: Box<[Mutex<()>]>,
@@ -92,6 +102,8 @@ impl SpendCounters {
                 now,
             ),
             counter_ttl_millis: AtomicU64::new(0),
+            pending_resets: std::sync::Mutex::new(HashMap::new()),
+            reset_generation: AtomicU64::new(0),
             seed_locks: (0..SEED_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
         }
     }
@@ -444,27 +456,24 @@ impl SpendCounters {
     }
 
     /// A spend reset: memory, then Redis, each for `ttl` or its own default. Redis takes the reset's
-    /// fence in the same round trip, ahead of the counter.
+    /// fence in the same round trip, ahead of the counter, and a reset Redis refused is sent again
+    /// in the background (see [`Self::reset`]).
     pub async fn set(
-        &self,
+        self: &Arc<Self>,
         counter: &SpendCounter,
         spend: Number,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        let key = counter.stored_key();
-        self.cache.memory().set(&key, spend, ttl)?;
+        self.cache.memory().set(&counter.stored_key(), spend, ttl)?;
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
         };
         let ttl = ttl.unwrap_or_else(|| self.ttl(remote.default_ttl));
-        let pipeline = RedisBatch::pipelined(remote.client.clone());
-        let fences = fence(&pipeline, remote, std::slice::from_ref(counter));
-        let written = pipeline
-            .add(commands::set(&key, spend.to_json(), ttl))
-            .resolve()
-            .await;
-        log_failed_fences(Declared::all(fences).await);
-        Ok(written?)
+        let reset = Reset {
+            counter: counter.clone(),
+            spend: Some(spend),
+        };
+        self.reset(remote, vec![reset], ttl).await
     }
 
     /// Drop counters from memory, then from Redis in one round trip.
@@ -474,13 +483,127 @@ impl SpendCounters {
     }
 
     /// [`Self::delete`] for a spend reset, which fences each counter first, so a repair that read the
-    /// spend from before the reset cannot write it back.
-    pub async fn delete_after_reset(&self, counters: &[SpendCounter]) -> Result<(), Error> {
-        if let Some(remote) = self.cache.redis().get() {
-            let pipeline = RedisBatch::pipelined(remote.client.clone());
-            log_failed_fences(Declared::all(fence(&pipeline, remote, counters)).await);
+    /// spend from before the reset cannot write it back, and sends a drop Redis refused again in the
+    /// background (see [`Self::reset`]).
+    pub async fn delete_after_reset(
+        self: &Arc<Self>,
+        counters: &[SpendCounter],
+    ) -> Result<(), Error> {
+        for counter in counters {
+            self.cache.memory().delete(&counter.stored_key())?;
         }
-        self.delete(counters).await
+        let Some(remote) = self.cache.redis().get() else {
+            return Ok(());
+        };
+        let resets = counters
+            .iter()
+            .map(|counter| Reset {
+                counter: counter.clone(),
+                spend: None,
+            })
+            .collect();
+        self.reset(remote, resets, self.ttl(remote.default_ttl))
+            .await
+    }
+
+    /// Sends `resets` to Redis, fences first. A counter now lives as long as the DB write that
+    /// holds its charges, so a reset Redis refused would leave the spend from before it enforced
+    /// that long: until Redis takes it, the reset is sent again with a doubling wait, giving up once
+    /// the counter it left has had time to expire on its own or a newer reset of the counter was
+    /// sent from this process.
+    async fn reset(
+        self: &Arc<Self>,
+        remote: &Remote,
+        resets: Vec<Reset>,
+        ttl: Duration,
+    ) -> Result<(), Error> {
+        let claimed: Vec<(Reset, u64)> = resets
+            .into_iter()
+            .map(|reset| {
+                let generation = self.claim_reset(&reset.counter);
+                (reset, generation)
+            })
+            .collect();
+        match write_resets(remote, claimed.iter().map(|(reset, _)| reset), ttl).await {
+            Ok(()) => {
+                self.release_resets(&claimed);
+                Ok(())
+            }
+            Err(error) => {
+                self.retry_resets(claimed, ttl, self.ttl(remote.default_ttl));
+                Err(error)
+            }
+        }
+    }
+
+    fn retry_resets(
+        self: &Arc<Self>,
+        claimed: Vec<(Reset, u64)>,
+        ttl: Duration,
+        give_up_after: Duration,
+    ) {
+        let store = Arc::clone(self);
+        drop(litellm_call_scope::spawn_detached(async move {
+            let deadline = tokio::time::Instant::now() + give_up_after;
+            let mut pending = claimed;
+            let mut wait = RESET_RETRY_FIRST;
+            while tokio::time::Instant::now() + wait < deadline {
+                tokio::time::sleep(wait).await;
+                pending.retain(|(reset, generation)| {
+                    store.is_newest_reset(&reset.counter, *generation)
+                });
+                let Some(remote) = store.cache.redis().get() else {
+                    return;
+                };
+                if pending.is_empty() {
+                    return;
+                }
+                if write_resets(remote, pending.iter().map(|(reset, _)| reset), ttl)
+                    .await
+                    .is_ok()
+                {
+                    store.release_resets(&pending);
+                    return;
+                }
+                wait = (wait * 2).min(RESET_RETRY_MAX);
+            }
+            let keys: Vec<String> = pending
+                .iter()
+                .map(|(reset, _)| reset.counter.stored_key())
+                .collect();
+            tracing::warn!(
+                counters = ?keys,
+                "spend reset never reached Redis; the counters keep the spend from before it until they expire"
+            );
+            store.release_resets(&pending);
+        }));
+    }
+
+    fn claim_reset(&self, counter: &SpendCounter) -> u64 {
+        let generation = self.reset_generation.fetch_add(1, Ordering::Relaxed);
+        self.pending_resets()
+            .insert(counter.stored_key(), generation);
+        generation
+    }
+
+    fn is_newest_reset(&self, counter: &SpendCounter, generation: u64) -> bool {
+        self.pending_resets().get(&counter.stored_key()) == Some(&generation)
+    }
+
+    fn release_resets(&self, claimed: &[(Reset, u64)]) {
+        let mut pending = self.pending_resets();
+        for (reset, generation) in claimed {
+            let key = reset.counter.stored_key();
+            if pending.get(&key) == Some(generation) {
+                pending.remove(&key);
+            }
+        }
+    }
+
+    fn pending_resets(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.pending_resets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// `refresh_spend_counter_ttl`: `false` without Redis or for a counter Redis no longer holds.
@@ -557,11 +680,60 @@ impl SpendCounters {
     }
 }
 
+/// One counter's spend reset: set to `spend`, or dropped so the next read reseeds it from the row.
+#[derive(Clone)]
+struct Reset {
+    counter: SpendCounter,
+    spend: Option<Number>,
+}
+
+/// Each reset's fence, then its write, in one pipeline. A failed fence only logs, since the reset
+/// it guards still landed.
+async fn write_resets<'a>(
+    remote: &Remote,
+    resets: impl Iterator<Item = &'a Reset> + Clone,
+    ttl: Duration,
+) -> Result<(), Error> {
+    let pipeline = RedisBatch::pipelined(remote.client.clone());
+    let fences = fence(
+        &pipeline,
+        remote,
+        resets.clone().map(|reset| &reset.counter),
+    );
+    let sets: Vec<Declared<()>> = resets
+        .clone()
+        .filter_map(|reset| {
+            reset.spend.map(|spend| {
+                pipeline.add(commands::set(
+                    &reset.counter.stored_key(),
+                    spend.to_json(),
+                    ttl,
+                ))
+            })
+        })
+        .collect();
+    let drops: Vec<Declared<usize>> = resets
+        .filter(|reset| reset.spend.is_none())
+        .map(|reset| pipeline.add(commands::del(&[&reset.counter.stored_key()])))
+        .collect();
+    let set = Declared::all(sets).await;
+    let dropped = Declared::all(drops).await;
+    log_failed_fences(Declared::all(fences).await);
+    set.into_iter().try_for_each(|set| set)?;
+    dropped
+        .into_iter()
+        .try_for_each(|dropped| dropped.map(drop))?;
+    Ok(())
+}
+
 /// A reset's fence on each counter, in the counter's cluster slot. A counter whose key no hash tag
 /// can share a slot with goes unfenced.
-fn fence(pipeline: &RedisBatch, remote: &Remote, counters: &[SpendCounter]) -> Vec<Declared<()>> {
+fn fence<'a>(
+    pipeline: &RedisBatch,
+    remote: &Remote,
+    counters: impl Iterator<Item = &'a SpendCounter>,
+) -> Vec<Declared<()>> {
     counters
-        .iter()
         .filter_map(|counter| {
             remote
                 .client

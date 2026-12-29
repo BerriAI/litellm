@@ -1059,3 +1059,69 @@ async fn a_reset_fences_only_its_own_counters(
 
     assert_eq!(repaired, Some(Number::Float(5.0)));
 }
+
+async fn refuse_writes(deployment: &RedisDeployment, refused: bool) {
+    let replicas = if refused { "1" } else { "0" };
+    deployment
+        .cli_on_every_node(&["CONFIG", "SET", "min-replicas-to-write", replicas])
+        .await
+        .unwrap();
+}
+
+/// A reset during a Redis blip used to leave the old spend in force for as long as the counter
+/// lived, which is now as long as the DB write that holds its charges.
+#[rstest]
+#[case::zeroed(Some(Number::Float(0.0)), Some("0.0"))]
+#[case::dropped(None, None)]
+#[tokio::test]
+async fn a_reset_redis_refused_lands_once_redis_takes_writes_again(
+    #[case] reset_to: Option<Number>,
+    #[case] stored: Option<&str>,
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    pod.set_counter_ttl(COUNTER_TTL);
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+
+    refuse_writes(&deployment, true).await;
+    let refused = match reset_to {
+        Some(spend) => pod.set(&counter, spend, None).await,
+        None => pod.delete_after_reset(std::slice::from_ref(&counter)).await,
+    };
+    refuse_writes(&deployment, false).await;
+
+    assert!(refused.is_err());
+    litellm_redis_testing::eventually(async || {
+        (raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap()
+            .as_deref()
+            == stored)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_retried_reset_never_overwrites_a_newer_one() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+
+    refuse_writes(&deployment, true).await;
+    assert!(pod.set(&counter, Number::Float(0.0), None).await.is_err());
+    refuse_writes(&deployment, false).await;
+    pod.set(&counter, Number::Float(5.0), None).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap(),
+        Some("5.0".to_owned())
+    );
+}

@@ -1705,21 +1705,24 @@ def _check_user_update_authz(
 async def _invalidate_user_spend_counter_if_changed(
     non_default_values: Mapping[str, object],
 ) -> None:
-    """Invalidate the cross-pod spend counter after a direct ``spend`` change.
+    """Set the cross-pod spend counter to a direct ``spend`` change.
 
-    A direct ``spend`` change must also invalidate the cross-pod spend counter
+    A direct ``spend`` change must also reach the cross-pod spend counter
     enforcement reads; the DB write alone leaves a warm counter at the stale
-    value. ``non_default_values["user_id"]`` is populated in every branch of the
+    value. The counter is set, not dropped, so a request in flight adds its
+    charge on top of the new spend instead of starting a counter from zero.
+    ``non_default_values["user_id"]`` is populated in every branch of the
     caller (incl. the email-new-user insert path, whose response is a bare model
     and not safely subscriptable).
     """
-    if non_default_values.get("spend") is not None:
-        from litellm.proxy.proxy_server import drop_spend_counter_after_reset
+    spend: Final = non_default_values.get("spend")
+    if isinstance(spend, int | float):
+        from litellm.proxy.proxy_server import invalidate_spend_counter, set_spend_counter_with_floor_and_broadcast
         from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 
         counter_key: Final = user_counter(str(non_default_values["user_id"]))
-        await drop_spend_counter_after_reset(counter_key=counter_key)
-        await drop_spend_counter_after_reset(counter_key=committed_spend_key(counter_key))
+        await set_spend_counter_with_floor_and_broadcast(counter_key=counter_key, value=float(spend))
+        await invalidate_spend_counter(counter_key=committed_spend_key(counter_key))
 
 
 def _clears_object_permission(user_request: UpdateUserRequest) -> bool:
