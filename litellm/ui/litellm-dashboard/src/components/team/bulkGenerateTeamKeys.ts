@@ -25,20 +25,7 @@ export const EMPTY_BULK_GENERATE_KEYS_FORM: BulkGenerateKeysFormValues = {
   sendInviteEmail: false,
 };
 
-export type BulkGenerateKeysFormError = "aliasNeedsUserId" | "invalidBudget" | "invalidTpm" | "invalidRpm";
-
 const isBlank = (value: string): boolean => value.trim() === "";
-const isNonNegativeNumber = (value: string): boolean => Number.isFinite(Number(value)) && Number(value) >= 0;
-const isNonNegativeInteger = (value: string): boolean => isNonNegativeNumber(value) && Number.isInteger(Number(value));
-
-export const validateBulkGenerateKeysForm = (values: BulkGenerateKeysFormValues): BulkGenerateKeysFormError[] => [
-  ...(!isBlank(values.keyAliasTemplate) && !values.keyAliasTemplate.includes(USER_ID_PLACEHOLDER)
-    ? (["aliasNeedsUserId"] as const)
-    : []),
-  ...(!isBlank(values.maxBudget) && !isNonNegativeNumber(values.maxBudget) ? (["invalidBudget"] as const) : []),
-  ...(!isBlank(values.tpmLimit) && !isNonNegativeInteger(values.tpmLimit) ? (["invalidTpm"] as const) : []),
-  ...(!isBlank(values.rpmLimit) && !isNonNegativeInteger(values.rpmLimit) ? (["invalidRpm"] as const) : []),
-];
 
 export const buildBulkGenerateKeysRequest = (
   teamId: string,

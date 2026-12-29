@@ -35,7 +35,7 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPServerCard from "./MCPServerCard";
-import { canDeleteServer, groupsForNewServer, mcpPageAccess } from "./mcpAccess";
+import { canDeleteServer, canTestConnection, groupsForNewServer, mcpPageAccess } from "./mcpAccess";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -226,6 +226,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
 
   const access = useMcpAccess(userRole, isViewOnly);
   const { isAdmin, canViewLiveConnections, permissions, permissionsUnavailable } = access;
+  const recheckFor = (serverId: string) =>
+    canTestConnection(serverId, permissions, healthStatuses) ? () => recheckServerHealth(serverId) : undefined;
   const {
     tab,
     setTab,
@@ -751,9 +753,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           isLoadingHealth={isLoadingHealth}
                           isRechecking={recheckingServerIds?.has(server.server_id)}
                           onClick={() => openServer(server.server_id)}
-                          onRecheckHealth={
-                            recheckServerHealth ? () => recheckServerHealth(server.server_id) : undefined
-                          }
+                          onRecheckHealth={recheckFor(server.server_id)}
                           onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
                           onDelete={access.offersDelete(server) ? () => handleDelete(server.server_id) : undefined}

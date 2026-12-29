@@ -275,6 +275,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -401,6 +402,7 @@ from litellm._logging import (
     verbose_proxy_logger,
     verbose_router_logger,
 )
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
@@ -667,6 +669,7 @@ from litellm.proxy.common_utils.html_forms.default_credentials_hint import shoul
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
     decode_form_routing_fields,
+    dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -1078,6 +1081,7 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
@@ -1936,6 +1940,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     existing_database: Final = await _own_database(resources, prisma_client)
 
     init_verbose_loggers()
+    configure_logging_facilities(None)
 
     running_loop: Final = asyncio.get_running_loop()
     _bind_lens_callback_loop(resources, running_loop)
@@ -7577,6 +7582,8 @@ class ProxyConfig:
             environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
+        logging_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings")
+        configure_logging_facilities(logging_settings)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7955,6 +7962,8 @@ class ProxyConfig:
 
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
+
+        configure_logging_facilities(logging_settings)
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
@@ -12592,7 +12601,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}
@@ -15399,6 +15408,7 @@ def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
     response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
+@dispatches_model_kind("moderation")
 async def moderations(
     request: Request,
     fastapi_response: Response,
@@ -15765,6 +15775,7 @@ def _transcription_failure_headers(
         }
     },
 )
+@dispatches_model_kind("moderation")
 async def audio_transcriptions(
     request: Request,
     fastapi_response: Response,
@@ -16510,7 +16521,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -18643,6 +18653,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -23350,6 +23361,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
@@ -25337,6 +25349,7 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL

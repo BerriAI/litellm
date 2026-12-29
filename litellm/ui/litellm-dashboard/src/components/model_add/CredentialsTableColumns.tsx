@@ -3,9 +3,9 @@
 import { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { Copy, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
+import { Copy, MoreHorizontal, Pencil, RefreshCw, Trash2, Unplug } from "lucide-react";
 
-import { CredentialItem } from "@/components/networking";
+import { CredentialItem, getProxyBaseUrl } from "@/components/networking";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { credentialLabel, isPersonalClaudeCredential } from "@/components/shared/credentialOptions";
@@ -25,7 +25,24 @@ import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
 import { copyToClipboard } from "@/utils/dataUtils";
 
+import { claudeSubscriptionCommand, claudeSubscriptionExpiry, isClaudeSubscription } from "./claude_subscription";
 import { inferAuthMethod } from "./credential_federation";
+
+function ClaudeSubscriptionBadge({ credential }: { credential: CredentialItem }) {
+  const { t, i18n: language } = useTranslation();
+  const expiry = claudeSubscriptionExpiry(credential, new Date());
+  if (!expiry) return null;
+  return expiry.status === "expired" ? (
+    <StatusBadge tone="error" label={t("modelAdd.claudeSubscription.expired")} />
+  ) : (
+    <StatusBadge
+      tone="success"
+      label={t("modelAdd.claudeSubscription.expiresBy", {
+        date: expiry.expiresAt.toLocaleDateString(language.language, { dateStyle: "medium" }),
+      })}
+    />
+  );
+}
 
 function CredentialProviderCell({ provider, federated }: { provider: string | undefined; federated: boolean }) {
   const { t } = useTranslation();
@@ -60,6 +77,11 @@ interface CredentialRowActionsProps {
 function CredentialRowActions({ credential, onEdit, onDelete }: CredentialRowActionsProps) {
   const { t } = useTranslation();
   const configOwned = credential.source === "config";
+  const copyCommand = (action: "reconnect" | "disconnect") =>
+    void copyToClipboard(
+      claudeSubscriptionCommand(action, getProxyBaseUrl(), credential.credential_name),
+      t("modelAdd.claudeSubscription.commandCopied"),
+    );
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -97,6 +119,18 @@ function CredentialRowActions({ credential, onEdit, onDelete }: CredentialRowAct
           <Copy />
           {t("modelAdd.credentialsTableColumns.copyName")}
         </DropdownMenuItem>
+        {!configOwned && isClaudeSubscription(credential) && (
+          <>
+            <DropdownMenuItem onClick={() => copyCommand("reconnect")}>
+              <RefreshCw />
+              {t("modelAdd.claudeSubscription.copyReconnect")}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => copyCommand("disconnect")}>
+              <Unplug />
+              {t("modelAdd.claudeSubscription.copyDisconnect")}
+            </DropdownMenuItem>
+          </>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem
           variant="destructive"
@@ -149,10 +183,13 @@ export const getCredentialsTableColumns = (
       size: 320,
       enableSorting: false,
       cell: ({ row }) => (
-        <CredentialProviderCell
-          provider={row.original.credential_info?.custom_llm_provider}
-          federated={inferAuthMethod(row.original.credential_values) === "federation"}
-        />
+        <div className="flex items-center gap-2">
+          <CredentialProviderCell
+            provider={row.original.credential_info?.custom_llm_provider}
+            federated={inferAuthMethod(row.original.credential_values) === "federation"}
+          />
+          <ClaudeSubscriptionBadge credential={row.original} />
+        </div>
       ),
     },
     {

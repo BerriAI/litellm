@@ -1603,6 +1603,14 @@ async def anthropic_proxy_route(
     """
     [Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)
     """
+    if endpoint.split("/", 1)[0] == "claude-code":
+        from litellm.proxy.credential_endpoints.claude_code import relay_claude_code
+
+        return await relay_claude_code(endpoint, request, user_api_key_dict)
+    if "x-litellm-claude-connection-token" in request.headers and is_anthropic_oauth_key(
+        request.headers.get("authorization")
+    ):
+        raise HTTPException(400, "Invalid personal Claude Code route.")
     base_target_url = anthropic_pass_through_api_base()
     encoded_endpoint = httpx.URL(endpoint).path
 
@@ -3734,6 +3742,9 @@ async def anthropic_route_auth_header() -> Mapping[str, str] | None:
 
 
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    route: Final = normalize_route_for_root_path(request.url.path) or request.url.path
+    if route.startswith("/anthropic/claude-code/"):
+        return is_anthropic_oauth_key(request.headers.get("authorization"))
     await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
     return getattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, False) is True
 

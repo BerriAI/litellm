@@ -1780,9 +1780,6 @@ disable_hf_tokenizer_download: Optional[bool] = (
 )
 global_disable_no_log_param: bool = False
 
-### CLI UTILITIES ###
-from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
-
 ### PASSTHROUGH ###
 from .passthrough import allm_passthrough_route, llm_passthrough_route
 from .google_genai import agenerate_content
@@ -1810,6 +1807,7 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from .litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key as get_litellm_gateway_api_key
     from .router import Router as Router
     from . import anthropic_interface as anthropic
     from . import anthropic_interface as anthropic_interface
