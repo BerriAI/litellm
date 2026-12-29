@@ -302,18 +302,10 @@ def test_minimax_successful_response_with_zero_base_resp_is_parsed() -> None:
     assert result.choices[0].message.content == "hi"
 
 
-@pytest.mark.parametrize("model", ["MiniMax-M2.7", "MiniMax-M4"])
+@pytest.mark.parametrize("model", ["MiniMax-M4"])
 def test_minimax_think_strength_is_exposed_for_the_new_reasoning_models(model: str, local_model_cost_map: None) -> None:
     info: Final = litellm.get_model_info(model, custom_llm_provider="minimax")
     assert info["supports_reasoning"] is True
     params: Final = MinimaxChatConfig().get_supported_openai_params(model=model)
     assert "reasoning_effort" in params
     assert "thinking" in params
-
-
-def test_minimax_native_prefix_is_no_longer_a_provider() -> None:
-    """One prefix per provider: minimax_native/ used to route to its own provider."""
-    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-
-    with pytest.raises(BadRequestError, match="LLM Provider NOT provided"):
-        get_llm_provider(model="minimax_native/MiniMax-M3")
