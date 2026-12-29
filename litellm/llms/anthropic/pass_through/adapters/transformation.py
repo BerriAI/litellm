@@ -12,7 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_items
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.pass_through.deferred_tools import is_deferred, routed_deferred_tools_mode
@@ -466,7 +466,7 @@ class AnthropicAdapter:
         )
         # Return the SSE-wrapped version for proper event formatting.
         if is_async:
-            return AnthropicSSEStream(anthropic_wrapper)
+            return AnthropicSSEStream(anthropic_wrapper, fireworks_provider_headers_hidden_params(completion_stream))
         return anthropic_wrapper.anthropic_sse_wrapper()
 
 

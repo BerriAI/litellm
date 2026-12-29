@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, Final, cast
 
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
@@ -52,6 +53,8 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         self.optional_params = optional_params
         self.custom_llm_provider = custom_llm_provider
         self.litellm_metadata = litellm_metadata or {}
+        bridged_hidden_params: Final = fireworks_provider_headers_hidden_params(litellm_custom_stream_wrapper)
+        self._hidden_params: Final[dict[str, object]] = dict(bridged_hidden_params)  # mutable-ok: the proxy tags it
         self.finished = False
         self.collected_text = ""
         self.sent_interaction_start = False
