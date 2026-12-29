@@ -1479,7 +1479,7 @@ _APPEND = json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64en
 
 def _realtime_input_keys(config: GeminiRealtimeConfig, client_event: str, setup: str | None) -> list[str]:
     frames = config.transform_realtime_request(client_event, "gemini-live-2.5-flash-native-audio", setup)
-    return [key for frame in frames for key in json.loads(frame)["realtimeInput"]]
+    return [key for frame in frames for key in json.loads(frame).get("realtimeInput", {})]
 
 
 @pytest.mark.parametrize("turn_end", ["input_audio_buffer.commit", "response.create"])
@@ -1497,8 +1497,14 @@ def test_gemini_manual_vad_wraps_each_audio_turn_in_activity_start_and_end(turn_
     assert turns == [[["activityStart", "audio"], ["audio"], ["activityEnd"], []]] * 2
 
 
-@pytest.mark.parametrize("turn_end", ["input_audio_buffer.commit", "input_audio_buffer.end", "response.create"])
-def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_activity_is_open(turn_end):
+@pytest.mark.parametrize(
+    ("turn_end", "starts_without_activity"),
+    [("input_audio_buffer.commit", False), ("input_audio_buffer.end", False), ("response.create", True)],
+)
+def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_activity_is_open(
+    turn_end, starts_without_activity
+):
+    """Outside an activity a response.create is checked too: it may hand the floor to the model (turnComplete)."""
     config = GeminiRealtimeConfig()
     end = {"type": turn_end}
 
@@ -1507,7 +1513,11 @@ def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_
     during_activity = config.client_event_starts_response(end)
     _realtime_input_keys(config, json.dumps(end), _MANUAL_VAD_SETUP)
 
-    assert (before_audio, during_activity, config.client_event_starts_response(end)) == (False, True, False)
+    assert (before_audio, during_activity, config.client_event_starts_response(end)) == (
+        starts_without_activity,
+        True,
+        starts_without_activity,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1564,7 +1574,10 @@ def test_gemini_automatic_vad_sends_no_activity_markers():
     keys = [_realtime_input_keys(config, event, None) for event in (_APPEND, commit)]
 
     assert keys == [["audio"], ["audioStreamEnd"]]
-    assert config.transform_realtime_request(response_create, "gemini-live-2.5-flash", None) == []
+    # a bare response.create is honored as turnComplete: the client asked for a response
+    assert [
+        json.loads(f) for f in config.transform_realtime_request(response_create, "gemini-live-2.5-flash", None)
+    ] == [{"clientContent": {"turnComplete": True}}]
 
 
 def test_gemini_tool_call_id_to_name_evicts_oldest_when_capped():
@@ -3100,6 +3113,89 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert item_done["item"]["id"] == first["current_output_item_id"]
 
 
+def _bare_transform_input(**overrides: object) -> dict:
+    base = {
+        "session_configuration_request": None,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _client_frames(config: GeminiRealtimeConfig, *events: dict) -> list[dict]:
+    out: list[dict] = []
+    for event in events:
+        out += [json.loads(m) for m in config.transform_realtime_request(json.dumps(event), "gemini-3.8-live", None)]
+    return out
+
+
+def _user_item(text: str, **extra: object) -> dict:
+    return {
+        "type": "conversation.item.create",
+        **extra,
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+    }
+
+
+def test_gemini_response_create_alone_hands_the_floor_to_the_model():
+    frames = _client_frames(GeminiRealtimeConfig(), {"type": "response.create"})
+    assert frames == [{"clientContent": {"turnComplete": True}}]
+
+
+def test_gemini_response_create_after_a_completed_item_does_not_generate_twice():
+    """Standard OpenAI clients send the item and then response.create: the item
+    already completed the turn, the trigger must not start a second generation."""
+    frames = _client_frames(GeminiRealtimeConfig(), _user_item("Bonjour."), {"type": "response.create"})
+    assert len(frames) == 1
+    assert frames[0]["clientContent"]["turnComplete"] is True
+
+
+def test_gemini_history_replay_with_turn_complete_false_generates_once():
+    config = GeminiRealtimeConfig()
+    frames = _client_frames(
+        config,
+        _user_item("tour 1", turn_complete=False),
+        _user_item("tour 2", turn_complete=False),
+        _user_item("tour 3", turn_complete=False),
+        {"type": "response.create"},
+    )
+    assert [f["clientContent"].get("turnComplete") for f in frames] == [False, False, False, True]
+    assert all("turns" in f["clientContent"] for f in frames[:3]) and "turns" not in frames[3]["clientContent"]
+
+
+def test_gemini_response_create_after_a_tool_response_does_not_generate_twice():
+    config = GeminiRealtimeConfig()
+    config._tool_call_id_to_name["call_1"] = "set_username"
+    frames = _client_frames(
+        config,
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_1", "output": "{}"},
+        },
+        {"type": "response.create"},
+    )
+    assert [next(iter(f)) for f in frames] == ["toolResponse"]
+
+
+def test_gemini_response_create_works_again_once_the_turn_completed():
+    config = GeminiRealtimeConfig()
+    _client_frames(config, _user_item("Bonjour."))
+    config.transform_realtime_response(
+        json.dumps({"serverContent": {"turnComplete": True}}),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=_bare_transform_input(
+            current_output_item_id="item_1", current_response_id="resp_1", current_delta_type="audio"
+        ),
+    )
+    assert _client_frames(config, {"type": "response.create"}) == [{"clientContent": {"turnComplete": True}}]
+
+
 _THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
 
 
@@ -3651,6 +3747,34 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+_USER_TEXT_ITEM: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
+
+
+_DEFERRED_ITEM: Final = {"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}
+_COMPLETED_ITEM: Final = {"type": "conversation.item.create", "item": _USER_TEXT_ITEM}
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [[], [_COMPLETED_ITEM], [_DEFERRED_ITEM], [_DEFERRED_ITEM, _COMPLETED_ITEM]],
+    ids=["alone", "after_a_completed_item", "after_a_deferred_item", "after_both"],
+)
+def test_gemini_checks_every_response_create_against_the_token_limit(earlier: list[Mapping[str, object]]) -> None:
+    """Whether a response.create generates depends on frames that may still be held for a deferred
+    setup or refused by the limit, so it is checked whatever came before: a deferred item replayed
+    after a refused completed item must not reach Gemini as an unchecked turnComplete."""
+    config: Final = GeminiRealtimeConfig()
+    for event in earlier:
+        assert config.client_event_starts_response(event) is (event is _COMPLETED_ITEM)
+    replayed: Final = [event for event in earlier if event is _DEFERRED_ITEM]  # the completed item was refused
+    for event in replayed:
+        config.transform_realtime_request(json.dumps(event), "gemini-3.8-live", None)
+
+    assert config.client_event_starts_response({"type": "response.create"}) is True
+    sent: Final = config.transform_realtime_request(json.dumps({"type": "response.create"}), "gemini-3.8-live", None)
+    assert [json.loads(frame) for frame in sent] == [{"clientContent": {"turnComplete": True}}]
 
 
 _LIVE_TRANSLATE_MODEL: Final = "gemini-4-live-translate"
