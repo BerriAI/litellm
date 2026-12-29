@@ -1221,7 +1221,8 @@ REQUEST_FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "content_policy_fallbacks",
 )
 ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
-_USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*REQUEST_FALLBACK_FIELDS, "default_fallbacks")
+USER_CONFIG_DEFAULT_FALLBACKS_FIELD: Final = "default_fallbacks"
+USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*REQUEST_FALLBACK_FIELDS, USER_CONFIG_DEFAULT_FALLBACKS_FIELD)
 
 
 def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
@@ -1261,7 +1262,7 @@ def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, ma
 
 
 def _iter_user_config_fallback_targets(user_config: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    for field in _USER_CONFIG_FALLBACK_FIELDS:
+    for field in USER_CONFIG_FALLBACK_FIELDS:
         for target in _iter_fallback_targets(user_config.get(field), 0):
             if isinstance(target, Mapping):
                 yield target

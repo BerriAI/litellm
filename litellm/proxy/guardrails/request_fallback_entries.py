@@ -28,7 +28,12 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     independent_snapshot,
 )
-from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
+from litellm.proxy.auth.auth_utils import (
+    REQUEST_FALLBACK_FIELDS,
+    ROUTER_SETTINGS_OVERRIDE_FIELD,
+    USER_CONFIG_DEFAULT_FALLBACKS_FIELD,
+    USER_CONFIG_FALLBACK_FIELDS,
+)
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
 from litellm.types.llms.anthropic import AnthropicMessagesRequestOptionalParams
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams, ResponsesAPIOptionalRequestParams
@@ -42,7 +47,10 @@ EntryRenderer: TypeAlias = Callable[[dict[str, object]], Awaitable[None]]
 _TARGET_LIST_FIELD: Final = "fallbacks"
 _EXTRA_BODY_FIELD: Final = "extra_body"
 _USER_CONFIG_FIELD: Final = "user_config"
-_NESTED_SOURCE_FIELDS: Final = (ROUTER_SETTINGS_OVERRIDE_FIELD, _USER_CONFIG_FIELD)
+_FALLBACK_FIELDS_BY_NESTED_SOURCE: Final = MappingProxyType(
+    {ROUTER_SETTINGS_OVERRIDE_FIELD: REQUEST_FALLBACK_FIELDS, _USER_CONFIG_FIELD: USER_CONFIG_FALLBACK_FIELDS}
+)
+_NESTED_SOURCE_FIELDS: Final = tuple(_FALLBACK_FIELDS_BY_NESTED_SOURCE)
 _METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
 _ROUTER_PARAM_KEYS: Final = frozenset(LiteLLMParamsTypedDict.__annotations__)
 _PROMPT_TEXT_PARAMS: Final = frozenset(
@@ -144,6 +152,10 @@ def _is_target_list(field: str, entries: Sequence[object]) -> bool:
     )
 
 
+def _is_one_chain(field: str, entries: Sequence[object]) -> bool:
+    return field == USER_CONFIG_DEFAULT_FALLBACKS_FIELD or _is_target_list(field, entries)
+
+
 def _group_chain(entry: object) -> Sequence[object] | None:
     groups: Final = as_str_mapping(entry)
     return as_object_list(next(iter(groups.values()), None)) if groups is not None else None
@@ -155,7 +167,7 @@ def _dict_targets(chain: Sequence[object]) -> Iterator[Mapping[str, object]]:
 
 def _list_chains(field: str, value: object) -> Iterator[tuple[Mapping[str, object], ...]]:
     entries: Final = as_object_list(value) or ()
-    if _is_target_list(field, entries):
+    if _is_one_chain(field, entries):
         yield tuple(_dict_targets(entries))
         return
     for entry in entries:
@@ -174,7 +186,7 @@ def _fallback_lists(request: Mapping[str, object]) -> Iterator[tuple[str, object
         applied: Final = (field for field in REQUEST_FALLBACK_FIELDS if _override_applies(request, user_config, field))
         yield from ((field, override.get(field)) for field in applied)
     if user_config is not None:
-        yield from ((field, user_config.get(field)) for field in REQUEST_FALLBACK_FIELDS)
+        yield from ((field, user_config.get(field)) for field in USER_CONFIG_FALLBACK_FIELDS)
 
 
 def _request_fallback_chains(request: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], ...]]:
@@ -208,17 +220,21 @@ def _mapped_list(field: str, value: object, mapper: EntryMapper) -> object:
     entries: Final = as_object_list(value)
     if entries is None:
         return value
-    if _is_target_list(field, entries):
+    if _is_one_chain(field, entries):
         return [_mapped_target(target, mapper) for target in entries]
     return [_mapped_group_map(entry, mapper) for entry in entries]
 
 
-def _mapped_fields(source: Mapping[str, object], mapper: EntryMapper) -> Mapping[str, object]:
-    return {field: _mapped_list(field, source[field], mapper) for field in REQUEST_FALLBACK_FIELDS if field in source}
+def _mapped_fields(
+    source: Mapping[str, object], mapper: EntryMapper, fields: Sequence[str] = REQUEST_FALLBACK_FIELDS
+) -> Mapping[str, object]:
+    return {field: _mapped_list(field, source[field], mapper) for field in fields if field in source}
 
 
-def _mapped_nested_source(source: Mapping[str, object] | None, mapper: EntryMapper) -> Mapping[str, object] | None:
-    return None if source is None else {**source, **_mapped_fields(source, mapper)}
+def _mapped_nested_source(
+    source: Mapping[str, object] | None, mapper: EntryMapper, fields: Sequence[str]
+) -> Mapping[str, object] | None:
+    return None if source is None else {**source, **_mapped_fields(source, mapper, fields)}
 
 
 def map_request_fallback_targets(
@@ -227,8 +243,8 @@ def map_request_fallback_targets(
 ) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
     nested: Final = {
         field: mapped
-        for field in _NESTED_SOURCE_FIELDS
-        if (mapped := _mapped_nested_source(as_str_mapping(request.get(field)), mapper)) is not None
+        for field, fields in _FALLBACK_FIELDS_BY_NESTED_SOURCE.items()
+        if (mapped := _mapped_nested_source(as_str_mapping(request.get(field)), mapper, fields)) is not None
     }
     return {**request, **_mapped_fields(request, mapper), **nested}
 

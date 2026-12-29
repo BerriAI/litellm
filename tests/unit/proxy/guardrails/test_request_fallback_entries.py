@@ -203,13 +203,21 @@ def _shapes(messages: object) -> tuple[dict[str, object], ...]:
         {"content_policy_fallbacks": [{"primary": [_entry("backup", messages)]}]},
         {"router_settings_override": {"num_retries": 1, "fallbacks": [_entry("backup", messages)]}},
         {"user_config": {"model_list": [], "fallbacks": [_entry("backup", messages)]}},
+        {"user_config": {"model_list": [], "default_fallbacks": ["plain-backup", _entry("backup", messages)]}},
     )
 
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
     tuple(zip(_shapes(list(BLOCKED_MESSAGES)), _shapes(MASKED_MESSAGES), strict=True)),
-    ids=("group-keyed", "context-window-group-map-beside-a-dict", "content-policy", "router-settings-override", "user-config"),
+    ids=(
+        "group-keyed",
+        "context-window-group-map-beside-a-dict",
+        "content-policy",
+        "router-settings-override",
+        "user-config",
+        "user-config-default-fallbacks",
+    ),
 )
 @pytest.mark.asyncio
 async def test_every_fallbacks_shape_is_scanned_and_rebuilt_in_place(
