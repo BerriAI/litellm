@@ -21806,17 +21806,23 @@ async def async_queue_request(
         raise failure from e
 
 
+def _malformed_stream_options(stream_options: object) -> bool:
+    if stream_options is None:
+        return False
+    options: Final = as_str_mapping(stream_options)
+    return options is None or not isinstance(options.get("include_usage", False), bool)
+
+
 def _queued_stream_usage_updates(
     data: Mapping[str, object], router: Router, team_id: str | None
 ) -> Mapping[str, object]:
     model: Final = data.get("model")
-    deployments_set_stream_options: Final = (
-        data.get("stream") is True
-        and "stream_options" not in data
-        and isinstance(model, str)
-        and RoutingContext(router).deployments_configure_stream_options(model, team_id)
+    leave_stream_options_as_sent: Final = data.get("stream") is True and (
+        _malformed_stream_options(data.get("stream_options"))
+        if "stream_options" in data
+        else isinstance(model, str) and RoutingContext(router).deployments_configure_stream_options(model, team_id)
     )
-    if deployments_set_stream_options:
+    if leave_stream_options_as_sent:
         return MappingProxyType({})
     return stream_usage_tracking_updates(
         data=data,

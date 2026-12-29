@@ -30,7 +30,7 @@ from litellm import Router
 from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
 
@@ -769,14 +769,15 @@ _PROVIDER_USAGE: Final = MappingProxyType({"prompt_tokens": 50, "completion_toke
 
 def _provider_stream(request: httpx.Request) -> httpx.Response:
     sent: Final = json.loads(request.content)
-    stream_options: Final = sent.get("stream_options") or {}
+    stream_options: Final = sent.get("stream_options")
+    asks_for_usage: Final = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
     chunk: Final = {"id": "chatcmpl-queue", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o"}
     deltas: Final = (
         {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
         {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
     )
     usage: Final = ({**chunk, "choices": [], "usage": dict(_PROVIDER_USAGE)},)
-    frames: Final = deltas + usage if stream_options.get("include_usage") is True else deltas
+    frames: Final = deltas + usage if asks_for_usage else deltas
     body: Final = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
@@ -804,17 +805,25 @@ def _queue_deployment(api_base: str, stream_options: Mapping[str, bool] | None) 
     return {"model_name": "gpt-4", "litellm_params": litellm_params}
 
 
-def _serve_queue_from(monkeypatch: pytest.MonkeyPatch, router: Router, logger: CustomLogger) -> None:
+def _serve_queue_from(
+    monkeypatch: pytest.MonkeyPatch,
+    router: Router,
+    logger: CustomLogger,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [logger])
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
 
 
-async def _stream_queued(stream_options: Mapping[str, bool] | None) -> tuple[dict[str, object], ...]:
+_NOT_SENT: Final = object()
+
+
+async def _stream_queued(stream_options: object = _NOT_SENT) -> tuple[dict[str, object], ...]:
     queued: Final = {**_QUEUED_STREAM_BODY, "priority": 0}
-    payload: Final = {**queued, "stream_options": dict(stream_options)} if stream_options is not None else queued
+    payload: Final = {**queued, "stream_options": stream_options} if stream_options is not _NOT_SENT else queued
     request: Final = _queued_stream_request(_still_connected, payload)
     response: Final = await proxy_server.async_queue_request(
         request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth(api_key="sk-queue")
@@ -834,25 +843,28 @@ async def _stream_queued(stream_options: Mapping[str, bool] | None) -> tuple[dic
 
 
 @pytest.mark.parametrize(
-    ("deployment_stream_options", "stream_options", "client_reads_usage"),
+    ("deployment_stream_options", "stream_options", "general_settings", "client_reads_usage"),
     [
-        (None, None, False),
-        (None, {"include_usage": False}, False),
-        (None, {"include_usage": True}, True),
-        ({"include_usage": True}, None, True),
+        (None, _NOT_SENT, {}, False),
+        (None, None, {}, False),
+        (None, {"include_usage": False}, {}, False),
+        (None, {"include_usage": True}, {}, True),
+        ({"include_usage": True}, _NOT_SENT, {}, True),
+        (None, _NOT_SENT, {"always_include_stream_usage": True}, True),
     ],
 )
 async def test_a_queued_stream_bills_the_usage_the_provider_reported(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment_stream_options: Mapping[str, bool] | None,
-    stream_options: Mapping[str, bool] | None,
+    stream_options: object,
+    general_settings: Mapping[str, object],
     client_reads_usage: bool,
 ) -> None:
     respx_mock.post(f"{_PROVIDER_API_BASE}/chat/completions").mock(side_effect=_provider_stream)
     logger: Final = _QueueBilledTokensLogger()
     router: Final = Router(model_list=[_queue_deployment(_PROVIDER_API_BASE, deployment_stream_options)])
-    _serve_queue_from(monkeypatch, router, logger)
+    _serve_queue_from(monkeypatch, router, logger, general_settings)
 
     frames: Final = await _stream_queued(stream_options)
     await asyncio.wait_for(logger.logged.wait(), timeout=5)
@@ -865,13 +877,18 @@ async def test_a_queued_stream_bills_the_usage_the_provider_reported(
 
 
 @pytest.mark.parametrize(
-    "deployment_stream_options",
-    [({"include_obfuscation": False},), ({"include_usage": True}, None)],
+    ("deployment_stream_options", "router_stream_options"),
+    [
+        (({"include_obfuscation": False},), None),
+        (({"include_usage": True}, None), None),
+        ((None,), {"include_obfuscation": False}),
+    ],
 )
 async def test_a_queued_stream_sends_each_deployment_the_stream_options_it_sets(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment_stream_options: tuple[Mapping[str, bool] | None, ...],
+    router_stream_options: Mapping[str, bool] | None,
 ) -> None:
     api_bases: Final = tuple(
         f"https://queue-deployment-{index}.openai.example/v1" for index in range(len(deployment_stream_options))
@@ -887,12 +904,55 @@ async def test_a_queued_stream_sends_each_deployment_the_stream_options_it_sets(
     deployments: Final = [
         _queue_deployment(api_base, options) for api_base, options in zip(api_bases, deployment_stream_options)
     ]
-    _serve_queue_from(monkeypatch, Router(model_list=deployments), _QueueBilledTokensLogger())
+    router_defaults: Final = {"stream_options": dict(router_stream_options)} if router_stream_options else None
+    router: Final = Router(model_list=deployments, default_litellm_params=router_defaults)
+    _serve_queue_from(monkeypatch, router, _QueueBilledTokensLogger())
 
     for _ in range(4):
-        await _stream_queued(None)
+        await _stream_queued()
 
-    configured: Final = dict(zip(api_bases, deployment_stream_options))
+    configured: Final = {
+        api_base: options if options is not None else router_stream_options
+        for api_base, options in zip(api_bases, deployment_stream_options)
+    }
     calls: Final = [sent.get_nowait() for _ in range(sent.qsize())]
     assert len(calls) == 4
     assert [stream_options for _, stream_options in calls] == [configured[api_base] for api_base, _ in calls]
+
+
+_INVALID_STREAM_OPTIONS: Final = MappingProxyType(
+    {
+        "error": {
+            "message": "Invalid type for 'stream_options'.",
+            "type": "invalid_request_error",
+            "param": "stream_options",
+            "code": "invalid_type",
+        }
+    }
+)
+
+
+@pytest.mark.parametrize("stream_options", [5, [1], "include_usage", {"include_usage": "true"}])
+async def test_a_queued_stream_with_a_malformed_stream_options_gets_the_provider_rejection(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream_options: object
+) -> None:
+    sent: Final = SimpleQueue[object]()
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        sent.put(json.loads(request.content).get("stream_options"))
+        return httpx.Response(400, json=dict(_INVALID_STREAM_OPTIONS))
+
+    respx_mock.post(f"{_PROVIDER_API_BASE}/chat/completions").mock(side_effect=reject)
+    router: Final = Router(model_list=[_queue_deployment(_PROVIDER_API_BASE, None)])
+    _serve_queue_from(monkeypatch, router, _QueueBilledTokensLogger())
+    payload: Final = {**_QUEUED_STREAM_BODY, "priority": 0, "stream_options": stream_options}
+
+    with pytest.raises(ProxyException) as rejected:
+        await proxy_server.async_queue_request(
+            request=_queued_stream_request(_still_connected, payload),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-queue"),
+        )
+
+    assert rejected.value.code == "400"
+    assert sent.get_nowait() == stream_options
