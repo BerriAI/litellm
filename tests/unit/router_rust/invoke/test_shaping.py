@@ -5,9 +5,9 @@ import pytest
 
 import litellm
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.clientside_credential_handler import DISABLE_WORKLOAD_IDENTITY_PARAM
 from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.utils import with_named_credential
 from tests.unit.test_router.core.fallbacks_helpers import complete, metadata_of
 from tests.unit.test_router.core.scripted_host import ScriptedHost, rust_core
@@ -207,7 +207,7 @@ async def test_a_request_endpoint_marks_the_attempt_as_client_chosen(key: str) -
     await complete(core, **{key: "https://caller.example/v1"})
 
     (call,) = host.calls_to("acompletion")
-    assert call.kwargs[DISABLE_WORKLOAD_IDENTITY_PARAM] is True
+    assert call.kwargs[REQUEST_CHOSE_API_BASE_FIELD] is True
 
 
 @pytest.mark.parametrize(
@@ -222,4 +222,21 @@ async def test_a_request_without_its_own_endpoint_leaves_the_attempt_unmarked(se
     await complete(core, **sent)
 
     (call,) = host.calls_to("acompletion")
-    assert DISABLE_WORKLOAD_IDENTITY_PARAM not in call.kwargs
+    assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
+
+
+@pytest.mark.parametrize("sent", ["https://admin.example/v1", "https://admin.example/v1/", " https://admin.example/v1"])
+@pytest.mark.asyncio
+async def test_a_request_api_base_equal_to_the_deployments_own_leaves_the_attempt_unmarked(sent: str) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host,
+        model_list=[_deployment(api_base="https://admin.example/v1", configurable_clientside_auth_params=["api_base"])],
+        num_retries=0,
+    )
+
+    await complete(core, api_base=sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
+

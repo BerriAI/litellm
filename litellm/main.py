@@ -224,6 +224,7 @@ from litellm.types.completion import (
 )
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
+    REQUEST_CHOSE_API_BASE_FIELD,
     ControlOptions,
     RetryStrategy,
     params_the_prompt_hook_changed,
@@ -357,7 +358,6 @@ from .llms.cohere.embed import handler as cohere_embed
 from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from .llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
-from .llms.databricks.common_utils import DatabricksBase
 from .llms.databricks.embed.handler import DatabricksEmbeddingHandler
 from .llms.deprecated_providers import aleph_alpha
 from .llms.gdc.chat.transformation import GDCGeminiConfig
@@ -5696,6 +5696,7 @@ def completion(
                         "thought_signature_in_tool_call_id",
                         "responses_api_version",
                         "allowed_openai_params",
+                        REQUEST_CHOSE_API_BASE_FIELD,
                         *_CUSTOM_PRICING_KWARGS_KEYS,
                     )
                     if key in kwargs
@@ -6500,9 +6501,6 @@ def embedding(
             )
         elif custom_llm_provider == "databricks":
             api_base = api_base or litellm.api_base or get_secret("DATABRICKS_API_BASE")
-
-            # set API KEY
-            api_key = DatabricksBase.resolve_api_key(api_key)
 
             ## EMBEDDING CALL
             response = databricks_embedding.embedding(

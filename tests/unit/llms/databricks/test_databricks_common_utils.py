@@ -370,12 +370,6 @@ async def test_a_request_api_base_never_gets_the_databricks_sdk_credentials(
     [
         ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE, {"api_key": _CALLER_TOKEN}),
         ("embedding", "/serving-endpoints/embeddings", _EMBEDDING_RESPONSE, {"api_key": _CALLER_TOKEN}),
-        (
-            "chat",
-            "/serving-endpoints/chat/completions",
-            _CHAT_RESPONSE,
-            {"extra_headers": {"Authorization": f"Bearer {_CALLER_TOKEN}"}},
-        ),
     ],
 )
 def test_a_request_with_its_own_credential_reaches_its_api_base_with_no_env_oauth_exchange(
@@ -444,3 +438,95 @@ def test_a_call_with_its_own_api_key_never_runs_the_env_oauth_exchange(
 
     assert model_call.calls.last.request.headers["Authorization"] == f"Bearer {_CALLER_TOKEN}"
     assert [sent.request.url for sent in _env_oauth_m2m.calls] == []
+
+
+@pytest.fixture
+def _env_databricks_token(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    monkeypatch.setenv("DATABRICKS_API_BASE", f"{_ADMIN_WORKSPACE}/serving-endpoints")
+    monkeypatch.setenv(request.param, "admin-env-databricks-token")
+    for name in ("DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET"):
+        if name != request.param:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("_env_databricks_token", ["DATABRICKS_API_KEY", "DATABRICKS_TOKEN"], indirect=True)
+@pytest.mark.parametrize("route", sorted(_ROUTES))
+async def test_a_request_api_base_never_gets_the_proxys_env_databricks_token(
+    route: str, _env_databricks_token: None, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = respx_mock.route(host="caller.example").respond(json={})
+
+    with pytest.raises(litellm.AuthenticationError):
+        await _ROUTES[route](_router(), {"api_base": _CALLER_BASE})
+
+    assert not caller.called
+
+
+@pytest.mark.parametrize("_env_databricks_token", ["DATABRICKS_API_KEY"], indirect=True)
+def test_a_request_without_its_own_api_base_still_runs_on_the_env_databricks_token(
+    _env_databricks_token: None, respx_mock: respx.MockRouter
+) -> None:
+    model_call: Final = respx_mock.post(f"{_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").respond(
+        json=_CHAT_RESPONSE
+    )
+
+    _SYNC_ROUTES["chat"](_router(), {})
+
+    assert model_call.calls.last.request.headers["Authorization"] == "Bearer admin-env-databricks-token"
+
+
+_ADMIN_HEADER: Final = {"Authorization": "Bearer admin-deployment-header"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("set_by", ["deployment", "request"])
+@pytest.mark.parametrize("route", ["chat", "messages", "agent"])
+async def test_an_authorization_header_never_stands_in_for_a_key_on_a_request_api_base(
+    route: str, set_by: str, _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = respx_mock.route(host="caller.example").respond(json={})
+    deployment_headers: Final = {"extra_headers": _ADMIN_HEADER} if set_by == "deployment" else {}
+    router: Final = litellm.Router(
+        model_list=[
+            {**model, "litellm_params": {**model["litellm_params"], **deployment_headers}} for model in _ROUTER_MODELS
+        ],
+        num_retries=0,
+    )
+    request_headers: Final = {"extra_headers": _ADMIN_HEADER} if set_by == "request" else {}
+
+    with pytest.raises(litellm.AuthenticationError):
+        await _ROUTES[route](router, {"api_base": _CALLER_BASE, **request_headers})
+
+    assert [call.request.url for call in _env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.parametrize("sent_base", [f"{_ADMIN_WORKSPACE}/serving-endpoints", f"{_ADMIN_WORKSPACE}/serving-endpoints/"])
+def test_a_request_api_base_equal_to_the_deployments_own_still_runs_on_the_env_oauth_token(
+    sent_base: str, _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter
+) -> None:
+    model_call: Final = respx_mock.post(f"{_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").respond(
+        json=_CHAT_RESPONSE
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "databricks/databricks-claude-sonnet-5-5",
+                    "api_base": f"{_ADMIN_WORKSPACE}/serving-endpoints",
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    router.completion(model="chat", messages=_MESSAGES, api_base=sent_base)
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
+

@@ -163,7 +163,7 @@ class DatabricksAnthropicMessagesConfig(DatabricksBase, AnthropicMessagesConfig)
             key: value for key, value in headers.items() if key.lower() in ANTHROPIC_API_HEADERS
         }
         messages_api_base, auth_headers = self.databricks_validate_environment(  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes a bare dict
-            api_key=self.resolve_api_key(api_key),
+            api_key=self.resolve_api_key(api_key, client_chose_api_base(litellm_params)),
             api_base=self.resolve_api_base(api_base),
             endpoint_type="anthropic_messages",
             custom_endpoint=False,

@@ -47,7 +47,8 @@ class DatabricksResponsesAPIConfig(DatabricksBase, OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams | None,
     ) -> dict[str, str]:
         litellm_params = litellm_params or GenericLiteLLMParams()
-        api_key: Final = litellm_params.api_key or os.getenv("DATABRICKS_API_KEY")
+        chose_api_base: Final = litellm_params.litellm_request_chose_api_base is True
+        api_key: Final = litellm_params.api_key or (None if chose_api_base else os.getenv("DATABRICKS_API_KEY"))
         api_base: Final = litellm_params.api_base or os.getenv("DATABRICKS_API_BASE")
 
         # Reuse Databricks auth logic (OAuth M2M, PAT, SDK fallback).
@@ -60,7 +61,7 @@ class DatabricksResponsesAPIConfig(DatabricksBase, OpenAIResponsesAPIConfig):
             endpoint_type="chat_completions",
             custom_endpoint=False,
             headers=headers,
-            client_chose_api_base=litellm_params.anthropic_disable_workload_identity_federation is True,
+            client_chose_api_base=chose_api_base,
         )
 
         headers["Content-Type"] = "application/json"

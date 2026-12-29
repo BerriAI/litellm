@@ -61,6 +61,7 @@ ADDRESSED_COMPARISON_RESPONSE_ID_FIELD: Final = "_litellm_addressed_comparison_r
 STREAM_USAGE_INJECTED_FIELD: Final = "_litellm_stream_usage_injected"
 STREAM_USAGE_STRIPPED_FIELD: Final = "_litellm_strip_stream_usage"
 PROMPT_MANAGEMENT_APPLIED_FIELD: Final = "_litellm_prompt_management_applied"
+REQUEST_CHOSE_API_BASE_FIELD: Final = "litellm_request_chose_api_base"
 
 
 class PromptManagement(Enum):
@@ -475,6 +476,7 @@ class RouterState:
     fallback_depth: int | None = None
     max_fallbacks: int | None = None
     attempted_targets: "AttemptedFallbackTargets | None" = None
+    request_chose_api_base: bool | None = field(default=None, metadata=wire(REQUEST_CHOSE_API_BASE_FIELD))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

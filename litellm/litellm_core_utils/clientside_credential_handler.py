@@ -17,6 +17,7 @@ from typing import Final, cast  # noqa: TID251  # narrows the untyped request di
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -109,12 +110,18 @@ def is_whitespace_only(value: object) -> bool:
     return isinstance(value, str) and value != "" and not value.strip()
 
 
-def redirects_api_base(request_kwargs: Mapping[str, object]) -> bool:
-    return any(not is_blank_credential(request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
+def _endpoint(value: object) -> str | None:
+    return value.strip().rstrip("/") if isinstance(value, str) else None
+
+
+def redirects_api_base(request_kwargs: Mapping[str, object], configured: Mapping[str, object] | None = None) -> bool:
+    own: Final = frozenset(filter(None, (_endpoint((configured or {}).get(key)) for key in _ENDPOINT_KEYS)))
+    sent: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
+    return any(not is_blank_credential(value) and _endpoint(value) not in own for value in sent)
 
 
 def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:
-    return litellm_params is not None and litellm_params.get(DISABLE_WORKLOAD_IDENTITY_PARAM) is True
+    return litellm_params is not None and litellm_params.get(REQUEST_CHOSE_API_BASE_FIELD) is True
 
 
 def _named_credential_values(

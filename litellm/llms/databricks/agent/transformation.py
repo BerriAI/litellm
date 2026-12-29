@@ -301,10 +301,8 @@ class DatabricksAgentConfig(BaseConfig):
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
         chose_api_base: Final = client_chose_api_base(litellm_params)
-        bearer: Final = (
-            api_key
-            or (None if chose_api_base else _env_oauth_m2m_token(api_base))
-            or get_secret_str("DATABRICKS_API_KEY")
+        bearer: Final = api_key or (
+            None if chose_api_base else _env_oauth_m2m_token(api_base) or get_secret_str("DATABRICKS_API_KEY")
         )
         if bearer:
             return {
@@ -312,10 +310,10 @@ class DatabricksAgentConfig(BaseConfig):
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {bearer}",
             }
-        if _has_authorization(headers):
-            return {**headers, "Content-Type": "application/json"}
         if chose_api_base:
             raise client_api_base_needs_own_key()
+        if _has_authorization(headers):
+            return {**headers, "Content-Type": "application/json"}
         raise DatabricksException(
             status_code=400,
             message=(

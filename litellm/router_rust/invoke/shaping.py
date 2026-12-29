@@ -28,7 +28,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
-    DISABLE_WORKLOAD_IDENTITY_PARAM,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -65,7 +64,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     set_io_token_rate_limit_request_kwargs,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import (
     Deployment,
     ForwardedClientHeaders,
@@ -854,8 +853,8 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
-        if redirects_api_base(kwargs):
-            kwargs[DISABLE_WORKLOAD_IDENTITY_PARAM] = True  # rebind-ok: the request kwargs are shaped in place
+        if redirects_api_base(kwargs, deployment_params):
+            kwargs[REQUEST_CHOSE_API_BASE_FIELD] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info
     )

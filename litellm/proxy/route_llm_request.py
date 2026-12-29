@@ -18,11 +18,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
-from litellm.litellm_core_utils.clientside_credential_handler import (
-    DISABLE_WORKLOAD_IDENTITY_PARAM,
-    is_blank_credential,
-    redirects_api_base,
-)
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential, redirects_api_base
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -47,6 +43,7 @@ from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.utils import get_deployment_order
 
 # Client-supplied params that make the router or the call path fabricate a
@@ -174,7 +171,7 @@ def _marked_if_caller_api_base(deployment: object, defaults_redirect: bool) -> o
     params: Final = as_str_mapping(stored.get("litellm_params")) or {}
     if not (defaults_redirect or redirects_api_base(params)):
         return deployment
-    return {**stored, "litellm_params": {**params, DISABLE_WORKLOAD_IDENTITY_PARAM: True}}
+    return {**stored, "litellm_params": {**params, REQUEST_CHOSE_API_BASE_FIELD: True}}
 
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:

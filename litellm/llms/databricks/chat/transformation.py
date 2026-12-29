@@ -1246,7 +1246,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         return replace(
             target,
             api_base=self.resolve_api_base(target.api_base),
-            api_key=self.resolve_api_key(target.api_key),
+            api_key=self.resolve_api_key(target.api_key, client_chose_api_base(target.litellm_params)),
             headers=target.headers or litellm.headers,
         )
 

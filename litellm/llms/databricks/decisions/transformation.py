@@ -80,15 +80,18 @@ class DatabricksDecisionsConfig(BaseDecisionsConfig):
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
     ) -> str | None:
+        if client_chose_api_base(litellm_params):
+            return None if api_key in self._env_credentials() else api_key
         if api_key:
             return api_key
-        if client_chose_api_base(litellm_params):
-            return None
         client_id: Final = get_secret_str("DATABRICKS_CLIENT_ID")
         client_secret: Final = get_secret_str("DATABRICKS_CLIENT_SECRET")
         if not client_id or not client_secret:
             return None
         return DatabricksBase().get_cached_oauth_m2m_token(api_base, client_id, client_secret)
+
+    def _env_credentials(self) -> frozenset[str | None]:
+        return frozenset({None, "", *(get_secret_str(name) for name in self.api_key_env)})
 
     def missing_api_base_message(self, custom_llm_provider: str) -> str:
         return (

@@ -42,21 +42,23 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
             or os.getenv("DATABRICKS_USER_AGENT")
         )
 
+        chose_api_base: Final = client_chose_api_base(litellm_params)
+        resolved_api_key: Final = self.resolve_api_key(api_key, chose_api_base)
         api_base, headers = self.databricks_validate_environment(
             api_base=api_base,
-            api_key=api_key,
+            api_key=resolved_api_key,
             endpoint_type="embeddings",
             custom_endpoint=custom_endpoint,
             headers=headers,
             custom_user_agent=custom_user_agent,
-            client_chose_api_base=client_chose_api_base(litellm_params),
+            client_chose_api_base=chose_api_base,
         )
         return super().embedding(
             model=model,
             input=input,
             timeout=timeout,
             logging_obj=logging_obj,
-            api_key=api_key,
+            api_key=resolved_api_key,
             api_base=api_base,
             optional_params=optional_params,
             model_response=model_response,

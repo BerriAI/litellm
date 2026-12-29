@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from litellm.constants import CONTROL_OPTIONS_KEY, SENT_SESSION_ID_PARAM_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
 from litellm.llms.openai.data_residency import infer_openai_data_residency
-from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
+from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, REQUEST_CHOSE_API_BASE_FIELD, ControlOptions
 from litellm.types.router import CustomPricingLiteLLMParams
 from litellm.types.utils import provider_oauth_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
@@ -105,6 +105,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "thought_signature_in_tool_call_id",
             "responses_api_version",
             "allowed_openai_params",
+            REQUEST_CHOSE_API_BASE_FIELD,
             PROVIDER_AFFINITY_HEADER_KWARG_KEY,
             SENT_SESSION_ID_PARAM_KEY,
         }

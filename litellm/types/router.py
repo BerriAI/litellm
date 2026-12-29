@@ -549,6 +549,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     # Server-set when a client redirects api_base. Declared so it survives the strict dump the
     # other federation fields above are declared for, rather than being rebuilt away in transit.
     anthropic_disable_workload_identity_federation: bool | None = None
+    litellm_request_chose_api_base: bool | None = None
 
     ## OPENAI WORKLOAD IDENTITY FEDERATION ##
     openai_identity_provider_id: str | None = None

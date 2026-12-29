@@ -54,10 +54,6 @@ def client_api_base_needs_own_key() -> DatabricksException:
     return DatabricksException(status_code=401, message=_CLIENT_API_BASE_MESSAGE)
 
 
-def _carries_authorization(headers: Mapping[str, str] | None) -> bool:
-    return headers is not None and any(name.lower() == "authorization" for name in headers)
-
-
 DATABRICKS_ANTHROPIC_MESSAGES_PATH: Final = "/anthropic/v1/messages"
 DATABRICKS_SERVING_ENDPOINTS_MESSAGES_PATH: Final = f"/serving-endpoints{DATABRICKS_ANTHROPIC_MESSAGES_PATH}"
 DATABRICKS_AI_GATEWAY_ANTHROPIC_PATH: Final = "/ai-gateway/anthropic"
@@ -201,8 +197,10 @@ class DatabricksBase:
         return redacted
 
     @staticmethod
-    def resolve_api_key(api_key: str | None) -> str | None:
-        return api_key or litellm.api_key or litellm.databricks_key or get_secret_str("DATABRICKS_API_KEY")
+    def resolve_api_key(api_key: str | None, client_chose_api_base: bool = False) -> str | None:
+        if api_key or client_chose_api_base:
+            return api_key or None
+        return litellm.api_key or litellm.databricks_key or get_secret_str("DATABRICKS_API_KEY")
 
     @staticmethod
     def resolve_api_base(api_base: str | None) -> str | None:
@@ -472,7 +470,7 @@ class DatabricksBase:
         """
         from litellm._logging import verbose_logger
 
-        if api_key is None and client_chose_api_base and not _carries_authorization(headers):
+        if api_key is None and client_chose_api_base:
             raise client_api_base_needs_own_key()
 
         # Check for OAuth M2M credentials (recommended for production)
