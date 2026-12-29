@@ -17,6 +17,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import (
     SecretManagerOpenAIApiBase,
     openai_api_base_from_secrets,
+    start_reading_openai_api_base_from_secrets,
     BaseOpenAILLM,
     create_may_already_exist,
     drop_params_from_unprocessable_entity_error,
@@ -984,4 +985,47 @@ def test_a_background_read_started_ahead_of_requests_is_served_without_a_manager
         ["OPENAI_BASE_URL"],
         [],
     )
+
+
+_OPENAI_WITH_NO_API_BASE: Final = {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.4-mini"}}
+_OPENAI_WITH_ITS_OWN_API_BASE: Final = {
+    "model_name": "gateway",
+    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_base": "https://gateway.example/v1"},
+}
+_ANTHROPIC: Final = {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-5-6"}}
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+@pytest.mark.parametrize(
+    "deployments, starts_a_read",
+    [
+        pytest.param([_ANTHROPIC, _OPENAI_WITH_NO_API_BASE], True, id="an openai deployment with no api_base"),
+        pytest.param([{"model_name": "gpt", "litellm_params": {"model": "gpt-5.4"}}], True, id="a bare openai model"),
+        pytest.param([_ANTHROPIC, _OPENAI_WITH_ITS_OWN_API_BASE], False, id="every deployment has its own base"),
+        pytest.param([], False, id="no deployments"),
+    ],
+)
+def test_startup_reads_the_secret_manager_only_when_a_deployment_will_use_the_base(
+    monkeypatch: pytest.MonkeyPatch, deployments: list[dict[str, object]], starts_a_read: bool
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True)
+
+    start_reading_openai_api_base_from_secrets(deployments, stored_base=stored_base)
+    refreshes.run_all()
+
+    base_reads: Final = [name for name in manager.reads if name in ("OPENAI_BASE_URL", "OPENAI_API_BASE")]
+    assert base_reads == (["OPENAI_BASE_URL"] if starts_a_read else [])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_startup_reads_nothing_when_no_secret_manager_is_asked_for_the_base(monkeypatch: pytest.MonkeyPatch):
+    manager: Final = _use_secret_manager(monkeypatch, {}, hosted_keys=["OPENAI_API_KEY"])
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True)
+
+    start_reading_openai_api_base_from_secrets([_OPENAI_WITH_NO_API_BASE], stored_base=stored_base)
+
+    assert (refreshes.pending, [name for name in manager.reads if name.startswith("OPENAI_")]) == ([], [])
 
