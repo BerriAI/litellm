@@ -13,12 +13,7 @@ from litellm.llms.openai_like.passthrough.transformation import (
     logged_text_completion_stream,
     relays_text_completion,
 )
-from litellm.secret_managers.main import (
-    GOOGLE_OIDC_SECRET_PREFIX,
-    UnresolvableSecretReference,
-    get_secret_str,
-    resolve_local_oidc_reference,
-)
+from litellm.secret_managers.main import get_secret_str
 
 from ..common_utils import VLLMModelInfo, endpoint_under_api_base
 
@@ -37,13 +32,14 @@ class VLLMPassthroughConfig(VLLMModelInfo, BasePassthroughConfig):
         if api_key is not None or not self._is_vllm_api_base(api_base):
             return api_key
         vllm_api_key: Final = get_secret_str("VLLM_API_KEY")
-        if vllm_api_key is None or vllm_api_key.startswith(GOOGLE_OIDC_SECRET_PREFIX):
+        if vllm_api_key is None or not vllm_api_key.startswith("oidc/"):
+            return vllm_api_key
+        if not vllm_api_key.startswith(("oidc/env/", "oidc/file/")):
             return None
-        match resolve_local_oidc_reference(vllm_api_key):
-            case UnresolvableSecretReference():
-                return None
-            case str() as resolved:
-                return resolved
+        try:
+            return get_secret_str(vllm_api_key)
+        except (OSError, ValueError):
+            return None
 
     @staticmethod
     def _is_vllm_api_base(api_base: str | None) -> bool:
