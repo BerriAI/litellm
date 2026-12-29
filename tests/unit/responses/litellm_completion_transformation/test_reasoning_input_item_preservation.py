@@ -594,8 +594,19 @@ class TestEncryptedReasoningRoundTrip:
         ][1] == own_turn
 
     @pytest.mark.parametrize("ends_in_a_client_tool_call", [True, False], ids=["then_function_call", "search_only"])
+    @pytest.mark.parametrize(
+        ("model", "custom_llm_provider", "reads_the_whole_turn"),
+        [
+            ("claude-opus-5-6", "anthropic", True),
+            ("claude-opus-5-6", "vertex_ai", True),
+            ("us.anthropic.claude-opus-5-6", "bedrock", False),
+            ("invoke/us.anthropic.claude-opus-5-6", "bedrock", False),
+            ("anthropic.claude-opus-5-6", "bedrock_mantle", False),
+        ],
+        ids=["anthropic", "vertex_ai", "bedrock_converse", "bedrock_invoke", "bedrock_mantle"],
+    )
     def test_an_older_models_text_ahead_of_a_hosted_search_keeps_one_block_per_reasoning_item(
-        self, ends_in_a_client_tool_call: bool
+        self, model: str, custom_llm_provider: str, reads_the_whole_turn: bool, ends_in_a_client_tool_call: bool
     ) -> None:
         first, second = (
             [
@@ -605,7 +616,7 @@ class TestEncryptedReasoningRoundTrip:
             for texts in (("Ask the wiki.", "Read its answer."), ("Read the results.", "Sum up."))
         )
         request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-            model="claude-opus-5-6",
+            model=model,
             input=[
                 {"role": "user", "content": "Ask the wiki, search the web, then record the result."},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(first)},
@@ -634,18 +645,24 @@ class TestEncryptedReasoningRoundTrip:
                     {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
                 ]
             },
-            custom_llm_provider="anthropic",
+            custom_llm_provider=custom_llm_provider,
         )
-        assert list(
+        sent_blocks: Final = list(
             chain.from_iterable(
                 message.get("thinking_blocks") or ()
                 for message in request["messages"]
                 if message["role"] == "assistant"
             )
-        ) == [*first[-1:], *second[-1:]], (
-            "a remote MCP step may sit between an older model's blocks in a turn with a tool step, "
-            "so each reasoning item resends only its newest block"
         )
+        if reads_the_whole_turn:
+            assert sent_blocks == [*first[-1:], *second[-1:]], (
+                "a remote MCP step may sit between an older model's blocks in a turn with a tool step, "
+                "so each reasoning item resends only its newest block"
+            )
+        else:
+            assert sent_blocks == (
+                [*first, *second[-1:]] if ends_in_a_client_tool_call else first[-1:]
+            ), "Bedrock was not run live with a model that binds thinking blocks, so it keeps what it sent before"
 
     def test_an_older_models_text_between_thinking_ahead_of_a_client_tool_call_keeps_one_block_per_reasoning_item(
         self,
