@@ -2,10 +2,11 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Optional, Protocol, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import LiteralString
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -544,6 +545,32 @@ def strict_org_membership_enabled() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
     return general_settings_view().get("strict_organization_membership") is True
+
+
+_ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL: Final = """
+INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role, created_at, updated_at)
+SELECT u.user_id, t.organization_id, $3, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC'
+FROM "LiteLLM_TeamTable" t
+JOIN "LiteLLM_UserTable" u ON u.user_id = ANY($2::text[])
+WHERE t.team_id = $1 AND t.organization_id IS NOT NULL
+ON CONFLICT (user_id, organization_id) DO NOTHING
+"""
+
+
+class _RawStatements(Protocol):
+    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
+
+
+async def add_missing_organization_memberships(db: _RawStatements, team_id: str, user_ids: Sequence[str]) -> int:
+    """Make users an identity provider puts on a team members of its organization, when strict membership is on.
+
+    A user already in the organization keeps their role and budget. Returns how many memberships were added.
+    """
+    if not user_ids or not strict_org_membership_enabled():
+        return 0
+    return await db.execute_raw(
+        _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL, team_id, list(user_ids), LitellmUserRoles.INTERNAL_USER.value
+    )
 
 
 async def caller_org_admin_scope(

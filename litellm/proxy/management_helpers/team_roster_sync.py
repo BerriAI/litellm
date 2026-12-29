@@ -27,6 +27,10 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
 )
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
+from litellm.proxy.management_endpoints.common_utils import (
+    add_missing_organization_memberships,
+    strict_org_membership_enabled,
+)
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     _persist_deleted_verification_tokens,  # pyright: ignore[reportPrivateUsage]  # same audit path /key/delete uses
 )
@@ -38,6 +42,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
 from litellm.proxy.management_helpers.access_group_team_sync import (
     DETACH_TEAM_FROM_USERS_SQL,
     TEAM_ADVISORY_LOCK_SQL,
+    USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL,
     USER_ROWS_LOCK_SQL,
 )
 from litellm.proxy.management_helpers.utils import reject_budget_windows
@@ -364,6 +369,12 @@ async def _settle_caches(
     await broadcast_evictions(cache_keys=evicted)
 
 
+async def _lock_user_rows(tx: "Prisma", user_ids: Sequence[str]) -> None:
+    _ = await tx.query_raw(
+        USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL if strict_org_membership_enabled() else USER_ROWS_LOCK_SQL, user_ids
+    )
+
+
 async def sync_team_roster(
     prisma_client: PrismaClient,
     team_id: str,
@@ -382,9 +393,10 @@ async def sync_team_roster(
     means a user the plan adds has no row. Neither writes anything. A delta naming nobody
     changes nothing, so it reads the team from the writer without the lock or a transaction,
     and a plan already matching the roster writes nothing and leaves every cache entry in
-    place. Every user row the plan touches is locked through ``USER_ROWS_LOCK_SQL`` before
+    place. Every user row the plan touches is locked, in ``USER_ROWS_LOCK_SQL`` order, before
     the first write. A member the plan names who is already on the roster while their
-    ``teams`` array lacks the team gets the team pushed back onto it.
+    ``teams`` array lacks the team gets the team pushed back onto it. With strict
+    organization membership on, both are also made members of the team's organization.
     """
     if _changes_nothing(plan):
         return await _unchanged_roster(prisma_client, team_id)
@@ -401,10 +413,11 @@ async def sync_team_roster(
             to_restore: Final = await _members_missing_team(tx, team_id, sorted(_confirmed_members(plan, roster_ids)))
             if not to_add and not to_remove and not to_restore:
                 return RosterSync(team=team, added=frozenset(), removed=frozenset())
-            await tx.query_raw(USER_ROWS_LOCK_SQL, sorted(to_add | to_remove | to_restore))
+            await _lock_user_rows(tx, sorted(to_add | to_remove | to_restore))
             added: Final = await _add_members(tx, team, sorted(to_add), user_api_key_dict, litellm_proxy_admin_name)
             if isinstance(added, MembersMissing):
                 return added
+            _ = await add_missing_organization_memberships(tx, team_id, sorted(to_add | to_restore))
             await _restore_team_on_members(tx, team_id, sorted(to_restore))
             removal: Final = await _remove_members(tx, prisma_client, team_id, sorted(to_remove), user_api_key_dict)
             after: Final = (*(member for member in roster if member.user_id not in to_remove), *added)

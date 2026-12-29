@@ -64,6 +64,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
+from litellm.proxy.management_endpoints.common_utils import add_missing_organization_memberships
 from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
@@ -2790,6 +2791,8 @@ async def _restore_team_on_roster_member(user_id: str, team_id: str) -> None:
             where={"user_id": user_id, "NOT": {"teams": {"has": team_id}}},
             data={"teams": {"push": [team_id]}},
         )
+        if restored:
+            _ = await add_missing_organization_memberships(tx, team_id, (user_id,))
     if restored:
         from litellm.proxy.proxy_server import user_api_key_cache
 
