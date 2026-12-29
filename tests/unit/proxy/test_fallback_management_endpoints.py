@@ -899,6 +899,23 @@ class TestFallbackRoutesResolveTheirRepository:
             "fallback_type": "general",
         }
 
+    @pytest.mark.parametrize("path", ["provider/team-primary", "provider%2Fteam-primary"])
+    def test_qualified_model_read_and_delete_keep_the_unqualified_rule(
+        self, stored: _StoredRouterSettings, path: str
+    ) -> None:
+        model: Final = "provider/team-primary"
+        stored.written_by_another_instance({"fallbacks": [TEAM_RULE, {model: ["team-fallback"]}]})
+        app.dependency_overrides[get_database] = lambda: Database(prisma=stored.prisma_client, native=NATIVE)
+        client: Final = TestClient(app)
+
+        read: Final = client.get(f"/fallback/{path}")
+        assert read.status_code == 200, read.text
+        assert read.json() == {"model": model, "fallback_models": ["team-fallback"], "fallback_type": "general"}
+        deleted: Final = client.delete(f"/fallback/{path}")
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["model"] == model
+        assert stored.stored_fallbacks() == [TEAM_RULE]
+
     def test_a_read_without_a_database_answers_from_the_router(self, stored: _StoredRouterSettings) -> None:
         stored.written_by_another_instance({"fallbacks": [TEAM_RULE]})
         app.dependency_overrides[get_database] = lambda: None
