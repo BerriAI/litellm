@@ -108,20 +108,35 @@ def test_the_budget_of_an_organization_the_replica_has_not_received_yet_still_ca
     assert accepted.status_code == 200, accepted.text
 
 
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("path", ("/key/generate", "/key/service-account/generate"))
-def test_a_key_joins_its_teams_organization_before_the_replica_receives_either(lagging: Gateway, path: str) -> None:
-    organization: Final = _new_organization(lagging)
-    team: Final = string_value(lagging.post("/team/new", {"organization_id": organization})["team_id"])
-
-    response: Final = lagging.request(
-        "POST", path, {"team_id": team, "metadata": {"service_account_id": f"integration-{uuid.uuid4().hex}"}}
-    )
+def _assert_a_new_key_joins(lagging: Gateway, path: str, *, team: str, organization: str) -> None:
+    response: Final = lagging.request("POST", path, {"team_id": team})
 
     assert response.status_code == 200, response.text
     assert lagging.rows(
         'SELECT team_id FROM "LiteLLM_VerificationToken" WHERE organization_id = %s', (organization,)
     ) == [{"team_id": team}]
+
+
+@pytest.mark.timeout(240)
+def test_a_key_joins_the_organization_of_a_new_team_before_the_replica_receives_either(lagging: Gateway) -> None:
+    organization: Final = _new_organization(lagging)
+    team: Final = string_value(lagging.post("/team/new", {"organization_id": organization})["team_id"])
+
+    _assert_a_new_key_joins(lagging, "/key/generate", team=team, organization=organization)
+
+
+@pytest.mark.timeout(240)
+def test_a_service_account_key_joins_the_new_organization_its_team_just_moved_to(
+    gateway: Gateway, lagging: Gateway
+) -> None:
+    team: Final = f"integration-{uuid.uuid4().hex}"
+    with gateway.scenario() as replicated:
+        lagging.post("/team/new", {"team_id": team})
+        replicated.team(team_id=team)
+        organization: Final = _new_organization(lagging)
+        lagging.post("/team/update", {"team_id": team, "organization_id": organization})
+
+        _assert_a_new_key_joins(lagging, "/key/service-account/generate", team=team, organization=organization)
 
 
 @pytest.mark.timeout(240)
