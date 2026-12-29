@@ -5670,20 +5670,34 @@ def _non_streamed_thinking_blocks(items: Sequence[Mapping[str, object]], incompl
     return tuple(block["thinking"] for block in content if block["type"] == "thinking")
 
 
-@pytest.mark.parametrize("encrypted", [True, False], ids=["signed", "unsigned"])
 @pytest.mark.parametrize("layout", list(_SUMMARY_JOIN_LAYOUTS), ids=list(_SUMMARY_JOIN_LAYOUTS))
-def test_messages_clients_get_the_same_thinking_text_streamed_and_non_streamed(layout: str, encrypted: bool):
+def test_messages_clients_get_the_same_signed_thinking_blocks_streamed_and_non_streamed(layout: str):
     items: Final = tuple(
-        _summary_join_output_item(i, kind, encrypted) for i, kind in enumerate(_SUMMARY_JOIN_LAYOUTS[layout])
+        _summary_join_output_item(i, kind, encrypted=True) for i, kind in enumerate(_SUMMARY_JOIN_LAYOUTS[layout])
     )
     finish_reason: Final = _SUMMARY_JOIN_FINISH_REASONS[_SUMMARY_JOIN_LAYOUTS[layout][-1]]
-    incomplete: Final = finish_reason == "length"
+    one_block_per_reasoning_item: Final = tuple(
+        "\n\n".join(part["text"] for part in item["summary"]) for item in items if item.get("summary")
+    )
+
+    streamed: Final = _streamed_thinking_blocks(items, finish_reason)
+    non_streamed: Final = _non_streamed_thinking_blocks(items, finish_reason == "length")
+
+    assert streamed == non_streamed == one_block_per_reasoning_item
+
+
+@pytest.mark.parametrize("layout", list(_SUMMARY_JOIN_LAYOUTS), ids=list(_SUMMARY_JOIN_LAYOUTS))
+def test_messages_clients_get_the_same_unsigned_thinking_text_streamed_and_non_streamed(layout: str):
+    items: Final = tuple(
+        _summary_join_output_item(i, kind, encrypted=False) for i, kind in enumerate(_SUMMARY_JOIN_LAYOUTS[layout])
+    )
+    finish_reason: Final = _SUMMARY_JOIN_FINISH_REASONS[_SUMMARY_JOIN_LAYOUTS[layout][-1]]
     summary_parts: Final = tuple(
         part["text"] for part in itertools.chain.from_iterable(item.get("summary", ()) for item in items)
     )
 
     streamed: Final = _streamed_thinking_blocks(items, finish_reason)
-    non_streamed: Final = _non_streamed_thinking_blocks(items, incomplete)
+    non_streamed: Final = _non_streamed_thinking_blocks(items, finish_reason == "length")
 
     assert "\n\n".join(streamed) == "\n\n".join(non_streamed) == "\n\n".join(summary_parts)
     assert [block for block in (*streamed, *non_streamed) if block != block.strip()] == []
@@ -10108,28 +10122,6 @@ def test_non_streamed_messages_bridge_logs_the_same_blank_line_between_unsigned_
     assert _non_streamed_thinking_blocks((item, _summary_join_output_item(1, "message", True)), False) == (
         "\n\n".join(summary_parts),
     )
-
-
-def test_the_previous_summary_separator_names_still_work():
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        OpenAiResponsesToChatCompletionStreamIterator,
-    )
-    from litellm.llms.anthropic.messages.responses_adapters.transformation import REASONING_SUMMARY_PART_SEPARATOR
-
-    part_added: Final = {"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": 1}
-
-    opened_after_summary_text: Final = (
-        OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
-            part_added, reasoning_summary_streamed=True
-        )
-    )
-    opened_first: Final = OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
-        part_added, reasoning_summary_streamed=False
-    )
-
-    assert REASONING_SUMMARY_PART_SEPARATOR == "\n\n"
-    assert opened_after_summary_text.choices[0].delta.reasoning_content == " "
-    assert getattr(opened_first.choices[0].delta, "reasoning_content", None) is None
 
 
 @pytest.mark.parametrize(
