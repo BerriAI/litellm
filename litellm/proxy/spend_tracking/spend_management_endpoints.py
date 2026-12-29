@@ -3156,6 +3156,7 @@ async def ui_view_spend_logs(
             _order_expr = order_column
 
         joined_conditions: Final = " AND ".join(sql_conditions)
+        _flat_tie_break: Final = "" if order_column == "startTime" else f", request_id {_sql_dir}"
         session_grouping: Final = group_by_session is True and not is_search_lookup
         count_group_clause: Final = f"GROUP BY {_SESSION_GROUP_KEY_SQL}" if session_grouping else ""
         count_query: Final = f"""
@@ -3209,7 +3210,7 @@ async def ui_view_spend_logs(
                 {_SPEND_LOG_LIST_COLUMNS}
             FROM "LiteLLM_SpendLogs"
             WHERE {joined_conditions}
-            ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}, request_id {_sql_dir}
+            ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}{_flat_tie_break}
             LIMIT ${p} OFFSET ${p + 1}
         """
         )

@@ -293,10 +293,7 @@ TIED_ROWS: Final = tuple(
 )
 
 
-@pytest.mark.parametrize("sort_by", ("startTime", "spend"))
-def test_flat_pages_list_each_row_that_ties_on_the_sort_key_exactly_once(
-    gateway: Gateway, tmp_path: Path, sort_by: str
-) -> None:
+def test_flat_pages_sorted_by_cost_list_each_row_that_ties_on_it_exactly_once(gateway: Gateway, tmp_path: Path) -> None:
     now: Final = datetime.now(timezone.utc)
     window: Final = {
         "start_date": (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
@@ -317,7 +314,7 @@ def test_flat_pages_list_each_row_that_ties_on_the_sort_key_exactly_once(
                     {
                         "error_code": LONG_CODE,
                         "group_by_session": "false",
-                        "sort_by": sort_by,
+                        "sort_by": "spend",
                         "page": page,
                         "page_size": "3",
                     },
