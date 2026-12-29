@@ -2848,6 +2848,32 @@ async def test_progress_note_streams_as_its_own_commentary_message_ahead_of_the_
     assert [item.id for item in completed.response.output] == [event.item.id for event in added]
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_completed_response_carries_the_note_only_in_its_commentary_message(sync_mode: bool) -> None:
+    citation: Final = {"type": "url_citation", "start_index": 0, "end_index": 3, "url": "https://x.example", "title": "X"}
+    iterator: Final = _build_iterator(
+        [
+            _with_provider_fields(_chunk("It is "), {"commentary": "Let me check.", "phase": "final_answer"}),
+            _with_provider_fields(_chunk("sunny.", finish_reason="stop"), {"commentary_annotations": [citation]}),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    response_fields: Final = completed.response.model_dump().get("provider_specific_fields") or {}
+    assert {"commentary", "commentary_annotations"} & set(response_fields) == set()
+    assert response_fields.get("phase") == "final_answer"
+    assert [
+        [part["text"] for part in item.model_dump()["content"]]
+        for item in completed.response.output
+        if getattr(item, "phase", None) == "commentary"
+    ] == [["Let me check."]]
+
+
 @pytest.mark.parametrize(
     "chunks, notes",
     [

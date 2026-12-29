@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
+from litellm.litellm_core_utils.prompt_templates.common_utils import COMMENTARY_FIELDS
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
@@ -1231,7 +1232,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             provider_specific_fields: Final = cast(  # cast-ok: provider fields are stored as a mutable mapping
                 dict[str, object], response_hidden_params.setdefault("provider_specific_fields", {})
             )
-            provider_specific_fields.update(self._accumulated_provider_specific_fields)
+            provider_specific_fields.update(
+                {
+                    key: value
+                    for key, value in self._accumulated_provider_specific_fields.items()
+                    if key not in COMMENTARY_FIELDS
+                }
+            )
         return response
 
     @staticmethod
