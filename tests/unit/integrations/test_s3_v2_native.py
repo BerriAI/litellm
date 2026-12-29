@@ -966,6 +966,31 @@ async def test_the_native_opt_out_matches_should_run_callback(
     assert len(bucket.puts()) == int(expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_fields", "logged"),
+    [pytest.param({"no-log": True}, False, id="no-log-request"), pytest.param({}, True, id="ordinary-request")],
+)
+async def test_redact_mode_still_keeps_a_no_log_request_out_of_s3(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, client_fields: dict[str, object], logged: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    logger: Final = await _logger(monkeypatch, bucket, {})
+    kwargs: Final = {
+        "litellm_params": {
+            "no-log": False,
+            "proxy_server_request": {"headers": {}, "body": {"model": "gpt-4o", **client_fields}},
+        },
+        "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+        "standard_logging_object": _payload(),
+    }
+
+    await _log_native(logger, kwargs)
+    await logger.flush_queue()
+
+    assert (s3_v2.legacy_should_log(kwargs), len(bucket.puts())) == (logged, int(logged))
+
+
 async def _until_queued(logger: S3Logger) -> None:
     for _ in range(100):
         if logger.sink.queued_keys():
@@ -1616,8 +1641,10 @@ async def test_an_org_destination_is_laid_over_the_proxys_params_as_literal_valu
         ),
         ({"s3_server_side_encryption": "aws:kms"}, ("aws:kms", None), ("aws:kms", None)),
         ({"s3_server_side_encryption": "AES256", "s3_sse_kms_key_id": "kms-1"}, ("AES256", None), ("AES256", None)),
+        ({"s3_server_side_encryption": True, "s3_sse_kms_key_id": "kms-1"}, ("aws:kms", "kms-1"), (None, None)),
+        ({"s3_server_side_encryption": "aws:kms", "s3_sse_kms_key_id": 1}, ("aws:kms", None), ("aws:kms", None)),
     ],
-    ids=["key", "algorithm-and-key", "algorithm", "aes-ignores-key"],
+    ids=["key", "algorithm-and-key", "algorithm", "aes-ignores-key", "ignored-algorithm", "ignored-key"],
 )
 async def test_an_org_bucket_is_not_encrypted_with_the_proxys_kms_key(
     bucket: FakeBucket,

@@ -2648,31 +2648,34 @@ async def test_a_response_created_without_a_virtual_key_bills_into_its_teams_lan
 
 
 @pytest.mark.asyncio
-async def test_a_key_that_disabled_a_callback_has_its_charge_logged_wherever_its_own_requests_are(
+async def test_a_key_that_disabled_a_callback_keeps_its_charge_from_that_callback_alone(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A key's stored list of disabled callbacks must treat the billed charge like that key's own requests, or
-    a project that shows the key's requests at $0 never shows the charge they add up to."""
+    the destination the admin turned off for the key still receives its charge."""
     import litellm
     from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "premium_user", True)
     langfuse: Final = _recording_langfuse()
+    capture: Final = _spend_capture_logger()
+    monkeypatch.setitem(CustomLoggerRegistry.CALLBACK_CLASS_STR_TO_CLASS_TYPE, "langfuse", type(langfuse))
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [langfuse])
     monkeypatch.setattr(litellm, "success_callback", [])
-    monkeypatch.setattr(litellm, "_async_success_callback", [langfuse])
-    creator: Final = _CreatorLogging(
+    monkeypatch.setattr(litellm, "_async_success_callback", [langfuse, capture])
+    disabled: Final = _CreatorLogging(
         key_row=_key_row({"litellm_disabled_callbacks": ["langfuse"]}), team_row=_team_row({}), default_team_settings=()
     )
 
-    await _log_a_request_from(creator)
-    request_events: Final = langfuse.events
-    await _bill_through_a_priced_deployment(_terminal_response(), key_row=creator.key_row)
-    billed_events: Final = langfuse.events[len(request_events) :]
+    await _log_a_request_from(disabled)
+    await _bill_through_a_priced_deployment(_terminal_response(), key_row=disabled.key_row)
+    assert langfuse.events == ()
+    assert capture.payloads[-1]["response_cost"] == pytest.approx(_PRICED_COST)
 
-    assert len(billed_events) == len(request_events)
-    assert all(cost == pytest.approx(_PRICED_COST) for cost, _ in billed_events)
+    await _bill_through_a_priced_deployment(_terminal_response(), key_row=_key_row({}))
+    assert [cost for cost, _ in langfuse.events] == [pytest.approx(_PRICED_COST)]
 
 
 @pytest.mark.asyncio
