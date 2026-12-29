@@ -2,6 +2,7 @@
 Test the audio utils functionality in litellm_core_utils/audio_utils/utils.py
 """
 
+import asyncio
 import base64
 import io
 import os
@@ -13,10 +14,13 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import mock_open, patch
 
+import httpx
 import numpy as np
 import pytest
+import respx
 import soundfile as sf
 
+import litellm
 from litellm.litellm_core_utils.audio_utils.utils import (
     AUDIO_BYTES_PER_TOKEN,
     AUDIO_TOKENS_PER_SECOND,
@@ -382,6 +386,49 @@ class TestProcessAudioFile:
 
         assert result.filename == "audio.wav"
         assert result.content_type == "audio/wav"
+
+
+_WAV_UPLOAD: Final = base64.b64decode(_encoded_audio(1, 8000, 1, "WAV"))
+
+
+@pytest.mark.parametrize("in_tuple", [False, True])
+def test_process_audio_file_reads_the_whole_file_after_an_earlier_attempt_read_it(in_tuple: bool) -> None:
+    upload: Final = io.BytesIO(_WAV_UPLOAD)
+    upload.read()
+
+    assert process_audio_file(("a.wav", upload) if in_tuple else upload).file_content == _WAV_UPLOAD
+
+
+def test_transcription_fallback_to_another_provider_sends_the_whole_audio_file(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failed: Final = respx_mock.post(host="first.internal").mock(return_value=httpx.Response(503, json={}))
+    fallback: Final = respx_mock.post(host="second.internal").mock(
+        return_value=httpx.Response(
+            200,
+            json={"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}},
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": model, "api_key": "unused", "api_base": f"https://{name}.internal"},
+            }
+            for name, model in (("first", "openai/whisper-1"), ("second", "deepgram/nova-3"))
+        ],
+        fallbacks=[{"first": ["second"]}],
+        num_retries=0,
+    )
+    upload: Final = io.BytesIO(_WAV_UPLOAD)
+    upload.name = "a.wav"
+
+    response: Final = asyncio.run(router.atranscription(model="first", file=upload))
+
+    assert _WAV_UPLOAD in failed.calls.last.request.content
+    assert fallback.calls.last.request.content == _WAV_UPLOAD
+    assert response.text == "hi"
 
 
 class TestCalculateRequestDuration:

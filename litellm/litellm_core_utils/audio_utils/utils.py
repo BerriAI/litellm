@@ -128,6 +128,8 @@ def process_audio_file(audio_file: FileTypes) -> ProcessedAudioFile:
                     file_content = f.read()
             elif hasattr(content, "read"):
                 # File-like object
+                if hasattr(content, "seek"):
+                    content.seek(0)
                 file_content = content.read()
                 if hasattr(content, "seek"):
                     content.seek(0)
@@ -138,6 +140,8 @@ def process_audio_file(audio_file: FileTypes) -> ProcessedAudioFile:
     elif hasattr(audio_file, "read") and not isinstance(audio_file, (str, bytes, bytearray, tuple, os.PathLike)):
         # File-like object (IO) - check this after all other types
         filename = getattr(audio_file, "name", "audio.wav")
+        if hasattr(audio_file, "seek"):
+            audio_file.seek(0)
         file_content = audio_file.read()
         # Reset file pointer if possible
         if hasattr(audio_file, "seek"):
