@@ -29,6 +29,7 @@ class BatchInputFileSummary(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(frozen=True)
 
     row_groups: tuple[BatchInputRowGroup, ...]
+    too_many_row_models: bool = False
 
 
 class LiteLLM_ManagedFileTable(LiteLLMPydanticObjectBase):

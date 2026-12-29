@@ -17,7 +17,6 @@ Quick summary:
 - async_log_success_event() fires on GET /v1/batches/{id} (batch completion)
 """
 
-import asyncio
 import itertools
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -66,8 +65,10 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     resolve_batch_enqueued_token_scopes,
 )
 from litellm.proxy.hooks.batch_input_file_summary import (
+    MAX_BATCH_ROW_MODELS,
     UploadReadability,
     copy_readabilities,
+    run_batch_file_count,
     size_estimate_summary,
     summarize_batch_input,
     uploaded_file_readability,
@@ -187,9 +188,20 @@ def _rows_were_rewritten_on_upload(input_file_id: str) -> bool:
 
 
 def _usage_of(
-    summary: BatchInputFileSummary, routing_alias_by_row_model: Mapping[str, str], output_floor: int
+    file_id: str,
+    summary: BatchInputFileSummary,
+    routing_alias_by_row_model: Mapping[str, str],
+    output_floor: int,
 ) -> tuple[BatchFileUsage, frozenset[str]]:
     """The batch's usage under this caller's limits, and the models its rows name, read from a row count."""
+    if summary.too_many_row_models:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Batch input file {file_id} names more than {MAX_BATCH_ROW_MODELS} different models, so LiteLLM "
+                "did not create the batch. Split its rows into files that each name fewer models."
+            ),
+        )
     named: Final = tuple(
         (
             tuple(dict.fromkeys((routing_alias_by_row_model.get(group.row_model, group.row_model), group.row_model))),
@@ -1385,7 +1397,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 estimate_row_model=next(iter(alias_by_deployment_row_model), routing_model),
             )
             usage, models = _usage_of(
-                summary, routing_alias_by_row_model, no_max_tokens_output_floor(min_configured_otpm_limit)
+                file_id, summary, routing_alias_by_row_model, no_max_tokens_output_floor(min_configured_otpm_limit)
             )
 
             # Validate every model named in the batch JSONL against the
@@ -1453,7 +1465,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         if readability != "never_served":
             downloaded: Final = await _downloaded_batch_input(provider_file_id, fetch_kwargs, user_api_key_dict)
             if not isinstance(downloaded, Exception):
-                return await asyncio.to_thread(_summary_of_content, file_id, downloaded)
+                return await run_batch_file_count(_summary_of_content, file_id, downloaded)
             if readability == "served":
                 raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
         return _size_estimate(
@@ -1641,7 +1653,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if _estimated_when_unread(readabilities):
                 return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
-        return await asyncio.to_thread(_summary_of_content, file_id, file_content)
+        return await run_batch_file_count(_summary_of_content, file_id, file_content)
 
     async def _batch_limits_apply(
         self,

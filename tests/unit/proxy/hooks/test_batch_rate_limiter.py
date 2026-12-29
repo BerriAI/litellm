@@ -26,6 +26,7 @@ from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.constants import BATCH_TPD_WINDOW_SECONDS
 from litellm.models.managed_files import BatchInputFileSummary
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.batch_input_file_summary import MAX_BATCH_ROW_MODELS
 from litellm.proxy.hooks.batch_rate_limiter import (
     BatchFileUsage,
     PROXY_BatchRateLimiter,
@@ -2563,3 +2564,55 @@ def test_a_model_draws_from_the_wildcard_routes_pool_only_when_no_named_entry_se
         ]
     )
     assert batch_pool_group_of(model, str, lambda name: wildcard_route_of(router, name)) == pool_group
+
+
+def _rows_each_naming_its_own_model(count: int) -> tuple[_BatchLine, ...]:
+    return tuple(
+        _BatchLine(
+            custom_id=f"request-{i}",
+            method="POST",
+            url="/v1/chat/completions",
+            body=_BatchBody(model=f"model-{i}", messages=(ChatCompletionUserMessage(role="user", content="hi"),)),
+        )
+        for i in range(count)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_served_file_naming_more_models_than_the_cap_is_refused_under_a_limit(openai_files: respx.MockRouter):
+    _serve_file(openai_files, "file-many-models", _rows_each_naming_its_own_model(MAX_BATCH_ROW_MODELS + 1))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key-many-models", tpm_limit=10_000_000),
+            cache=DualCache(),
+            data=dict(_create_batch_data("file-many-models")),
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert f"names more than {MAX_BATCH_ROW_MODELS} different models" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_file_whose_upload_named_too_many_models_is_refused_under_a_limit(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    file_id: Final = _gemini_managed_file_id("too-many-models")
+    refused_download: Final = await _install_gemini_managed_file(
+        openai_files, monkeypatch, file_id, BatchInputFileSummary(row_groups=(), too_many_row_models=True)
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(10_000_000),
+            cache=DualCache(),
+            data={"input_file_id": file_id},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert f"names more than {MAX_BATCH_ROW_MODELS} different models" in str(refused.value.detail)
+    assert not refused_download.called

@@ -85,6 +85,7 @@ from litellm.proxy._types import (
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.hooks.batch_input_file_summary import (
     deployment_model_counted_at_upload,
+    run_batch_file_count,
     summarize_upload_to_deployment,
 )
 from litellm.proxy.litellm_pre_call_utils import (
@@ -2894,7 +2895,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             model_mappings=model_mappings,
             user_api_key_dict=user_api_key_dict,
             batch_input_summary=(
-                await asyncio.to_thread(summarize_upload_to_deployment, create_file_request, counted_model)
+                await run_batch_file_count(summarize_upload_to_deployment, create_file_request, counted_model)
                 if counted_model is not None
                 else None
             ),

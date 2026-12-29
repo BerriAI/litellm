@@ -1,11 +1,16 @@
+import asyncio
+import contextvars
+import functools
 import io
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
 
 from pydantic import TypeAdapter
+from typing_extensions import TypeVarTuple, Unpack
 
 import litellm
 from litellm.batches.batch_utils import (
@@ -30,6 +35,19 @@ if TYPE_CHECKING:
 _DECODED_JSON: Final = TypeAdapter(object)
 _BATCH_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OUTPUT_CAP_FIELDS: Final = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+MAX_BATCH_ROW_MODELS: Final = 1000
+_BATCH_FILE_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-file-count")
+
+_Args = TypeVarTuple("_Args")
+_R = TypeVar("_R")
+
+
+async def run_batch_file_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
+    """Run a batch file count on its own threads, since the default executor's are the ones every completion call
+    waits for."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _BATCH_FILE_COUNTER, functools.partial(contextvars.copy_context().run, count, *args)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,10 +153,12 @@ def _counted_row(raw_line: bytes, count_row: Callable[[Mapping[str, object]], in
     )
 
 
-def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally]:
+def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally] | None:
     tallies: Final[dict[str | None, _Tally]] = {}  # mutable-ok: one accumulator keeps the count linear in rows
     for row in rows:
         tallies[row.row_model] = tallies.get(row.row_model, _Tally()).plus(row)
+        if len(tallies) > MAX_BATCH_ROW_MODELS:
+            return None
     return MappingProxyType(tallies)
 
 
@@ -153,6 +173,8 @@ def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> Bat
     tallies: Final = _tallies_by_model(
         _counted_row(raw_line, count_row) for raw_line in iter_batch_input_lines(content)
     )
+    if tallies is None:
+        return BatchInputFileSummary(row_groups=(), too_many_row_models=True)
     return BatchInputFileSummary(
         row_groups=tuple(
             BatchInputRowGroup(

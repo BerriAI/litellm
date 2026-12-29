@@ -1,6 +1,9 @@
+import asyncio
 import io
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
 import pytest
@@ -10,10 +13,12 @@ from litellm.models.managed_files import BatchInputRowGroup
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
     _COUNT_AT_UPLOAD_MAX_BYTES,
+    MAX_BATCH_ROW_MODELS,
     copy_readabilities,
     deployment_model_counted_at_upload,
     summarize_batch_input,
     summarize_upload_to_deployment,
+    run_batch_file_count,
     summarize_uploaded_batch_input,
 )
 from litellm.types.llms.openai import BatchInputFormat
@@ -202,7 +207,7 @@ def _seconds_to_count(rows: int, distinct_models: bool) -> float:
                 "method": "POST",
                 "url": "/v1/chat/completions",
                 "body": {
-                    "model": f"model-{index}" if distinct_models else "model-0",
+                    "model": f"model-{index % MAX_BATCH_ROW_MODELS}" if distinct_models else "model-0",
                     "messages": [{"role": "user", "content": "hi"}],
                 },
             }
@@ -219,3 +224,50 @@ def test_counting_a_file_costs_about_the_same_however_many_models_its_rows_name(
     every_row_its_own: Final = _seconds_to_count(10_000, distinct_models=True)
 
     assert every_row_its_own < 2.5 * one_model
+
+
+def _rows_naming(models: int) -> bytes:
+    return "\n".join(
+        json.dumps(
+            {
+                "custom_id": str(index),
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {"model": f"model-{index}", "messages": [{"role": "user", "content": "hi"}]},
+            }
+        )
+        for index in range(models)
+    ).encode()
+
+
+def test_a_file_naming_up_to_the_model_cap_keeps_a_group_per_model():
+    summary: Final = summarize_batch_input(_rows_naming(MAX_BATCH_ROW_MODELS), BatchInputFormat.OPENAI)
+
+    assert not summary.too_many_row_models
+    assert len(summary.row_groups) == MAX_BATCH_ROW_MODELS
+
+
+def test_an_upload_naming_more_models_than_the_cap_stores_only_that_it_is_over():
+    summary: Final = summarize_uploaded_batch_input(
+        ("rows.jsonl", _rows_naming(MAX_BATCH_ROW_MODELS + 1), "application/jsonl")
+    )
+
+    assert summary is not None
+    assert summary.too_many_row_models
+    assert summary.row_groups == ()
+
+
+@pytest.mark.asyncio
+async def test_batch_file_counts_leave_the_threads_completion_calls_wait_for_free():
+    loop: Final = asyncio.get_running_loop()
+    default_threads: Final = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(default_threads)
+    release: Final = threading.Event()
+    counts: Final = tuple(asyncio.create_task(run_batch_file_count(release.wait)) for _ in range(3))
+    await asyncio.sleep(0)
+    try:
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "ran"), timeout=2) == "ran"
+    finally:
+        release.set()
+        await asyncio.gather(*counts)
+        default_threads.shutdown()
