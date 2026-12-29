@@ -145,8 +145,11 @@ def _flat_cost_per_image(
     dimensions: Final = _image_dimensions(image)
     if dimensions is None or output_cost_per_pixel is None:
         return output_cost_per_image
-    width, height = dimensions
-    megapixels: Final = ceil(width * height / FAL_PIXELS_PER_MEGAPIXEL)
+    return _per_pixel_cost(dimensions, output_cost_per_pixel)
+
+
+def _per_pixel_cost(dimensions: tuple[int, int], output_cost_per_pixel: float) -> float:
+    megapixels: Final = ceil(dimensions[0] * dimensions[1] / FAL_PIXELS_PER_MEGAPIXEL)
     return output_cost_per_pixel * FAL_PIXELS_PER_MEGAPIXEL * megapixels
 
 
@@ -222,6 +225,14 @@ def _pixel_area_cost_per_image(
     return next((float(rate) for rate in rates if isinstance(rate, (int, float))), None)
 
 
+def _entry_with_deployment_prices(
+    entry: Mapping[str, object] | None, deployment_prices: Mapping[str, object] | None
+) -> Mapping[str, object] | None:
+    if entry is None or deployment_prices is None:
+        return entry
+    return None if deployment_prices.keys() & _PIXEL_AREA_OVERRIDE_FIELDS else {**entry, **deployment_prices}
+
+
 def _sized_cost_per_image(
     model: str, entry: Mapping[str, object] | None, image: object, optional_params: Mapping[str, object]
 ) -> float | None:
@@ -267,15 +278,25 @@ def _requested_image_count(request_body: Mapping[str, object]) -> int:
     return num_images if type(num_images) is int and num_images > 0 else 1
 
 
+def _registered_cost_per_pixel(model: str, entry: Mapping[str, object]) -> float | None:
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}"))
+    cost: Final = entry.get("output_cost_per_pixel") if "output_cost_per_pixel" in registered else None
+    return float(cost) if isinstance(cost, (int, float)) else None
+
+
 def _passthrough_cost_per_image(
     model: str, entry: Mapping[str, object], request_body: Mapping[str, object]
 ) -> float | None:
     resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"))
     if resolution_cost is not None:
         return resolution_cost
-    area_cost: Final = _pixel_area_cost_per_image(model, entry, _parse_keyed_dimensions(_keyed_size(request_body)))
+    dimensions: Final = _parse_keyed_dimensions(_keyed_size(request_body))
+    area_cost: Final = _pixel_area_cost_per_image(model, entry, dimensions)
     if area_cost is not None:
         return area_cost
+    per_pixel: Final = _registered_cost_per_pixel(model, entry)
+    if dimensions is not None and per_pixel is not None:
+        return _per_pixel_cost(dimensions, per_pixel)
     cost: Final = entry.get("output_cost_per_image")
     return float(cost) if isinstance(cost, (int, float)) else None
 
@@ -369,10 +390,8 @@ def cost_calculator(
     resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
     if resolution_cost_per_image is not None:
         return resolution_cost_per_image * len(images)
-    catalog_entry: Final = entry if deployment_prices is None else None
-    keyed_costs: Final = tuple(
-        _sized_cost_per_image(normalized_model, catalog_entry, image, params) for image in images
-    )
+    sized_entry: Final = _entry_with_deployment_prices(entry, deployment_prices)
+    keyed_costs: Final = tuple(_sized_cost_per_image(normalized_model, sized_entry, image, params) for image in images)
     if not any(cost is None for cost in keyed_costs):
         return sum(cost for cost in keyed_costs if cost is not None)
     resolved_model_info: Final = resolve_image_model_info(

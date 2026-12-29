@@ -15,7 +15,7 @@ from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_result_cost,
 )
 from litellm.cost.video.pricing import video_generation_cost
-from litellm.types.utils import ImageObject, ImageResponse
+from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 
 @pytest.mark.parametrize(
@@ -485,6 +485,33 @@ def test_operator_per_pixel_price_replaces_the_pixel_area_tiers() -> None:
     assert cost_calculator(
         model=PIXEL_AREA_MODEL, image_response=_image_response_with_dimensions(((2048, 2048),))
     ) == pytest.approx(per_pixel * 2048 * 2048)
+    assert fal_ai_passthrough_cost(
+        PIXEL_AREA_MODEL, {"image_size": {"width": 2048, "height": 2048}, "num_images": 2}
+    ) == pytest.approx(2 * per_pixel * 2048 * 2048)
+
+
+@pytest.mark.usefixtures("pixel_area_rows")
+def test_deployment_per_pixel_price_replaces_the_pixel_area_tiers() -> None:
+    per_pixel: Final = 1e-7
+    assert cost_calculator(
+        model=PIXEL_AREA_MODEL,
+        image_response=_image_response_with_dimensions(((2048, 2048),)),
+        model_info={"output_cost_per_pixel": per_pixel},
+    ) == pytest.approx(per_pixel * 2048 * 2048)
+
+
+@pytest.mark.usefixtures("pixel_area_rows")
+@pytest.mark.parametrize(
+    ("deployment_prices", "expected_2k"),
+    [({"input_cost_per_pixel": 1e-9}, PIXEL_AREA_RATES["2K"]), ({"output_cost_per_image_2K": 0.5}, 0.5)],
+)
+def test_deployment_price_for_another_field_keeps_the_pixel_area_tiers(
+    deployment_prices: ModelInfo, expected_2k: float
+) -> None:
+    sizes: Final = ((2048, 2048), (4096, 4096))
+    assert cost_calculator(
+        model=PIXEL_AREA_MODEL, image_response=_image_response_with_dimensions(sizes), model_info=deployment_prices
+    ) == pytest.approx(expected_2k + PIXEL_AREA_RATES["4K"])
 
 
 def test_passthrough_cost_is_none_only_when_no_price_applies_to_the_request(monkeypatch: pytest.MonkeyPatch):
