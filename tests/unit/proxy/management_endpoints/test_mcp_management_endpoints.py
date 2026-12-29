@@ -40,6 +40,7 @@ from litellm.proxy._types import (
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import (
     mcp_management_endpoints as mgmt_endpoints,
 )
@@ -12276,6 +12277,7 @@ class TestConfigToolsetEndpoints:
         ("caller", "granted", "expected"),
         [
             ("admin", frozenset(), ("database", "triage")),
+            ("role_reader", frozenset(), ("database", "triage")),
             ("restricted_admin", frozenset(), ("database",)),
             ("member", frozenset({"cfg-id", "db-id"}), ("database", "triage")),
             ("member", frozenset({"db-id"}), ("database",)),
@@ -12286,6 +12288,9 @@ class TestConfigToolsetEndpoints:
     ):
         auth: Final = {
             "admin": self._admin(),
+            "role_reader": UserAPIKeyAuth(api_key="sk-reader").with_role_permissions(
+                frozenset({Permission.MCP_TOOLSET_READ})
+            ),
             "restricted_admin": self._admin(["db-id"]),
             "member": UserAPIKeyAuth(api_key="sk-member"),
         }[caller]

@@ -4201,7 +4201,7 @@ if MCP_AVAILABLE:
         """Return toolsets the calling key is allowed to access."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         if Permission.MCP_TOOLSET_READ in held(user_api_key_dict):
-            return await list_mcp_toolsets(prisma_client)
+            return [*await list_mcp_toolsets(prisma_client), *_config_toolsets_in(None)]
         if user_api_key_has_admin_view(user_api_key_dict):
             op: Final = user_api_key_dict.object_permission
             if op is None or not op.mcp_toolsets:
