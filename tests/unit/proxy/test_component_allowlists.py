@@ -56,7 +56,14 @@ if _REPO_ROOT not in sys.path:
 from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
-from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
+from litellm.proxy._lazy_features import (
+    LazyFeature,
+    _lazy_routes,
+    attach_lazy_features,
+    inject_lazy_stubs,
+    lazy_path_filter,
+    loaded_lazy_modules,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
@@ -151,6 +158,36 @@ def test_composed_lifespan_preserves_request_state_and_teardown(
     assert events == (
         ["startup", "request", "request", "shutdown"] if component_lifespan is None else ["startup", "request", "shutdown"]
     )
+
+
+@pytest.mark.parametrize(
+    ("component_lifespan", "serves_inference"),
+    ((None, True), (_gateway_lifespan, True), (_backend_lifespan, False)),
+    ids=("proxy", "gateway", "backend"),
+)
+def test_backend_leaves_lazy_inference_routes_to_the_gateway(
+    monkeypatch: pytest.MonkeyPatch, component_lifespan: Lifespan[Starlette] | None, serves_inference: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    application: Final = FastAPI()
+    attach_lazy_features(application)
+    application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role="proxy_admin")
+    if component_lifespan is not None:
+        application.router.lifespan_context = partial(component_lifespan, lifespan=application.router.lifespan_context)
+
+    def documented() -> frozenset[str]:
+        schema: Final = inject_lazy_stubs({}, loaded_lazy_modules(application), serves=lazy_path_filter(application))
+        return frozenset(schema["paths"])
+
+    gateway_paths: Final = frozenset({"/v1/messages", "/v1/evals", "/anthropic/{endpoint}"})
+    backend_paths: Final = frozenset({"/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list", "/mcp"})
+    with TestClient(application) as client:
+        assert documented() & gateway_paths == (gateway_paths if serves_inference else frozenset())
+        assert backend_paths <= documented()
+        for path in ("/v1/messages", "/v1/messages/count_tokens", "/anthropic/v1/messages"):
+            assert (client.options(path).status_code != 404) is serves_inference, path
+        for path in ("/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list"):
+            assert client.options(path).status_code == 405, path
 
 
 @pytest.mark.parametrize(
