@@ -94,6 +94,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     SCOPE_RESPONSE_KEY,
     MCPHeaderDeadline,
     OAuthScopeResponse,
+    WaitingRequests,
     finish_scope_response,
     header_deadline,
     is_listing_request,
@@ -586,6 +587,8 @@ if MCP_AVAILABLE:
     from mcp.server.lowlevel.server import NotificationOptions
     from mcp.server.lowlevel.server import Server as MCPProtocolServer
     from mcp.server.models import InitializationOptions
+    from mcp.server.streamable_http import REQUEST_CANCELLED
+    from mcp.shared.dispatcher import as_request_id, coerce_request_id
     from mcp.shared.exceptions import MCPError
     from mcp.shared.inbound import InboundLadderRejection, classify_inbound_request, find_duplicated_routing_header
     from mcp.types import (
@@ -784,6 +787,7 @@ if MCP_AVAILABLE:
     # still reading the shared object.
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
     _stateful_session_holders: Final[dict[str, MCPHeaderDeadline]] = {}  # mutable-ok: dropped with the lock
+    _waiting_requests: Final = WaitingRequests()
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
@@ -3128,11 +3132,21 @@ if MCP_AVAILABLE:
 
             try:
                 if session_lock is not None and session_id is not None:
-                    async with session_turn(
-                        session_lock, _stateful_session_holders, session_id, header_deadline(scope)
-                    ):
-                        await _dispatch()
+                    # The routing peek can cut off a large request before its id.
+                    peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES and session_lock.locked()
+                    waiting_body: Final = await peek.full_body() if peek is not None and peek_cut else body
+                    request_id: Final = _request_id(waiting_body)
+                    with _waiting_requests.track(session_id, _correlation_id(request_id)) as cancelled:
+                        async with session_turn(
+                            session_lock, _stateful_session_holders, session_id, header_deadline(scope)
+                        ):
+                            if cancelled.is_set():
+                                await _cancelled_response(request_id)(scope, receive, send)
+                            else:
+                                await _dispatch()
                 else:
+                    if is_cancellation and session_id:
+                        _waiting_requests.cancel(session_id, _correlation_id(_cancelled_request_id(body)))
                     await _dispatch()
             finally:
                 for active_request_session_id in active_request_session_ids:
@@ -3451,6 +3465,26 @@ if MCP_AVAILABLE:
         if not use_stateful or not session_id or method not in ("POST", "DELETE") or is_response or is_cancellation:
             return None
         return _stateful_session_locks.setdefault(session_id, asyncio.Lock())
+
+    def _request_id(body: bytes) -> str | int | None:
+        try:
+            return as_request_id(TypeAdapter(dict[str, object]).validate_json(body).get("id"))
+        except ValueError:
+            return None
+
+    def _cancelled_request_id(body: bytes) -> str | int | None:
+        from mcp.types import CancelledNotification
+
+        return CancelledNotification.model_validate_json(body).params.request_id
+
+    def _correlation_id(request_id: str | int | None) -> str | int | None:
+        return None if request_id is None else coerce_request_id(request_id)
+
+    def _cancelled_response(request_id: str | int | None) -> Response:
+        error: Final = JSONRPCError(
+            jsonrpc="2.0", id=request_id, error=ErrorData(code=REQUEST_CANCELLED, message="Request cancelled")
+        )
+        return Response(error.model_dump_json(by_alias=True, exclude_unset=True), media_type="application/json")
 
     def _is_cancellation_notification(body: bytes) -> bool:
         try:

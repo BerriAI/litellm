@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
@@ -124,6 +124,32 @@ async def session_turn(
         turn.start_turn()
         holders[session_id] = turn  # rebind-ok: records whose turn it is
         yield
+
+
+class WaitingRequests:
+    """Requests waiting for their session's turn, so that one its client cancels meanwhile does not run."""
+
+    def __init__(self) -> None:
+        self._cancelled: dict[tuple[str, str | int], asyncio.Event] = {}  # mutable-ok: only requests in progress
+
+    @contextlib.contextmanager
+    def track(self, session_id: str, request_id: str | int | None) -> Generator[asyncio.Event]:
+        cancelled: Final = asyncio.Event()
+        if request_id is None:
+            yield cancelled
+            return
+        key: Final = (session_id, request_id)
+        self._cancelled[key] = cancelled
+        try:
+            yield cancelled
+        finally:
+            if self._cancelled.get(key) is cancelled:
+                del self._cancelled[key]
+
+    def cancel(self, session_id: str, request_id: str | int | None) -> None:
+        cancelled: Final = self._cancelled.get((session_id, request_id)) if request_id is not None else None
+        if cancelled is not None:
+            cancelled.set()
 
 
 def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
