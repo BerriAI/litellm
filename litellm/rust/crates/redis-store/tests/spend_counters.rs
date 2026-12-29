@@ -8,7 +8,7 @@ use litellm_redis_store::Send as RedisSend;
 use litellm_redis_store::{
     Number, RequestRedis,
     router_cooldowns::RouterCooldowns,
-    spend_counters::{LostSeed, Reading, SpendCounter, SpendCounters},
+    spend_counters::{LostSeed, RESET_FENCE_TTL, Reading, SpendCounter, SpendCounters},
 };
 use litellm_redis_testing::{RedisDeployment, Topology};
 use rstest::rstest;
@@ -16,7 +16,7 @@ use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
 use tokio::runtime::Handle;
 
 const TTL: Duration = Duration::from_secs(60);
-const COMMITTED_TTL: Duration = Duration::from_secs(300);
+const COUNTER_TTL: Duration = Duration::from_secs(300);
 const LONG_DEADLINE: Duration = Duration::from_secs(60);
 
 const READS: [(&str, Number); 4] = [
@@ -229,11 +229,12 @@ async fn resets_and_repairs_write_mains_bytes_with_the_redis_ttl(
             Some(bytes.to_owned())
         );
     }
+    let unreset = team("unreset");
     for (spend, bytes) in SET_MAXES {
-        raw.send(commands::del(&[&counter.key()])).await.unwrap();
-        let repaired = store.set_max(&counter, spend).await.unwrap();
+        raw.send(commands::del(&[&unreset.key()])).await.unwrap();
+        let repaired = store.set_max(&unreset, spend).await.unwrap();
         assert_eq!(
-            raw.send(commands::get::<String>(&counter.key()))
+            raw.send(commands::get::<String>(&unreset.key()))
                 .await
                 .unwrap(),
             Some(bytes.to_owned())
@@ -709,18 +710,17 @@ async fn the_request_sees_its_committed_charge_settle_when_the_deadline_sends_th
 }
 
 #[rstest]
-#[case::committed_twin(committed, 300)]
-#[case::enforcement_counter(std::convert::identity, 60)]
+#[case::committed_twin(committed)]
+#[case::enforcement_counter(std::convert::identity)]
 #[tokio::test]
-async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters_the_redis_ttl(
+async fn every_write_gives_a_counter_the_counter_ttl_over_the_shorter_redis_ttl(
     #[case] counter_of: fn(SpendCounter) -> SpendCounter,
-    #[case] ttl_seconds: u64,
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let raw = connect(&deployment);
     let store = store(Some(connect(&deployment)));
-    store.set_committed_ttl(COMMITTED_TTL);
+    store.set_counter_ttl(COUNTER_TTL);
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
     let [
         incremented,
@@ -761,6 +761,7 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
             Ttl::Expires(remaining) => remaining,
             other => panic!("{} has no TTL: {other:?}", counter.key()),
         };
+    let ttl_seconds = COUNTER_TTL.as_secs();
     assert!(within(remaining(&incremented).await, ttl_seconds));
     assert!(within(remaining(&pipelined).await, ttl_seconds));
     assert!(within(remaining(&post_call).await, ttl_seconds));
@@ -770,16 +771,19 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
 }
 
 #[rstest]
+#[case::committed_twin(committed)]
+#[case::enforcement_counter(std::convert::identity)]
 #[tokio::test]
-async fn a_post_call_charge_moves_a_committed_twins_expiry_out_to_the_committed_ttl(
+async fn a_post_call_charge_moves_a_counters_expiry_out_to_the_counter_ttl(
+    #[case] counter_of: fn(SpendCounter) -> SpendCounter,
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let raw = connect(&deployment);
     let store = store(Some(connect(&deployment)));
-    store.set_committed_ttl(COMMITTED_TTL);
+    store.set_counter_ttl(COUNTER_TTL);
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
-    let counter = committed(team("t"));
+    let counter = counter_of(team("t"));
     raw.send(commands::set(&counter.key(), "1.0", Duration::from_secs(5)))
         .await
         .unwrap();
@@ -787,9 +791,15 @@ async fn a_post_call_charge_moves_a_committed_twins_expiry_out_to_the_committed_
     assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(1.0))]));
     request.flush_post().await;
 
-    assert!(request.tracked_writes_settled());
+    litellm_redis_testing::eventually(async || {
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap()
+            .filter(|total| total.parse::<f64>().ok() == Some(2.0))
+    })
+    .await;
     match raw.send(commands::ttl(&counter.key())).await.unwrap() {
-        Ttl::Expires(remaining) => assert!(within(remaining, COMMITTED_TTL.as_secs())),
+        Ttl::Expires(remaining) => assert!(within(remaining, COUNTER_TTL.as_secs())),
         other => panic!("{} has no TTL: {other:?}", counter.key()),
     }
 }
@@ -829,7 +839,7 @@ async fn without_redis_counters_live_in_memory() {
 }
 
 // Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
-// a plain EVAL, SET EX NX for a seed and one multi-key DEL per chunk
+// a plain EVAL, SET EX NX for a seed after a GET of its reset fence, and one multi-key DEL per chunk
 #[rstest]
 #[tokio::test]
 async fn spend_counters_send_the_commands_main_sends(
@@ -863,14 +873,135 @@ async fn spend_counters_send_the_commands_main_sends(
         .unwrap();
     store.delete(&counters).await.unwrap();
 
-    // commandstats also counts the GET, SET and EXPIRE the set_max script runs inside Redis
+    // commandstats also counts the EXISTS, GET, SET and EXPIRE the set_max script runs inside Redis
     let calls = async |command| support::calls(&deployment, command).await;
     assert_eq!(calls("incrbyfloat").await, 1);
     assert_eq!(calls("expire").await, 2);
     assert_eq!(calls("eval").await, 1);
     assert_eq!(calls("evalsha").await, 0);
+    assert_eq!(calls("exists").await, 1);
     assert_eq!(calls("set").await, 2);
     assert!(calls("mget").await > 0);
-    assert_eq!(calls("get").await, 1);
+    assert_eq!(calls("get").await, 2);
     assert!(calls("del").await > 0);
+}
+
+/// A second pod read the counter before an admin reset it, and its repair lands after the reset.
+#[rstest]
+#[tokio::test]
+async fn a_repair_carrying_the_spend_from_before_a_reset_leaves_the_reset_standing(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let other_pod = store(Some(connect(&deployment)));
+    pod.set_counter_ttl(COUNTER_TTL);
+    other_pod.set_counter_ttl(COUNTER_TTL);
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+    assert!(matches!(
+        other_pod.read(&counter).await.unwrap(),
+        Reading::Redis(Some(spend)) if spend.as_f64() == 20.0
+    ));
+
+    pod.set(&counter, Number::Float(0.0), None).await.unwrap();
+    let repaired = other_pod
+        .set_max(&counter, Number::Float(20.0))
+        .await
+        .unwrap();
+
+    assert_eq!(repaired, Some(Number::Float(0.0)));
+    assert_eq!(
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap(),
+        Some("0.0".to_owned())
+    );
+    assert_eq!(
+        other_pod.get_local(&counter).unwrap(),
+        Some(Number::Float(0.0))
+    );
+}
+
+/// The scheduled budget reset drops the counter instead of zeroing it, so the next read reseeds
+/// from the row; a seed or repair that read the row before the reset must not refill it.
+#[rstest]
+#[tokio::test]
+async fn a_seed_or_repair_carrying_the_spend_from_before_a_reset_cannot_refill_a_dropped_counter(
+    #[values(LostSeed::ReturnSeed, LostSeed::Increment)] lost: LostSeed,
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let other_pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+
+    pod.delete_after_reset(std::slice::from_ref(&counter))
+        .await
+        .unwrap();
+    let seeded = other_pod
+        .seed(&counter, Number::Float(20.0), lost)
+        .await
+        .unwrap();
+    let repaired = other_pod
+        .set_max(&counter, Number::Float(20.0))
+        .await
+        .unwrap();
+
+    assert_eq!(seeded, Number::Float(20.0));
+    assert_eq!(repaired, None);
+    assert_eq!(
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(other_pod.get_local(&counter).unwrap(), None);
+}
+
+#[tokio::test]
+async fn repairs_and_seeds_write_again_once_a_resets_fence_has_passed() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let [zeroed, dropped] = [team("zeroed"), team("dropped")];
+    pod.set(&zeroed, Number::Float(0.0), None).await.unwrap();
+    pod.delete_after_reset(std::slice::from_ref(&dropped))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(RESET_FENCE_TTL + Duration::from_secs(1)).await;
+    let repaired = pod.set_max(&zeroed, Number::Float(3.0)).await.unwrap();
+    pod.seed(&dropped, Number::Float(4.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(repaired, Some(Number::Float(3.0)));
+    assert_eq!(
+        raw.send(commands::get::<String>(&dropped.key()))
+            .await
+            .unwrap(),
+        Some("4.0".to_owned())
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reset_fences_only_its_own_counters(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let pod = store(Some(connect(&deployment)));
+    let [reset, untouched] = [team("reset"), team("untouched")];
+
+    pod.set(&reset, Number::Float(0.0), None).await.unwrap();
+    pod.delete_after_reset(std::slice::from_ref(&reset))
+        .await
+        .unwrap();
+    let repaired = pod.set_max(&untouched, Number::Float(5.0)).await.unwrap();
+
+    assert_eq!(repaired, Some(Number::Float(5.0)));
 }

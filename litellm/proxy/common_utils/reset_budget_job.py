@@ -956,7 +956,7 @@ class ResetBudgetJob:
         from litellm.proxy.proxy_server import spend_counter_store
 
         try:
-            await spend_counter_store.delete((counter_key, *committed_spend_keys((counter_key,))))
+            await spend_counter_store.delete_after_reset((counter_key, *committed_spend_keys((counter_key,))))
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to reset spend counter %s in Redis: %s. Budget may be over-enforced until counter expires.",
@@ -1015,7 +1015,7 @@ class ResetBudgetJob:
 
             match cache:
                 case "spend counter":
-                    await spend_counter_store.delete((*keys, *committed_spend_keys(keys)))
+                    await spend_counter_store.delete_after_reset((*keys, *committed_spend_keys(keys)))
                 case "user_api_key_cache":
                     await user_api_key_cache.async_delete_cache_keys(keys)
                 case _:

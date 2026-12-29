@@ -177,7 +177,7 @@ impl SpendLog {
             client,
             default_ttl: REDIS_DEFAULT_TTL,
         }));
-        counters.set_committed_ttl(
+        counters.set_counter_ttl(
             QUEUE_MAX_BACKOFF
                 .saturating_add(batch_write_at)
                 .saturating_add(Duration::from_secs(JITTER_MAX_SECONDS))

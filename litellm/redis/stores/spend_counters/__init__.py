@@ -102,10 +102,9 @@ class SpendCounterStore:
     def has_redis(self) -> bool:
         return self._handle.has_redis
 
-    def set_committed_ttl(self, ttl: float) -> None:
-        """The least TTL a Redis write gives a committed twin, which keeps it past the DB write that holds its
-        charges."""
-        self._handle.set_committed_ttl(ttl)
+    def set_counter_ttl(self, ttl: float) -> None:
+        """The least TTL a Redis write gives a counter, which keeps it past the DB write that holds its charges."""
+        self._handle.set_counter_ttl(ttl)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
     async def read(self, counter: str) -> SpendReading:
@@ -156,6 +155,12 @@ class SpendCounterStore:
     async def delete(self, counters: Sequence[str]) -> None:
         """Memory, then Redis in one round trip; raises when Redis failed, with memory already dropped."""
         await self._handle.delete(counters)
+
+    @with_service_target(SPEND_COUNTERS_TARGET)
+    async def delete_after_reset(self, counters: Sequence[str]) -> None:
+        """``delete`` for a spend reset, which first fences each counter in Redis, so a repair or seed that read
+        the spend from before the reset cannot write it back."""
+        await self._handle.delete_after_reset(counters)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
     async def refresh_ttl(self, counter: str) -> bool:

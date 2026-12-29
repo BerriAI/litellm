@@ -3240,7 +3240,7 @@ async def test_bulk_user_spend_reset_clears_every_users_spend_counters(
         new_callable=mocker.AsyncMock,
     )
     invalidated: Final = mocker.patch(  # test-quality-ok: observe the spend counter boundary
-        "litellm.proxy.proxy_server.invalidate_spend_counter", new_callable=mocker.AsyncMock
+        "litellm.proxy.proxy_server.drop_spend_counter_after_reset", new_callable=mocker.AsyncMock
     )
 
     response: Final = await bulk_user_update(
@@ -5377,7 +5377,7 @@ async def test_admin_user_update_spend_invalidates_counter(mocker):
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
     mock_invalidate = mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
+        "litellm.proxy.proxy_server.drop_spend_counter_after_reset",
         new=mocker.AsyncMock(),
     )
 
@@ -5414,7 +5414,7 @@ async def test_user_update_rejects_non_finite_spend(mocker):
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
     mock_invalidate = mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
+        "litellm.proxy.proxy_server.drop_spend_counter_after_reset",
         new=mocker.AsyncMock(),
     )
 
@@ -5758,7 +5758,7 @@ def _object_permission_mocks(mocker, existing_object_permission_id=None):
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
     mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
+        "litellm.proxy.proxy_server.drop_spend_counter_after_reset",
         new=mocker.AsyncMock(),
     )
     return mock_prisma_client

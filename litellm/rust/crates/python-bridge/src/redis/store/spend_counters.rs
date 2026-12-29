@@ -79,9 +79,9 @@ impl PySpendCounters {
         self.0.redis_ttl().map(|ttl| ttl.as_secs_f64())
     }
 
-    /// The least TTL a Redis write gives a committed spend twin.
-    fn set_committed_ttl(&self, ttl_seconds: f64) -> PyResult<()> {
-        self.0.set_committed_ttl(duration(ttl_seconds)?);
+    /// The least TTL a Redis write gives a spend counter.
+    fn set_counter_ttl(&self, ttl_seconds: f64) -> PyResult<()> {
+        self.0.set_counter_ttl(duration(ttl_seconds)?);
         Ok(())
     }
 
@@ -206,6 +206,18 @@ impl PySpendCounters {
         let counters = unwrap_all(counters);
         redis_async(py, "async_delete_cache", kind_error, async move {
             store.delete(&counters).await
+        })
+    }
+
+    fn delete_after_reset<'py>(
+        &self,
+        py: Python<'py>,
+        counters: Vec<PyData<SpendCounter>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        let counters = unwrap_all(counters);
+        redis_async(py, "async_delete_cache", kind_error, async move {
+            store.delete_after_reset(&counters).await
         })
     }
 

@@ -1116,10 +1116,11 @@ async def test_focus_exports_still_fire_at_their_configured_host_local_time(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_batch_write_at", [10, 60])
-async def test_committed_spend_twins_outlive_the_slowest_spend_write_to_the_db(
+async def test_spend_counters_outlive_the_slowest_spend_write_to_the_db(
     monkeypatch: pytest.MonkeyPatch, proxy_batch_write_at: int
 ) -> None:
-    """A twin that expires before its charges reach the DB seeds again from a total still missing them."""
+    """A counter that expires before its charges reach the DB seeds again from a row still missing them, and
+    admits a key past its budget."""
     monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
     monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -1155,8 +1156,8 @@ async def test_committed_spend_twins_outlive_the_slowest_spend_write_to_the_db(
     slowest_db_write: Final = (
         SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + _BATCH_WRITE_JITTER_MAX_SECONDS
     )
-    assert spend.committed_ttl is not None
-    assert spend.committed_ttl >= slowest_db_write
+    assert spend.counter_ttl is not None
+    assert spend.counter_ttl >= slowest_db_write
 
 
 @pytest.mark.asyncio

@@ -4174,6 +4174,13 @@ _invalidate_spend_counter: Final = invalidate_spend_counter
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
+async def drop_spend_counter_after_reset(counter_key: str) -> None:
+    forget_spend_counter(counter_key)
+    with contextlib.suppress(Exception):
+        await spend_counter_store.delete_after_reset((counter_key,))
+
+
+@with_service_target(SPEND_COUNTERS_TARGET)
 async def set_spend_counter_with_floor_and_broadcast(counter_key: str, value: float) -> None:
     """
     Set a Redis-backed spend counter to `value`, mirror it into the short-lived
@@ -13169,7 +13176,7 @@ class ProxyStartupEvent:
 
         # Ensure minimum interval of 30 seconds for batch writing to prevent memory issues
         batch_writing_interval: Final = proxy_batch_write_at + random.randint(0, _BATCH_WRITE_JITTER_MAX_SECONDS)
-        spend_counter_store.set_committed_ttl(
+        spend_counter_store.set_counter_ttl(
             2 * (SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + _BATCH_WRITE_JITTER_MAX_SECONDS)
         )
 

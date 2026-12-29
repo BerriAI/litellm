@@ -326,7 +326,7 @@ async def new_tag(
     """
     from litellm.proxy._types import CommonProxyErrors
     from litellm.proxy.proxy_server import (
-        invalidate_spend_counter,
+        drop_spend_counter_after_reset,
         litellm_proxy_admin_name,
         llm_router,
         prisma_client,
@@ -378,7 +378,7 @@ async def new_tag(
                 await _add_tag_to_model(transaction=transaction, model_id=model_id, tag=tag.name)
 
         await _evict_tag_cache_keys((AuthObject.tag(tag.name).key, AuthObject.tag_registry().key))
-        await invalidate_spend_counter(counter_key=tag_counter(tag.name))
+        await drop_spend_counter_after_reset(counter_key=tag_counter(tag.name))
         if model_ids:
             await publish_model_rows_written(model_ids)
 
