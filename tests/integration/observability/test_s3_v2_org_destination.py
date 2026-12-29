@@ -831,8 +831,9 @@ def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(
                 )
                 _ = eventually(
                     lambda: read_rows(
-                        "SELECT count(*) AS waiting FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
-                        (holder,),
+                        "SELECT count(*) AS waiting FROM pg_stat_activity "
+                        "WHERE %s::int = ANY(pg_blocking_pids(pid)) AND query LIKE %s",
+                        (holder, "%LiteLLM_OrganizationTable%"),
                         database_url=rig.proxy.database_url,
                     ),
                     lambda rows: rows[0]["waiting"] == 1,
