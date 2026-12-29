@@ -284,6 +284,34 @@
     "default_model_placeholder": "claude-3-opus"
   },
   {
+    "provider": "ANTIREFUSAL",
+    "provider_display_name": "Anti-Refusal",
+    "litellm_provider": "antirefusal",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.antirefusal.com/v1",
+        "tooltip": "Optional. Leave blank to use the provider's default endpoint.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "antirefusal/deepseek-v4.1-flash-uncensored"
+  },
+  {
     "provider": "AWS_Textract",
     "provider_display_name": "Amazon Textract",
     "litellm_provider": "aws_textract",

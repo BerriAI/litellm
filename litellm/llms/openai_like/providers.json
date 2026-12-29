@@ -406,6 +406,16 @@
       "store"
     ]
   },
+  "antirefusal": {
+    "base_url": "https://api.antirefusal.com/v1",
+    "api_key_env": "ANTI_REFUSAL_API_KEY",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ],
+    "unsupported_params": [
+      "web_search_options"
+    ]
+  },
   "refuseless": {
     "base_url": "https://api.refuseless.com/v1",
     "api_key_env": "REFUSELESS_API_KEY",
