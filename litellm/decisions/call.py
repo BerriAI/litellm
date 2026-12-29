@@ -13,7 +13,7 @@ from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
 from typing_extensions import assert_never
 
 import litellm
-from litellm.constants import NATIVE_DECISIONS_RESPONSE
+from litellm.constants import NATIVE_DECISIONS_RESPONSE, OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
 from litellm.decisions.caller_request import (
@@ -169,6 +169,9 @@ _HANDLER: Final = BaseLLMHTTPHandler()
 _NATIVE_PROVIDERS: Final = frozenset((LlmProviders.OPENAI.value, LlmProviders.AZURE.value))
 _FIELDS_OPENAI_DECISIONS_CANNOT_TAKE: Final = ("images", "assets", "state", "stream", "tools")
 _FIELDS_REFUSED_EVEN_EMPTY: Final = frozenset(("stream", "tools"))
+_CHAT_FIELDS_DROPPED_FOR_OPENAI_DECISIONS: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
+    OpenAIDecisionRequestBody.model_fields
+)
 _BASE64_MARKER: Final = ";base64,"
 
 
@@ -1434,9 +1437,12 @@ def _supported_body(
     kept_questions: Final = tuple(
         question for position, question in enumerate(questions) if position not in dropped_positions
     )
+    left_out: Final = frozenset(untaken) | (
+        _CHAT_FIELDS_DROPPED_FOR_OPENAI_DECISIONS if drops_params else frozenset[str]()
+    )
     supported: Final = MappingProxyType(
         {
-            **{name: value for name, value in body.items() if name not in untaken},
+            **{name: value for name, value in body.items() if name not in left_out},
             **({"questions": kept_questions} if dropped else {}),
         }
     )

@@ -7739,6 +7739,33 @@ async def test_openai_refuses_any_stream_or_tools_value_unless_the_call_drops_pa
 @pytest.mark.usefixtures("openai_default_base")
 @pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
 @pytest.mark.parametrize("method", ("decisions", "adecisions"))
+async def test_openai_gets_chat_params_as_sent_and_drop_params_leaves_them_out(
+    through_router: bool, method: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target, connection = _native_caller(through_router)
+    chat_params: Final = {"temperature": 0, "top_p": 0.5, "max_tokens": 16, "service_tier": "flex"}
+    decisions_fields: Final = {
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+        "safety_identifier": _SAFETY_IDENTIFIER,
+        "prompt_cache_key": "reviews",
+    }
+
+    await _decide(target, method, **connection, **decisions_fields, **chat_params, **_UNKNOWN_FIELD)
+    as_sent: Final = json.loads(route.calls.last.request.content)
+    await _decide(target, method, **connection, **decisions_fields, **chat_params, **_UNKNOWN_FIELD, drop_params=True)
+    with_drop_params: Final = json.loads(route.calls.last.request.content)
+
+    assert as_sent == {"model": "gpt-6-luna", **decisions_fields, **chat_params, **_UNKNOWN_FIELD}
+    assert with_drop_params == {"model": "gpt-6-luna", **decisions_fields, **_UNKNOWN_FIELD}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
 @pytest.mark.parametrize("in_extra_body", (False, True), ids=("top_level", "extra_body"))
 async def test_extra_query_is_never_sent_in_an_openai_body(
     through_router: bool, method: str, in_extra_body: bool, respx_mock: respx.MockRouter

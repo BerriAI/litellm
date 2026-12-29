@@ -5276,7 +5276,8 @@ export interface paths {
          *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
          *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
          *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
-         *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
+         *     types work without a LiteLLM update. With `drop_params`, chat completion settings such as `temperature` and
+         *     `max_tokens` are left out for them. Other decision models accept this format too and LiteLLM translates the
          *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
          *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
          *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
@@ -22820,7 +22821,8 @@ export interface paths {
          *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
          *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
          *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
-         *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
+         *     types work without a LiteLLM update. With `drop_params`, chat completion settings such as `temperature` and
+         *     `max_tokens` are left out for them. Other decision models accept this format too and LiteLLM translates the
          *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
          *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
          *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
