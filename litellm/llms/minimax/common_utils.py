@@ -17,6 +17,7 @@ from litellm.exceptions import (
     ServiceUnavailableError,
     Timeout,
     UnsupportedParamsError,
+    error_response_without_credentials,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -24,6 +25,7 @@ from litellm.types.utils import ImageObject, ImageResponse
 
 _STREAM_FLAG: Final = TypeAdapter(bool)
 _SAFETY_CHECK_CODE: Final = re.compile(r"\((?:1026|1027)\)")
+_MINIMAX_MESSAGE: Final = re.compile(r"[\x00-\x1f\x7f]")
 _API_SURFACE_SUFFIX: Final = re.compile(r"/(?:anthropic(?:/v1(?:/messages)?)?|v[12])$")
 
 # MiniMax reports failures in the body of a 200 response, as
@@ -71,19 +73,16 @@ def minimax_error_from_body(body: bytes) -> tuple[int, str] | None:
     if base_resp is None or base_resp.status_code is None or base_resp.status_code == 0:
         return None
     code: Final = base_resp.status_code
-    message: Final = base_resp.status_msg or f"MiniMax error {code}"
+    message: Final = _MINIMAX_MESSAGE.sub(" ", base_resp.status_msg or f"MiniMax error {code}")[:500]
     return _MINIMAX_ERROR_STATUS.get(code, 500), f"{message} ({code})"
 
 
 def raise_minimax_error(status_code: int, message: str, model: str, response: httpx.Response) -> None:
     # The upstream response carries HTTP 200 (the failure is in the body), and
     # litellm's exception classes read status_code off the response, so hand
-    # them a response that reports the real status.
-    failure_response: Final = httpx.Response(
-        status_code=status_code,
-        content=response.content,
-        request=response.request,
-    )
+    # them a response that reports the real status. The upstream request is
+    # dropped, since it still carries the caller's credentials.
+    failure_response: Final = error_response_without_credentials(status_code, response, "https://api.minimax.io/")
     if status_code == 401:
         raise AuthenticationError(message=message, model=model, llm_provider="minimax", response=failure_response)
     if status_code == 402:
@@ -146,7 +145,7 @@ def minimax_messages_url(api_base: str) -> str:
     # still reach MiniMax's anthropic route.
     base_url: Final = api_base.rstrip("/")
     parts: Final = urlsplit(base_url)
-    root: Final = urlunsplit(parts._replace(path=_API_SURFACE_SUFFIX.sub("", parts.path)))
+    root: Final = urlunsplit(parts._replace(path=_API_SURFACE_SUFFIX.sub("", parts.path), query="", fragment=""))
     return join_api_base(root, "anthropic/v1/messages")
 
 

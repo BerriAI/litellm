@@ -309,3 +309,67 @@ def test_minimax_think_strength_is_exposed_for_the_new_reasoning_models(model: s
     params: Final = MinimaxChatConfig().get_supported_openai_params(model=model)
     assert "reasoning_effort" in params
     assert "thinking" in params
+
+
+def test_minimax_error_message_drops_control_characters_and_is_bounded() -> None:
+    """The upstream status text reaches the client, so it must not forge log lines."""
+    config = MinimaxChatConfig()
+    response = _chat_response(
+        {
+            "base_resp": {
+                "status_code": 2013,
+                "status_msg": "bad\r\nInjected: line\n" + "x" * 1000,
+            }
+        }
+    )
+
+    with pytest.raises(BadRequestError) as exc_info:
+        config.transform_response(
+            model="MiniMax-M3",
+            raw_response=response,
+            model_response=litellm.ModelResponse(),
+            logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="sk-test",
+            json_mode=False,
+        )
+
+    message = exc_info.value.message
+    assert "\n" not in message
+    assert "\r" not in message
+    assert len(message) < 600
+
+
+def test_minimax_error_response_does_not_keep_the_upstream_credentials() -> None:
+    """The upstream request still carries the caller's key, so it is dropped."""
+    config = MinimaxChatConfig()
+    request = httpx.Request("POST", "https://api.minimax.cn/v1/chat/completions")
+    request.headers["Authorization"] = "Bearer sk-secret"
+    response = httpx.Response(
+        status_code=200,
+        json={"base_resp": {"status_code": 1004, "status_msg": "auth failed"}},
+        request=request,
+    )
+
+    with pytest.raises(AuthenticationError) as exc_info:
+        config.transform_response(
+            model="MiniMax-M3",
+            raw_response=response,
+            model_response=litellm.ModelResponse(),
+            logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="sk-test",
+            json_mode=False,
+        )
+
+    carried = exc_info.value.response
+    assert carried is not None
+    assert carried.request.headers.get("authorization") is None

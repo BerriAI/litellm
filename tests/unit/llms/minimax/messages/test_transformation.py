@@ -126,3 +126,19 @@ def test_minimax_messages_url_maps_a_chat_base_to_the_anthropic_surface(api_base
         )
         == expected_url
     )
+
+
+def test_minimax_messages_url_drops_the_query_and_the_fragment() -> None:
+    """A query or fragment on the base must not end up inside the route."""
+    config = MinimaxMessagesConfig()
+    assert (
+        config.get_complete_url(
+            api_base="https://api.minimax.cn/v1?key=abc",
+            api_key=None,
+            model="MiniMax-M3",
+            optional_params={},
+            litellm_params={},
+            stream=False,
+        )
+        == "https://api.minimax.cn/anthropic/v1/messages"
+    )
