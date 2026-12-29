@@ -2874,6 +2874,7 @@ class TestQueryEngineReaperWiring:
                 },
             ),
             patch("uvicorn.run") as mock_uvicorn_run,
+            patch("litellm.proxy.dev_reload.run_uvicorn_with_recycling") as mock_run_pool,
             patch("litellm.proxy.proxy_cli.start_query_engine_reaper") as mock_start_reaper,
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
         ):
@@ -2883,31 +2884,31 @@ class TestQueryEngineReaperWiring:
                 "port": 8000,
             }
             result = runner.invoke(run_server, args)
-        return result, mock_uvicorn_run, mock_start_reaper
+        return result, mock_uvicorn_run, mock_run_pool, mock_start_reaper
 
     def test_multi_worker_uvicorn_starts_reaper(self):
-        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--num_workers", "2"])
+        result, _, mock_run_pool, mock_start_reaper = self._invoke_run_server(["--num_workers", "2"])
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-        mock_uvicorn_run.assert_called_once()
+        mock_run_pool.assert_called_once()
         mock_start_reaper.assert_called_once()
 
     def test_single_worker_uvicorn_does_not_start_reaper(self):
-        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--num_workers", "1"])
+        result, mock_uvicorn_run, _, mock_start_reaper = self._invoke_run_server(["--num_workers", "1"])
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
         mock_start_reaper.assert_not_called()
 
     def test_num_workers_env_var_sets_uvicorn_workers(self):
-        result, mock_uvicorn_run, _ = self._invoke_run_server([], env={"NUM_WORKERS": "3"})
+        result, _, mock_run_pool, _ = self._invoke_run_server([], env={"NUM_WORKERS": "3"})
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-        mock_uvicorn_run.assert_called_once()
-        assert mock_uvicorn_run.call_args.kwargs["workers"] == 3
+        mock_run_pool.assert_called_once()
+        assert mock_run_pool.call_args.kwargs["workers"] == 3
 
     def test_num_workers_flag_beats_env_var(self):
-        result, mock_uvicorn_run, _ = self._invoke_run_server(["--num_workers", "2"], env={"NUM_WORKERS": "3"})
+        result, _, mock_run_pool, _ = self._invoke_run_server(["--num_workers", "2"], env={"NUM_WORKERS": "3"})
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-        mock_uvicorn_run.assert_called_once()
-        assert mock_uvicorn_run.call_args.kwargs["workers"] == 2
+        mock_run_pool.assert_called_once()
+        assert mock_run_pool.call_args.kwargs["workers"] == 2
 
     @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
     def test_gunicorn_arbiter_starts_reaper(self):
