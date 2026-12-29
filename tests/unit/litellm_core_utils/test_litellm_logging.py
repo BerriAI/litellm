@@ -11731,6 +11731,21 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
 
 
+def test_a_one_round_answer_after_a_fallback_logs_its_own_tokens_not_the_rounds_of_the_attempt_it_replaced() -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.record_every_round_usage(Usage(prompt_tokens=900, completion_tokens=200, total_tokens=1100), False)
+
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj._success_handler_helper_fn(
+        result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_fallback")
+    )
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (12, 7)
+
+
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
     return {
         **({} if message_id is None else {"id": message_id}),

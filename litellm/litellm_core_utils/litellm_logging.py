@@ -4390,6 +4390,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged = False
         carried_parked_success: Final = self._carry_parked_success(content_policy_fallback)
         self.bridged_model_response = None
+        self.every_round_usage = None
         if carried_parked_success:
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")

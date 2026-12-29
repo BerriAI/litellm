@@ -1694,6 +1694,110 @@ async def test_auto_execute_streams_a_chat_completions_model_that_searched_insid
     assert sum(row["response_cost"] for row in streamed) == pytest.approx(sum(row["response_cost"] for row in answered))
 
 
+_TIERED_BRIDGED_PRICING: Final = MappingProxyType(
+    {**_BRIDGED_PRICING, "input_cost_per_token_above_200k_tokens": 5e-6, "output_cost_per_token_above_200k_tokens": 9e-6}
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_prices_a_chat_model_round_that_searched_at_each_calls_own_tier(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "pplx-mcp-messages-rounds")
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    _ = _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        _SEARCH_HOST,
+        (_ok({"results": [{"title": "Apples", "url": "https://example.com/apples", "snippet": "Five"}]}),),
+    )
+    recorder: Final = _RoundRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"]), recorder]
+    )
+    rounds: Final = (
+        {**_CHAT_SEARCHES, "usage": {"prompt_tokens": 150_000, "completion_tokens": 19, "total_tokens": 150_019}},
+        _chat_round("tool_calls", 160_000, 68),
+        _chat_round("stop", 170_000, 432),
+    )
+    with (
+        _upstream_answering(tuple(_ok(body) for body in rounds)) as api_base,
+        _add_tool_served(AsyncMock(return_value=list(_ADDED))),
+    ):
+        result: Final = await litellm.anthropic_messages(
+            model=_BRIDGED_MODEL,
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
+            api_key="<API_KEY>",
+            api_base=f"{api_base}/v1",
+            stream=stream,
+            **_TIERED_BRIDGED_PRICING,
+        )
+        _ = await _served(result)
+        await recorder.settled(logged=2)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    model_rows: Final = tuple(row for row in recorder.logged if row["call_type"] != "asearch")
+    assert len(model_rows) == 1
+    assert model_rows[0]["response_cost"] == pytest.approx(
+        (150_000 + 160_000 + 170_000) * _BRIDGED_PRICING["input_cost_per_token"]
+        + (19 + 68 + 432) * _BRIDGED_PRICING["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_bills_a_later_rounds_paid_answer_on_the_failure_row_when_its_search_follow_up_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "pplx-mcp-messages-rounds")
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    _ = _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        _SEARCH_HOST,
+        (_ok({"results": [{"title": "Apples", "url": "https://example.com/apples", "snippet": "Five"}]}),),
+    )
+    recorder: Final = _RoundRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"]), recorder]
+    )
+    rejected: Final = httpx.Response(
+        400, content=json.dumps({"error": {"message": "prompt is too long", "type": "invalid_request_error"}})
+    )
+    with (
+        _upstream_answering((_ok(_chat_round("tool_calls", 418, 68)), _ok(_CHAT_SEARCHES), rejected)) as api_base,
+        _add_tool_served(AsyncMock(return_value=list(_ADDED))),
+    ):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.anthropic_messages(
+                model=_BRIDGED_MODEL,
+                max_tokens=1000,
+                messages=[dict(_ASK)],
+                tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
+                api_key="<API_KEY>",
+                api_base=f"{api_base}/v1",
+                stream=stream,
+                **_BRIDGED_PRICING,
+            )
+        await recorder.settled(failed=1)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    request_failures: Final = tuple(row for row in recorder.failed if row["call_type"] == "anthropic_messages")
+    assert recorder.logged == () or all(row["call_type"] == "asearch" for row in recorder.logged)
+    assert len(request_failures) == 1
+    assert (request_failures[0]["prompt_tokens"], request_failures[0]["completion_tokens"]) == (418 + 117, 68 + 19)
+    assert request_failures[0]["response_cost"] == pytest.approx(
+        (418 + 117) * _BRIDGED_PRICING["input_cost_per_token"] + (68 + 19) * _BRIDGED_PRICING["output_cost_per_token"]
+    )
+
+
 @pytest.mark.parametrize("fixed_margin", [0.0, 0.25])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio

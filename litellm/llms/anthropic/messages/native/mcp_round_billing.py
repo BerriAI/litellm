@@ -5,9 +5,12 @@ from collections.abc import Awaitable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import reduce
 from typing import Final, Protocol
 
 from litellm._internal_context import round_of_its_parent_row
+from litellm.litellm_core_utils.agentic_followup_failure import ServedRound, rounds_served_before
+from litellm.litellm_core_utils.chat_completion_agentic_loop import price_of_every_round
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -81,6 +84,18 @@ class BilledRounds:
             self.chat_usage if self.chat_usage is not None else Usage(),
             self.charge.cost or 0.0,
             self.charge.cost_breakdown,
+        )
+
+    def spend_with(self, failed_round: tuple[ServedRound, ...]) -> BilledRoundsSpend:
+        """What the attempt paid for when a later round failed after its own paid calls, such as a web search
+        follow-up that failed after the model answered, charging the fixed margin once."""
+        if not failed_round:
+            return self.spend
+        margin: Final = (self.charge.cost_breakdown or CostBreakdown()).get("margin_fixed_amount", 0.0)
+        return BilledRoundsSpend(
+            reduce(merged_chat_usage, (usage for usage, _ in failed_round), self.spend.usage),
+            self.spend.cost + sum(cost - min(margin, cost) for _, cost in failed_round),
+            None,
         )
 
     @property
@@ -157,7 +172,10 @@ class RoundBilling:
             or logging_obj.model_call_details.get("cache_hit") is True
             or (before.bridged is not None and fresh_bridged is None)
         )
-        price: Final[UncachedPrice] = SERVED_FROM_CACHE if cached else logging_obj.uncached_price(own_body)
+        every_round: Final = None if fresh_bridged is None else price_of_every_round(fresh_bridged)
+        price: Final[UncachedPrice] = (
+            SERVED_FROM_CACHE if cached else every_round or logging_obj.uncached_price(own_body)
+        )
         breakdown: Final = None if price.cost_breakdown is before.breakdown else price.cost_breakdown
         bridged_usage: Final[object] = getattr(fresh_bridged, "usage", None)
         return BilledRounds(
@@ -172,9 +190,10 @@ class RoundBilling:
     def billed_on_failure(self, billed: BilledRounds) -> Generator[None]:
         try:
             yield
-        except (Exception, CancelledError):
-            if self.logging_obj is not None and not billed.charge.served_from_cache:
-                self.logging_obj.record_billed_rounds_of_a_failed_attempt(billed.spend)
+        except (Exception, CancelledError) as error:
+            failed_round: Final = rounds_served_before(error)
+            if self.logging_obj is not None and (failed_round or not billed.charge.served_from_cache):
+                self.logging_obj.record_billed_rounds_of_a_failed_attempt(billed.spend_with(failed_round))
             raise
 
     def finish(
