@@ -7,7 +7,7 @@ from typing import Final
 import jwt
 import pytest
 from integration._support.client import Gateway, string_value
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
 
 CURRENT_USER: Final = "/management/v1/users/me"
 ADMIN_EMAIL: Final = f"sso-admin-{uuid.uuid4().hex}@example.com"
@@ -19,6 +19,7 @@ def experimental_login_proxy(session_gateway: Gateway, tmp_path_factory: pytest.
         session_gateway,
         tmp_path_factory.mktemp("experimental-ui-login"),
         {"EXPERIMENTAL_UI_LOGIN": "True", "UI_USERNAME": ADMIN_EMAIL},
+        state=OwnedState.PRIVATE,
     ) as proxy:
         yield proxy
 
