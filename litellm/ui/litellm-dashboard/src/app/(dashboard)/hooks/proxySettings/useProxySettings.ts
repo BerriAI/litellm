@@ -32,6 +32,10 @@ export function useProxySettingsQuery(accessToken: string | null) {
   });
 }
 
+export function usePreloadProxySettings(accessToken: string | null): void {
+  useProxySettingsQuery(accessToken);
+}
+
 export default function useProxySettings(accessToken: string | null): ProxySettings {
   const { data } = useProxySettingsQuery(accessToken);
   return data ?? EMPTY_PROXY_SETTINGS;
