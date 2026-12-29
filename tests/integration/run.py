@@ -42,6 +42,7 @@ GITHUB_FILES: Final = frozenset(
 
 PEER_GROUPS: Final = frozenset({"management", "mcp", "accounting"})
 COST_MAP_GROUPS: Final = frozenset({"cost"})
+PROXYLESS_GROUPS: Final = frozenset({"sdk"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,9 +98,19 @@ def _load(name: str) -> ModuleType:
     return module
 
 
+def copies_schema_template(group: str, environment: Mapping[str, str]) -> bool:
+    return (
+        group not in PROXYLESS_GROUPS
+        and bool(environment.get("DATABASE_URL"))
+        and not environment.get("INTEGRATION_PROXY_READ_REPLICA_URL")
+    )
+
+
 @contextmanager
-def _schema_template(root: Path, proxy_root: Path, environment: Mapping[str, str]) -> Iterator[Mapping[str, str]]:
-    if proxy_root != root or not environment.get("DATABASE_URL"):
+def _schema_template(
+    group: str, root: Path, proxy_root: Path, environment: Mapping[str, str]
+) -> Iterator[Mapping[str, str]]:
+    if proxy_root != root or not copies_schema_template(group, environment):
         yield {}
         return
     database: Final = _load("database")
@@ -152,7 +163,7 @@ def main() -> int:
         os.environ.get(budget.IMPORT_SECONDS_VARIABLE) or budget.measure_import_seconds(proxy_root, environment)
     )
     (output / "boot-calibration.json").write_text(budget.calibration(imported) + "\n")
-    with _schema_template(root, proxy_root, environment) as template:
+    with _schema_template(options.group, root, proxy_root, environment) as template:
         result: Final = subprocess.call(
             [
                 sys.executable,
