@@ -5,7 +5,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1176,8 +1176,6 @@ class TestMCPRequestHandler:
         ],
     )
     async def test_key_toolsets_that_cannot_be_read_deny_instead_of_inheriting_the_team(self, toolset_read):
-        """A key's declared toolsets that resolve to nothing are a known restriction with unknown contents,
-        so the key is denied on both axes like a team, never read as unrestricted and handed the team's grants"""
         user_api_key_auth = UserAPIKeyAuth(
             api_key="test-key",
             team_id="team-1",
@@ -1368,6 +1366,107 @@ class TestMCPRequestHandler:
 
         assert (first, second) == ((["server-a"], ["add"]), (["server-a"], ["sub"]))
         assert row_read.await_count == 2, "each later operation reads the key row once"
+
+    async def test_an_mcp_operation_nested_in_another_shares_its_key_permission_row_read(
+        self, rust_auth_stores: RustAuthStores
+    ) -> None:
+        from litellm.proxy.mcp_server.catalog import catalog_operation
+
+        rows: Final = rust_auth_stores.object_permission
+        rows.seed(
+            "op-1", LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_tool_permissions={"a": ["add"]})
+        )
+        key: Final = UserAPIKeyAuth(api_key="test-key", object_permission_id="op-1").model_copy(
+            update=MappingProxyType({"requires_fresh_policy": True})
+        )
+        manager: Final = self._real_manager_with_toolsets({})
+
+        @catalog_operation(lambda: manager)
+        async def call_a_tool() -> list[str] | None:
+            return await MCPRequestHandler.get_allowed_tools_for_server("a", key)
+
+        @catalog_operation(lambda: manager)
+        async def list_servers_then_call_a_tool() -> tuple[list[str], list[str] | None]:
+            with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
+                return await MCPRequestHandler.get_allowed_mcp_servers(key), await call_a_tool()
+
+        with (
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            assert await list_servers_then_call_a_tool() == (["a"], ["add"])
+
+        assert len(rows.lookups) == 1, "the nested operation reuses the key row its outer operation read"
+
+    async def test_a_fresh_key_permission_read_is_not_answered_by_a_cached_read_earlier_in_the_operation(
+        self, rust_auth_stores: RustAuthStores
+    ) -> None:
+        from litellm.proxy.mcp_server.catalog import catalog_operation
+
+        rows: Final = rust_auth_stores.object_permission
+        rows.reader["op-1"] = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=["before-edit"])
+        rows.writer["op-1"] = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=["after-edit"])
+        cached: Final = UserAPIKeyAuth(api_key="test-key", object_permission_id="op-1")
+        fresh: Final = cached.model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+        manager: Final = self._real_manager_with_toolsets({})
+
+        @catalog_operation(lambda: manager)
+        async def list_servers_then_list_them_fresh() -> tuple[list[str], list[str]]:
+            with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
+                return (
+                    await MCPRequestHandler.get_allowed_mcp_servers(cached),
+                    await MCPRequestHandler.get_allowed_mcp_servers(fresh),
+                )
+
+        with (
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            assert await list_servers_then_list_them_fresh() == (["before-edit"], ["after-edit"])
+
+    async def test_a_cancelled_mcp_operation_stops_its_key_permission_row_read(self) -> None:
+        from litellm.proxy.mcp_server.catalog import catalog_operation
+        from litellm.repositories import rust_database
+        from litellm.rust_bridge._rust import RustObjectPermissionRepository
+
+        started: Final = asyncio.Event()
+        stopped: Final = asyncio.Event()
+
+        async def read_that_never_answers(object_permission_id: str, *, use_writer: bool = False) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        never_answers: Final = SimpleNamespace(find_by_object_permission_id=read_that_never_answers)
+        repositories: Final = rust_database.repository
+        key: Final = UserAPIKeyAuth(api_key="test-key", object_permission_id="op-1")
+        manager: Final = self._real_manager_with_toolsets({})
+
+        @catalog_operation(lambda: manager)
+        async def list_servers() -> list[str]:
+            with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
+                return await MCPRequestHandler.get_allowed_mcp_servers(key)
+
+        with (
+            patch.object(
+                rust_database,
+                "repository",
+                lambda kind: never_answers if kind is RustObjectPermissionRepository else repositories(kind),
+            ),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            running: Final = asyncio.create_task(list_servers())
+            await asyncio.wait_for(started.wait(), timeout=10)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+        assert stopped.is_set(), "ending the operation cancels the key row read it left running"
 
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
