@@ -6,11 +6,12 @@ import pytest
 
 from litellm.proxy.agent_endpoints.agent_versions import save_version
 from litellm.proxy.utils import PrismaClient
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 @pytest.fixture(autouse=True)
 def _change_requests_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", raising=False)
+    switch_change_requests(monkeypatch, None)
 
 
 @pytest.mark.asyncio

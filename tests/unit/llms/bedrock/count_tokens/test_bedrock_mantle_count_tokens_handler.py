@@ -188,3 +188,213 @@ async def test_region_and_endpoint_lookups_leave_the_event_loop_free(monkeypatch
     assert not vault.read_on_loop.is_set()
     assert result == {"input_tokens": 2177}
     assert str(mantle.only_request().url) == MANTLE_COUNT_URL
+
+
+_DEPLOYMENT_CREDENTIALS: Final = {
+    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+}
+
+
+@pytest.fixture
+def _no_ambient_mantle_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("BEDROCK_MANTLE_API_KEY", "BEDROCK_MANTLE_REGION", "AWS_REGION_NAME", "AWS_REGION"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+@pytest.mark.parametrize(
+    ("deployment", "expected_url", "expected_region"),
+    [
+        (
+            {"model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5"},
+            "https://bedrock-mantle.us-gov-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "us-gov-west-1",
+        ),
+        (
+            {
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://bedrock-mantle.eu-west-1.api.aws/v1",
+            },
+            "https://bedrock-mantle.eu-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "eu-west-1",
+        ),
+        (
+            {
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://bedrock-mantle.ap-southeast-2.api.aws/openai/v1",
+            },
+            "https://bedrock-mantle.ap-southeast-2.api.aws/anthropic/v1/messages/count_tokens",
+            "ap-southeast-2",
+        ),
+        (
+            {
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "eu-central-1",
+            },
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "eu-central-1",
+        ),
+        (
+            {
+                "model": "anthropic.claude-opus-5-5",
+                "custom_llm_provider": "bedrock_mantle",
+                "api_base": "https://mantle.internal.example.com",
+                "aws_region_name": "us-west-2",
+            },
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "us-west-2",
+        ),
+    ],
+    ids=["region-prefix", "public-host-v1", "public-host-openai-v1", "custom-host", "custom-llm-provider"],
+)
+async def test_bedrock_mantle_deployment_counts_where_its_inference_goes_signed_for_that_region(
+    deployment: dict[str, str], expected_url: str, expected_region: str
+) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    result: Final = await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**_DEPLOYMENT_CREDENTIALS, **deployment},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert result == {"input_tokens": 27}
+    posted: Final = mantle.only_request()
+    assert str(posted.url) == expected_url
+    assert f"/{expected_region}/bedrock/aws4_request" in posted.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+async def test_bedrock_mantle_deployment_counts_with_the_mantle_api_key_its_inference_uses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "<BEDROCK_MANTLE_API_KEY>")
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={"model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    posted: Final = mantle.only_request()
+    assert str(posted.url) == MANTLE_COUNT_URL
+    assert posted.headers["Authorization"] == "Bearer <BEDROCK_MANTLE_API_KEY>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+async def test_bedrock_deployments_mantle_count_keeps_the_public_host_and_its_sigv4_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "<BEDROCK_MANTLE_API_KEY>")
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={
+            **LITELLM_PARAMS,
+            "model": "bedrock/us.anthropic.claude-opus-5-5",
+            "api_base": "https://bedrock-runtime.us-east-1.amazonaws.com",
+        },
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    posted: Final = mantle.only_request()
+    assert str(posted.url) == MANTLE_COUNT_URL
+    assert "/us-east-1/bedrock/aws4_request" in posted.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+@pytest.mark.parametrize(
+    ("deployment", "expected_workspace"),
+    [
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"},
+            "proj_abc123def456",
+        ),
+        ({"model": "bedrock_mantle/anthropic.claude-opus-5-5"}, None),
+        (
+            {"model": "bedrock/mantle/anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"},
+            "proj_abc123def456",
+        ),
+        ({"model": "bedrock/us.anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"}, None),
+    ],
+    ids=["bedrock-mantle-project-set", "bedrock-mantle-no-project", "bedrock-mantle-route", "bedrock-runtime-claude"],
+)
+async def test_a_mantle_count_runs_in_the_workspace_its_deployments_inference_uses(
+    deployment: dict[str, str], expected_workspace: str | None
+) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**_DEPLOYMENT_CREDENTIALS, "aws_region_name": "us-east-1", **deployment},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().headers.get("anthropic-workspace-id") == expected_workspace
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+@pytest.mark.parametrize(
+    ("timeout_params", "expected_read_timeout"),
+    [
+        ({}, 30.0),
+        ({"timeout": 20}, 20.0),
+        ({"timeout": 6000}, 30.0),
+        ({"timeout": httpx.Timeout(None, connect=5.0)}, 30.0),
+        ({"timeout": httpx.Timeout(6000.0, connect=5.0)}, 30.0),
+        ({"timeout": httpx.Timeout(10.0, connect=5.0)}, 10.0),
+    ],
+    ids=[
+        "no-deployment-timeout",
+        "shorter-deployment-timeout",
+        "proxy-default-timeout",
+        "structured-timeout-without-read-limit",
+        "structured-timeout-with-long-read",
+        "structured-timeout-with-short-read",
+    ],
+)
+async def test_a_bedrock_mantle_count_waits_the_deployment_timeout_up_to_30_seconds(
+    timeout_params: dict[str, object], expected_read_timeout: float
+) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**LITELLM_PARAMS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", **timeout_params},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().extensions["timeout"]["read"] == expected_read_timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_model",
+    ["bedrock/mantle/anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5"],
+    ids=["bedrock-mantle-route", "bedrock-runtime-claude"],
+)
+async def test_a_bedrock_deployments_mantle_count_waits_30_seconds_whatever_its_timeout(deployment_model: str) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**LITELLM_PARAMS, "model": deployment_model, "timeout": 5},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().extensions["timeout"]["read"] == 30.0

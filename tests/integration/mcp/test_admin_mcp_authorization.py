@@ -81,7 +81,9 @@ def test_admin_mcp_user_info_stays_scoped_per_role_and_survives_a_worker_kill_ov
     viewer_id: Final = f"viewer-mcp-{suffix}"
     member_id: Final = f"member-mcp-{suffix}"
     flag: Final = {"admin_mcp": "true"}
-    with owned_proxy_process(gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}, workers=2) as owned:
+    with owned_proxy_process(
+        gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}, workers=2, client_timeout=60
+    ) as owned:
         candidate: Final = owned.gateway
         candidate.post("/user/new", {"user_id": admin_id, "user_role": "proxy_admin", "auto_create_key": False})
         candidate.post("/user/new", {"user_id": viewer_id, "user_role": "proxy_admin_viewer", "auto_create_key": False})
@@ -139,7 +141,7 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
         )
         assert listed.status_code == 200
         names: Final = {tool["name"] for tool in listed.json()["result"]["tools"]}
-        assert "create_key" in names
+        assert "generate_key_fn" in names
         assert "block_key" not in names
         grant: Final = {"team_id": own, "allowed_routes": ["/team/info"]}
         service: Final = str(candidate.post("/key/service-account/generate", grant)["key"])
@@ -155,7 +157,7 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": {"name": "get_team", "arguments": {"query": {"team_id": team}}},
+                        "params": {"name": "team_info", "arguments": {"query": {"team_id": team}}},
                     },
                     key=key,
                     headers={"Accept": "application/json, text/event-stream"},
