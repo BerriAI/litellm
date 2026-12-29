@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import types
+import uuid
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -2608,6 +2609,29 @@ async def test_proxy_startup_refuses_the_disabled_master_key_with_the_master_key
     with pytest.raises(ValueError, match="LITELLM_MIGRATE_FROM_MASTER_KEY does nothing"):
         async with proxy_startup_event(FastAPI()):
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["true", "false"])
+async def test_proxy_startup_reads_disable_master_key_from_an_environment_variable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    configured: Final = f"sk-{uuid.uuid4().hex}"
+    _boot_with_general_settings(
+        monkeypatch, tmp_path, {"disable_master_key": "os.environ/DISABLE_MASTER_KEY", "master_key": configured}
+    )
+    monkeypatch.setenv("DISABLE_MASTER_KEY", flag)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
+    monkeypatch.setattr("litellm.proxy.auth.master_key_boot_check._master_key_disabled_at_load", threading.Event())
+
+    async with proxy_startup_event(FastAPI()):
+        from litellm.proxy.proxy_server import master_key
+
+        assert master_key == (None if flag == "true" else configured)
 
 
 @pytest.mark.asyncio
