@@ -53,6 +53,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.anthropic import (
+    CLAUDE_CODE_EXECUTION_TOOL_NAMES,
     ContentBlockDelta,
     ContentBlockStart,
     ContentBlockStop,
@@ -1158,6 +1159,7 @@ class ModelResponseIterator:
         self.tool_results: list[dict[str, object]] = []
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
+        self._ran_claude_code: bool = False
         self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
         self._server_tool_use_positions: Mapping[str, tuple[int, int]] = MappingProxyType({})
         self._container_id: object = None
@@ -1616,6 +1618,9 @@ class ModelResponseIterator:
                                 ),
                             }
                         )
+                        self._ran_claude_code = (
+                            self._ran_claude_code or self._current_server_tool_name in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+                        )
                         self._current_server_tool_id = None
                 if self.is_response_format_tool:
                     text = self._flush_response_format_buffer()
@@ -1633,7 +1638,7 @@ class ModelResponseIterator:
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
                 self._released_offsets_sent = True
-                if self._server_tool_use_positions and self.thinking_block_index >= 0:
+                if self._server_tool_use_positions and (self.thinking_block_index >= 0 or self._ran_claude_code):
                     provider_specific_fields["server_tool_use_positions"] = {
                         step_id: list(position) for step_id, position in self._server_tool_use_positions.items()
                     }

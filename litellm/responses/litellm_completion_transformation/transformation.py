@@ -1208,7 +1208,7 @@ def _written_piece_kind(piece: str | _WrittenMark) -> Literal["text", "thinking"
 
 def _written_items(
     group: _WrittenGroup,
-    reasoning: GenericResponseOutputItem,
+    reasoning: GenericResponseOutputItem | None,
     message: GenericResponseOutputItem | OutputImageGenerationCall | None,
     late_results: Sequence[Mapping[str, object]],
 ) -> tuple[GenericResponseOutputItem | OutputCodeInterpreterCall, ...]:
@@ -1216,7 +1216,7 @@ def _written_items(
     match group.kind:
         case "step":
             return tuple(mark.item for mark in marks if isinstance(mark.item, OutputCodeInterpreterCall))
-        case "thinking":
+        case "thinking" if reasoning is not None:
             run: Final = tuple(
                 {
                     **{key: value for key, value in mark.item.items() if key != "text_offset"},
@@ -1235,6 +1235,8 @@ def _written_items(
                     }
                 ),
             )
+        case "thinking":
+            return ()
         case "text":
             if not isinstance(message, GenericResponseOutputItem) or not message.content:
                 return ()
@@ -5348,15 +5350,16 @@ class LiteLLMCompletionResponsesConfig:
     ) -> tuple[GenericResponseOutputItem | OutputCodeInterpreterCall, ...]:
         """
         Claude signs each thinking block over everything written before it,
-        hosted steps included, so a reply that thinks and runs code becomes
-        reasoning, message, and step items in the order written, as its stream
-        did. Empty when the reply has no thinking or a step has no position.
+        hosted steps included, so a reply that runs code becomes reasoning,
+        message, and step items in the order written, as its stream did and as
+        a later turn replays it. Empty when a step has no recorded position.
         """
         match choices, reasoning_items:
-            case [choice], [reasoning]:
+            case [choice], [] | [_]:
                 pass
             case _:
                 return ()
+        reasoning: Final = reasoning_items[0] if reasoning_items else None
         content: Final = _written_message_text(message_items)
         if content is None:
             return ()
@@ -5370,7 +5373,9 @@ class LiteLLMCompletionResponsesConfig:
             for step in server_steps
             if (position := positions.get(step.id)) is not None
         )
-        if not blocks or not placed_steps or len(placed_steps) < len(server_steps):
+        if not placed_steps or len(placed_steps) < len(server_steps):
+            return ()
+        if blocks and reasoning is None:
             return ()
         marks: Final = tuple(
             sorted(

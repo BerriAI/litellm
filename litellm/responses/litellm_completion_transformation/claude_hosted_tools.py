@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_o
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.responses.litellm_completion_transformation.custom_tools import serialize_tool_call_arguments
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
+from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, CLAUDE_CODE_EXECUTION_TOOL_NAMES
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ChatCompletionAssistantToolCall,
@@ -44,7 +44,6 @@ from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatComplet
 
 CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
 CLAUDE_CODE_EXECUTION_TOOL_TYPE: Final = "code_execution_20260521"
-CLAUDE_CODE_EXECUTION_TOOL_NAMES: Final = frozenset({"bash_code_execution", "text_editor_code_execution"})
 COMPUTER_TOOLSET_NAME: Final = "computer"
 ClaudeHostedToolCall: TypeAlias = Literal["computer_call", "code_interpreter_call"]
 COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION: Final = (

@@ -1370,12 +1370,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _close_items_written_before_a_code_step(self) -> None:
         """
         Claude signs each thinking block over the code steps written before it,
-        so a code step in a reply that thinks ends the reasoning or message item
-        open before it, and whatever comes after the step streams as a new item.
+        so a code step ends the reasoning or message item open before it, and
+        whatever comes after the step streams as a new item, keeping the items
+        in the order a later replay of the reply sends them.
         """
         if self._reasoning_active and not self._reasoning_done_emitted:
             self._close_open_reasoning()
-        elif self.sent_content_part_added_event and (self._reasoning_done_emitted or self._closed_reasoning_ids):
+        elif self.sent_content_part_added_event:
             self._close_open_message()
 
     def _close_open_reasoning(self) -> None:

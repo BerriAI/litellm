@@ -101,6 +101,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CLAUDE_CODE_EXECUTION_TOOL_NAMES,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -238,6 +239,14 @@ STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
 def _text_length_through(written: int, block: Mapping[str, object]) -> int:
     text: Final = block.get("text")
     return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _runs_claude_code(completion_response: Mapping[str, object]) -> bool:
+    content: Final = filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ()))
+    return any(
+        block.get("type") == "server_tool_use" and block.get("name") in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+        for block in content
+    )
 
 
 def server_tool_use_positions(completion_response: Mapping[str, object]) -> Mapping[str, tuple[int, int]]:
@@ -4025,7 +4034,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             code_interpreter_results = self._build_code_interpreter_results(tool_results, code_by_id, container_id)
             provider_specific_fields["code_interpreter_results"] = code_interpreter_results
             step_positions: Final = server_tool_use_positions(completion_response)
-            if thinking_blocks and step_positions:
+            if step_positions and (thinking_blocks or _runs_claude_code(completion_response)):
                 provider_specific_fields["server_tool_use_positions"] = {
                     step_id: list(position) for step_id, position in step_positions.items()
                 }

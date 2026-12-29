@@ -2562,7 +2562,7 @@ def _code_interpreter_timeline_entry(event: BaseModel) -> str | None:
             return None
 
 
-def test_streamed_code_interpreter_call_starts_and_runs_between_the_texts_around_it(
+def test_streamed_code_interpreter_call_runs_between_the_messages_written_around_it(
     respx_mock: respx.MockRouter,
 ) -> None:
     respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
@@ -2584,16 +2584,19 @@ def test_streamed_code_interpreter_call_starts_and_runs_between_the_texts_around
     assert [entry for entry in map(_code_interpreter_timeline_entry, events) if entry is not None] == [
         "response.output_item.added message",
         _CODE_EXECUTION_PREAMBLE["text"],
+        "response.output_item.done message",
         "response.output_item.added code_interpreter_call",
         "response.code_interpreter_call.in_progress",
         "response.code_interpreter_call_code.delta",
         "response.code_interpreter_call_code.done",
         "response.code_interpreter_call.interpreting",
         "response.code_interpreter_call.completed",
+        "response.output_item.added message",
         _CODE_EXECUTION_ANSWER["text"],
         "response.output_item.done code_interpreter_call",
         "response.output_item.done message",
     ]
+    assert [item.type for item in events[-1].response.output] == ["message", "code_interpreter_call", "message"]
 
 
 _EARLIER_STEP_LATE_RESULT: Final = {**_CODE_EXECUTION_RESULT, "tool_use_id": "srvtoolu_earlier"}
@@ -4613,6 +4616,8 @@ def _thinking(signature: str) -> dict[str, str]:
             _thinking("sig-3"),
             _CODE_EXECUTION_ANSWER,
         ),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT),
     ],
     ids=[
         "text_before_the_step",
@@ -4620,10 +4625,12 @@ def _thinking(signature: str) -> dict[str, str]:
         "text_on_both_sides_of_the_step",
         "two_blocks_before_the_step",
         "two_blocks_before_the_step_and_one_after",
+        "no_thinking_text_on_both_sides_of_the_step",
+        "no_thinking_text_before_the_step",
     ],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-def test_a_resent_reply_that_thinks_and_runs_code_reaches_claude_in_the_order_it_was_written(
+def test_a_resent_reply_that_runs_code_reaches_claude_in_the_order_it_was_written(
     respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...], stream: bool
 ) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
@@ -4827,10 +4834,17 @@ def _stored_streamed_claude_turn(
             _CODE_EXECUTION_ANSWER,
         ),
         (_thinking("sig-1"), _thinking("sig-2"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
     ],
-    ids=["thinking_around_the_step", "two_blocks_before_the_step"],
+    ids=[
+        "thinking_around_the_step",
+        "two_blocks_before_the_step",
+        "no_thinking_text_on_both_sides_of_the_step",
+        "no_thinking_step_first",
+    ],
 )
-async def test_a_previous_response_id_turn_after_a_reply_that_thinks_and_runs_code_reaches_claude_in_written_order(
+async def test_a_previous_response_id_turn_after_a_reply_that_runs_code_reaches_claude_in_written_order(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     first_turn_streamed: bool,

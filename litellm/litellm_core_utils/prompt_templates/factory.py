@@ -2594,6 +2594,12 @@ def _server_step_positions(positions: object) -> Mapping[str, tuple[int, int]]:
         return MappingProxyType({})
 
 
+def _runs_claude_code(group: Sequence[_AnthropicToolInvokeItem]) -> bool:
+    from litellm.types.llms.anthropic import CLAUDE_CODE_EXECUTION_TOOL_NAMES
+
+    return bool(group) and message_field(group[0], "name") in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+
+
 def _anthropic_turn_in_written_order(
     text_element: AnthropicMessagesTextParam | None,
     raw_thinking_blocks: Sequence[object],
@@ -2605,9 +2611,9 @@ def _anthropic_turn_in_written_order(
 ]:
     """
     Claude signs each thinking block over everything written before it, so a
-    turn that thinks and runs hosted steps goes back with its text, thinking,
+    turn that thinks or runs Claude's code goes back with its text, thinking,
     and steps where the response put them. Empty when the history does not say
-    where each step sat or the turn has no thinking.
+    where each step sat, or the turn neither thinks nor runs code.
     """
     step_positions: Final = _server_step_positions(positions)
     placed_groups: Final = tuple(
@@ -2616,7 +2622,7 @@ def _anthropic_turn_in_written_order(
         if group and (position := step_positions.get(str(message_field(group[0], "id")))) is not None
     )
     if (
-        not thinking_blocks
+        not (thinking_blocks or any(map(_runs_claude_code, server_tool_groups)))
         or len(raw_thinking_blocks) != len(thinking_blocks)
         or len(placed_groups) != len(server_tool_groups)
     ):
@@ -4431,8 +4437,11 @@ def anthropic_messages_pt(
                 )
             )
 
+            keeps_written_order = (
+                thinking_blocks is not None or "server_tool_use_positions" in _provider_specific_fields
+            )
             if (
-                thinking_blocks is not None
+                keeps_written_order
                 and _has_server_tool_calls
                 and isinstance(assistant_content_block.get("content", None), (str, type(None)))
             ):
