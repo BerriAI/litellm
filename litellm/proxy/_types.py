@@ -1077,8 +1077,9 @@ class LiteLLMRoutes(enum.Enum):
         "/auto_router/test_routing",
         "/auto_router/validate_complexity_router_config",
         "/auto_router/availability",
-        # Per-session auto-router read - the endpoint scopes the row to the caller's own key hash
+        # Per-session auto-router and session spend reads - scoped to caller's own user_id/key hash
         "/auto_router/session",
+        "/spend/session",
         "/cost/predict-cache",
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py

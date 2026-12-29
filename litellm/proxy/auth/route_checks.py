@@ -292,7 +292,9 @@ class RouteChecks:
                     #  For llm_api_routes, also check registered pass-through endpoints
                     ################################################
                     if allowed_route in _LLM_API_ROUTE_GROUPS:
-                        if route == "/auto_router/session" and RouteChecks.get_request_method(request) == "GET":
+                        if route in ("/auto_router/session", "/spend/session") and RouteChecks.get_request_method(
+                            request
+                        ) == "GET":
                             return True
 
                         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
