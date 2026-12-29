@@ -9,6 +9,7 @@ import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -566,11 +567,13 @@ async def preview_auto_router_routing(
     }
     ```
     """
+    from litellm.proxy.common_utils.model_listing_utils import dispatch
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
         prisma_client,
         proxy_logging_obj,
+        request_caller_aliases,
         user_api_key_cache,
         user_model,
     )
@@ -669,6 +672,7 @@ async def preview_auto_router_routing(
         proxy_logging_obj=proxy_logging_obj,
         team_id=data.team_id,
         user_api_key_cache=user_api_key_cache,
+        served_model=partial(dispatch, aliases=await request_caller_aliases(user_api_key_dict, data.team_id)),
     )
     return AutoRouterRoutingTestResponse(
         routed_model=hook_response.model,
@@ -708,6 +712,9 @@ class _SessionAggRow(LiteLLMBaseModel):
     savings_estimated_actual_spend: float = 0.0
     savings_estimated_classifier_cost: float | None = None
     savings_estimated_saved_spend: float = 0.0
+    compared_routers_turns: int = 0
+    compared_routers_spend: float = 0.0
+    compared_routers_classifier_cost: float | None = None
     classifier_cost: float = 0.0
     classifier_cost_recorded_turns: int = 0
 
@@ -747,16 +754,38 @@ def _savings_cohort(
 def _compared_row(row: _SessionAggRow) -> _SessionAggRow:
     _, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
     compared: Final = row.router_type in _SAVINGS_COMPARED_ROUTER_TYPES and baseline_spend is not None
+    if not compared:
+        return row.model_copy(
+            update={
+                "savings_estimated_turns": 0,
+                "savings_estimated_actual_spend": 0.0,
+                "savings_estimated_classifier_cost": 0.0,
+                "savings_estimated_saved_spend": 0.0,
+                "compared_routers_classifier_cost": 0.0,
+            }
+        )
+    classifier_cost: Final = row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
+    every_turn: Final = {
+        "compared_routers_turns": row.turns,
+        "compared_routers_spend": row.spend,
+        "compared_routers_classifier_cost": classifier_cost,
+    }
+    if row.router_type == "switchyard":
+        return row.model_copy(
+            update={
+                **every_turn,
+                "savings_estimated_classifier_cost": (
+                    classifier_cost if row.savings_estimated_turns == row.turns or classifier_cost == 0 else None
+                ),
+            }
+        )
     return row.model_copy(
         update={
-            "savings_estimated_turns": row.turns if compared else 0,
-            "savings_estimated_actual_spend": row.spend if compared else 0.0,
-            "savings_estimated_classifier_cost": (
-                row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
-            )
-            if compared
-            else 0.0,
-            "savings_estimated_saved_spend": row.saved_spend if compared else 0.0,
+            **every_turn,
+            "savings_estimated_turns": row.turns,
+            "savings_estimated_actual_spend": row.spend,
+            "savings_estimated_classifier_cost": classifier_cost,
+            "savings_estimated_saved_spend": row.saved_spend,
         }
     )
 
@@ -785,6 +814,9 @@ def _benchmark_totals(row: _SessionAggRow) -> AutoRouterBenchmarkTotals:
         savings_estimated_turns=row.savings_estimated_turns,
         savings_estimated_actual_spend=row.savings_estimated_actual_spend,
         savings_estimated_classifier_cost=row.savings_estimated_classifier_cost,
+        compared_routers_turns=row.compared_routers_turns,
+        compared_routers_spend=row.compared_routers_spend,
+        compared_routers_classifier_cost=row.compared_routers_classifier_cost,
         saved_spend=saved_spend,
         classifier_cost=row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None,
         baseline_spend=baseline_spend,
@@ -822,6 +854,9 @@ def _benchmark_group(row: _SessionAggRow) -> AutoRouterBenchmarkGroup:
         savings_estimated_turns=totals.savings_estimated_turns,
         savings_estimated_actual_spend=totals.savings_estimated_actual_spend,
         savings_estimated_classifier_cost=totals.savings_estimated_classifier_cost,
+        compared_routers_turns=totals.compared_routers_turns,
+        compared_routers_spend=totals.compared_routers_spend,
+        compared_routers_classifier_cost=totals.compared_routers_classifier_cost,
         classifier_cost=totals.classifier_cost,
         baseline_spend=totals.baseline_spend,
         saved_pct=totals.saved_pct,
@@ -866,6 +901,13 @@ def _summed_agg_row(rows: Sequence[_SessionAggRow]) -> _SessionAggRow:
             else None
         ),
         savings_estimated_saved_spend=sum(row.savings_estimated_saved_spend for row in rows),
+        compared_routers_turns=sum(row.compared_routers_turns for row in rows),
+        compared_routers_spend=sum(row.compared_routers_spend for row in rows),
+        compared_routers_classifier_cost=(
+            sum(row.compared_routers_classifier_cost or 0.0 for row in rows)
+            if all(row.compared_routers_classifier_cost is not None for row in rows)
+            else None
+        ),
         classifier_cost=sum(row.classifier_cost for row in rows),
         classifier_cost_recorded_turns=sum(row.classifier_cost_recorded_turns for row in rows),
         session_seconds=sum(row.session_seconds for row in rows),

@@ -745,6 +745,7 @@ class TokenCounterResponse(BaseModel, frozen=True):
 class AnthropicErrorBody(BaseModel):
     type: str
     message: str
+    litellm_error_type: str | None = None
 
 
 class AnthropicErrorEvent(BaseModel):
@@ -1513,7 +1514,7 @@ class LiteLLMParamsBody(BaseModel):
     order: int | None = None
 
 
-ModelMode = Literal["chat", "embedding", "batch", "realtime", "image_generation"]
+ModelMode = Literal["chat", "responses", "embedding", "batch", "realtime", "image_generation"]
 
 
 class TokenCountModelBody(BaseModel, frozen=True):

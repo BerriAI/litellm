@@ -504,7 +504,7 @@ def test_vertex_batch_response_maps_start_and_terminal_timestamps(
         ({"successfulCount": 5, "failedCount": 2}, (5, 2, 7)),
         ({"failedCount": "2"}, (0, 2, 2)),
         ({"incompleteCount": "4"}, (0, 0, 4)),
-        ({}, (0, 0, 0)),
+        ({}, None),
         ({"incompleteCount": "-1"}, None),
         ({"successfulCount": "2", "incompleteCount": "-1"}, None),
         ({"successfulCount": 2, "incompleteCount": -1}, None),

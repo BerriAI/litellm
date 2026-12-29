@@ -18,11 +18,13 @@ from litellm.proxy._types import (
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
     PUBLIC_ONLY,
     AccessGroupSkills,
+    SkillVisibility,
     access_group_skills,
     granted_skills,
     resolve_skill_visibility,
     skill_visibility,
 )
+from litellm.proxy.utils import ProxyLogging
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores
 
 
@@ -462,8 +464,9 @@ def dashboard_db(
         access_group_id="team-group", access_group_name="team-group", access_skill_names=["group-skill"],
     ))
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", None)
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
     return prisma
 
 
@@ -472,6 +475,29 @@ def _dashboard_caller(role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER) -
         user_id="dashboard-member", team_id=UI_TEAM_ID, user_role=role,
         object_permission=_perm(["session-only"]),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("login_token", "user_update", "expected"),
+    [
+        (True, {}, frozenset({"team-skill", "user-only"})),
+        (False, {}, frozenset({"team-skill"})),
+        (True, {"metadata": {"scim_active": False}}, frozenset({"team-skill"})),
+        (True, {"object_permission_id": "missing-permission"}, frozenset({"team-skill"})),
+    ],
+)
+async def test_cli_login_token_adds_its_users_own_skill_grants_to_the_team_grants(
+    dashboard_db: MagicMock, rust_auth_stores: RustAuthStores, request: pytest.FixtureRequest,
+    login_token: bool, user_update: dict[str, object], expected: frozenset[str],
+) -> None:
+    _update_dashboard_user(rust_auth_stores, **user_update)
+    caller: Final = UserAPIKeyAuth(
+        user_id="dashboard-member", team_id=request.node.name, user_role=LitellmUserRoles.INTERNAL_USER,
+        team_object_permission=_perm(["team-skill"]), is_session_token=login_token,
+    )
+    visibility: Final = await resolve_skill_visibility(caller, AsyncMock(return_value=AccessGroupSkills()))
+    assert visibility == SkillVisibility(granted=expected, sees_private=False)
 
 
 @pytest.mark.asyncio

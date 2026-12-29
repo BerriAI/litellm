@@ -13,7 +13,7 @@ from litellm.proxy.agent_discovery.pages import (
 )
 
 FOUNDRY: Final = DiscoverySource(
-    provider="azure_foundry", account="Finance", project="Core.Project_1", name="test", identity_ref="qa"
+    provider="azure_foundry", account="Finance", project="Core.Project_1", name="test", credential_name="qa"
 )
 
 
@@ -23,7 +23,7 @@ VERTEX: Final = DiscoverySource(
     project_number="123",
     region="us-central1",
     name="test",
-    identity_ref="qa",
+    credential_name="qa",
 )
 
 
@@ -114,7 +114,7 @@ def test_vertex_empty_proto_and_repeated_token():
 @pytest.mark.parametrize("runtime_id", [None, "", " ", 42, "invalid", "A" * 49 + "-abcdefghij"])
 def test_aws_rejects_malformed_id_even_when_arn_matches(runtime_id: str | int | None):
     aws: Final = DiscoverySource(
-        name="Finance", provider="aws_agentcore", identity_ref="qa", account="123456789012", region="us-east-1"
+        name="Finance", provider="aws_agentcore", credential_name="qa", account="123456789012", region="us-east-1"
     )
     row: Final[Mapping[str, object]] = {
         **({"agentRuntimeId": runtime_id} if runtime_id is not None else {}),
@@ -147,7 +147,7 @@ def test_full_foundry_page_keeps_last_object():
 )
 def test_aws_rejects_arn_from_another_scope_or_runtime(arn: str):
     aws: Final = DiscoverySource(
-        name="Finance", provider="aws_agentcore", identity_ref="qa", account="123456789012", region="us-east-1"
+        name="Finance", provider="aws_agentcore", credential_name="qa", account="123456789012", region="us-east-1"
     )
     row: Final = {
         "agentRuntimeArn": arn,
@@ -172,7 +172,7 @@ def test_aws_rejects_arn_from_another_scope_or_runtime(arn: str):
 )
 def test_aws_requires_a_named_version(field: str, value: str | None):
     aws: Final = DiscoverySource(
-        name="prod", provider="aws_agentcore", identity_ref="qa", account="123456789012", region="us-east-1"
+        name="prod", provider="aws_agentcore", credential_name="qa", account="123456789012", region="us-east-1"
     )
     name: Final = "A" * 48
     runtime_id: Final = name + "-abcdefghij"
@@ -201,7 +201,7 @@ def test_vertex_requires_both_project_identifiers(number: str, project_id: str):
 
 def test_vertex_rejects_a_source_without_a_vertex_project():
     aws: Final = DiscoverySource(
-        name="prod", provider="aws_agentcore", identity_ref="qa", account="123456789012", region="us-east-1"
+        name="prod", provider="aws_agentcore", credential_name="qa", account="123456789012", region="us-east-1"
     )
     with pytest.raises(ScopeMismatch):
         check_vertex_project(aws, {"name": "projects/None", "projectId": "qa-project"})
@@ -230,7 +230,7 @@ def test_vertex_project_alias_checks_the_full_response():
 @pytest.mark.parametrize("token", ["x" * 2048, "x" * 2049, " fake", "a b", "a\t", "a\n"])
 def test_agentcore_accepts_only_continuations_it_can_send_back(token: str):
     aws: Final = DiscoverySource(
-        name="prod", provider="aws_agentcore", identity_ref="qa", account="123456789012", region="us-east-1"
+        name="prod", provider="aws_agentcore", credential_name="qa", account="123456789012", region="us-east-1"
     )
     body: Final[Mapping[str, object]] = {"agentRuntimes": [], "nextToken": token}
     if len(token) == 2048:
