@@ -30,6 +30,8 @@ export interface SkillFormValues {
   skill: string;
   ref: string;
   path: string;
+  gitHost: "" | "github" | "gitlab";
+  accessToken: string;
   name: string;
   domain: string;
   namespace: string;
@@ -50,6 +52,8 @@ const EMPTY_SKILL_FORM: SkillFormValues = {
   skill: "",
   ref: "",
   path: "",
+  gitHost: "",
+  accessToken: "",
   name: "",
   domain: "",
   namespace: "",
@@ -124,11 +128,15 @@ export const buildSkillUploadMetadata = (values: SkillFormValues): SkillUploadMe
 };
 
 export const buildSkillImport = (values: SkillFormValues): SkillImport | null => {
-  const source = parseSkillImportSource(values.url, values.path, values.ref, values.skill);
+  const source = parseSkillImportSource(values.url, values.path, values.ref, {
+    skill: values.skill,
+    gitHost: values.gitHost,
+  });
   if (!source) return null;
   const metadata = buildSkillUploadMetadata(values);
   return {
     ...source.selection,
+    ...(values.accessToken.trim() ? { access_token: values.accessToken.trim() } : {}),
     ...(values.version.trim() ? { version: values.version.trim() } : {}),
     ...(metadata ? { metadata } : {}),
   };
@@ -179,7 +187,9 @@ function validateSkillSource(values: SkillFormValues, issue: SkillFormIssue) {
 function validateSkillUrl(values: SkillFormValues, issue: SkillFormIssue) {
   if (values.mode === "import" && !values.url.trim()) return issue("url", "errors.urlRequired");
   const imported =
-    values.mode === "import" ? parseSkillImportSource(values.url, values.path, values.ref, values.skill) : null;
+    values.mode === "import"
+      ? parseSkillImportSource(values.url, values.path, values.ref, { skill: values.skill, gitHost: values.gitHost })
+      : null;
   if (values.mode === "import" && !imported) return issue("url", "errors.importUrlInvalid");
   const preview = imported ? imported.preview : parseSkillSource(values.url, values.path, values.ref);
   if (!preview) {
@@ -215,6 +225,8 @@ const skillFormShape = {
   skill: z.string(),
   ref: z.string(),
   path: z.string(),
+  gitHost: z.enum(["", "github", "gitlab"]),
+  accessToken: z.string(),
   name: z.string(),
   domain: z.string(),
   namespace: z.string(),

@@ -47,6 +47,25 @@ impl State {
         timeouts: 0,
         streak_started: None,
     };
+
+    pub fn phase(&self) -> Phase {
+        match self {
+            Self::Closed { .. } => Phase::Closed,
+            Self::Open { .. } => Phase::Open,
+            Self::HalfOpen => Phase::HalfOpen,
+        }
+    }
+}
+
+/// A `State` without the data inside it, which is what changes on a `Transition`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+pub enum Phase {
+    #[strum(serialize = "closed")]
+    Closed,
+    #[strum(serialize = "open")]
+    Open,
+    #[strum(serialize = "half_open")]
+    HalfOpen,
 }
 
 #[derive(Clone, Copy, Debug)]

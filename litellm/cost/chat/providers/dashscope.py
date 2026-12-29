@@ -12,14 +12,9 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 
-from litellm.cost.shared.utils import (
-    billed_cache_read_rate,
-    calculate_cache_writing_cost,
-    call_context,
-    parse_completion_tokens_details,
-    parse_prompt_tokens_details,
-)
-from litellm.rust_bridge._rust import RustPrices
+from litellm.cost.shared.billed_usage import billed_cache_read_rate, call_context, prices_for
+from litellm.cost.shared.token_cost import calculate_cache_writing_cost
+from litellm.cost.shared.token_details import parse_completion_tokens_details, parse_prompt_tokens_details
 from litellm.types.utils import CacheCreationTokenDetails, Usage
 from litellm.utils import get_model_info
 
@@ -80,7 +75,7 @@ def cost_per_token(
     """
     model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     breakdown: Final = _extract_token_breakdown(usage)
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         breakdown.total_input_tokens, call_context(None, None, None, current_time)
     )
     prompt_cost: Final = (

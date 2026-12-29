@@ -27,6 +27,11 @@ from litellm.types.semantic_cache import semantic_cache_params
 
 
 @dataclass(frozen=True, slots=True)
+class FetchUnreachable:
+    status: int
+
+
+@dataclass(frozen=True, slots=True)
 class KeyFacts:
     token: str | None
     blocked: bool

@@ -6,9 +6,11 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
-from functools import partial
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import partial, reduce
+from itertools import chain, takewhile
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -18,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -31,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_co
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
+    answered_tool_call_indexes,
     checked_gemini_video_part,
     convert_to_anthropic_image_obj,
     convert_to_gemini_tool_call_invoke,
@@ -38,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
 )
@@ -53,6 +58,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
     string_field,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import invocation_with_half
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields
@@ -76,6 +82,7 @@ from litellm.types.llms.vertex_ai import (
     PartType,
     RequestBody,
     SafetSettingsConfig,
+    SpeechMetadataType,
     SystemInstructions,
     ToolConfig,
     Tools,
@@ -83,13 +90,20 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import (
+    SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
-    gemini_media_capability,
+    gemini_rejects_part_media_resolution,
+    gemini_row_flag,
+    gemini_sizes_original_images,
+    gemini_supports_global_media_resolution,
+    gemini_supports_part_media_resolution,
+    gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
     normalize_youtube_url,
+    raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
     youtube_video_mime_type,
@@ -161,9 +175,85 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[str, object] | None) -> bool:
-    return _convert_detail_to_media_resolution_enum(detail) is not None or bool(
-        gemini_video_metadata_from_openai(video_metadata or {})
+def _is_image_part(part: PartType) -> bool:
+    media: Final = part.get("inline_data") or part.get("file_data")
+    mime_type: Final = media.get("mime_type") if media is not None else None
+    return mime_type is not None and mime_type.startswith("image/")
+
+
+def size_gemini_image_part(
+    part: PartType,
+    detail: str | None,
+    model: str | None,
+    custom_llm_provider: str | None,
+) -> PartType:
+    if detail == "original" and model is not None and not gemini_sizes_original_images(model, custom_llm_provider):
+        return part
+    resolution: Final = _convert_detail_to_media_resolution_enum("ultra_high" if detail == "original" else detail)
+    if resolution is None or not _is_image_part(part):
+        return part
+    return _apply_gemini_metadata(part, model, resolution, None, custom_llm_provider)
+
+
+_HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
+
+
+def vertex_supported_media_source(
+    source: GeminiMediaSource,
+    *,
+    in_tool_result: bool,
+    is_video_url: bool,
+    model: str | None,
+    custom_llm_provider: str,
+    drop_params: bool,
+) -> GeminiMediaSource:
+    video_metadata: Final = source.video_metadata or {}
+    kept_video_metadata: Final = MappingProxyType(
+        {key: value for key, value in video_metadata.items() if key != "content_layers"}
+    )
+    settings: Final = (
+        (
+            "detail",
+            in_tool_result and is_video_url and _convert_detail_to_media_resolution_enum(source.detail) is not None,
+        ),
+        (
+            "video_metadata",
+            in_tool_result and is_video_url and bool(gemini_video_metadata_from_openai(kept_video_metadata)),
+        ),
+        ("video_metadata.content_layers", bool(video_metadata.get("content_layers"))),
+        ("document_metadata", bool(source.document_metadata)),
+        ("spreadsheet_metadata", bool(source.spreadsheet_metadata)),
+        ("audio_metadata", bool(source.audio_metadata)),
+    )
+    ignored: Final = tuple(name for name, is_set in settings if is_set)
+    if ignored and not drop_params:
+        location: Final = " inside a tool result" if in_tool_result else ""
+        honored_in_user_message: Final = (
+            in_tool_result
+            and not video_metadata.get("content_layers")
+            and set(ignored) <= _HONORED_IN_VERTEX_USER_MESSAGES
+        )
+        fixes: Final = (
+            "Move the media to a user message, use a gemini/ model"
+            if honored_in_user_message
+            else "Use a gemini/ model"
+        )
+        raise litellm.BadRequestError(
+            message=(
+                f"Vertex ignores {', '.join(ignored)} on media{location}. "
+                f"{fixes}, remove them, or set drop_params=True."
+            ),
+            model=model or "",
+            llm_provider=custom_llm_provider,
+        )
+    return replace(
+        source,
+        detail=None if in_tool_result else source.detail,
+        video_metadata=None if in_tool_result else kept_video_metadata,
+        media_processing=None if in_tool_result else source.media_processing,
+        document_metadata=None,
+        spreadsheet_metadata=None,
+        audio_metadata=None,
     )
 
 
@@ -184,17 +274,13 @@ def _get_highest_media_resolution(current: str | None, new_detail: str | None) -
 def gemini_part_media_resolution(
     model: str | None, detail: str | None, *, custom_llm_provider: str | None = None
 ) -> Mapping[str, str] | None:
-    if (
-        model is None
-        or detail is None
-        or not gemini_media_capability(model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider)
-    ):
+    if model is None or detail is None or not gemini_supports_part_media_resolution(model, custom_llm_provider):
         return None
     return _convert_detail_to_media_resolution_enum(detail)
 
 
 def _extract_max_media_resolution_from_messages(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> str | None:
     """
     Extract the highest media resolution (detail) from image content in messages.
@@ -222,6 +308,52 @@ def _extract_max_media_resolution_from_messages(
     return max_resolution
 
 
+def _assistant_image_detail(image_item: object) -> str | None:
+    image_url: Final = as_str_mapping((as_str_mapping(image_item) or {}).get("image_url"))
+    detail: Final = image_url.get("detail") if image_url is not None else None
+    return detail if isinstance(detail, str) else None
+
+
+def _messages_sent_as_contents(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> Sequence[AllMessageValues]:
+    if get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider) is not True:
+        return messages
+    return tuple(message for message in messages if not is_system_message(message))
+
+
+def reject_unsupported_part_media_resolution(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    *,
+    drop_params: bool,
+) -> None:
+    if drop_params or not gemini_rejects_part_media_resolution(model, custom_llm_provider):
+        return
+    sent: Final = _messages_sent_as_contents(messages, model, custom_llm_provider)
+    assistant_images: Final = chain.from_iterable(
+        as_object_list((as_str_mapping(message) or {}).get("images")) or () for message in sent
+    )
+    requested: Final = reduce(
+        _get_highest_media_resolution,
+        map(_assistant_image_detail, assistant_images),
+        _extract_max_media_resolution_from_messages(sent),
+    )
+    if requested is None:
+        return
+    raise BadRequestError(
+        message=(
+            f"{model} takes no per-image media resolution, so detail={requested!r} cannot be sent. "
+            "Remove detail, or set drop_params=True."
+        ),
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
+
+
 def _apply_gemini_metadata(
     part: PartType,
     model: str | None,
@@ -240,9 +372,7 @@ def _apply_gemini_metadata(
 
     part_dict: Final = dict(part)
 
-    if media_resolution_enum is not None and gemini_media_capability(
-        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-    ):
+    if media_resolution_enum is not None and gemini_supports_part_media_resolution(model, custom_llm_provider):
         part_dict["media_resolution"] = media_resolution_enum
 
     if video_metadata is not None:
@@ -330,6 +460,20 @@ def _message_fields(raw: object) -> Mapping[object, object] | None:
     return dumped if isinstance(dumped, dict) else None
 
 
+def _assistant_image_may_need_sync_fetch(image_item: object) -> bool:
+    fields: Final = as_str_mapping(image_item)
+    if fields is None:
+        return False
+    if _image_url_payload_may_need_sync_gcs_metadata_fetch(fields.get("image_url")):
+        return True
+    source: Final = _assistant_image_source(fields, drop_params=True)
+    return (
+        isinstance(source, GeminiMediaSource)
+        and source.url.startswith(("http://", "https://"))
+        and _vertex_inlines(RemoteMedia(source.url, {"format": source.format}, "file"))
+    )
+
+
 def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
@@ -344,13 +488,8 @@ def openai_messages_may_need_sync_media_fetch(
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
-        images_field = msg.get("images")
-        if isinstance(images_field, list):
-            for image_item in images_field:
-                if not isinstance(image_item, dict):
-                    continue
-                if _image_url_payload_may_need_sync_gcs_metadata_fetch(image_item.get("image_url")):
-                    return True
+        if any(map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())):
+            return True
 
         content = msg.get("content")
         if not isinstance(content, list):
@@ -660,7 +799,15 @@ def encode_gemini_media_source(
         custom_llm_provider=custom_llm_provider,
         max_download_bytes=source.max_download_bytes,
     )
-    return {**part, **encode_gemini_file_inspection_metadata(source.document_metadata, source.spreadsheet_metadata)}
+    return {
+        **size_gemini_image_part(part, source.detail, model, custom_llm_provider),
+        **(PartType(media_processing=source.media_processing) if source.media_processing else PartType()),
+        **encode_gemini_file_inspection_metadata(
+            document_metadata=source.document_metadata,
+            spreadsheet_metadata=source.spreadsheet_metadata,
+            audio_metadata=source.audio_metadata,
+        ),
+    }
 
 
 def snake_to_camel(snake_str: str) -> str:
@@ -672,38 +819,45 @@ def snake_to_camel(snake_str: str) -> str:
 _snake_to_camel = snake_to_camel
 
 
+def _camel_case_keys(metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    return None if metadata is None else {snake_to_camel(key): value for key, value in metadata.items()}
+
+
 def encode_gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     return gemini_file_inspection_metadata(
-        {snake_to_camel(key): value for key, value in document_metadata.items()}
-        if document_metadata is not None
-        else None,
-        {snake_to_camel(key): value for key, value in spreadsheet_metadata.items()}
-        if spreadsheet_metadata is not None
-        else None,
-        media_resolution,
+        document_metadata=_camel_case_keys(document_metadata),
+        spreadsheet_metadata=_camel_case_keys(spreadsheet_metadata),
+        audio_metadata=_camel_case_keys(audio_metadata),
     )
 
 
 def gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     document: Final = (
         GeminiFileInspectionMetadata(document_metadata=document_metadata)
         if document_metadata is not None
         else GeminiFileInspectionMetadata()
     )
-    selection: Final[GeminiFileInspectionMetadata] = (
-        {**document, "spreadsheet_metadata": spreadsheet_metadata} if spreadsheet_metadata is not None else document
+    spreadsheet: Final = (
+        GeminiFileInspectionMetadata(spreadsheet_metadata=spreadsheet_metadata)
+        if spreadsheet_metadata is not None
+        else GeminiFileInspectionMetadata()
     )
-    if media_resolution is None:
-        return selection
-    return {**selection, "media_resolution": media_resolution}
+    audio: Final = (
+        GeminiFileInspectionMetadata(audio_metadata=audio_metadata)
+        if audio_metadata is not None
+        else GeminiFileInspectionMetadata()
+    )
+    return document | spreadsheet | audio
 
 
 def camel_to_snake(camel_str: str) -> str:
@@ -821,6 +975,20 @@ def _collect_tool_call_thought_signatures(
     return frozenset(signatures)
 
 
+def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> Sequence[Mapping[str, object]]:
+    """Gemini streams a server-side tool call and its response as separate entries with one id, and a client
+    that collects the stream deltas sends both back, so join them into the single call Gemini expects."""
+    fields: Final = object_mapping(provider_specific_fields) or {}
+    halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
+    keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
+    return tuple(
+        reduce(
+            invocation_with_half, (half for key, half in zip(keys, halves, strict=True) if key == invocation_key), {}
+        )
+        for invocation_key in dict.fromkeys(keys)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TargetModel:
     model: str | None
@@ -926,8 +1094,8 @@ def _assistant_text_thought_signature(
     own_image_signatures: frozenset[str],
     tool_call_signatures: frozenset[str],
 ) -> str | None:
-    first: Final = next((signature for signature in message_signatures if signature not in own_image_signatures), None)
-    return first if first is not None and first not in tool_call_signatures else None
+    claimed: Final = own_image_signatures | tool_call_signatures
+    return next((signature for signature in message_signatures if signature not in claimed), None)
 
 
 def _signed_assistant_images(
@@ -1064,9 +1232,24 @@ def _gemini_history_media_part(
                 )
             raise Exception("Unknown file type. Please pass in a file_id or file_data")
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=provider, drop_params=drop_params
+    )
+    sent_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=False,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
+        )
+        if custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+        else checked_source
+    )
     try:
         part: Final = encode_gemini_media_source(
-            source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            sent_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
         )
     except litellm.ImageFetchError:
         if content.get("type") != "video_url":
@@ -1098,6 +1281,46 @@ def _is_blank_user_message(message: AllMessageValues) -> bool:
     return fields is not None and is_blank_content(fields.get("content"))
 
 
+def _speech_metadata(value: object) -> SpeechMetadataType | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None or not fields.keys() <= {"style", "speaker"}:
+        return None
+    style: Final = fields.get("style")
+    speaker: Final = fields.get("speaker")
+    if not isinstance(style, str | None) or not isinstance(speaker, str | None):
+        return None
+    if style and speaker:
+        return SpeechMetadataType(style=style, speaker=speaker)
+    if speaker:
+        return SpeechMetadataType(speaker=speaker)
+    return SpeechMetadataType(style=style) if style else SpeechMetadataType()
+
+
+_ASSISTANT_SPEECH_METADATA_REJECTED: Final = SpeechMetadataRejected(
+    "speech_metadata goes only on user messages. Move it, or set drop_params to ignore it."
+)
+
+
+def _gemini_user_text_part(
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
+) -> PartType | SpeechMetadataRejected:
+    text_part: Final = PartType(text=element["text"])
+    if element.get("speech_metadata") is None or model is None:
+        return text_part
+    metadata: Final = _speech_metadata(element.get("speech_metadata"))
+    if metadata is not None and not metadata:
+        return text_part
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider, drop_params):
+        return PartType(text=element["text"], speechMetadata=metadata)
+    if drop_params:
+        return text_part
+    return SpeechMetadataRejected(
+        f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+        if metadata is not None
+        else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
+    )
+
+
 def _gemini_blank_last_user_turn(
     last_user_span: Sequence[AllMessageValues], contents: Sequence[ContentType]
 ) -> ContentType | None:
@@ -1106,6 +1329,46 @@ def _gemini_blank_last_user_turn(
     if contents and contents[-1].get("role") == "user":
         return None
     return ContentType(role="user", parts=[PartType(text=" ")])
+
+
+def _answered_call_indexes(
+    tool_results: Iterable[Mapping[str, object]], calling_message: Mapping[str, object] | None
+) -> Sequence[int | None]:
+    """Results whose id several calls share answer those calls in order.
+
+    A call sitting in the arrival slot of a result that names no call is left for the last of them.
+    """
+    tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
+        Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
+    )
+    candidates: Final = tuple(
+        answered_tool_call_indexes(result.get("tool_call_id"), tool_calls) for result in tool_results
+    )
+    unmatched_slots: Final = frozenset(slot for slot, indexes in enumerate(candidates) if not indexes)
+
+    def answer(answered: Sequence[int | None], indexes: Sequence[int]) -> Sequence[int | None]:
+        unanswered: Final = tuple(index for index in indexes if index not in answered)
+        preferred: Final = tuple(index for index in unanswered if index not in unmatched_slots)
+        return (*answered, next(iter(preferred or unanswered), None))
+
+    return reduce(answer, candidates, ())
+
+
+def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
+    """Gemini pairs id-less functionResponse parts with functionCall parts by position.
+
+    A result that names no unanswered call keeps the slot it arrived in, the rest fill the other slots in call order.
+    """
+    matched: Final = iter(
+        sorted(((index, parts) for index, parts in results if index is not None), key=lambda result: result[0])
+    )
+    return tuple(chain.from_iterable(parts if index is None else next(matched)[1] for index, parts in results))
+
+
+def _thought_signature_model(model: str | None, base_model: object) -> str | None:
+    if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
+        return model
+    return base_model if base_model.split("/")[-1].lower().startswith("gemini-") else model
 
 
 def gemini_convert_messages_with_history(
@@ -1128,7 +1391,8 @@ def gemini_convert_messages_with_history(
     last_message_with_tool_calls = None
 
     msg_i = 0
-    tool_call_responses: list[PartType] = []
+    tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
+    run_call_indexes: Sequence[int | None] = ()
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1139,7 +1403,10 @@ def gemini_convert_messages_with_history(
 
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(
+        model or "", custom_llm_provider
+    )
+    signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
     )
@@ -1156,7 +1423,9 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = PartType(text=element["text"])
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
+                            if isinstance(_part, SpeechMetadataRejected):
+                                raise_speech_metadata_rejected(_part, model, custom_llm_provider)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(
@@ -1217,6 +1486,10 @@ def gemini_convert_messages_with_history(
                     for element in _message_content:
                         if isinstance(element, dict):
                             if element["type"] == "text":
+                                if element.get("speech_metadata") is not None and not drop_params:
+                                    raise_speech_metadata_rejected(
+                                        _ASSISTANT_SPEECH_METADATA_REJECTED, model, custom_llm_provider
+                                    )
                                 _part = PartType(text=element["text"])
                                 _parts.append(_part)
                             elif (
@@ -1249,7 +1522,7 @@ def gemini_convert_messages_with_history(
                 ):  # support assistant tool invoke conversion
                     gemini_tool_call_parts = convert_to_gemini_tool_call_invoke(
                         assistant_msg,
-                        model=model,
+                        model=signature_model,
                         forward_function_call_id=forward_function_call_id,
                         custom_llm_provider=custom_llm_provider,
                         drop_params=drop_params,
@@ -1279,35 +1552,31 @@ def gemini_convert_messages_with_history(
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
-                _psf = assistant_msg.get("provider_specific_fields")
-                if isinstance(_psf, dict):
-                    _ss_invocations = _psf.get("server_side_tool_invocations")
-                    if isinstance(_ss_invocations, list):
-                        for invocation in _ss_invocations:
-                            # Re-inject toolCall part
-                            tc_part: dict[str, object] = {
-                                "toolCall": {
-                                    "toolType": invocation.get("tool_type"),
-                                    "id": invocation.get("id"),
-                                    "args": invocation.get("args"),
-                                }
-                            }
-                            if "thought_signature" in invocation:
-                                tc_part["thoughtSignature"] = invocation["thought_signature"]
-                            assistant_content.append(tc_part)
+                for invocation in _server_side_invocations_joined_by_id(assistant_msg.get("provider_specific_fields")):
+                    # Re-inject toolCall part
+                    tc_part: dict[str, object] = {
+                        "toolCall": {
+                            "toolType": invocation.get("tool_type"),
+                            "id": invocation.get("id"),
+                            "args": invocation.get("args"),
+                        }
+                    }
+                    if "thought_signature" in invocation:
+                        tc_part["thoughtSignature"] = invocation["thought_signature"]
+                    assistant_content.append(tc_part)
 
-                            # Re-inject toolResponse part if response is present
-                            if "response" in invocation:
-                                tr_dict: dict[str, object] = {
-                                    "id": invocation.get("id"),
-                                    "response": invocation.get("response"),
-                                }
-                                if invocation.get("tool_type"):
-                                    tr_dict["toolType"] = invocation["tool_type"]
-                                tr_part: dict[str, object] = {"toolResponse": tr_dict}
-                                if "response_thought_signature" in invocation:
-                                    tr_part["thoughtSignature"] = invocation["response_thought_signature"]
-                                assistant_content.append(tr_part)
+                    # Re-inject toolResponse part if response is present
+                    if "response" in invocation:
+                        tr_dict: dict[str, object] = {
+                            "id": invocation.get("id"),
+                            "response": invocation.get("response"),
+                        }
+                        if invocation.get("tool_type"):
+                            tr_dict["toolType"] = invocation["tool_type"]
+                        tr_part: dict[str, object] = {"toolResponse": tr_dict}
+                        if "response_thought_signature" in invocation:
+                            tr_part["thoughtSignature"] = invocation["response_thought_signature"]
+                        assistant_content.append(tr_part)
 
                 msg_i += 1
 
@@ -1317,6 +1586,12 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
+                if not tool_call_responses:
+                    run_call_indexes = _answered_call_indexes(
+                        takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
+                        last_message_with_tool_calls,
+                    )
+                answered_call_index = run_call_indexes[len(tool_call_responses)]
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
@@ -1327,24 +1602,21 @@ def gemini_convert_messages_with_history(
                     vertex_project=vertex_project,
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
+                    answered_call_index=answered_call_index,
                 )
+                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
                 msg_i += 1
-                # Handle both single part and list of parts (for Computer Use with images)
-                if isinstance(_part, list):
-                    tool_call_responses.extend(_part)
-                else:
-                    tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
-                    tool_call_responses = []
+                    contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
+                    tool_call_responses.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise Exception(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
 
         if len(contents) == 0:
             verbose_logger.warning("""
@@ -1502,15 +1774,15 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
     }
 
 
-def _tools_fit_for_caller_tool_config(tools: Tools, tool_config: JsonValue | None, model: str) -> Tools:
+def _tools_fit_for_caller_tool_config(
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+) -> Tools:
     if tool_config is None:
         return tools
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     fitted: Final = with_integer_enums_that_fit(
         partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        VertexGeminiConfig.is_gemini_3_or_newer(model),
+        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
 
@@ -1590,6 +1862,12 @@ def transform_request_body(
         model=model,
         custom_llm_provider=custom_llm_provider,
     )
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_params.get("drop_params")),
+    )
     # Checks for 'response_schema' support - if passed in
     if "response_schema" in optional_params:
         supports_response_schema = get_supports_response_schema(model=model, custom_llm_provider=custom_llm_provider)
@@ -1648,12 +1926,9 @@ def transform_request_body(
 
         generation_config: Final[GenerationConfig | None] = GenerationConfig(**filtered_params)
 
-        # For Gemini 2.x models, also add media_resolution to generation_config (global)
-        # as a fallback, since some 2.x versions may not support per-part media_resolution.
-        # Gemini 1.x does not support mediaResolution at all.
-        if "gemini-2" in model and not gemini_media_capability(
-            model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-        ):
+        if gemini_supports_global_media_resolution(
+            model, custom_llm_provider
+        ) and not gemini_supports_part_media_resolution(model, custom_llm_provider):
             max_media_resolution: Final = _extract_max_media_resolution_from_messages(messages)
             if max_media_resolution:
                 media_resolution_value: Final = _convert_detail_to_media_resolution_enum(max_media_resolution)
@@ -1668,7 +1943,9 @@ def transform_request_body(
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
-                data["tools"] = _tools_fit_for_caller_tool_config(tool_fields.tools, caller_tool_config, model)
+                data["tools"] = _tools_fit_for_caller_tool_config(
+                    tool_fields.tools, caller_tool_config, model, custom_llm_provider
+                )
             if tool_fields.tool_config is not None:
                 data["toolConfig"] = tool_fields.tool_config
         if safety_settings is not None:
@@ -1727,6 +2004,12 @@ def sync_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
@@ -1870,6 +2153,12 @@ async def async_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
