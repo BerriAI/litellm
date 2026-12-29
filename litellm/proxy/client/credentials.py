@@ -27,7 +27,7 @@ def _name_in_path(credential_name: str) -> str:
 
 
 class CredentialsManagementClient:
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 30):
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 30, *, strict_transport: bool = False):
         """
         Initialize the CredentialsManagementClient.
 
@@ -35,7 +35,10 @@ class CredentialsManagementClient:
             base_url (str): The base URL of the LiteLLM proxy server (e.g., "http://localhost:8000")
             api_key (Optional[str]): API key for authentication. If provided, it will be sent as a Bearer token.
             timeout (int): Request timeout in seconds (default: 30)
+            strict_transport (bool): Create and update only at base_url itself: fail on a redirect, and reach a
+                plain-HTTP base_url without the environment's proxy
         """
+        self._strict_transport = strict_transport
         self._base_url = base_url.rstrip("/")  # Remove trailing slash if present
         self._api_key = api_key
         self._timeout = timeout
@@ -126,15 +129,7 @@ class CredentialsManagementClient:
         if return_request:
             return request
 
-        session: Final = requests.Session()
-        try:
-            response: Final = session.send(request.prepare(), timeout=self._timeout)
-            response.raise_for_status()
-            return _DECODED_JSON.validate_python(response.json())
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 401:
-                raise UnauthorizedError(e)
-            raise
+        return self._send_json(request)
 
     def delete(
         self,
@@ -197,6 +192,21 @@ class CredentialsManagementClient:
                 raise UnauthorizedError(e)
             raise
 
+    def update_values(
+        self,
+        credential_name: str,
+        credential_info: Mapping[str, object],
+        credential_values: Mapping[str, object],
+    ) -> object:
+        """Replace the given info and values of a stored credential, leaving its other fields alone."""
+        request: Final = requests.Request(
+            "PATCH",
+            f"{self._base_url}/credentials/{quote(credential_name, safe='')}",
+            headers=self._get_headers(),
+            json={"credential_info": credential_info, "credential_values": credential_values},
+        )
+        return self._send_json(request)
+
     def get(
         self,
         credential_name: str,
@@ -234,9 +244,16 @@ class CredentialsManagementClient:
                 raise UnauthorizedError(e)
             raise
 
+    def _session(self) -> requests.Session:
+        session: Final = requests.Session()
+        if self._strict_transport:
+            session.max_redirects = 0
+            session.trust_env = not self._base_url.lower().startswith("http://")
+        return session
+
     def _send_json(self, request: requests.Request) -> object:
         try:
-            response: Final = requests.Session().send(request.prepare(), timeout=self._timeout)
+            response: Final = self._session().send(request.prepare(), timeout=self._timeout)
             response.raise_for_status()
             return _DECODED_JSON.validate_python(response.json())
         except requests.exceptions.HTTPError as e:

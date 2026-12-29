@@ -431,17 +431,31 @@ def test_spend_row_bills_an_agent_beside_a_planted_bucket_only_when_the_proxy_st
     assert payload["agent_id"] == expected_agent_id
 
 
-@pytest.mark.parametrize("no_log", [True, False])
+@pytest.mark.parametrize(
+    ("no_log_mode", "params_no_log", "client_no_log", "no_log"),
+    [
+        ("skip", True, True, True),
+        ("skip", False, False, False),
+        ("redact", False, True, True),
+        ("redact", False, False, False),
+    ],
+    ids=["no-log", "plain", "no-log-in-redact-mode", "plain-in-redact-mode"],
+)
 def test_get_logging_payload_stores_request_and_response_only_without_no_log(
-    monkeypatch: pytest.MonkeyPatch, no_log: bool
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, params_no_log: bool, client_no_log: bool, no_log: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(
         proxy_server, "general_settings", {"store_prompts_in_spend_logs": True, "use_spend_logs_ledger": False}
     )
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
-    body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "stored prompt"}]}
+    body: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "stored prompt"}],
+        **({"no-log": True} if client_no_log else {}),
+    }
     logger: Final = LiteLLMLoggingObj(
         model="gpt-4o-mini",
         messages=[],
@@ -464,7 +478,7 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     payload: Final = get_logging_payload(
         kwargs={
             **logger.model_call_details,
-            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}, "no-log": no_log},
+            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}, "no-log": params_no_log},
             "standard_logging_object": {
                 **standard,
                 "guardrail_information": [{"guardrail_name": "pii", "guardrail_response": "stored prompt"}],

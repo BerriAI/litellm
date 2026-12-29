@@ -52,8 +52,10 @@ from litellm.litellm_core_utils.get_provider_specific_headers import (
 )
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
+    initialize_standard_callback_dynamic_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
@@ -1355,6 +1357,24 @@ async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organizatio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "sent,expected",
+    [
+        ({}, ()),
+        ({"aws_region_name": "us-west-2", "aws_access_key_id": None}, ("aws_access_key_id", "aws_region_name")),
+        ({"extra_body": {"aws_session_token": None}}, ("extra_body.aws_session_token",)),
+    ],
+    ids=["no-aws-field", "root-fields", "extra-body-field"],
+)
+async def test_caller_aws_fields_name_every_aws_field_the_caller_sent(
+    sent: dict[str, object], expected: tuple[str, ...]
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
+
+    assert updated["proxy_server_request"]["caller_aws_fields"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
     ids=["user-information-only", "user-information-and-caller-header"],
@@ -2443,6 +2463,169 @@ async def test_add_litellm_data_to_request_strips_client_redaction_bypass_contro
     assert "litellm-disable-message-redaction" not in {
         header.lower() for header in (updated.get("litellm_metadata") or {}).get("headers", {})
     }
+
+
+_OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
+_TEAM_KEEPS_MESSAGES: Final = {
+    "team_metadata": {
+        "logging": [
+            {
+                "callback_name": "langfuse",
+                "callback_type": "success_and_failure",
+                "callback_vars": {"turn_off_message_logging": False},
+            }
+        ]
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "global_disable_no_log_param", "body", "headers", "auth_kwargs", "expected"),
+    [
+        pytest.param("redact", False, {"no-log": True}, {}, {}, (False, True), id="redact-swaps-no-log-for-redaction"),
+        pytest.param(
+            "redact",
+            False,
+            {"no-log": True, "turn_off_message_logging": False},
+            {},
+            {},
+            (False, True),
+            id="redact-beats-a-client-body-opt-out",
+        ),
+        pytest.param(
+            "redact",
+            False,
+            {"no-log": True},
+            _OPT_OUT_HEADER,
+            {"metadata": {"allow_client_message_redaction_opt_out": True}},
+            (False, True),
+            id="redact-beats-an-allowed-opt-out-header",
+        ),
+        pytest.param(
+            "redact", False, {"no-log": True}, {}, _TEAM_KEEPS_MESSAGES, (False, True), id="redact-beats-a-team-opt-out"
+        ),
+        pytest.param("redact", False, {}, {}, {}, (None, False), id="redact-leaves-an-ordinary-request-alone"),
+        pytest.param("redact", False, {"no-log": False}, {}, {}, (False, False), id="redact-leaves-no-log-false-alone"),
+        pytest.param("redact", False, {"no-log": "true"}, {}, {}, ("true", False), id="redact-leaves-a-string-alone"),
+        pytest.param("skip", False, {"no-log": True}, {}, {}, (True, False), id="skip-keeps-no-log"),
+        pytest.param("redact", True, {"no-log": True}, {}, {}, (True, False), id="ignoring-no-log-wins-over-redact"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_no_log_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    global_disable_no_log_param: bool,
+    body: dict[str, object],
+    headers: dict[str, str],
+    auth_kwargs: dict[str, object],
+    expected: tuple[object, bool],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable_no_log_param)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", **headers}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", **auth_kwargs),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    redacts: Final = should_redact_message_logging(
+        {
+            "litellm_params": {"metadata": updated["metadata"]},
+            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(updated),
+        }
+    )
+    assert (updated.get("no-log"), redacts) == expected
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "body", "logged_no_log"),
+    [
+        pytest.param("redact", {"no-log": True}, True, id="redact-keeps-what-the-client-sent"),
+        pytest.param("redact", {}, None, id="redact-adds-nothing-to-an-ordinary-request"),
+        pytest.param("skip", {"no-log": True}, True, id="skip-keeps-it-as-before"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_logged_request_body_keeps_the_client_no_log_after_guardrails_run(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, body: dict[str, object], logged_no_log: bool | None
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    refresh_proxy_server_request_body_snapshot(updated, guardrails_applied=True)
+
+    assert updated["proxy_server_request"]["body"].get("no-log") is logged_no_log
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "header_survives"),
+    [pytest.param("redact", False, id="redact-drops-it"), pytest.param("skip", True, id="skip-keeps-it")],
+)
+@pytest.mark.asyncio
+async def test_no_log_mode_decides_whether_an_allowed_key_can_opt_out_through_body_metadata_headers(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, header_survives: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-3.5-turbo",
+            "messages": [{"role": "user", "content": "hello"}],
+            "no-log": True,
+            "litellm_metadata": {"headers": dict(_OPT_OUT_HEADER)},
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", metadata={"allow_client_message_redaction_opt_out": True}
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    logged_body: Final = updated["proxy_server_request"]["body"]
+    assert ("litellm-disable-message-redaction" in logged_body["litellm_metadata"]["headers"]) is header_survives
 
 
 @pytest.mark.parametrize(
@@ -6733,6 +6916,66 @@ def test_match_and_track_policies_keeps_condition_missing_child_alongside_uncond
 
     assert applied_policy_names == ["baseline", "child"]
     assert data["metadata"]["applied_policies"] == ["baseline", "child"]
+
+
+def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_input_scan(monkeypatch):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.types.proxy.policy_engine import (
+        GuardrailPipeline,
+        PipelineStep,
+        Policy,
+        PolicyGuardrails,
+        PolicyMatchContext,
+    )
+
+    def pipeline_policy(guardrail: str, mode: str) -> Policy:
+        return Policy(
+            guardrails=PolicyGuardrails(add=[guardrail]),
+            pipeline=GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail=guardrail, on_pass="next")]),
+        )
+
+    policies = {
+        "default-input": pipeline_policy("input-scan", "pre_call"),
+        "default-output": pipeline_policy("output-scan", "post_call"),
+        "custom-input": pipeline_policy("custom-input-scan", "pre_call"),
+    }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name=name, event_hook=hook)
+            for name, hook in (
+                ("input-scan", "pre_call"),
+                ("output-scan", "post_call"),
+                ("custom-input-scan", "pre_call"),
+            )
+        ],
+    )
+    attachment_registry = AttachmentRegistry()
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-input", "scope": "*", "default": True},
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "custom-input", "tags": ["custom"]},
+        ]
+    )
+    data = {"metadata": {}}
+
+    applied_policy_names, _ = _match_and_track_policies(
+        data=data,
+        context=PolicyMatchContext(model="gpt-5.5", tags=["custom"]),
+        request_body_policies=[],
+        policies_override=policies,
+        attachment_registry_override=attachment_registry,
+    )
+
+    assert applied_policy_names == ["default-output", "custom-input"]
+    assert data["metadata"]["applied_policies"] == ["default-output", "custom-input"]
+    assert data["metadata"]["policy_sources"] == {
+        "default-output": "default:scope:*",
+        "custom-input": "tag:custom",
+    }
 
 
 @pytest.mark.asyncio
