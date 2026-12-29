@@ -30,7 +30,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_json
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -742,7 +742,7 @@ _JSON_VALUE: Final = TypeAdapter(object)
 
 def _json_leaf(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
     try:
-        return _JSON_VALUE.validate_python(to_jsonable_python(value)), None
+        return _JSON_VALUE.validate_json(to_json(value)), None
     except _SERIALIZATION_ERRORS:
         return value, path
 
@@ -758,7 +758,7 @@ def _json_entries(
 def _json_safe(
     value: object, path: tuple[str | int, ...] = (), ancestors: frozenset[int] = frozenset()
 ) -> tuple[object, tuple[str | int, ...] | None]:
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (int, float)):
         return value, None
     if id(value) in ancestors:
         return value, path
@@ -781,15 +781,25 @@ def _json_safe(
     return MappingProxyType(dict(entries)), entries_bad
 
 
+def _serialized_fields(fields: Mapping[str, object]) -> Mapping[str, object] | None:
+    try:
+        return _INPUT_ITEM_FIELDS.validate_json(to_json(fields, exclude_none=True))
+    except _SERIALIZATION_ERRORS:
+        return None
+
+
 def _plain_web_search_call(item: object) -> Mapping[str, object] | _UnserializableSearch | None:
     try:
         fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
     except ValidationError:
         return None
+    serialized: Final = _serialized_fields(fields)
+    if serialized is not None:
+        return serialized
     safe, bad_path = _json_safe(fields)
     if bad_path is not None:
         return _UnserializableSearch(_INPUT_ITEM_FIELDS.validate_python(safe), bad_path)
-    return _INPUT_ITEM_FIELDS.validate_python(to_jsonable_python(safe, exclude_none=True, fallback=dict))
+    return _INPUT_ITEM_FIELDS.validate_json(to_json(safe, exclude_none=True, fallback=dict))
 
 
 def _validated_fields(item: object, plain: Mapping[str, object] | _UnserializableSearch | None) -> object:
@@ -826,7 +836,7 @@ def _invalid_search(param: str, detail: str) -> _InvalidWebSearchCall:
     )
 
 
-def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
+def _checked_web_search_call(item: object, item_path: str = "") -> Mapping[str, object] | _InvalidWebSearchCall | None:
     plain: Final = _plain_web_search_call(item)
     try:
         REPLAYED_WEB_SEARCH_CALL.validate_python(_validated_fields(item, plain))
@@ -840,7 +850,12 @@ def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSe
             param: Final = _path_text(item_path, path)
             return _invalid_search(param, f"{param}: Input should be JSON serializable")
         case _:
-            return None
+            return plain
+
+
+def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
+    checked: Final = _checked_web_search_call(item, item_path)
+    return checked if isinstance(checked, _InvalidWebSearchCall) else None
 
 
 def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
@@ -3121,12 +3136,11 @@ class LiteLLMCompletionResponsesConfig:
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:
-                invalid_search: Final = _invalid_web_search_call(input_item)
-                if invalid_search is not None:
-                    raise invalid_search from exc
-                plain_search: Final = _plain_web_search_call(input_item)
+                checked_search: Final = _checked_web_search_call(input_item)
+                if isinstance(checked_search, _InvalidWebSearchCall):
+                    raise checked_search from exc
                 replay: Final = ResponseFunctionWebSearch.model_construct(
-                    None, **(plain_search if isinstance(plain_search, Mapping) else input_item)
+                    None, **(input_item if checked_search is None else checked_search)
                 )
                 return [
                     GenericChatCompletionMessage(

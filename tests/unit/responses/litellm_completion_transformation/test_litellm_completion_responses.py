@@ -6604,6 +6604,41 @@ class TestHostedWebSearchReplay:
         assert error.value.status_code == 400
         assert str(error.value.param).startswith("input[1].note")
 
+    def test_replays_a_partial_search_holding_deeply_nested_json_the_serializer_can_write(self) -> None:
+        note: Final = reduce(lambda inner, _: {"next": inner}, range(80), cast(object, {"leaf": "release notes"}))
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {"type": "web_search_call", "status": "completed", "note": note},
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: "))["note"] == note
+
+    @pytest.mark.parametrize(
+        ("search", "param"),
+        (
+            ({"action": {"type": "search", "query": "release \ud800 notes"}}, "input[1].action.query"),
+            ({"status": "completed", "note": "release \udfff notes"}, "input[1].note"),
+        ),
+        ids=("declared-field", "extra-key"),
+    )
+    def test_names_a_lone_surrogate_in_a_partial_search_as_a_value_that_cannot_be_serialized(
+        self, search: Mapping[str, object], param: str
+    ) -> None:
+        with pytest.raises(litellm.BadRequestError, match=re.escape(f"{param}: Input should be JSON serializable")):
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", **search},
+                ],
+                responses_api_request={},
+            )
+
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[
