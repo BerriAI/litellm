@@ -1,0 +1,23 @@
+# `s3_v2` logs a call's headers. Python leaves out the ones an MCP server of the config forwards
+# upstream, since each carries a credential of the caller's, and the Rust app does not know to.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  mcp_servers:
+    docs: {url: https://mcp.example/mcp, transport: http, extra_headers: [x-docs-token]}
+  litellm_settings:
+    callbacks: [s3_v2]
+    s3_callback_params: {s3_bucket_name: logs}
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: mcp_servers.extra_headers
