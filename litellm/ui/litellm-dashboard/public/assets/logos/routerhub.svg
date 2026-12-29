@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="322 289 610 610">
+  <title>RouterHub</title>
+  <defs>
+    <linearGradient id="rh-g" gradientUnits="userSpaceOnUse" x1="373" y1="327" x2="881" y2="861">
+      <stop offset="0" stop-color="#d4f7e3"/>
+      <stop offset=".45" stop-color="#8cefc4"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#rh-g)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M627 327 881 474V580L627 727 373 580V474Z"/>
+    <path d="M373 474 627 621 881 474"/>
+    <path d="M500 400.5 754 547.5"/>
+    <path d="M373 627V714L627 861 881 714V627"/>
+  </g>
+</svg>

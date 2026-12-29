@@ -36,6 +36,7 @@ import infinityLogo from "../../public/assets/logos/infinity.png";
 import jinaLogo from "../../public/assets/logos/jina.png";
 import lambdaLogo from "../../public/assets/logos/lambda.svg";
 import litellmLogo from "../../public/assets/logos/litellm_monogram.svg";
+import routerhubLogo from "../../public/assets/logos/routerhub.svg";
 import lmstudioLogo from "../../public/assets/logos/lmstudio.svg";
 import metaLlamaLogo from "../../public/assets/logos/meta_llama.svg";
 import microsoft365CopilotLogo from "../../public/assets/logos/microsoft_365_copilot.svg";
@@ -147,6 +148,7 @@ export enum Providers {
   JinaAI = "Jina AI",
   OPENCODE = "OpenCode",
   OPENCODE_GO = "OpenCode Go",
+  ROUTERHUB = "RouterHub",
   LAMBDA_AI = "Lambda Ai",
   Laya = "Laya",
   LEMONADE = "Lemonade",
@@ -291,6 +293,7 @@ export const provider_map: Record<string, string> = {
   JinaAI: "jina_ai",
   OPENCODE: "opencode",
   OPENCODE_GO: "opencode_go",
+  ROUTERHUB: "routerhub",
   LAMBDA_AI: "lambda_ai",
   Laya: "laya",
   LEMONADE: "lemonade",
@@ -430,6 +433,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.JinaAI]: jinaLogo.src,
   [Providers.OPENCODE]: opencodeLogo.src,
   [Providers.OPENCODE_GO]: opencodeLogo.src,
+  [Providers.ROUTERHUB]: routerhubLogo.src,
   [Providers.LAMBDA_AI]: lambdaLogo.src,
   [Providers.LITELLM_PROXY]: litellmLogo.src,
   [Providers.LM_STUDIO]: lmstudioLogo.src,
