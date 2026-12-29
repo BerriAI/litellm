@@ -757,6 +757,7 @@ class BaseDecisionsConfig(ABC):
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
+    asks_next_hop_about_drop_params: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}
     )
@@ -820,6 +821,9 @@ class BaseDecisionsConfig(ABC):
         return False
 
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return False
+
+    def refused_drop_params(self, error: Exception) -> bool:
         return False
 
     @staticmethod

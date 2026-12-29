@@ -1,6 +1,10 @@
 import asyncio
+import re
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain, pairwise, repeat
@@ -11,8 +15,10 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     input_images,
@@ -20,7 +26,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     systemone_image,
 )
 from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
-from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError, get_async_httpx_client
+from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError
 from litellm.llms.openai.decisions.transformation import (
     OpenAIDecisionsConfig,
     ir_to_openai_request,
@@ -39,7 +45,6 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
     UnsupportedDecisionsRequest,
 )
-from litellm.types.utils import LlmProviders
 
 _RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
 _COST_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(float)
@@ -54,6 +59,10 @@ _ANSWERED_FRESH_SECONDS: Final = 300
 _UNANSWERED_FRESH_SECONDS: Final = 60
 _REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
+_SHARE_OF_CALL_TIMEOUT: Final = 0.25
+_REFUSED_DROP_PARAMS: Final = re.compile(
+    r"(?:Unknown parameter|Unrecognized request argument supplied):\s*'?drop_params\b"
+)
 _Slotted = TypeVar("_Slotted")
 
 
@@ -74,8 +83,7 @@ class _Remembered:
 
 @dataclass(frozen=True, slots=True)
 class _CheckInFlight:
-    loop: asyncio.AbstractEventLoop
-    task: "asyncio.Task[bool]"
+    future: "Future[bool]"
 
 
 class _AnswerCache(Protocol):
@@ -92,6 +100,8 @@ class _CheckCache(Protocol):
 
 _NEXT_HOPS: Final[_AnswerCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
 _CHECKS_IN_FLIGHT: Final[_CheckCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
+_LIVENESS_CHECKS: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="litellm-proxy-liveness")
+_STARTING_A_CHECK: Final = threading.Lock()
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
@@ -194,15 +204,15 @@ def _liveness_url(api_root: str) -> str:
 def _deadline(timeout: float | httpx.Timeout | None) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, int | float):
         return _LIVENESS_DEADLINE_SECONDS
-    return min(_LIVENESS_DEADLINE_SECONDS, float(timeout))
+    return min(_LIVENESS_DEADLINE_SECONDS, float(timeout) * _SHARE_OF_CALL_TIMEOUT)
 
 
-def _probed_next_hop(api_root: str, deadline: float) -> _NextHop:
+def _probed_next_hop(api_root: str) -> _NextHop:
     try:
         response: Final = litellm.module_level_client.get(
             _liveness_url(api_root),
             follow_redirects=False,
-            timeout=deadline,
+            timeout=_LIVENESS_DEADLINE_SECONDS,
             max_response_bytes=_LIVENESS_MAX_BYTES,
         )
     except HTTPResponseLimitError:
@@ -212,33 +222,8 @@ def _probed_next_hop(api_root: str, deadline: float) -> _NextHop:
     return _liveness_next_hop(response)
 
 
-async def _aprobed_next_hop(api_root: str, deadline: float) -> _NextHop:
-    try:
-        response: Final = await asyncio.wait_for(
-            get_async_httpx_client(llm_provider=LlmProviders.LITELLM_PROXY).get(
-                _liveness_url(api_root),
-                follow_redirects=False,
-                timeout=deadline,
-                max_response_bytes=_LIVENESS_MAX_BYTES,
-            ),
-            timeout=deadline,
-        )
-    except HTTPResponseLimitError:
-        return _NextHop.OTHER_SERVER
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-        return _NextHop.UNANSWERED
-    return _liveness_next_hop(response)
-
-
 def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
-
-
-def _remember(cache: _AnswerCache, api_root: str, next_hop: _NextHop, now: float) -> _Remembered:
-    fresh_for: Final = _UNANSWERED_FRESH_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_FRESH_SECONDS
-    remembered: Final = _Remembered(next_hop=next_hop, fresh_until=now + fresh_for)
-    cache.set_cache(api_root, remembered, ttl=_REMEMBERED_SECONDS)
-    return remembered
 
 
 def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
@@ -246,37 +231,76 @@ def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
     return value if isinstance(value, _Remembered) else None
 
 
+def _kept_next_hop(previous: _Remembered | None, checked: _NextHop) -> _NextHop:
+    if checked is _NextHop.UNANSWERED and previous is not None:
+        return previous.next_hop
+    return checked
+
+
+def _remember(cache: _AnswerCache, api_root: str, checked: _NextHop, now: float) -> _Remembered:
+    fresh_for: Final = _UNANSWERED_FRESH_SECONDS if checked is _NextHop.UNANSWERED else _ANSWERED_FRESH_SECONDS
+    remembered: Final = _Remembered(
+        next_hop=_kept_next_hop(_remembered(cache, api_root), checked), fresh_until=now + fresh_for
+    )
+    cache.set_cache(api_root, remembered, ttl=_REMEMBERED_SECONDS)
+    return remembered
+
+
+def _checked(cache: _AnswerCache, api_root: str, clock: Callable[[], float]) -> bool:
+    remembered: Final = _remember(cache, api_root, _probed_next_hop(api_root), clock())
+    if not remembered.is_litellm_proxy():
+        verbose_logger.info(
+            "litellm_proxy: %s did not answer %s as a LiteLLM proxy, so a global drop_params stays local. "
+            "Set drop_params on the deployment to send it anyway",
+            api_root,
+            _LIVENESS_PATH,
+        )
+    return remembered.is_litellm_proxy()
+
+
+def _check(
+    checks: _CheckCache, cache: _AnswerCache, api_root: str, clock: Callable[[], float], executor: ThreadPoolExecutor
+) -> "Future[bool]":
+    with _STARTING_A_CHECK:
+        in_flight: Final = checks.get_cache(api_root)
+        if isinstance(in_flight, _CheckInFlight) and not in_flight.future.done():
+            return in_flight.future
+        future: Final = executor.submit(_checked, cache, api_root, clock)
+        checks.set_cache(api_root, _CheckInFlight(future=future), ttl=_LIVENESS_DEADLINE_SECONDS + 1)
+        return future
+
+
+def _known_or_check(
+    api_base: str,
+    checks: _CheckCache,
+    cache: _AnswerCache,
+    clock: Callable[[], float],
+    executor: ThreadPoolExecutor,
+) -> "bool | Future[bool]":
+    api_root: Final = _api_root(api_base)
+    known: Final = _remembered(cache, api_root)
+    if known is None:
+        return _check(checks, cache, api_root, clock, executor)
+    if known.fresh_until <= clock():
+        _check(checks, cache, api_root, clock, executor)
+    return known.is_litellm_proxy()
+
+
 def _is_litellm_proxy(
     api_base: str,
     timeout: float | httpx.Timeout | None,
     cache: _AnswerCache = _NEXT_HOPS,
+    checks: _CheckCache = _CHECKS_IN_FLIGHT,
     clock: Callable[[], float] = time.monotonic,
+    executor: ThreadPoolExecutor = _LIVENESS_CHECKS,
 ) -> bool:
-    api_root: Final = _api_root(api_base)
-    known: Final = _remembered(cache, api_root)
-    if known is not None and known.fresh_until > clock():
-        return known.is_litellm_proxy()
-    return _remember(cache, api_root, _probed_next_hop(api_root, _deadline(timeout)), clock()).is_litellm_proxy()
-
-
-async def _checked(cache: _AnswerCache, api_root: str, deadline: float, clock: Callable[[], float]) -> bool:
-    return _remember(cache, api_root, await _aprobed_next_hop(api_root, deadline), clock()).is_litellm_proxy()
-
-
-def _check(
-    checks: _CheckCache,
-    cache: _AnswerCache,
-    api_root: str,
-    deadline: float,
-    clock: Callable[[], float],
-) -> "asyncio.Task[bool]":
-    loop: Final = asyncio.get_running_loop()
-    in_flight: Final = checks.get_cache(api_root)
-    if isinstance(in_flight, _CheckInFlight) and in_flight.loop is loop and not in_flight.task.done():
-        return in_flight.task
-    task: Final = loop.create_task(_checked(cache, api_root, deadline, clock))
-    checks.set_cache(api_root, _CheckInFlight(loop=loop, task=task), ttl=deadline + 1)
-    return task
+    answer: Final = _known_or_check(api_base, checks, cache, clock, executor)
+    if isinstance(answer, bool):
+        return answer
+    try:
+        return answer.result(timeout=_deadline(timeout))
+    except FutureTimeoutError:
+        return False
 
 
 async def _ais_litellm_proxy(
@@ -285,18 +309,20 @@ async def _ais_litellm_proxy(
     cache: _AnswerCache = _NEXT_HOPS,
     checks: _CheckCache = _CHECKS_IN_FLIGHT,
     clock: Callable[[], float] = time.monotonic,
+    executor: ThreadPoolExecutor = _LIVENESS_CHECKS,
 ) -> bool:
-    api_root: Final = _api_root(api_base)
-    known: Final = _remembered(cache, api_root)
-    if known is None:
-        return await asyncio.shield(_check(checks, cache, api_root, _deadline(timeout), clock))
-    if known.fresh_until <= clock():
-        _check(checks, cache, api_root, _LIVENESS_DEADLINE_SECONDS, clock)
-    return known.is_litellm_proxy()
+    answer: Final = _known_or_check(api_base, checks, cache, clock, executor)
+    if isinstance(answer, bool):
+        return answer
+    try:
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(answer)), timeout=_deadline(timeout))
+    except asyncio.TimeoutError:
+        return False
 
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
     confidence_optional = True
+    asks_next_hop_about_drop_params = True
     safety_identifier_max_length = OpenAIDecisionsConfig.safety_identifier_max_length
     api_base_env = ("LITELLM_PROXY_API_BASE",)
     api_key_env = ("LITELLM_PROXY_API_KEY",)
@@ -325,6 +351,13 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
 
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return await _ais_litellm_proxy(api_base, timeout)
+
+    def refused_drop_params(self, error: Exception) -> bool:
+        return (
+            isinstance(error, BaseLLMException)
+            and error.status_code == 400
+            and _REFUSED_DROP_PARAMS.search(error.message) is not None
+        )
 
     def supports_box_questions(
         self, model: str, custom_llm_provider: str, headers: Mapping[str, str], deployment_flag: bool | None

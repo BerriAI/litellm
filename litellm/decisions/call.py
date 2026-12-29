@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
@@ -1454,51 +1455,124 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 def _asks_next_hop_about_drop_params(call: DecisionsCall) -> bool:
-    return litellm.drop_params is True and not call.ir_request.drop_params
+    return (
+        call.provider_config.asks_next_hop_about_drop_params
+        and litellm.drop_params is True
+        and not call.ir_request.drop_params
+    )
 
 
-def _with_drop_params_sent(call: DecisionsCall, sent: bool) -> DecisionsCall:
-    return replace(call, ir_request=replace(call.ir_request, drop_params=True)) if sent else call
+def _time_left(timeout: float | httpx.Timeout | None, started: float) -> float | httpx.Timeout | None:
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float):
+        return timeout
+    return max(0.0, float(timeout) - (time.monotonic() - started))
+
+
+def _after_next_hop_check(call: DecisionsCall, forwards: bool, started: float) -> DecisionsCall:
+    return replace(
+        call,
+        ir_request=replace(call.ir_request, drop_params=True) if forwards else call.ir_request,
+        timeout=_time_left(call.timeout, started),
+    )
 
 
 def _with_global_drop_params(call: DecisionsCall) -> DecisionsCall:
     if not _asks_next_hop_about_drop_params(call):
         return call
-    return _with_drop_params_sent(
-        call,
-        call.provider_config.forwards_global_drop_params(call.api_base, call.timeout),
+    started: Final = time.monotonic()
+    return _after_next_hop_check(
+        call, call.provider_config.forwards_global_drop_params(call.api_base, call.timeout), started
     )
 
 
 async def _awith_global_drop_params(call: DecisionsCall) -> DecisionsCall:
     if not _asks_next_hop_about_drop_params(call):
         return call
-    return _with_drop_params_sent(
-        call,
-        await call.provider_config.aforwards_global_drop_params(call.api_base, call.timeout),
+    started: Final = time.monotonic()
+    return _after_next_hop_check(
+        call, await call.provider_config.aforwards_global_drop_params(call.api_base, call.timeout), started
     )
+
+
+def _without_drop_params(call: DecisionsCall) -> DecisionsCall:
+    return replace(call, ir_request=replace(call.ir_request, drop_params=False))
+
+
+def _resends_without_drop_params(call: DecisionsCall, error: Exception) -> bool:
+    return call.ir_request.drop_params and call.provider_config.refused_drop_params(error)
+
+
+def _bodies(inlined: DecisionsCall, supported: DecisionsCall) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    body: Final = _request_body(inlined)
+    return body, body if inlined is supported else _logged_request_body(supported)
+
+
+async def _aposted(inlined: DecisionsCall, supported: DecisionsCall) -> DecisionsIRResponse:
+    body, logged_body = _bodies(inlined, supported)
+    return await _HANDLER.adecisions(
+        model=inlined.model,
+        custom_llm_provider=inlined.custom_llm_provider,
+        logging_obj=inlined.logging_obj,
+        provider_config=inlined.provider_config,
+        request=inlined.ir_request,
+        body=body,
+        logged_body=logged_body,
+        api_base=inlined.api_base,
+        api_key=inlined.api_key,
+        headers=inlined.headers,
+        timeout=inlined.timeout,
+        litellm_params=inlined.litellm_params,
+    )
+
+
+def _posted(inlined: DecisionsCall, supported: DecisionsCall) -> DecisionsIRResponse:
+    body, logged_body = _bodies(inlined, supported)
+    return _HANDLER.decisions(
+        model=inlined.model,
+        custom_llm_provider=inlined.custom_llm_provider,
+        logging_obj=inlined.logging_obj,
+        provider_config=inlined.provider_config,
+        request=inlined.ir_request,
+        body=body,
+        logged_body=logged_body,
+        api_base=inlined.api_base,
+        api_key=inlined.api_key,
+        headers=inlined.headers,
+        timeout=inlined.timeout,
+        litellm_params=inlined.litellm_params,
+    )
+
+
+async def _aresent_without_drop_params(
+    inlined: DecisionsCall, supported: DecisionsCall
+) -> DecisionsResponse | OpenAIDecisionResponse:
+    retried: Final = _without_drop_params(inlined)
+    try:
+        response: Final = await _aposted(retried, retried if inlined is supported else _without_drop_params(supported))
+    except Exception as error:
+        raise _map_upstream_exception(error, retried) from error
+    return _format_response(response, retried)
+
+
+def _resent_without_drop_params(
+    inlined: DecisionsCall, supported: DecisionsCall
+) -> DecisionsResponse | OpenAIDecisionResponse:
+    retried: Final = _without_drop_params(inlined)
+    try:
+        response: Final = _posted(retried, retried if inlined is supported else _without_drop_params(supported))
+    except Exception as error:
+        raise _map_upstream_exception(error, retried) from error
+    return _format_response(response, retried)
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
     supported: Final = _checked_images(await _awith_global_drop_params(call))
     inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
-    body: Final = _request_body(inlined)
     try:
-        response: Final = await _HANDLER.adecisions(
-            model=inlined.model,
-            custom_llm_provider=inlined.custom_llm_provider,
-            logging_obj=inlined.logging_obj,
-            provider_config=inlined.provider_config,
-            request=inlined.ir_request,
-            body=body,
-            logged_body=body if inlined is supported else _logged_request_body(supported),
-            api_base=inlined.api_base,
-            api_key=inlined.api_key,
-            headers=inlined.headers,
-            timeout=inlined.timeout,
-            litellm_params=inlined.litellm_params,
-        )
+        response: Final = await _aposted(inlined, supported)
     except Exception as error:
+        if _resends_without_drop_params(inlined, error):
+            return await _aresent_without_drop_params(inlined, supported)
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 
@@ -1506,23 +1580,11 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
     supported: Final = _checked_images(_with_global_drop_params(call))
     inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
-    body: Final = _request_body(inlined)
     try:
-        response: Final = _HANDLER.decisions(
-            model=inlined.model,
-            custom_llm_provider=inlined.custom_llm_provider,
-            logging_obj=inlined.logging_obj,
-            provider_config=inlined.provider_config,
-            request=inlined.ir_request,
-            body=body,
-            logged_body=body if inlined is supported else _logged_request_body(supported),
-            api_base=inlined.api_base,
-            api_key=inlined.api_key,
-            headers=inlined.headers,
-            timeout=inlined.timeout,
-            litellm_params=inlined.litellm_params,
-        )
+        response: Final = _posted(inlined, supported)
     except Exception as error:
+        if _resends_without_drop_params(inlined, error):
+            return _resent_without_drop_params(inlined, supported)
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 
