@@ -1963,7 +1963,8 @@ class _UnavailableJwks:
 @pytest.mark.asyncio
 async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp: None) -> None:
     from litellm.proxy import proxy_server
-        from litellm.proxy.mcp_server.upstream import check_forwarded_token
+    from litellm.proxy.auth.host import python as jwt_host
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
 
     server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://unavailable-idp.example/keys")
