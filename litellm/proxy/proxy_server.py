@@ -7124,6 +7124,22 @@ class ProxyConfig:
         )
         return _listed_items(section_rewrite.after, key)
 
+    async def replace_list_setting(
+        self,
+        *,
+        section_name: Section,
+        key: str,
+        items: Sequence[str],
+        on_written: Callable[[tuple[str, ...]], None],
+    ) -> tuple[str, ...]:
+        section_rewrite: Final = await self._rewrite_setting(
+            section_name=section_name,
+            key=key,
+            rewrite=lambda section: MappingProxyType({**section, key: list(items)}),
+            on_written=lambda section: on_written(_listed_items(section, key)),
+        )
+        return _listed_items(section_rewrite.after, key)
+
     async def remove_from_list_setting(
         self,
         *,

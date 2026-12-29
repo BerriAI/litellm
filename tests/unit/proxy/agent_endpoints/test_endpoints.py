@@ -1,7 +1,7 @@
 import asyncio
 import itertools
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1824,25 +1824,47 @@ async def test_make_agents_public_without_previous_agent_ids_replaces_the_stored
     monkeypatch: pytest.MonkeyPatch, listed: list[str | int]
 ) -> None:
     import litellm
-    from litellm.proxy import proxy_server
 
-    _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
+    rows, _ = _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
     monkeypatch.setattr(litellm, "public_agent_groups", listed)
-    saved_configs: Final = []
-    monkeypatch.setattr(
-        proxy_server.proxy_config, "get_config", AsyncMock(return_value={"litellm_settings": {"drop_params": True}})
-    )
-    monkeypatch.setattr(
-        proxy_server.proxy_config,
-        "save_config",
-        AsyncMock(side_effect=lambda new_config: saved_configs.append(new_config)),
-    )
 
     response: Final = await _make_agents_public(["agent-2"], previous_agent_ids=None)
 
     assert response["public_agent_groups"] == ["agent-2"]
     assert litellm.public_agent_groups == ["agent-2"]
-    assert saved_configs == [{"litellm_settings": {"drop_params": True, "public_agent_groups": ["agent-2"]}}]
+    assert rows.stored("litellm_settings") == {"public_agent_groups": ["agent-2"]}
+
+
+async def _after_yielding(times: int, step: Awaitable[object]) -> object:
+    for _ in range(times):
+        await asyncio.sleep(0)
+    return await step
+
+
+@pytest.mark.asyncio
+async def test_make_agents_public_without_previous_agent_ids_serves_what_is_stored_after_a_racing_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    def served_and_stored_after_racing(head_start: int) -> Awaitable[tuple[list[str], object]]:
+        rows, _ = _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
+        monkeypatch.setattr(litellm, "public_agent_groups", ["agent-1"])
+
+        async def race() -> tuple[list[str], object]:
+            await asyncio.gather(
+                _make_agents_public(["agent-1"], previous_agent_ids=None),
+                _after_yielding(
+                    head_start, agent_endpoints.make_agent_public(agent_id="agent-2", user_api_key_dict=_PROXY_ADMIN)
+                ),
+            )
+            return list(litellm.public_agent_groups), rows.stored("litellm_settings")["public_agent_groups"]
+
+        return race()
+
+    outcomes: Final = [await served_and_stored_after_racing(head_start) for head_start in range(40)]
+
+    assert all(served == stored for served, stored in outcomes), outcomes
 
 
 @pytest.mark.asyncio

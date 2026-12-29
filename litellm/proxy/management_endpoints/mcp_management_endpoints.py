@@ -3983,25 +3983,20 @@ if MCP_AVAILABLE:
                     "updated_by": user_api_key_dict.user_id,
                 }
 
-            # Load existing config
-            config: Final = await proxy_config.get_config()
-            # Update config with new settings
-            if "litellm_settings" not in config or config["litellm_settings"] is None:
-                config["litellm_settings"] = {}
-
-            config["litellm_settings"]["public_mcp_servers"] = request.mcp_server_ids
-
-            # Save the updated config
-            await proxy_config.save_config(new_config=config)
-            litellm.public_mcp_servers = request.mcp_server_ids
+            replaced_public_mcp_servers: Final = await proxy_config.replace_list_setting(
+                section_name="litellm_settings",
+                key="public_mcp_servers",
+                items=request.mcp_server_ids,
+                on_written=_set_public_mcp_servers,
+            )
 
             verbose_proxy_logger.debug(
-                "Updated public mcp servers to: %s by user: %s", litellm.public_mcp_servers, user_api_key_dict.user_id
+                "Updated public mcp servers to: %s by user: %s", replaced_public_mcp_servers, user_api_key_dict.user_id
             )
 
             return {
                 "message": "Successfully updated public mcp servers",
-                "public_mcp_servers": litellm.public_mcp_servers,
+                "public_mcp_servers": list(replaced_public_mcp_servers),
                 "updated_by": user_api_key_dict.user_id,
             }
         except HTTPException:

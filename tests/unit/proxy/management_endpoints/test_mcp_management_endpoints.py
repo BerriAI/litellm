@@ -273,69 +273,68 @@ def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(appr
     assert record.model_dump() == original
 
 
+class _FailingWriteConfigRows(ConfigRows):
+    async def upsert(self, *, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> None:
+        raise RuntimeError("Database write failed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previous_ids", (None, ["old-server"]))
 @pytest.mark.parametrize(
-    "selected_ids,save_error,role,error_status",
+    "selected_ids,failure,role,error_status",
     (
         (["new-server"], None, LitellmUserRoles.PROXY_ADMIN, None),
         ([], None, LitellmUserRoles.PROXY_ADMIN, None),
-        (["new-server"], HTTPException(400, "Owned by config file"), LitellmUserRoles.PROXY_ADMIN, 400),
-        (["new-server"], RuntimeError("Database write failed"), LitellmUserRoles.PROXY_ADMIN, 500),
+        (["new-server"], "config file owns the list", LitellmUserRoles.PROXY_ADMIN, 400),
+        (["new-server"], "database write fails", LitellmUserRoles.PROXY_ADMIN, 500),
         (["missing-server"], None, LitellmUserRoles.PROXY_ADMIN, 404),
         (["new-server"], None, LitellmUserRoles.INTERNAL_USER, 403),
     ),
 )
 async def test_mcp_publication_updates_runtime_only_after_successful_save(
+    monkeypatch: pytest.MonkeyPatch,
     previous_ids: list[str] | None,
     selected_ids: list[str],
-    save_error: HTTPException | RuntimeError | None,
+    failure: str | None,
     role: LitellmUserRoles,
     error_status: int | None,
 ) -> None:
     import litellm
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.proxy_server import ProxyConfig
 
     manager: Final = MCPServerManager()
     server: Final = generate_mock_mcp_server_config_record(server_id="new-server")
     manager.config_mcp_servers = {server.server_id: server}
-    expected_config: Final = {"litellm_settings": {"drop_params": True, "public_mcp_servers": selected_ids}}
-
-    async def save_config(new_config: Mapping[str, object]) -> None:
-        assert litellm.public_mcp_servers is previous_ids
-        assert new_config == expected_config
-        if save_error is not None:
-            raise save_error
-
-    save: Final = AsyncMock(side_effect=save_config)
-    proxy_config: Final = SimpleNamespace(
-        get_config=AsyncMock(return_value={"litellm_settings": {"drop_params": True}}),
-        save_config=save,
+    stored_before: Final = {"drop_params": True}
+    rows: Final = (_FailingWriteConfigRows if failure == "database write fails" else ConfigRows)(
+        {"litellm_settings": stored_before}
     )
+    proxy_config: Final = ProxyConfig()
+    if failure == "config file owns the list":
+        proxy_config._load_yaml_settings_stores({"litellm_settings": {"public_mcp_servers": ["old-server"]}})
+    monkeypatch.setattr(litellm, "public_mcp_servers", previous_ids)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        ReplicaPrisma(rows, tables={"litellm_mcpservertable": _mcp_server_rows()}),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", proxy_config)
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     request: Final = MakeMCPServersPublicRequest(mcp_server_ids=selected_ids)
     caller: Final = generate_mock_user_api_key_auth(user_role=role)
-    with (
-        patch("litellm.public_mcp_servers", previous_ids),
-        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
-        patch(
-            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
-            manager,
-        ),
-    ):
-        if error_status is None:
-            response: Final = await mgmt_endpoints.make_mcp_servers_public(request, caller)
-            assert response["public_mcp_servers"] == selected_ids
-            assert litellm.public_mcp_servers == selected_ids
-        else:
-            with pytest.raises(HTTPException) as error:
-                await mgmt_endpoints.make_mcp_servers_public(request, caller)
-            assert error.value.status_code == error_status
-            assert litellm.public_mcp_servers is previous_ids
 
-    if error_status in (403, 404):
-        save.assert_not_awaited()
-    else:
-        save.assert_awaited_once_with(new_config=expected_config)
+    if error_status is None:
+        response: Final = await mgmt_endpoints.make_mcp_servers_public(request, caller)
+        assert response["public_mcp_servers"] == selected_ids
+        assert litellm.public_mcp_servers == selected_ids
+        assert rows.stored("litellm_settings") == {"drop_params": True, "public_mcp_servers": selected_ids}
+        return
+    with pytest.raises(HTTPException) as error:
+        await mgmt_endpoints.make_mcp_servers_public(request, caller)
+    assert error.value.status_code == error_status
+    assert litellm.public_mcp_servers is previous_ids
+    assert rows.stored("litellm_settings") == stored_before
 
 
 @pytest.mark.asyncio
@@ -487,19 +486,8 @@ async def test_mcp_publication_from_the_modal_rejects_a_newly_ticked_server_that
 async def test_mcp_publication_without_a_previous_list_replaces_a_list_holding_a_number(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy import proxy_server
-
-    _replica_with_public_server_1(monkeypatch)
+    rows: Final = _replica_with_public_server_1(monkeypatch)
     monkeypatch.setattr(litellm, "public_mcp_servers", ["server-gone", 7])
-    saved_configs: Final = []
-    monkeypatch.setattr(
-        proxy_server.proxy_config, "get_config", AsyncMock(return_value={"litellm_settings": {"drop_params": True}})
-    )
-    monkeypatch.setattr(
-        proxy_server.proxy_config,
-        "save_config",
-        AsyncMock(side_effect=lambda new_config: saved_configs.append(new_config)),
-    )
 
     response: Final = await mgmt_endpoints.make_mcp_servers_public(
         MakeMCPServersPublicRequest(mcp_server_ids=["server-1"]),
@@ -508,7 +496,7 @@ async def test_mcp_publication_without_a_previous_list_replaces_a_list_holding_a
 
     assert response["public_mcp_servers"] == ["server-1"]
     assert litellm.public_mcp_servers == ["server-1"]
-    assert saved_configs == [{"litellm_settings": {"drop_params": True, "public_mcp_servers": ["server-1"]}}]
+    assert rows.stored("litellm_settings") == {"public_mcp_servers": ["server-1"]}
 
 
 def _replica_publishing_servers(

@@ -1470,26 +1470,20 @@ async def make_agents_public(
                 "updated_by": user_api_key_dict.user_id,
             }
 
-        # Load existing config
-        config: Final = await proxy_config.get_config()
-
-        # Update config with new settings
-        if "litellm_settings" not in config or config["litellm_settings"] is None:
-            config["litellm_settings"] = {}
-
-        config["litellm_settings"]["public_agent_groups"] = request.agent_ids
-
-        # Save the updated config
-        await proxy_config.save_config(new_config=config)
-        litellm.public_agent_groups = request.agent_ids
+        replaced_public_agent_groups: Final = await proxy_config.replace_list_setting(
+            section_name="litellm_settings",
+            key="public_agent_groups",
+            items=request.agent_ids,
+            on_written=_set_public_agent_groups,
+        )
 
         verbose_proxy_logger.debug(
-            "Updated public agent groups to: %s by user: %s", litellm.public_agent_groups, user_api_key_dict.user_id
+            "Updated public agent groups to: %s by user: %s", replaced_public_agent_groups, user_api_key_dict.user_id
         )
 
         return {
             "message": "Successfully updated public agent groups",
-            "public_agent_groups": litellm.public_agent_groups,
+            "public_agent_groups": list(replaced_public_agent_groups),
             "updated_by": user_api_key_dict.user_id,
         }
     except HTTPException:
