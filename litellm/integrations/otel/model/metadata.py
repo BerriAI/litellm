@@ -317,6 +317,7 @@ class LLMCallEvent:
     # though the call completed and is worth a span.
     cache_hit: bool
     operation: GenAIOperation
+    model: str
     # A best-effort ``"{operation} {model}"`` name known at ``pre_call`` time. The
     # span is renamed from the typed payload at close (``finish_span``); this only
     # needs to be reasonable for a span that never gets closed (a leak).
@@ -350,6 +351,7 @@ class LLMCallEvent:
             purpose=internal_call_origin(payload, kwargs),
             cache_hit=bool(payload.get("cache_hit")) if payload else False,  # pyright: ignore[reportUnknownMemberType]  # TypedDict .get on a str key is partially unknown
             operation=operation,
+            model=model,
             provisional_span_name=f"{operation.value} {model}".strip(),
             time_to_first_chunk_seconds=time_to_first_chunk_seconds(kwargs),
             completion_start_seconds=_epoch_seconds(kwargs.get("completion_start_time")),

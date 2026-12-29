@@ -683,6 +683,7 @@ class OpenTelemetryV2(CustomLogger):
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
             capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
+            provider_request_model=call.model if self.config.provider_model_as_request_model else None,
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),

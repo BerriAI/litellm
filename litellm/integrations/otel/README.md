@@ -301,6 +301,9 @@ nothing here imports outside it:
   request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
   reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
   made after the response, like a shadow eval's classifier call, stays in its request's trace.
+  To put the model sent to the provider in `gen_ai.request.model` on LLM call spans, set
+  `LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL=true` or `provider_model_as_request_model: true` under
+  `callback_settings.otel`. The model group then moves to `litellm.model_group`. It defaults **off**.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
   destinations or the operator's own exporters: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`

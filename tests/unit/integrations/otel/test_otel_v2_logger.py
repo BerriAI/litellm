@@ -233,6 +233,35 @@ def test_async_log_success_event_emits_llm_call_span():
 
 
 @pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("boundary", [True, False])
+@pytest.mark.parametrize(
+    ("enabled", "model_group", "expected"),
+    [
+        (True, "support-bot", ("gpt-4o-mini", "support-bot")),
+        (True, None, ("gpt-4o-mini", None)),
+        (False, "support-bot", ("support-bot", None)),
+    ],
+    ids=["on", "on-without-a-group", "off"],
+)
+def test_provider_model_as_request_model_moves_the_group_to_its_own_attribute(
+    fail: bool, boundary: bool, enabled: bool, model_group: str | None, expected: tuple[str, str | None]
+) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=enabled)
+    )
+    payload: Final = _payload(model="openai/gpt-4o-mini", model_group=model_group)
+    kwargs: Final = {**_kwargs(payload), "model": "gpt-4o-mini", "api_call_start_time": datetime.now(timezone.utc)}
+    ambient: Final = logger.tracer.start_span("server") if boundary else None
+
+    _emit_llm(logger, kwargs, ambient=ambient, fail=fail)
+
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes[GenAI.REQUEST_MODEL], span.attributes.get("litellm.model_group")) == expected
+    assert span.name == f"chat {model_group or 'openai/gpt-4o-mini'}"
+    assert span.attributes[LiteLLM.PROVIDER_MODEL] == "openai/gpt-4o-mini"
+
+
+@pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("legacy_compat", [False, True])
 def test_routing_diagnostics_reach_llm_spans_without_promoting_prompt_text(fail: bool, legacy_compat: bool) -> None:
     logger, exporter = _logger(legacy_compat=legacy_compat)

@@ -281,6 +281,16 @@ class OpenTelemetryV2Config(BaseSettings):
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
         ),
     )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
+        ),
+    )
     langfuse_span_scope: OtelSpanScope = Field(
         default="full",
         validation_alias=AliasChoices("langfuse_span_scope", "LITELLM_OTEL_LANGFUSE_SPAN_SCOPE"),
