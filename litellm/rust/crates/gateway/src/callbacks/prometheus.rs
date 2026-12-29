@@ -50,7 +50,7 @@ use litellm_callbacks_prometheus::{
 use litellm_config::{Config, Environment, IsTrueFlag, LiteLlmSettings, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::Auth;
-use litellm_gateway_auth_core::{Allowlists, Model};
+use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model};
 use litellm_python_compat::lenient::Lenient;
 use litellm_python_compat::{json::loaded_str, truthy::json_truthy};
 use litellm_router_core::{
@@ -681,11 +681,19 @@ struct ScrapeAuth {
     allowlists: Arc<Allowlists>,
 }
 
+fn lists_routes(caller: &Caller<RustRows>) -> bool {
+    match &caller.credential {
+        Credential::Key { key, .. } => !key.reaches_every_route(),
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => false,
+    }
+}
+
 /// The proxy answers a scrape its auth refuses 401 with why, as a JSON string. An address or a
 /// route `general_settings.allowed_ips` or `allowed_routes` leaves out is refused before the
 /// credential is read, as `pre_db_read_auth_checks` refuses it, on the path without its root
 /// path. A key that is no proxy admin is refused, as the proxy's route checks refuse it a route
-/// that is no LLM route.
+/// that is no LLM route, and so is a key with `allowed_routes`, whose groups the gateway reads for
+/// the routes it serves alone.
 async fn authorize_scrape(
     State(ScrapeAuth { auth, allowlists }): State<ScrapeAuth>,
     request: Request,
@@ -701,6 +709,9 @@ async fn authorize_scrape(
     let why = match listed {
         Err(denial) => denial.to_string(),
         Ok(()) => match auth.authenticate_parts(&parts, Model::Named(None)).await {
+            Ok(caller) if lists_routes(&caller) => {
+                "a key with allowed_routes cannot read the metrics".to_owned()
+            }
             Ok(caller) if caller.role() == LitellmRole::ProxyAdmin => {
                 return next.run(Request::from_parts(parts, body)).await;
             }
@@ -748,10 +759,41 @@ async fn scrape(State(metrics): State<Arc<Metrics>>, uri: Uri, headers: HeaderMa
 mod tests {
     use litellm_callbacks::{CallFacts, FieldValues};
     use litellm_callbacks_prometheus::{ManualClock, families::default_store};
+    use litellm_gateway_auth_core::{Affiliation, Via};
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use crate::host::auth::Key;
+
+    fn acting_as(key: Key) -> Caller<RustRows> {
+        Caller {
+            credential: Credential::Key {
+                key,
+                via: Via::OwnToken,
+            },
+            affiliation: Affiliation::nobody(),
+            end_user: None,
+        }
+    }
+
+    #[rstest]
+    #[case::a_key_without_a_list(acting_as(Key::from_hash("hash", None)), false)]
+    #[case::a_key_with_one(
+        acting_as(Key::from_hash("hash", None).with_allowed_routes(&["/v1/messages"])),
+        true
+    )]
+    #[case::a_key_listing_the_scrape_itself(
+        acting_as(Key::from_hash("hash", None).with_allowed_routes(&["/metrics"])),
+        true
+    )]
+    #[case::the_master_key(Caller::master_key(None), false)]
+    fn only_a_key_with_a_route_list_is_kept_from_a_scrape_by_it(
+        #[case] caller: Caller<RustRows>,
+        #[case] kept: bool,
+    ) {
+        assert_eq!(lists_routes(&caller), kept);
+    }
 
     fn every_model() -> Configured {
         Configured {

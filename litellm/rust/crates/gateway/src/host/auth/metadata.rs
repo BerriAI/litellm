@@ -20,13 +20,42 @@ pub(super) struct Metadata {
     pub(super) priority: Option<String>,
 }
 
+/// What LiteLLM writes in a key's `metadata` to say where the key came from. Python logs each with
+/// the rest of the metadata and reads none of them for an inference call: `service_account_id` is
+/// only read under `service_account_settings`, a setting `admit` leaves to Python. A team's
+/// metadata has no such list, since Python logs it beside the key's and the Rust app does not.
+const KEY_LABELS: &[&str] = &[
+    "service_account_id",
+    "auto_registered",
+    "jwt_claim_field",
+    "jwt_claim_value",
+    "created_via",
+    "moyai_url",
+    "connected_by",
+];
+
 impl Metadata {
     /// `None` when `metadata` holds anything else, or a limit that is not a whole number.
     pub(super) fn read(metadata: &Bag) -> Option<Self> {
-        if metadata.is_empty() {
+        Self::of(metadata.entries().to_vec())
+    }
+
+    /// [`Self::read`] of a key's `metadata`, which may hold [`KEY_LABELS`] too.
+    pub(super) fn read_for_key(metadata: &Bag) -> Option<Self> {
+        let entries = metadata
+            .entries()
+            .iter()
+            .filter(|(name, _)| !matches!(name, Value::Str(name) if KEY_LABELS.contains(&name.as_str())))
+            .cloned()
+            .collect();
+        Self::of(entries)
+    }
+
+    fn of(entries: Vec<(Value, Value)>) -> Option<Self> {
+        if entries.is_empty() {
             return Some(Self::default());
         }
-        let text = json::dumps(&Value::Dict(metadata.entries().to_vec())).ok()?;
+        let text = json::dumps(&Value::Dict(entries)).ok()?;
         serde_json::from_str(&text).ok()
     }
 }

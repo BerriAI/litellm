@@ -7,7 +7,9 @@ use crate::{
     callbacks::budgets,
     host::{
         RustRows,
-        auth::{unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user},
+        auth::{
+            Key, unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
+        },
     },
 };
 
@@ -17,7 +19,8 @@ use crate::{
 /// core can decide on its model. A key that holds a team, owner, organization or project stays
 /// with Python over the first unserved column or association. This also applies to mapped keys.
 /// Python resolves a JWT customer claim after auth and applies its budgets and models. A key
-/// that sends the team header also stays with Python, which reads that header after auth.
+/// that sends the team header also stays with Python, which reads that header after auth. So does a
+/// key whose `allowed_routes` do not grant the route, a mapped key too, and Python writes its 403.
 /// A JWT whose caller belongs to a team or names a user is served, unless its team or its user
 /// holds a column nothing Rust reads yet, which it goes to Python over.
 pub(super) fn caller(
@@ -34,6 +37,10 @@ pub(super) fn caller(
     let scope_mappings = || {
         scope_mappings_enforced(&admit.config.general_settings)
             .then(|| Reason::new(Refused::Settings, "enforce_scope_based_access"))
+    };
+    let key_routes = |key: &Key| {
+        (!key.reaches(request.uri.path()))
+            .then(|| Reason::new(Refused::Credential, "allowed_routes"))
     };
     match authentication {
         Ok(caller) => {
@@ -55,12 +62,14 @@ pub(super) fn caller(
             match &caller.credential {
                 Credential::MasterKey | Credential::DatabaseUnavailable => team_header(),
                 Credential::Key {
-                    via: Via::OwnToken, ..
-                } => team_header().or_else(key_team),
+                    key,
+                    via: Via::OwnToken,
+                } => key_routes(key).or_else(team_header).or_else(key_team),
                 Credential::Key {
+                    key,
                     via: Via::MappedJwt(_),
-                    ..
-                } => team_header()
+                } => key_routes(key)
+                    .or_else(team_header)
                     .or_else(key_team)
                     .or_else(scope_mappings)
                     .or_else(|| customer_claims(admit)),

@@ -1,0 +1,111 @@
+# A virtual key with `allowed_routes` is served in Rust when they grant `/v1/messages`: the route or
+# one above it, a prefix ending in `*`, or a `LiteLLMRoutes` group that holds it. Any other list
+# goes to Python, which answers it 403 key_route_not_allowed. A key's `key_type` only picks the list
+# it was generated with, and a label LiteLLM wrote in its metadata is logged and nothing more.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      virtual_key_claim_field: client_id
+
+keys:
+  sk-llm: {key_type: llm_api, allowed_routes: [llm_api_routes]}
+  sk-anthropic: {allowed_routes: [anthropic_routes]}
+  sk-route: {allowed_routes: [/key/info, /v1/messages]}
+  sk-above: {allowed_routes: [/v1]}
+  sk-prefix: {allowed_routes: ["/v1/*"]}
+  sk-every: {allowed_routes: []}
+  sk-management: {key_type: management, allowed_routes: [management_routes]}
+  sk-openai: {allowed_routes: [openai_routes, /v1/chat/completions]}
+  sk-unknown: {allowed_routes: [no_such_routes]}
+  sk-labelled: {metadata: {service_account_id: ci, created_via: app}}
+  sk-own-label: {metadata: {service_account_id: ci, owner: me}}
+
+mappings:
+  client_id:
+    svc-anthropic: sk-anthropic
+    svc-management: sk-management
+
+requests:
+  - name: a key generated for the LLM routes
+    headers: {authorization: Bearer sk-llm}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key listing the group that holds the route
+    headers: {authorization: Bearer sk-anthropic}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key listing the route
+    headers: {authorization: Bearer sk-route}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key listing a path above the route
+    headers: {authorization: Bearer sk-above}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key listing a prefix of the route
+    headers: {authorization: Bearer sk-prefix}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key listing no route
+    headers: {authorization: Bearer sk-every}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key generated for the management routes
+    headers: {authorization: Bearer sk-management}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: allowed_routes
+
+  - name: a key listing other routes
+    headers: {authorization: Bearer sk-openai}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: allowed_routes
+
+  - name: a key listing a group there is none of
+    headers: {authorization: Bearer sk-unknown}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: allowed_routes
+
+  - name: a JWT mapped to a key listing the group that holds the route
+    jwt: {claims: {client_id: svc-anthropic}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT mapped to a key generated for the management routes
+    jwt: {claims: {client_id: svc-management}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: allowed_routes
+
+  - name: a key with labels LiteLLM wrote
+    headers: {authorization: Bearer sk-labelled}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key with a label of its owner's
+    headers: {authorization: Bearer sk-own-label}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: needs_python

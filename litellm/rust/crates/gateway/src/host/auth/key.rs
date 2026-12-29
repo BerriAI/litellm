@@ -18,11 +18,9 @@ use serde_json::Map;
 use super::{
     carried::{Carried, carried, newer},
     metadata::{self, Metadata},
+    route_grants,
 };
 use crate::callbacks::parallel_request_limiter::{KeyLimits, ModelLimits};
-
-/// The key type the proxy gives a key generated without one, which reaches every route.
-const DEFAULT_KEY_TYPE: &str = "default";
 
 /// The team the core reads no team row for, so no step declines a key in it.
 const UI_TEAM: &str = "litellm-dashboard";
@@ -33,6 +31,8 @@ pub struct Key {
     pub(super) record: KeyRecord,
     /// The key's `models` list, which the auth core decides model access on.
     models: Arc<[String]>,
+    /// The key's `allowed_routes`, the routes its calls may reach. An empty list names every route.
+    allowed_routes: Arc<[String]>,
     /// The key's own rate limits, which the limiter enforces.
     limits: KeyLimits,
     /// The priority class the key's `metadata.priority` names, which reserves it a share of a
@@ -68,6 +68,15 @@ impl StoredKey for Key {
 impl Key {
     pub(crate) fn models(&self) -> &[String] {
         &self.models
+    }
+
+    pub(crate) fn reaches_every_route(&self) -> bool {
+        self.allowed_routes.is_empty()
+    }
+
+    /// Whether the key's `allowed_routes` grant `route`, one the gateway serves.
+    pub(crate) fn reaches(&self, route: &str) -> bool {
+        self.reaches_every_route() || route_grants::grants(route, &self.allowed_routes)
     }
 
     pub(crate) fn limits(&self) -> &KeyLimits {
@@ -108,6 +117,7 @@ impl Key {
                 ..KeyRecord::default()
             },
             models: Arc::from([]),
+            allowed_routes: Arc::from([]),
             limits: KeyLimits::default(),
             priority: None,
             alias: alias.map(Arc::from),
@@ -129,6 +139,13 @@ impl Key {
         Self { limits, ..self }
     }
 
+    pub(crate) fn with_allowed_routes(self, routes: &[&str]) -> Self {
+        Self {
+            allowed_routes: routes.iter().map(|route| (*route).to_owned()).collect(),
+            ..self
+        }
+    }
+
     pub(crate) fn with_name(self, name: &str) -> Self {
         Self {
             name: Some(Arc::from(name)),
@@ -144,6 +161,7 @@ impl Key {
         Self {
             record: KeyRecord::default(),
             models: models.iter().map(|model| (*model).to_owned()).collect(),
+            allowed_routes: Arc::from([]),
             limits: KeyLimits::default(),
             priority: None,
             alias: None,
@@ -167,8 +185,9 @@ struct Held {
     aliased: bool,
 }
 
-/// The Rust app honors a key's expiry, its block, its model list, its `rpm_limit`, `tpm_limit`
-/// and `max_parallel_requests`, and the per-model limits in its metadata. Its `tpd_limit` only
+/// The Rust app honors a key's expiry, its block, its model list, its `allowed_routes`, its
+/// `rpm_limit`, `tpm_limit` and `max_parallel_requests`, and the per-model limits in its metadata.
+/// Its `key_type` only picks the `allowed_routes` the key was generated with. Its `tpd_limit` only
 /// counts a batch, which no Rust route serves. The owner, the team and the project are the
 /// core's to ask the host for. Its `max_budget` is checked at read time, and `budget_duration` and
 /// `budget_reset_at` only say when Python's reset job zeroes the spend that check reads, so the
@@ -227,7 +246,8 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         tpm_limit: _,
         tpd_limit: _,
         metadata: _,
-        key_type,
+        key_type: _,
+        allowed_routes: _,
         soft_budget_cooldown,
         models,
         aliases,
@@ -248,7 +268,6 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         budget_id,
         model_max_budget,
         allowed_cache_controls,
-        allowed_routes,
         allowed_ips,
         access_group_ids,
         object_permission_id,
@@ -287,16 +306,12 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         user_email: _,
         user_spend: _,
     } = key;
-    let other_key_type = key_type
-        .as_deref()
-        .is_some_and(|key_type| key_type != DEFAULT_KEY_TYPE);
     let unread_models = ModelList::read(models) == ModelList::Unread;
     let ui_team = team_id.as_deref() == Some(UI_TEAM);
     let unread = &newer(unread);
     Held {
-        unasked: other_key_type
-            .then_some("key_type")
-            .or_else(|| unread_models.then_some("models"))
+        unasked: unread_models
+            .then_some("models")
             .or_else(|| ui_team.then_some("team_id"))
             .or_else(|| {
                 carried![
@@ -305,7 +320,6 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
                     agent_id,
                     permissions,
                     allowed_cache_controls,
-                    allowed_routes,
                     allowed_ips,
                     access_group_ids,
                     object_permission_id,
@@ -371,7 +385,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         checked_budget,
         aliased,
     } = classify_key_fields(key);
-    let metadata = Metadata::read(&key.metadata);
+    let metadata = Metadata::read_for_key(&key.metadata);
     let unread = metadata.is_none().then_some("metadata");
     if let Some(field) = unasked.or(unread).filter(|_| !blocked) {
         return Err(field);
@@ -398,6 +412,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         row: Key {
             record,
             models: Arc::from(key.models.as_slice()),
+            allowed_routes: Arc::from(key.allowed_routes.as_deref().unwrap_or_default()),
             limits: KeyLimits {
                 rpm: key.rpm_limit,
                 tpm: key.tpm_limit,
@@ -534,6 +549,49 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_service_account(json!({"service_account_id": "ci"}))]
+    #[case::a_key_registered_for_a_jwt(json!({"auto_registered": true, "jwt_claim_field": "sub", "jwt_claim_value": "s"}))]
+    #[case::a_key_created_by_an_app(json!({"created_via": "app", "moyai_url": "https://app.example", "connected_by": null}))]
+    #[case::a_label_beside_a_limit(json!({"service_account_id": {"a": [1]}, "model_rpm_limit": {"claude": 2}}))]
+    fn a_label_litellm_wrote_on_a_key_is_logged_and_read_for_nothing(#[case] metadata: Fields) {
+        let key = read(&cached(json!({ "metadata": metadata }))).unwrap();
+
+        assert_eq!(
+            Fields::Object(key.row.metadata().clone()).to_string(),
+            metadata.to_string()
+        );
+    }
+
+    #[rstest]
+    #[case::a_label_of_the_callers_own(json!({"service_account_id": "ci", "owner": "me"}))]
+    #[case::a_key_that_must_reset_its_password(json!({"password_reset_required": true}))]
+    #[case::pass_through_routes(json!({"service_account_id": "ci", "allowed_passthrough_routes": ["/v1/messages"]}))]
+    fn any_other_metadata_is_no_label(#[case] metadata: Fields) {
+        assert_eq!(
+            read(&cached(json!({ "metadata": metadata }))).err(),
+            Some("metadata")
+        );
+    }
+
+    #[rstest]
+    #[case::none(json!({"allowed_routes": null}), true, true)]
+    #[case::an_empty_list(json!({"allowed_routes": []}), true, true)]
+    #[case::the_route(json!({"allowed_routes": ["/v1/messages"]}), false, true)]
+    #[case::a_group_without_it(json!({"allowed_routes": ["management_routes"]}), false, false)]
+    fn a_key_reaches_the_routes_it_lists_and_every_route_when_it_lists_none(
+        #[case] change: Fields,
+        #[case] every_route: bool,
+        #[case] messages: bool,
+    ) {
+        let key = read(&cached(change)).unwrap().row;
+
+        assert_eq!(
+            (key.reaches_every_route(), key.reaches("/v1/messages")),
+            (every_route, messages)
+        );
+    }
+
+    #[rstest]
     fn a_blocked_key_keeps_none_of_the_metadata_it_was_not_read_through() {
         let key = read(&cached(json!({
             "blocked": true,
@@ -554,6 +612,7 @@ mod tests {
     #[case::user_email(json!({"user_email": "a@b.c"}))]
     #[case::user_spend(json!({"user_spend": 1.0}))]
     #[case::a_field_this_build_does_not_name_left_empty(json!({"future_limit": null}))]
+    #[case::key_type(json!({"key_type": "management"}))]
     fn a_field_that_only_describes_the_key_or_holds_nothing_is_no_reason_to_decline(
         #[case] change: Fields,
     ) {
