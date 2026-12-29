@@ -4260,16 +4260,21 @@ class Logging(LiteLLMLoggingBaseClass):
         redacts_stream: Final = self.stream is True and should_redact_message_logging(self.model_call_details)
         return self.attempt_scoped_copy() if redacts_stream else self
 
-    def _share_log_changes(self, before: Mapping[str, object], log: "Logging") -> None:
-        """The sync and failure callbacks still read the shared call details after this log."""
+    def _share_log_changes(self, before: Mapping[str, object], log: "Logging") -> Mapping[str, object]:
+        """The sync and failure callbacks still read the shared call details after this log. A value the fallback
+        has already replaced there stays the fallback's. Returns the details as they are now shared."""
         if log is self:
-            return
+            return before
         after: Final = log._model_call_details_view
-        for key in before.keys() - after.keys():
+        unclaimed: Final = frozenset(
+            key for key in before.keys() | after.keys() if self.model_call_details.get(key) is before.get(key)
+        )
+        for key in unclaimed - after.keys():
             self.model_call_details.pop(key, None)
         self.model_call_details.update(
-            (key, value) for key, value in after.items() if key not in before or before[key] is not value
+            (key, after[key]) for key in unclaimed & after.keys() if after[key] is not before.get(key)
         )
+        return MappingProxyType({**after})
 
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
@@ -6391,8 +6396,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 result=result,
             )
         )
-        self._share_log_changes(details_before_redaction, delivery)
-        details_before_hooks: Final = MappingProxyType({**delivery.model_call_details})
+        details_before_hooks: Final = self._share_log_changes(details_before_redaction, delivery)
 
         ## LOGGING HOOK ##
 
@@ -6416,7 +6420,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
         delivery.model_call_details = call_details_for_callbacks(delivery.model_call_details)
-        self._share_log_changes(details_before_hooks, delivery)
+        details_before_delivery: Final = self._share_log_changes(details_before_hooks, delivery)
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
@@ -6436,6 +6440,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 logging_obj=delivery,
             ),
         )
+        self._share_log_changes(details_before_delivery, delivery)
         if not self.stream:
             try:
                 self.handle_sync_success_callbacks_for_async_calls(

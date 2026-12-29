@@ -44,6 +44,7 @@ class Records(CustomLogger):
                 "input": kwargs.get("input"),
                 "request_body": ((kwargs.get("litellm_params") or {}).get("proxy_server_request") or {}).get("body"),
                 "standard_logging_object": kwargs.get("standard_logging_object"),
+                **({"provider_request": kwargs.get("additional_args")} if kwargs.get("no-log") else {}),
             },
         )
 
@@ -119,6 +120,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             }
             for name, model, base in (
                 ("refuses", "anthropic/claude-haiku-5-5", provider.url),
+                ("also-refuses", "anthropic/claude-haiku-5-5", provider.url),
                 ("answers", "openai/gpt-5.4-mini", provider.url + "/v1"),
             )
         ]
@@ -128,10 +130,11 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         _ = (directory / "fallback_loggers.py").write_text(_LOGGERS)
         path: Final = directory / "fallback-message-redaction.yaml"
         _ = path.write_text(yaml.safe_dump(config))
-        with owned_proxy(gateway, directory, {"LOG_SINK_URL": sink.url}, config=path) as proxy:
+        with owned_proxy(gateway, directory, {"LOG_SINK_URL": sink.url}, config=path, workers=2) as proxy:
             yield _Rig(proxy=proxy, provider=provider, sink=sink)
 
 
+@pytest.mark.parametrize("refusals", (("refuses",), ("refuses", "also-refuses")), ids=("one-hop", "two-hops"))
 @pytest.mark.parametrize(
     ("headers", "extra", "redacted"),
     (
@@ -141,7 +144,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     ),
 )
 def test_a_stream_answered_by_a_content_policy_fallback_logs_the_request_as_configured(
-    rig: _Rig, headers: Mapping[str, str], extra: Mapping[str, JsonValue], redacted: bool
+    rig: _Rig, headers: Mapping[str, str], extra: Mapping[str, JsonValue], redacted: bool, refusals: tuple[str, ...]
 ) -> None:
     for _ in range(3):
         marker: Final = f"made-up-prompt-{uuid.uuid4().hex}"
@@ -153,7 +156,7 @@ def test_a_stream_answered_by_a_content_policy_fallback_logs_the_request_as_conf
                 "max_tokens": 64,
                 "stream": True,
                 "messages": [{"role": "user", "content": marker}],
-                "content_policy_fallbacks": [{"refuses": ["answers"]}],
+                "content_policy_fallbacks": [{"refuses": [*refusals[1:], "answers"]}],
                 **extra,
             },
             headers=headers,
@@ -161,7 +164,7 @@ def test_a_stream_answered_by_a_content_policy_fallback_logs_the_request_as_conf
         assert response.status_code == 200, response.text
         assert "answered by the fallback" in response.text
         sent: Final = tuple((request.target, marker in request.body.decode()) for request in rig.provider.drain())
-        assert sent == (("/v1/messages", True), ("/v1/responses", True))
+        assert sent == (*(("/v1/messages", True) for _ in refusals), ("/v1/responses", True))
 
         events: Final = eventually(rig.logged, bool, seconds=30)
         assert len(events) == 1, events

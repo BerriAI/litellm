@@ -21840,13 +21840,15 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
             payload: Final = kwargs["standard_logging_object"]
             assert isinstance(payload, dict)
             payload["end_user"] = "named-by-hook"
-            return {**{key: value for key, value in kwargs.items() if key != "dropped_by_hook"}, "hooked": True}, result
+            kept: Final = {key: value for key, value in kwargs.items() if key != "dropped_by_hook"}
+            return {**kept, "hooked": True, "input": "masked-by-hook"}, result
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             if fallback_starts_in == "async_log_success_event":
                 start_attempt()
+            kwargs["named_by_callback"] = True
 
     class Records(CustomLogger):
         async def async_log_success_event(
@@ -21888,6 +21890,9 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
     assert ("made-up prompt" in logged) is (setting == "off")
     shared: Final = logging_obj.model_call_details
     assert shared["messages"] == prompt
+    if setting != "off":
+        assert shared["input"] == prompt
     assert shared["hooked"] is True and "dropped_by_hook" not in shared
+    assert shared["named_by_callback"] is True
     assert shared["standard_logging_object"]["end_user"] == "named-by-hook"
     assert ("made-up prompt" in json.dumps(shared["standard_logging_object"], default=str)) is (setting == "off")
