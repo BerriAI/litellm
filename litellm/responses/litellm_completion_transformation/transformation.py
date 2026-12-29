@@ -783,7 +783,7 @@ def _json_safe(
 
 def _serialized_fields(fields: Mapping[str, object]) -> Mapping[str, object] | None:
     try:
-        return _INPUT_ITEM_FIELDS.validate_json(to_json(fields, exclude_none=True))
+        return _INPUT_ITEM_FIELDS.validate_python(json.loads(to_json(fields, exclude_none=True)))
     except _SERIALIZATION_ERRORS:
         return None
 

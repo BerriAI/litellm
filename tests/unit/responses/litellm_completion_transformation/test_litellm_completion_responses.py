@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
@@ -6588,7 +6589,8 @@ class TestHostedWebSearchReplay:
         cycle: Final[dict[str, object]] = {}  # mutable-ok: a cycle needs a container that refers to itself
         cycle["self"] = [cycle]
         leaf: Final = {"leaf": object()} if shape == "deep-object" else {"leaf": "ok"}
-        deep: Final = reduce(lambda inner, _: {"next": inner}, range(200), cast(object, leaf))
+        depth: Final = sys.getrecursionlimit() + 1 if shape == "deep-json" else 200
+        deep: Final = reduce(lambda inner, _: {"next": inner}, range(depth), cast(object, leaf))
 
         note: Final = cycle if shape == "cycle" else deep
 
@@ -6605,7 +6607,7 @@ class TestHostedWebSearchReplay:
         assert str(error.value.param).startswith("input[1].note")
 
     def test_replays_a_partial_search_holding_deeply_nested_json_the_serializer_can_write(self) -> None:
-        note: Final = reduce(lambda inner, _: {"next": inner}, range(80), cast(object, {"leaf": "release notes"}))
+        note: Final = reduce(lambda inner, _: {"next": inner}, range(220), cast(object, {"leaf": "release notes"}))
 
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[
