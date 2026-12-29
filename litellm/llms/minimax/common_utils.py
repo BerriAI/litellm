@@ -7,7 +7,17 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
-from litellm.exceptions import ContentPolicyViolationError, UnsupportedParamsError
+from litellm.exceptions import (
+    AuthenticationError,
+    BadRequestError,
+    ContentPolicyViolationError,
+    InternalServerError,
+    PaymentRequiredError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout,
+    UnsupportedParamsError,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.utils import ImageObject, ImageResponse
@@ -15,6 +25,78 @@ from litellm.types.utils import ImageObject, ImageResponse
 _STREAM_FLAG: Final = TypeAdapter(bool)
 _SAFETY_CHECK_CODE: Final = re.compile(r"\((?:1026|1027)\)")
 _API_SURFACE_SUFFIX: Final = re.compile(r"/(?:anthropic(?:/v1(?:/messages)?)?|v[12])$")
+
+# MiniMax reports failures in the body of a 200 response, as
+# base_resp.status_code / base_resp.status_msg, and the numeric code is
+# the only thing that says WHICH failure it was.
+_MINIMAX_ERROR_STATUS: Final[Mapping[int, int]] = {
+    1000: 500,
+    1001: 408,
+    1002: 429,
+    1004: 401,
+    1008: 402,
+    1013: 429,
+    1024: 500,
+    1026: 400,
+    1027: 400,
+    1033: 500,
+    1039: 400,
+    2013: 400,
+}
+
+
+class _MinimaxBaseResp(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    status_code: int | None = None
+    status_msg: str | None = None
+
+
+class _MinimaxEnvelope(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    base_resp: _MinimaxBaseResp | None = None
+
+
+_MINIMAX_ENVELOPE: Final = TypeAdapter(_MinimaxEnvelope)
+
+
+def minimax_error_from_body(body: bytes) -> tuple[int, str] | None:
+    """Return (status_code, message) when the body carries a MiniMax failure."""
+    try:
+        envelope: Final[_MinimaxEnvelope] = _MINIMAX_ENVELOPE.validate_json(body)
+    except ValidationError:
+        return None
+    base_resp: Final = envelope.base_resp
+    if base_resp is None or base_resp.status_code is None or base_resp.status_code == 0:
+        return None
+    code: Final = base_resp.status_code
+    message: Final = base_resp.status_msg or f"MiniMax error {code}"
+    return _MINIMAX_ERROR_STATUS.get(code, 500), f"{message} ({code})"
+
+
+def raise_minimax_error(status_code: int, message: str, model: str, response: httpx.Response) -> None:
+    # The upstream response carries HTTP 200 (the failure is in the body), and
+    # litellm's exception classes read status_code off the response, so hand
+    # them a response that reports the real status.
+    failure_response: Final = httpx.Response(
+        status_code=status_code,
+        content=response.content,
+        request=response.request,
+    )
+    if status_code == 401:
+        raise AuthenticationError(message=message, model=model, llm_provider="minimax", response=failure_response)
+    if status_code == 402:
+        raise PaymentRequiredError(message=message, model=model, llm_provider="minimax", response=failure_response)
+    if status_code == 408:
+        raise Timeout(message=message, model=model, llm_provider="minimax", response=failure_response)
+    if status_code == 429:
+        raise RateLimitError(message=message, model=model, llm_provider="minimax", response=failure_response)
+    if status_code == 400:
+        raise BadRequestError(message=message, model=model, llm_provider="minimax", response=failure_response)
+    if status_code == 500:
+        raise InternalServerError(message=message, model=model, llm_provider="minimax", response=failure_response)
+    raise ServiceUnavailableError(message=message, model=model, llm_provider="minimax", response=failure_response)
 
 
 class MinimaxImageError(BaseLLMException):
@@ -57,6 +139,15 @@ def minimax_images_url(api_base: str, endpoint: str) -> str:
     parts: Final = urlsplit(base_url)
     root: Final = urlunsplit(parts._replace(path=_API_SURFACE_SUFFIX.sub("", parts.path)))
     return join_api_base(root, f"v1/{endpoint}")
+
+
+def minimax_messages_url(api_base: str) -> str:
+    # One deployment serves both surfaces: a chat-shaped base (.../v1) must
+    # still reach MiniMax's anthropic route.
+    base_url: Final = api_base.rstrip("/")
+    parts: Final = urlsplit(base_url)
+    root: Final = urlunsplit(parts._replace(path=_API_SURFACE_SUFFIX.sub("", parts.path)))
+    return join_api_base(root, "anthropic/v1/messages")
 
 
 def image_params_without_stream(params: Mapping[str, object], drop_params: object) -> Mapping[str, object]:
@@ -107,3 +198,8 @@ def minimax_safety_error(model: object, message: str, original_exception: object
     if not isinstance(original_exception, MinimaxImageError) or _SAFETY_CHECK_CODE.search(message) is None:
         return None
     return ContentPolicyViolationError(message=message, model=str(model), llm_provider="minimax")
+
+
+def minimax_envelope_failure(response: httpx.Response) -> tuple[int, str] | None:
+    """Extract error from a 200 response body if it carries a MiniMax failure."""
+    return minimax_error_from_body(response.content)

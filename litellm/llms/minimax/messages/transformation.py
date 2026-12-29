@@ -5,10 +5,10 @@ MiniMax Anthropic transformation config - extends AnthropicConfig for MiniMax's 
 from collections.abc import Sequence
 
 import litellm
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.llms.minimax.common_utils import minimax_messages_url
 from litellm.secret_managers.main import get_secret_str
 
 
@@ -83,4 +83,4 @@ class MinimaxMessagesConfig(AnthropicMessagesConfig):
         Get the complete URL for MiniMax API.
         Override to ensure we use MiniMax's endpoint, not Anthropic's.
         """
-        return ensure_api_route(self.get_api_base(api_base=api_base), "v1/messages")
+        return minimax_messages_url(self.get_api_base(api_base=api_base))

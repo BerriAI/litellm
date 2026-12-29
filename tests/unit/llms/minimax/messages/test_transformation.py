@@ -4,6 +4,8 @@ Test MiniMax Anthropic-compatible API support
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import litellm
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 
@@ -20,9 +22,7 @@ def test_minimax_anthropic_config():
     assert api_base == "https://api.minimax.io/anthropic/v1/messages"
 
     # Test get_api_base with custom value
-    custom_base = config.get_api_base(
-        api_base="https://api.minimaxi.com/anthropic/v1/messages"
-    )
+    custom_base = config.get_api_base(api_base="https://api.minimaxi.com/anthropic/v1/messages")
     assert custom_base == "https://api.minimaxi.com/anthropic/v1/messages"
 
 
@@ -98,3 +98,31 @@ def test_minimax_messages_explicit_key_wins_over_env(monkeypatch):
         api_key="param-key",
     )
     assert headers["x-api-key"] == "param-key"
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_url"),
+    [
+        # one deployment serves chat + messages: the chat-shaped /v1 base must
+        # still reach MiniMax's anthropic surface
+        ("https://api.minimax.cn/v1", "https://api.minimax.cn/anthropic/v1/messages"),
+        ("https://api.minimaxi.com/v1", "https://api.minimaxi.com/anthropic/v1/messages"),
+        ("https://api.minimax.cn", "https://api.minimax.cn/anthropic/v1/messages"),
+        # a base already on the anthropic surface keeps its route
+        ("https://api.minimax.io/anthropic", "https://api.minimax.io/anthropic/v1/messages"),
+        ("https://api.minimax.io/anthropic/v1/messages", "https://api.minimax.io/anthropic/v1/messages"),
+    ],
+)
+def test_minimax_messages_url_maps_a_chat_base_to_the_anthropic_surface(api_base: str, expected_url: str) -> None:
+    config = MinimaxMessagesConfig()
+    assert (
+        config.get_complete_url(
+            api_base=api_base,
+            api_key=None,
+            model="MiniMax-M3",
+            optional_params={},
+            litellm_params={},
+            stream=False,
+        )
+        == expected_url
+    )

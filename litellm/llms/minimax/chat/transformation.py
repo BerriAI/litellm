@@ -4,14 +4,22 @@ MiniMax OpenAI transformation config - extends OpenAI chat config for MiniMax's 
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+import httpx
 
 import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
+from litellm.llms.minimax.common_utils import minimax_envelope_failure, raise_minimax_error
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+    from litellm.types.utils import ModelResponse
 
 
 def _supports_reasoning(model: str) -> bool:
@@ -105,4 +113,37 @@ class MinimaxChatConfig(OpenAIGPTConfig):
             or litellm.api_base
             or get_secret_str("MINIMAX_API_BASE")
             or "https://api.minimax.io/v1",
+        )
+
+    def transform_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        model_response: "ModelResponse",
+        logging_obj: "Logging",
+        request_data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        optional_params: dict[str, object],  # mutable-ok: mirrors override contract
+        litellm_params: dict[str, object],  # mutable-ok: mirrors override contract
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
+    ) -> "ModelResponse":
+        if raw_response.status_code == 200:
+            failure: Final[tuple[int, str] | None] = minimax_envelope_failure(raw_response)
+            if failure is not None:
+                status_code, message = failure
+                raise_minimax_error(status_code, message, model, raw_response)
+        return super().transform_response(
+            model=model,
+            raw_response=raw_response,
+            model_response=model_response,
+            logging_obj=logging_obj,
+            request_data=request_data,
+            messages=messages,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            encoding=encoding,
+            api_key=api_key,
+            json_mode=json_mode,
         )
