@@ -207,6 +207,8 @@ def test_a_role_fills_what_today_hides_and_replaces_nothing_it_shows() -> None:
     assert (both.url, both.description, both.rpm) == ("https://mcp.example.com/mcp", "searches things", 60)
     blank: Final = today.model_copy(update={"description": ""})
     assert server_shown(_server(), READ, today=blank).description == "searches things"
+    external: Final = ["https://login.example.com"]
+    assert server_shown(_server(authorization_servers=external), READ, today=today).authorization_servers == external
     reduced: Final = today.model_copy(update={"mcp_info": {"is_public": False, "description": "today"}})
     role: Final = _server(mcp_info={"description": "role", "logo_url": "https://example.com/a.png"})
     assert server_shown(role, READ, today=reduced).mcp_info == {

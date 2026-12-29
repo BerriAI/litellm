@@ -328,6 +328,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   const restValues =
     rawRestValues.transport === TRANSPORT.OPENAPI ? { ...rawRestValues, transport: "http" } : rawRestValues;
 
+  const authorizationServers = normalizeAuthorizationServers(rawAuthorizationServers);
   const tokenValidation = ((): TokenValidationResult => {
     if (!rawTokenValidationJson || rawTokenValidationJson.trim() === "") return { kind: "ok", value: null };
     try {
@@ -433,8 +434,9 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     ...(tokenValidation.value !== null || mcpServer.token_validation
       ? { token_validation: tokenValidation.value }
       : {}),
-    ...(Array.isArray(rawAuthorizationServers)
-      ? { authorization_servers: normalizeAuthorizationServers(rawAuthorizationServers) }
+    ...(Array.isArray(rawAuthorizationServers) &&
+    (authorizationServers.length > 0 || (mcpServer.authorization_servers ?? []).length > 0)
+      ? { authorization_servers: authorizationServers }
       : {}),
     ...credentialsEntry,
   };

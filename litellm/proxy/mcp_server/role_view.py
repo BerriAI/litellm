@@ -221,7 +221,7 @@ def server_for_role(server: LiteLLM_MCPServerTable, held: frozenset[Permission])
 def _widest(today: object, role: object) -> object:
     if is_mapping(today) and is_mapping(role):
         return {**role, **today}
-    return role if today in (None, "", []) else today
+    return role if today in (None, "", [], ()) else today
 
 
 def _union_of_views(today: LiteLLM_MCPServerTable, role: LiteLLM_MCPServerTable) -> LiteLLM_MCPServerTable:

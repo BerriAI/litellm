@@ -340,10 +340,23 @@ describe("buildEditServerPayload wire contract", () => {
     expect(result).toMatchObject({ kind: "ok", payload: { server_id: "srv_1", alias: "renamed" } });
   });
 
-  it("sends an empty authorization server list when the admin cleared the mounted field", () => {
-    const result = buildEditServerPayload({ ...EDIT_FORM_VALUES, authorization_servers: [] }, baseUi);
+  it("sends an empty authorization server list when the admin cleared a saved one", () => {
+    const result = buildEditServerPayload(
+      { ...EDIT_FORM_VALUES, authorization_servers: [] },
+      { ...baseUi, mcpServer: { ...baseUi.mcpServer, authorization_servers: ["https://auth.example.com"] } },
+    );
 
     expect(result).toMatchObject({ kind: "ok", payload: { authorization_servers: [] } });
+  });
+
+  it("leaves authorization servers off the wire when the saved list is empty and the field is untouched", () => {
+    const result = buildEditServerPayload(
+      { ...EDIT_FORM_VALUES, authorization_servers: [] },
+      { ...baseUi, mcpServer: { ...baseUi.mcpServer, authorization_servers: [] } },
+    );
+
+    expect(result.kind).toBe("ok");
+    expect(result.kind === "ok" && "authorization_servers" in result.payload).toBe(false);
   });
 
   it("sends the edited authorization servers trimmed and without blank entries", () => {
