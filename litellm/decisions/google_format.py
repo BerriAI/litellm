@@ -88,8 +88,8 @@ class GoogleDecisionsRequestBody(LiteLLMPydanticObjectBase):
         str | GoogleDecisionsBlock | tuple[GoogleDecisionsBlock, ...],
         Field(
             description=(
-                "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, "
-                "other providers get the text blocks joined in order"
+                "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent unless "
+                "the proxy refuses one, other providers get the text blocks joined in order"
             )
         ),
     ]
@@ -125,13 +125,17 @@ class InvalidGoogleDecisionsRequest:
     error: ValidationError | str
 
 
+GoogleClip: TypeAlias = Literal["audio", "video"]
+
+
 @dataclass(frozen=True, slots=True)
 class GoogleDecisionsCarry:
     body: Mapping[str, JsonValue]
     systemone_fields: Mapping[str, JsonValue]
     unsupported: tuple[str, ...]
     unscreened: tuple[str, ...]
-    body_without_unscreened: Mapping[str, JsonValue]
+    as_sent_clips: frozenset[GoogleClip]
+    blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
 
 
 GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
@@ -172,10 +176,17 @@ def _mime_type(block: GoogleDecisionsMedia) -> str | None:
     if block.mime_type is not None or block.type != "image" or block.data is None:
         return block.mime_type
     try:
-        detected: Final = get_image_type(base64.b64decode(block.data[:64]))
+        head: Final = base64.urlsafe_b64decode(block.data[:64])
     except ValueError:
         return None
+    detected: Final = get_image_type(head) or _bmp_or_tiff(head)
     return None if detected is None else f"image/{detected}"
+
+
+def _bmp_or_tiff(head: bytes) -> str | None:
+    if head.startswith(b"BM") and head[6:10] == bytes(4):
+        return "bmp"
+    return "tiff" if head.startswith((b"II*\x00", b"MM\x00*")) else None
 
 
 def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
@@ -201,19 +212,39 @@ def _unscreened(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None
         return None
     if _has_non_http_uri(block):
         return f"{block.type} block `uri` that is not an http(s) URL"
-    return _untranslatable(block) if block.data is not None else None
+    return _untranslatable(block) if block.type == "image" and block.data is not None else None
 
 
 def _unscreened_blocks(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(reason for reason in map(_unscreened, blocks) if reason is not None))
 
 
-def _input_without_unscreened(
-    sent: JsonValue, blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
+def _as_sent_clip(block: GoogleDecisionsText | GoogleDecisionsMedia) -> GoogleClip | None:
+    if not isinstance(block, GoogleDecisionsMedia) or _carried(block) or _has_non_http_uri(block):
+        return None
+    match block.type:
+        case "audio" | "video":
+            return block.type
+        case "image" | "document":
+            return None
+        case _:
+            assert_never(block.type)
+
+
+def _dropped(block: GoogleDecisionsText | GoogleDecisionsMedia, clips: frozenset[GoogleClip]) -> bool:
+    return _unscreened(block) is not None or _as_sent_clip(block) in clips
+
+
+def _input_without(
+    sent: JsonValue, blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...], clips: frozenset[GoogleClip]
 ) -> JsonValue:
     if isinstance(sent, list):
-        return [entry for entry, block in zip(sent, blocks, strict=True) if _unscreened(block) is None]
-    return [] if any(map(_unscreened, blocks)) else sent
+        return [entry for entry, block in zip(sent, blocks, strict=True) if not _dropped(block, clips)]
+    return [] if any(_dropped(block, clips) for block in blocks) else sent
+
+
+def google_body_without(carried: GoogleDecisionsCarry, clips: frozenset[GoogleClip]) -> Mapping[str, JsonValue]:
+    return {**carried.body, "input": _input_without(carried.body["input"], carried.blocks, clips)}
 
 
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
@@ -343,7 +374,8 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
         systemone_fields=_systemone_fields(body),
         unsupported=_unsupported(body),
         unscreened=_unscreened_blocks(blocks),
-        body_without_unscreened={**google, "input": _input_without_unscreened(google["input"], blocks)},
+        as_sent_clips=frozenset(clip for clip in map(_as_sent_clip, blocks) if clip is not None),
+        blocks=blocks,
     )
 
 

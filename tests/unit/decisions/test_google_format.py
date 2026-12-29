@@ -1,3 +1,4 @@
+import base64
 from collections.abc import Mapping
 from typing import Final
 
@@ -251,6 +252,34 @@ def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_
     )
     assert carried is not None
     assert carried.unsupported == ("document block `uri` that is not an http(s) URL",)
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"),
+    (
+        (base64.urlsafe_b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (base64.b64encode(b"BM" + (70).to_bytes(4, "little") + bytes(58)).decode(), "image/bmp"),
+        (base64.b64encode(b"II*\x00" + bytes(60)).decode(), "image/tiff"),
+        (base64.b64encode(b"MM\x00*" + bytes(60)).decode(), "image/tiff"),
+    ),
+    ids=("url_safe_jpeg", "bmp", "little_endian_tiff", "big_endian_tiff"),
+)
+def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: str, content_type: str) -> None:
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert carried.systemone_fields["images"] == [{"content_type": content_type, "base64": data}]
+    assert carried.unscreened == ()
+
+
+def test_an_untyped_google_image_that_only_starts_like_a_bmp_is_refused() -> None:
+    data: Final = base64.b64encode(b"BMW owners manual, chapter one").decode()
+
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert "images" not in carried.systemone_fields
+    assert carried.unscreened == ("image block without `mime_type`",)
 
 
 @pytest.mark.parametrize("value", (None, "mug", {"input": "mug"}), ids=("missing", "not_an_object", "no_questions"))

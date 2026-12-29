@@ -3698,10 +3698,8 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
         {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
         {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
         {"type": "image", "data": "AA=="},
-        {"type": "audio", "data": "AA=="},
-        {"type": "video", "data": "AA=="},
     ),
-    ids=("image", "document", "video", "image_of_no_known_type", "audio_without_mime_type", "video_without_mime_type"),
+    ids=("image", "document", "video", "image_of_no_known_type"),
 )
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
 def test_a_google_block_the_proxy_cannot_read_never_reaches_gemini(
@@ -3733,6 +3731,85 @@ def test_a_google_block_the_proxy_cannot_read_never_reaches_gemini(
 
     assert dropped.status_code == 200, dropped.text
     assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0]]
+
+
+def _route_decider_to_gemini_without_audio_or_video(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "decider",
+                    "litellm_params": {"model": "gemini/gemini-decision-2", "api_key": "test-key"},
+                    "model_info": {"supports_audio_input": False, "supports_video_input": False},
+                }
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("clip", "field"),
+    (
+        ({"type": "audio", "data": "AA=="}, "audio"),
+        ({"type": "video", "data": "AA=="}, "videos"),
+        ({"type": "audio", "uri": "https://example.com/call.wav", "mime_type": "audio/wav"}, "audio"),
+        ({"type": "video", "uri": "https://example.com/clip.mp4", "mime_type": "video/mp4"}, "videos"),
+    ),
+    ids=("audio_without_mime_type", "video_without_mime_type", "audio_by_uri", "video_by_uri"),
+)
+def test_a_google_clip_gemini_gets_as_sent_reaches_only_a_deployment_that_takes_that_media(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    clip: Mapping[str, object],
+    field: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], clip], "questions": _GOOGLE_QUESTIONS}
+
+    _route_decider_to_gemini(monkeypatch)
+    taken: Final = client.post("/v1beta/decisions", json=request)
+    _route_decider_to_gemini_without_audio_or_video(monkeypatch)
+    refused: Final = client.post("/v1beta/decisions", json=request)
+    dropped: Final = client.post("/v1beta/decisions", json={**request, "drop_params": True})
+
+    assert taken.status_code == 200, taken.text
+    assert refused.status_code == 400, refused.text
+    assert f"does not support parameters: ['{field}']" in refused.json()["error"]["message"]
+    assert dropped.status_code == 200, dropped.text
+    assert [json.loads(call.request.content)["input"] for call in upstream.calls] == [
+        [_GOOGLE_INPUT[0], clip],
+        [_GOOGLE_INPUT[0]],
+    ]
+
+
+def test_a_drop_that_leaves_gemini_no_input_is_a_400_naming_what_was_dropped(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={
+            "model": "decider",
+            "input": [{"type": "image", "data": "AA=="}],
+            "questions": _GOOGLE_QUESTIONS,
+            "drop_params": True,
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "['image block without `mime_type`']" in response.json()["error"]["message"]
+    assert "leaves no input to decide on" in response.json()["error"]["message"]
+    assert not upstream.called
 
 
 @pytest.mark.parametrize(
