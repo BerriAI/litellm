@@ -583,6 +583,43 @@ async def test_a_cut_pass_through_stream_hands_the_failure_hook_the_server_attri
     assert callbacks.payloads == hook.payloads
 
 
+@pytest.mark.asyncio
+async def test_a_failure_log_that_cannot_be_built_leaves_the_relay_the_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hook: Final = _FailureHookPayloads()
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", hook)
+    logging_obj: Final = _logging_obj()
+    logging_obj.completion_start_time = datetime(2026, 12, 28)
+    logging_obj.dispatch_attempt_failure_handlers.side_effect = RuntimeError("failure payload could not be built")
+    upstream: Final = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_CutAfterFirstEvent(),
+        request=httpx.Request("POST", GEMINI_STREAM_URL),
+    )
+    relay: Final = _relay_reporting_failures(
+        stream=PassThroughStreamingHandler.chunk_processor(
+            response=upstream,
+            request_body={},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.GENERIC,
+            start_time=datetime(2026, 12, 28),
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=GEMINI_STREAM_URL,
+        ),
+        upstream_status=200,
+        user_api_key_dict=UserAPIKeyAuth(token="hashed-key"),
+        request_payload={"litellm_logging_obj": logging_obj},
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        async for _ in relay:
+            pass
+
+    assert hook.payloads == (None,)
+
+
 RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
 BACKGROUND_RESPONSE_ID: Final = "resp_0b7f3c2a9d1e4f5a8b6c0d2e4f6a8b0c"
 BACKGROUND_STREAM_REQUEST: Final = {
