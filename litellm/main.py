@@ -5721,6 +5721,7 @@ def completion(
                 model=model,
                 llm_provider=custom_llm_provider,
                 drop_params=drop_unsupported_reasoning,
+                json_answers=bool(optional_params.get("json_mode")),
             )
 
         readable_messages: Final = _messages_readable_by_model(

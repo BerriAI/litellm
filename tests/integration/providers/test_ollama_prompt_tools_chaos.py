@@ -25,9 +25,10 @@ _BACKEND: Final = "llama3-prompt-tools-chaos"
 _API_KEY: Final = "synthetic-ollama-key"
 _CONFIG_MODEL: Final = "ollama-prompt-tools-chaos"
 _INSTRUCTION: Final = (
-    'To call a function, reply with JSON ONLY in this format {"name": "function_name", '
-    '"arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, '
-    "reply to the user in plain text instead of calling a function again. "
+    'Reply with JSON ONLY. To call a function, reply in this format {"name": "function_name", '
+    '"arguments":{"argument_name": "argument_value"}}. To reply to the user, use this format '
+    '{"answer": "your whole reply as plain text"}. Once a function result answers the request, '
+    "reply to the user instead of calling a function again. "
     "The following functions are available to you:"
 )
 _CALL_ID: Final = "call_prompt_tools_chaos_1"
@@ -208,7 +209,7 @@ def _assert_each_prompt_is_instructed_once(received: tuple[Request, ...], marker
     assert sorted(_marker_of(request) for request in generates) == sorted(markers)
     for request in generates:
         body: Final = _JSON_OBJECT.validate_json(request.body)
-        assert "format" not in body, sorted(body)
+        assert body["format"] == "json", sorted(body)
         prompt: Final = body["prompt"]
         assert isinstance(prompt, str)
         assert prompt.count(_INSTRUCTION) == 1, prompt
