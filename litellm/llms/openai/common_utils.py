@@ -890,9 +890,9 @@ def start_reading_openai_api_base_from_secrets(
 ) -> None:
     """Start the secret-manager read of OPENAI_BASE_URL in the background when a deployment will read it, so its
     first request finds it stored and a proxy with no such deployment asks the manager nothing at startup."""
-    if any(map(_reads_openai_api_base_from_secrets, deployments)) and any(
-        map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)
-    ):
+    if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        return
+    if any(map(_reads_openai_api_base_from_secrets, deployments)):
         stored_base.refresh_in_background()
 
 
@@ -903,13 +903,12 @@ def _reads_openai_api_base_from_secrets(deployment: object) -> bool:
     if has_own_base or not isinstance(model, str):
         return False
     provider_hint: Final = params.get("custom_llm_provider")
-    try:
-        provider: Final = litellm.get_llm_provider(
-            model=model, custom_llm_provider=provider_hint if isinstance(provider_hint, str) else None
-        )[1]
-    except (litellm.BadRequestError, ValueError):
-        return False
-    return provider == "openai"
+    if isinstance(provider_hint, str) and provider_hint:
+        return provider_hint == "openai"
+    prefix, separator, _ = model.partition("/")
+    if separator:
+        return prefix == "openai"
+    return model in litellm.open_ai_chat_completion_models or model in litellm.open_ai_embedding_models
 
 
 def _first_openai_api_base_secret() -> str | None:

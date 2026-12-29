@@ -1002,6 +1002,9 @@ _ANTHROPIC: Final = {"model_name": "claude", "litellm_params": {"model": "anthro
         pytest.param([_ANTHROPIC, _OPENAI_WITH_NO_API_BASE], True, id="an openai deployment with no api_base"),
         pytest.param([{"model_name": "gpt", "litellm_params": {"model": "gpt-5.4"}}], True, id="a bare openai model"),
         pytest.param([_ANTHROPIC, _OPENAI_WITH_ITS_OWN_API_BASE], False, id="every deployment has its own base"),
+        pytest.param(
+            [{"model_name": "codex", "litellm_params": {"model": "chatgpt/gpt-5.4"}}], False, id="a chatgpt deployment"
+        ),
         pytest.param([], False, id="no deployments"),
     ],
 )
@@ -1028,4 +1031,22 @@ def test_startup_reads_nothing_when_no_secret_manager_is_asked_for_the_base(monk
     start_reading_openai_api_base_from_secrets([_OPENAI_WITH_NO_API_BASE], stored_base=stored_base)
 
     assert (refreshes.pending, [name for name in manager.reads if name.startswith("OPENAI_")]) == ([], [])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_startup_check_asks_the_secret_manager_nothing_for_deployments_that_do_not_use_the_base(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {})
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=_QueuedRefreshes(), event_loop_running=lambda: True
+    )
+    deployments: Final = [
+        {"model_name": f"claude-{index}", "litellm_params": {"model": "anthropic/claude-sonnet-5-6"}}
+        for index in range(50)
+    ]
+
+    start_reading_openai_api_base_from_secrets(deployments, stored_base=stored_base)
+
+    assert manager.reads == []
 
