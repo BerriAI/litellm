@@ -630,11 +630,13 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end -}}
 
 {{- define "litellm.envValue" -}}
-{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
-{{- printf "%.0f" . -}}
-{{- else -}}
-{{- toString . -}}
+{{- $rendered := toString . -}}
+{{- if kindIs "float64" . -}}
+{{- if eq . (floor .) -}}
+{{- $rendered = printf "%.0f" . -}}
 {{- end -}}
+{{- end -}}
+{{- $rendered -}}
 {{- end -}}
 
 {{- define "litellm.extraEnv" -}}
