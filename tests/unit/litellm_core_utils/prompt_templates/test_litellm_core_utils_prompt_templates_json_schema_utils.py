@@ -1111,6 +1111,24 @@ class TestCapSchemaKeywords:
         assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) == _bounded_schema(10_000)
         assert schema == _bounded_schema(bound)
 
+    @pytest.mark.parametrize(
+        "around",
+        [
+            lambda body: body,
+            lambda body: {"type": "object", "properties": {"text": body}},
+            lambda body: {"type": "array", "items": body},
+            lambda body: {"anyOf": [{"type": "null"}, body]},
+            lambda body: {"$defs": {"Text": body}, "$ref": "#/$defs/Text"},
+            lambda body: {"components": {"schemas": {"Text": body}}},
+        ],
+    )
+    def test_lowers_the_only_limit_above_the_maximum_wherever_it_is(self, around):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        lowered: Final = cap_schema_keywords(around({"type": "string", "maxLength": 10_001}), _CAPPED_KEYWORDS, 10_000)
+
+        assert lowered == around({"type": "string", "maxLength": 10_000})
+
     def test_returns_the_same_object_when_nothing_is_above_the_maximum(self):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 

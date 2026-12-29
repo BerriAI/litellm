@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import unquote
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 _TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("allOf", "anyOf", "oneOf")
 _OPENAI_REJECTED_TOP_LEVEL_SCHEMA_KEYS: Final = ("enum", "const", "not")
@@ -401,11 +401,27 @@ def cap_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str], 
     is kept as sent when one of those holds a reference, since that may reach a schema this would lower. The input is
     never mutated, and the same object comes back when nothing was above ``maximum``.
     """
-    if _any_uncapped_subschema_holds_reference(schema):
+    if not _may_hold_keyword_above(schema, keywords, maximum) or _any_uncapped_subschema_holds_reference(schema):
         return schema
     rewrite: Final = partial(_node_with_capped_keywords, root=schema, keywords=keywords, maximum=maximum)
     rebuild: Final = partial(_schema_rebuilt, rewrite=rewrite, subschemas=partial(_subschemas_safe_to_cap, root=schema))
     return _with_component_schemas_rebuilt(rebuild(schema), rebuild)
+
+
+def _may_hold_keyword_above(schema: Mapping[str, object], keywords: frozenset[str], maximum: int) -> bool:
+    try:
+        pending: Final[list[JsonValue]] = [_JSON_VALUE.validate_python(schema)]  # mutable-ok: per-call scan stack
+    except ValidationError:
+        return True
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if any(isinstance(limit := node.get(key), (int, float)) and limit > maximum for key in keywords):
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
 
 
 def _schema_without_keywords(
@@ -544,6 +560,7 @@ def schema_has_node_matching(schema: Mapping[str, object], predicate: Callable[[
 
 
 _SCHEMA_LIST: Final = TypeAdapter(tuple[object, ...])
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 
 
