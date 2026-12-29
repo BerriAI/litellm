@@ -87,7 +87,8 @@ class SpendCounterStore:
 
     @property
     def redis_ttl(self) -> float | None:
-        """The TTL every Redis write gives a counter, None when there is no Redis."""
+        """The Redis client's TTL, which a seed, repair, or reset gives a counter, None when there is no Redis. A
+        charge gives it at least the counter TTL."""
         return self._handle.redis_ttl_seconds
 
     @property

@@ -3256,8 +3256,11 @@ async def test_bulk_user_spend_reset_clears_every_users_spend_counters(
         litellm_changed_by=None,
     )
 
+    late_repairs: Final = [await spend.store().set_max(f"spend:user:{user.user_id}", 50.0) for user in saved_users]
+
     assert response.successful_updates == len(saved_users)
-    assert spend.redis == {f"spend:user:{user.user_id}": 0.0 for user in saved_users}
+    assert late_repairs == [0.0 for _ in saved_users]
+    assert not any(key.startswith("spend:committed:") for key in spend.redis)
 
 
 @pytest.mark.asyncio
@@ -5363,9 +5366,9 @@ async def test_ghsa_wvg4_proxy_admin_can_update_user_budget(mocker):
 
 
 @pytest.mark.asyncio
-async def test_admin_user_update_spend_sets_the_counter_that_a_charge_in_flight_adds_to(mocker):
-    """A direct /user/update spend change must reach the cross-pod spend counter, and a request already in
-    flight must add its charge on top of the new spend instead of starting a counter from zero."""
+async def test_admin_user_update_spend_reaches_the_counter_that_a_late_repair_cannot_raise_past(mocker):
+    """A direct /user/update spend change must reach the cross-pod spend counter: a worker that read the old
+    spend cannot write it back, and a charge in flight lands on top of the new spend."""
     from litellm.proxy.management_endpoints.internal_user_endpoints import (
         _update_single_user_helper,
     )
@@ -5393,8 +5396,10 @@ async def test_admin_user_update_spend_sets_the_counter_that_a_charge_in_flight_
     admin_caller = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     await _update_single_user_helper(user_request=user_request, user_api_key_dict=admin_caller)
+    late_repair = await spend.store().set_max("spend:user:target-user", 50.0)
     charge_in_flight = await spend.store().increment("spend:user:target-user", 1.0)
 
+    assert late_repair == -25.0
     assert charge_in_flight == -24.0
     assert "spend:committed:user:target-user" not in spend.redis
 

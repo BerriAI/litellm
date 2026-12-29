@@ -892,10 +892,10 @@ async def update_organization(
     )
 
     if data.spend is not None:
-        from litellm.proxy.proxy_server import set_spend_counter_with_floor_and_broadcast, spend_counter_store
+        from litellm.proxy.proxy_server import drop_spend_counter_after_reset, spend_counter_store
 
-        await set_spend_counter_with_floor_and_broadcast(
-            counter_key=org_counter(data.organization_id), value=data.spend
+        await drop_spend_counter_after_reset(
+            counter_key=org_counter(data.organization_id), spend_after_reset=data.spend
         )
         await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
 

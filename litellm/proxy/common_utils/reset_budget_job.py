@@ -346,6 +346,11 @@ def _project_cache_keys(row: _ProjectRow) -> tuple[str, ...]:
     return (AuthObject.project(row.project_id).key,)
 
 
+def _enduser_spend_after_reset() -> float | None:
+    """An end user's reset zeroes its spend, unless rollover carries part of it, which the page does not track."""
+    return None if _rollover_enabled() else 0.0
+
+
 def _enduser_counter_key(row: _EndUserRow) -> str:
     return end_user_counter(row.user_id)
 
@@ -1170,7 +1175,7 @@ class ResetBudgetJob:
             return _EndUserWalk(cursor=None, invalidated=reached)
         reset_rows: Final = await self._rows_to_invalidate(rows, cascade)
         await self._invalidate_caches(
-            counter_resets=tuple((_enduser_counter_key(row), None) for row in reset_rows),
+            counter_resets=tuple((_enduser_counter_key(row), _enduser_spend_after_reset()) for row in reset_rows),
             cache_keys=tuple(key for row in reset_rows for key in _enduser_cache_keys(row)),
         )
         walked: Final = reached + len(reset_rows)
@@ -1411,7 +1416,7 @@ class ResetBudgetJob:
                 reason="reset_budget_write_endusers_failure",
             )
             await self._invalidate_caches(
-                counter_resets=tuple((_enduser_counter_key(row), None) for row in reset_rows),
+                counter_resets=tuple((_enduser_counter_key(row), _enduser_spend_after_reset()) for row in reset_rows),
                 cache_keys=tuple(chain.from_iterable(_enduser_cache_keys(row) for row in reset_rows)),
             )
         walked: Final = reached + len(reset_rows)

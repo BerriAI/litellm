@@ -165,7 +165,8 @@ impl SpendCounters {
         self.cache.redis().get().is_some()
     }
 
-    /// The TTL every Redis write gives a counter, `None` without Redis.
+    /// The Redis client's TTL, which a seed, repair, or reset gives a counter, `None` without Redis.
+    /// A charge gives it at least the counter TTL.
     pub fn redis_ttl(&self) -> Option<Duration> {
         self.cache.redis().get().map(|remote| remote.default_ttl)
     }
