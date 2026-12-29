@@ -58,6 +58,7 @@ interface BoundedNumberInputProps {
 
 const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, max, suffix, placeholder }) => {
   const { id, name, value, onChange, onBlur, ...aria } = control;
+  const [edited, setEdited] = React.useState(false);
 
   return (
     <InputGroup>
@@ -66,13 +67,16 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
         name={name}
         type="number"
         step="any"
-        min={min}
-        max={max}
+        min={edited ? min : undefined}
+        max={edited ? max : undefined}
         placeholder={placeholder}
         value={asText(value)}
-        onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
+        onChange={(event) => {
+          setEdited(true);
+          onChange(event.target.value === "" ? null : Number(event.target.value));
+        }}
         onBlur={() => {
-          onChange(clampToRange(value, min, max));
+          if (edited) onChange(clampToRange(value, min, max));
           onBlur();
         }}
         {...aria}

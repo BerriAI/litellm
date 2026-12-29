@@ -214,3 +214,34 @@ it("saves a criterion edit, keeping extra saved keys, when the saved weights tot
     litellm_params: { criteria: [{ ...thirds[0], description: "Kind." }, thirds[1], thirds[2]] },
   });
 });
+
+it("renames a judge guardrail whose saved score is above 100 and whose saved weights are text", async () => {
+  const halves = ["Tone", "Accuracy"].map((name) => ({ name, weight: "50", description: `${name} check` }));
+  const user = await openSavedJudgeGuardrail(halves, 101);
+
+  const minimumScore = screen.getByLabelText(/Minimum Score/);
+  await user.click(minimumScore);
+  await user.click(screen.getAllByDisplayValue("50")[0]);
+  await user.tab();
+  expect(minimumScore).toHaveValue(101);
+  expect(screen.getAllByDisplayValue("50")).toHaveLength(2);
+  fireEvent.change(screen.getByDisplayValue("Test Guardrail"), { target: { value: "renamed-guardrail" } });
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({ guardrail_name: "renamed-guardrail" });
+});
+
+it("drops a cancelled minimum score and refuses a newly typed weight total of 99.6", async () => {
+  const user = await openSavedJudgeGuardrail({ name: "Politeness", weight: 100, description: "Polite." });
+
+  fireEvent.change(screen.getByLabelText(/Minimum Score/), { target: { value: "5" } });
+  await user.click(screen.getByText("Cancel"));
+  await user.click(await screen.findByText("Edit Settings"));
+  expect(await screen.findByLabelText(/Minimum Score/)).toHaveValue(80);
+
+  fireEvent.change(screen.getByDisplayValue("100"), { target: { value: "99.6" } });
+  await user.click(screen.getByText("Save Changes"));
+  expect(await screen.findByText(/99.6%/)).toBeInTheDocument();
+  expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
+});

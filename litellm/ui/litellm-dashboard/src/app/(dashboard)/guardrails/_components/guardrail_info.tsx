@@ -47,11 +47,12 @@ import {
 import {
   buildGuardrailUpdatePayload,
   guardrailInfoToFormValues,
+  llmJudgeFormValues,
   llmJudgeUpdate,
   withLatestOptionalParams,
 } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
-import { llmJudgeCriteriaProblem, PROXY_WEIGHT_TOLERANCE } from "./guardrailFormValidation";
+import { llmJudgeCriteriaProblem, llmJudgeEditTolerance } from "./guardrailFormValidation";
 import LLMJudgeFields from "./llm_judge/LLMJudgeFields";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
@@ -308,7 +309,11 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       const criteriaProblem =
         "criteria" in llmJudgeUpdate(values, guardrailData.litellm_params) &&
-        llmJudgeCriteriaProblem(values.criteria ?? [], t, PROXY_WEIGHT_TOLERANCE);
+        llmJudgeCriteriaProblem(
+          values.criteria ?? [],
+          t,
+          llmJudgeEditTolerance(guardrailData.litellm_params?.criteria),
+        );
       if (criteriaProblem) {
         toast.fromError(criteriaProblem);
         return;
@@ -689,7 +694,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                             availableModels={judgeModels}
                             control={form.control}
                             descriptionRequired={false}
-                            weightTolerance={PROXY_WEIGHT_TOLERANCE}
+                            weightTolerance={llmJudgeEditTolerance(guardrailData.litellm_params?.criteria)}
                           />
                         )}
                         {!hasOwnProviderEditor && (
@@ -751,6 +756,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                               setIsEditing(false);
                               setHasUnsavedContentFilterChanges(false);
                               resetToolPermissionEditor();
+                              Object.entries(llmJudgeFormValues(guardrailData.litellm_params)).forEach(([key, value]) =>
+                                setValue(key, value),
+                              );
                             }}
                           >
                             {t("guardrails.info.settings.cancel")}

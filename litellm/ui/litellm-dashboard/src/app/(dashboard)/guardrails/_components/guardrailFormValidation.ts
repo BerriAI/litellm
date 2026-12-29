@@ -159,7 +159,7 @@ export const validateLlmJudgeFields = (
   });
 };
 
-export const PROXY_WEIGHT_TOLERANCE = 0.5;
+const PROXY_WEIGHT_TOLERANCE = 0.5;
 
 export const llmJudgeWeightsAddUp = (weightTotal: number, tolerance = 0): boolean =>
   Math.abs(weightTotal - 100) <= tolerance;
@@ -172,6 +172,12 @@ export const llmJudgeCriteriaProblem = (criteria: GuardrailCriterion[], t: TFunc
   return llmJudgeWeightsAddUp(weightTotal, tolerance)
     ? null
     : t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal });
+};
+
+export const llmJudgeEditTolerance = (savedCriteria: unknown): number => {
+  const saved: GuardrailCriterion[] = Array.isArray(savedCriteria) ? savedCriteria : [];
+  const savedTotal = saved.reduce((sum, criterion) => sum + (Number(criterion?.weight) || 0), 0);
+  return llmJudgeWeightsAddUp(savedTotal) ? 0 : PROXY_WEIGHT_TOLERANCE;
 };
 
 export const toStoredCriteria = (criteria: GuardrailCriterion[]) =>

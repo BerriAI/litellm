@@ -87,7 +87,7 @@ const storedThreshold = (storedParams: Record<string, unknown> | undefined): unk
     : threshold;
 };
 
-const llmJudgeFormValues = (storedParams: Record<string, unknown> | undefined): GuardrailFormValues =>
+export const llmJudgeFormValues = (storedParams: Record<string, unknown> | undefined): GuardrailFormValues =>
   isLlmJudge(storedParams)
     ? {
         judge_model: storedParams?.judge_model,
