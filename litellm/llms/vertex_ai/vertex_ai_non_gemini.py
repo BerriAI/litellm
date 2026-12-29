@@ -68,7 +68,7 @@ _CREDENTIALS_MAPPING: Final = TypeAdapter(dict[str, object])
 
 def _call_credentials_source(vertex_credentials: object) -> VertexCredentialsSource | None:
     match vertex_credentials:
-        case str() if vertex_credentials:
+        case str():
             return load_vertex_credentials_source(vertex_credentials)
         case Mapping() if vertex_credentials:
             return VertexCredentialsJson(_CREDENTIALS_MAPPING.validate_python(vertex_credentials), None)

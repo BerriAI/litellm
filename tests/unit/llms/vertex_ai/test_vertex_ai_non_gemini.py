@@ -77,7 +77,10 @@ def test_a_key_file_is_read_and_handed_to_google_auth(tmp_path, caplog):
     ids=["call_carries_mapping", "call_carries_json_string", "call_carries_none"],
 )
 def test_vertex_init_runs_on_the_call_s_credentials_before_the_host_default(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, call_credentials: Mapping[str, object] | str | None, expected_account: str
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    call_credentials: Mapping[str, object] | str | None,
+    expected_account: str,
 ) -> None:
     host_key_file: Final = tmp_path / "host-adc.json"
     host_key_file.write_text(json.dumps(_service_account(HOST_ACCOUNT)))
@@ -130,6 +133,20 @@ def test_a_login_that_is_not_a_service_account_is_refused_before_vertex_is_calle
 
     with pytest.raises(litellm.APIConnectionError, match="not in the expected format"):
         _complete_on_the_legacy_route(json.dumps(login) if as_json_string else login)
+
+    assert init_credentials == []
+
+
+def test_a_blank_vertexai_credentials_is_reported_instead_of_running_as_the_host(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_a_host_service_account(tmp_path, monkeypatch)
+    monkeypatch.setenv("VERTEXAI_CREDENTIALS", "")
+    init_credentials: Final[list[object]] = []
+    monkeypatch.setattr(vertexai, "init", lambda *, credentials, **_: init_credentials.append(credentials))
+
+    with pytest.raises(litellm.APIConnectionError, match="value is empty"):
+        _complete_on_the_legacy_route(None)
 
     assert init_credentials == []
 
