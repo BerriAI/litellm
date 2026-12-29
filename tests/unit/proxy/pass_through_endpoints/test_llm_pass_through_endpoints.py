@@ -9477,8 +9477,9 @@ _AWS_SDK_CONVERSE_INPUT: Final = {"converse": {"messages": [{"role": "user", "co
         {"input": {"invokeModel": {"body": base64.b64encode(json.dumps(_AWS_SDK_INVOKE_BODY).encode()).decode()}}},
         {"input": _AWS_SDK_CONVERSE_INPUT},
         {"model": "some-other-model", "input": _AWS_SDK_CONVERSE_INPUT},
+        {"input": _AWS_SDK_CONVERSE_INPUT, "metadata": {"tags": ["team-a"]}, "aws_region_name": "us-west-2"},
     ),
-    ids=("invokeModel", "converse", "converse-with-a-body-model"),
+    ids=("invokeModel", "converse", "converse-with-a-body-model", "converse-with-proxy-fields"),
 )
 async def test_bedrock_native_count_tokens_counts_the_aws_sdks_own_request_on_the_path_model(
     monkeypatch: pytest.MonkeyPatch,
@@ -9494,7 +9495,7 @@ async def test_bedrock_native_count_tokens_counts_the_aws_sdks_own_request_on_th
     assert result == {"inputTokens": 12}
     assert len(respx_mock.calls) == 1
     assert respx_mock.calls.last.request.url.path == "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens"
-    assert json.loads(respx_mock.calls.last.request.content) == aws_sdk_body
+    assert json.loads(respx_mock.calls.last.request.content) == {"input": aws_sdk_body["input"]}
     assert token_count_log_lines() == (
         {
             "litellm_call_id": "bedrock-native-count",

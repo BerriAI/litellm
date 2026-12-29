@@ -143,7 +143,9 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
         resolved_model: str,
         client: AsyncHTTPHandler | None = None,
     ) -> Mapping[str, object]:
-        return await self._count_on_bedrock(lambda: request_data, litellm_params, resolved_model, client)
+        return await self._count_on_bedrock(
+            lambda: {"input": request_data["input"]}, litellm_params, resolved_model, client
+        )
 
     async def _count_on_bedrock(
         self,
