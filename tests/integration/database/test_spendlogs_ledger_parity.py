@@ -22,7 +22,6 @@ from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_O
 from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsMetadataFields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db import fleet_budget_spend
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
@@ -1299,20 +1298,28 @@ async def _ledger_client(parity_database: str, monkeypatch: pytest.MonkeyPatch):
         await client.db.disconnect()
 
 
-async def test_key_reset_records_fleet_cutoff_after_replication_starts(
+async def test_key_reset_before_replication_starts_excludes_earlier_peer_spend(
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token: Final = "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683"
-    monkeypatch.setattr(fleet_budget_spend, "monotonic", lambda: 10.0)
     async with _ledger_client(parity_database, monkeypatch) as client:
-        assert await proxy_server.read_replica_budget_spend(client, f"spend:key:{token}") == 0.0
+        await _apply_reset("key", client)
         with psycopg.connect(parity_database, autocommit=True) as connection:
             connection.execute(
                 'INSERT INTO "LiteLLM_SpendLogReplication" (id, region, request_id_hmac_pads) VALUES (1, %s, %s)',
                 ("eu", bytes(128)),
             )
-            await _apply_reset("key", client)
-            assert connection.execute('SELECT api_key FROM "LiteLLM_FleetKeyBudgetReset"').fetchall() == [(token,)]
+            connection.execute(
+                """INSERT INTO "LiteLLM_FleetBudgetSpend"
+                    (request_id, "startTime", source_region, api_key, spend, created_at, updated_at)
+                    SELECT request_id, started, 'us', %s, spend, started, started
+                    FROM (VALUES
+                        ('before-reset', (now() AT TIME ZONE 'UTC') - interval '1 hour', 9.0),
+                        ('after-reset', (now() AT TIME ZONE 'UTC') + interval '1 hour', 4.0)
+                    ) AS peer(request_id, started, spend)""",
+                (token,),
+            )
+        assert await proxy_server.read_replica_budget_spend(client, f"spend:key:{token}") == 4.0
 
 
 async def _record_call(

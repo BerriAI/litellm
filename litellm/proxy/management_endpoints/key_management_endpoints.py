@@ -137,10 +137,9 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.fleet_budget_spend import (
     FleetBudgetWriter,
-    fleet_budget_replication_started,
+    fleet_key_budget_reset_table_exists,
     record_fleet_key_budget_reset,
 )
 from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
@@ -7965,10 +7964,8 @@ async def _reset_lifetime_key_spend(
     prisma_client: PrismaClient, hashed_api_key: str, reset_to: float
 ) -> "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken | None":
     has_writer: Final = isinstance(prisma_client, PrismaClient)  # pyright: ignore[reportUnnecessaryIsInstance]  # mocks
-    if not has_writer or not await fleet_budget_replication_started(
+    if not has_writer or not await fleet_key_budget_reset_table_exists(
         cast(FleetBudgetWriter, prisma_client.writer_db),  # cast-ok: the wrapper delegates Prisma methods
-        PrismaDBExceptionHandler.postgres_sqlstate,
-        allow_cached_inactive=False,
     ):
         return await _prisma_table(VerificationTokenRepository(prisma_client)).update(
             where={"token": hashed_api_key},

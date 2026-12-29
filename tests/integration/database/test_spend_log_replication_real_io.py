@@ -264,6 +264,26 @@ async def test_worker_commits_valid_rows_around_a_db_rejected_row_and_reclaims_i
     assert await stream_redis.xpending_range(STREAM_NAME, "eu", "-", "+", 10) == []
 
 
+async def test_worker_discards_a_db_rejected_row_once_it_outlives_stream_retention(
+    regional_db: Connection[TupleRow], stream_redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    regional_db.execute('ALTER TABLE "LiteLLM_ReplicatedSpendLogs" ADD CONSTRAINT spend_limit CHECK (spend < 1)')
+    await ensure_group(stream_redis, "eu")
+    for request_id, spend in (("rejected", 1.25), ("accepted", 0.27)):
+        await stream_redis.xadd(STREAM_NAME, {"event": event(spend, "2026-11-23T12:00:00", request_id=request_id)})
+    entries: Final = await read_batch(stream_redis, "eu", "worker")
+
+    await consume_batch(regional_db, stream_redis, entries, "eu")
+    pending: Final = await stream_redis.xpending_range(STREAM_NAME, "eu", "-", "+", 10)
+    assert [entry["message_id"] for entry in pending] == [entries[0][0]]
+
+    monkeypatch.setattr(spend_log_replication, "_RETENTION_MS", -1)
+    await consume_batch(regional_db, stream_redis, entries[:1], "eu")
+
+    assert await stream_redis.xpending_range(STREAM_NAME, "eu", "-", "+", 10) == []
+    assert regional_db.execute('SELECT request_id FROM "LiteLLM_ReplicatedSpendLogs"').fetchall() == [("accepted",)]
+
+
 @pytest_asyncio.fixture(loop_scope="function")
 async def fleet_prisma(
     regional_db: Connection[TupleRow], monkeypatch: pytest.MonkeyPatch

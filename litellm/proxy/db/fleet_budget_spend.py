@@ -35,15 +35,13 @@ _started: Final[WeakSet[FleetBudgetWriter]] = WeakSet()
 async def fleet_budget_replication_started(
     writer: FleetBudgetWriter,
     postgres_sqlstate: Callable[[Exception], str | None],
-    *,
-    allow_cached_inactive: bool = True,
 ) -> bool:
     from prisma.errors import RawQueryError
 
     if writer in _started:
         return True
     now: Final = monotonic()
-    if allow_cached_inactive and _inactive_until.get(writer, 0.0) > now:
+    if _inactive_until.get(writer, 0.0) > now:
         return False
     try:
         rows: Final = await writer.query_raw(
@@ -58,6 +56,11 @@ async def fleet_budget_replication_started(
             return True
     _inactive_until[writer] = now + _INACTIVE_RECHECK_SECONDS
     return False
+
+
+async def fleet_key_budget_reset_table_exists(writer: FleetBudgetWriter) -> bool:
+    rows: Final = await writer.query_raw("""SELECT to_regclass('"LiteLLM_FleetKeyBudgetReset"') IS NOT NULL AS ready""")
+    return bool(rows) and rows[0].get("ready") is True
 
 
 async def record_fleet_key_budget_reset(tx: BudgetLimitsTransaction, api_key: str, now: datetime) -> None:

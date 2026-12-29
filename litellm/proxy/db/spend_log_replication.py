@@ -6,7 +6,7 @@ import signal
 import ssl
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from time import monotonic
+from time import monotonic, time
 from typing import Annotated, Final, TypeAlias
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
@@ -271,6 +271,10 @@ def _write_events(
             db.execute(query, (params,))
 
 
+def _past_retention(entry_id: str) -> bool:
+    return time() * 1000 - int(entry_id.partition("-")[0]) > _RETENTION_MS
+
+
 async def _ack_entries(redis: Redis[str], region: str, entry_ids: Sequence[str]) -> None:
     if entry_ids:
         await redis.xack(  # pyright: ignore[reportUnknownMemberType]  # redis stream stubs
@@ -310,13 +314,19 @@ async def consume_batch(
             except psycopg.OperationalError:
                 raise
             except (psycopg.Error, RejectedSpendLogRow) as error:
-                verbose_proxy_logger.warning(
-                    "Could not import spend-log stream entry %s (%s); leaving it pending",
+                if not _past_retention(entry_id):
+                    verbose_proxy_logger.warning(
+                        "Could not import spend-log stream entry %s (%s); leaving it pending",
+                        entry_id,
+                        type(error).__name__,
+                    )
+                    continue
+                verbose_proxy_logger.error(
+                    "Discarding spend-log stream entry %s that PostgreSQL still rejects after the retention window (%s)",
                     entry_id,
                     type(error).__name__,
                 )
-            else:
-                await _ack_entries(redis, region, (entry_id,))
+            await _ack_entries(redis, region, (entry_id,))
     else:
         await _ack_entries(redis, region, tuple(entry_id for entry_id, _ in valid))
 
