@@ -378,6 +378,19 @@ spec:
 {{- end -}}
 
 {{/*
+Keep the Service and KEDA job names in sync. For long names, reserve 17 of
+63 characters for "-<8 hex digits>-metrics" so similar prefixes stay distinct.
+*/}}
+{{- define "litellm.workload.metricsServiceName" -}}
+{{- $name := printf "%s-metrics" . -}}
+{{- if le (len $name) 63 -}}
+{{- $name -}}
+{{- else -}}
+{{- printf "%s-%s-metrics" (trunc 46 . | trimSuffix "-") (sha256sum . | trunc 8) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 KEDA ScaledObject targeting the workload Deployment. The optional Prometheus
 triggers query the same per pod counters the HPA workload metrics use,
 scoped to this release's metrics Service through the `job` label the
@@ -406,7 +419,7 @@ ServiceMonitor gives every scrape.
 {{- if and $wantsPrometheus (not .metricsServerEnabled) }}
 {{- fail (printf "%s.metricsServer.enabled is required when %s.keda.prometheus.targetRequestsPerSecond or targetTokensPerSecond is set" .valuesKey .valuesKey) }}
 {{- end }}
-{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (printf "%s-metrics" .name) -}}
+{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (include "litellm.workload.metricsServiceName" .name) -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -469,7 +482,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}-metrics
+  name: {{ include "litellm.workload.metricsServiceName" (include "litellm.workload.fullname" .) }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
