@@ -13,11 +13,6 @@ from typing_extensions import NotRequired, ReadOnly, Unpack, assert_never
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import (
-    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
-    CONSUMED_REQUEST_TAGS_METADATA_KEY,
-    ROUTING_REQUEST_TAGS_METADATA_KEY,
-)
 from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict, caller_model_verdict
 from litellm.llms.anthropic.messages.utils import (
     ProxySubCallLoggingKwargs,
@@ -85,14 +80,6 @@ _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL: Final = 100
 _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER: Final = 2
 _UnavailableReason: TypeAlias = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
 CallerModelGate: TypeAlias = Callable[[str], Awaitable[CallerModelVerdict]]
-_TAG_ROUTING_METADATA_KEYS: Final = (
-    "tags",
-    "inherited_tags",
-    "user_agent",
-    CONSUMED_REQUEST_TAGS_METADATA_KEY,
-    ROUTING_REQUEST_TAGS_METADATA_KEY,
-    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
-)
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _JSON_VALUE: Final = TypeAdapter(object)
@@ -589,13 +576,12 @@ def build_safeguards_evaluator(
         return None
     routed: Final = read_classifier_model_setting() is None
     router_amessages: Final[ClassifierAmessages | None] = getattr(llm_router, "aanthropic_messages", None)
-    if routed and router_amessages is None:
+    team_id: Final = getattr(user_api_key_auth, "team_id", None)
+    if routed and (router_amessages is None or _routed_group_splits_by_tag(classifier, llm_router, team_id)):
         return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
     router_adecisions: Final[ClassifierAdecisions | None] = getattr(llm_router, "adecisions", None)
-    is_decisions_model: Final = not routed and classifier_is_decisions_model(
-        classifier, llm_router, getattr(user_api_key_auth, "team_id", None)
-    )
+    is_decisions_model: Final = not routed and classifier_is_decisions_model(classifier, llm_router, team_id)
 
     async def caller_verdict(model: str) -> CallerModelVerdict:
         return await caller_model_verdict(
@@ -606,14 +592,11 @@ def build_safeguards_evaluator(
             parent_trace_id=parent_trace_id,
         )
 
-    sub_call_metadata: Final = proxy_sub_call_metadata(litellm_metadata)
     return SafeguardsEvaluator(
         classifier_model=classifier,
         classifier_context=render_classifier_context(request.get("classifier_context")),
         transcript=render_transcript(messages, read_transcript_limits_setting()),
-        litellm_metadata=(
-            {**sub_call_metadata, **_tag_routing_metadata(litellm_metadata)} if routed else sub_call_metadata
-        ),
+        litellm_metadata=proxy_sub_call_metadata(litellm_metadata),
         allowed_model_region=getattr(user_api_key_auth, "allowed_model_region", None),
         acompletion=router_acompletion if router_acompletion is not None else litellm.acompletion,
         caller_model_verdict=caller_verdict,
@@ -629,12 +612,20 @@ def build_safeguards_evaluator(
     )
 
 
-def _tag_routing_metadata(litellm_metadata: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The parent request's tags and the stamps tag-based routing reads, so the routed group's review lands on the
-    deployments the request itself was allowed."""
-    if not litellm_metadata:
-        return {}
-    return {key: litellm_metadata[key] for key in _TAG_ROUTING_METADATA_KEYS if key in litellm_metadata}
+def _routed_group_splits_by_tag(model_group: str, llm_router: "Router | None", team_id: str | None) -> bool:
+    """Whether any deployment of the routed group carries tags, so tag-based routing could keep the request off a
+    deployment the routed review would land on. Claude Code's own classifier then reviews through the proxy instead,
+    routed with the caller's own tags."""
+    registry: Final[Callable[[], RouterRegistry] | None] = getattr(llm_router, "registry", None)
+    if registry is None:
+        return False
+    deployments: Final = registry().deployments(model_group, source="all", team_id=team_id)
+    return any(_deployment_is_tagged(deployment) for deployment in deployments)
+
+
+def _deployment_is_tagged(deployment: object) -> bool:
+    params: Final = _mapping((_mapping(deployment) or {}).get("litellm_params")) or {}
+    return bool(params.get("tags")) or bool(params.get("tag_regex"))
 
 
 def _prompt_json(value: object) -> str:

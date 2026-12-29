@@ -705,46 +705,61 @@ async def test_the_routed_group_reviews_through_the_messages_endpoint_it_just_an
         assert "Tool calls to classify:" in str(review["messages"])
 
 
-def _tagged_deployment(tag: str, flagged: bool) -> dict[str, object]:
-    verdict: Final = {"verdicts": {"call_ls": {"flagged": flagged, "explanation": f"answered by {tag}"}}}
+def _coder_deployment(name: str, **routing: object) -> dict[str, object]:
     return {
-        "model_name": "tagged-coder",
+        "model_name": "coder",
         "litellm_params": {
-            "model": f"openai/coder-{tag}",
-            "api_key": f"sk-{tag}-test",
-            "tags": [tag],
-            "mock_response": json.dumps(verdict),
+            "model": f"openai/coder-{name}",
+            "api_key": f"sk-{name}-test",
+            "mock_response": '{"verdicts": {"call_ls": {"flagged": false}}}',
+            **routing,
         },
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("tag", "flagged"), (("team-a", False), ("team-b", True)))
-async def test_the_routed_review_stays_on_the_deployments_the_request_tags_allow(tag: str, flagged: bool) -> None:
-    router: Final = Router(
-        model_list=[_tagged_deployment("team-a", False), _tagged_deployment("team-b", True)],
-        enable_tag_filtering=True,
-    )
+@pytest.mark.parametrize(
+    ("deployments", "reviewed"),
+    (
+        pytest.param((_coder_deployment("a"), _coder_deployment("b")), True, id="untagged_group"),
+        pytest.param(
+            (_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])), False, id="tags"
+        ),
+        pytest.param((_coder_deployment("a"), _coder_deployment("b", tags=["team-b"])), False, id="one_tagged"),
+        pytest.param((_coder_deployment("a", tag_regex=["^User-Agent: claude-cli"]),), False, id="tag_regex"),
+    ),
+)
+def test_the_routed_review_stays_off_on_a_group_split_by_tags(
+    deployments: tuple[dict[str, object], ...], reviewed: bool
+) -> None:
+    router: Final = Router(model_list=list(deployments), enable_tag_filtering=True)
     with patch("litellm.proxy.proxy_server.general_settings", {}):
         evaluator: Final = build_safeguards_evaluator(
             safeguards=DANGEROUS_TOOL_USE_REQUEST,
             messages=[{"role": "user", "content": "list the files"}],
-            litellm_metadata={"model_group": "tagged-coder", "tags": [tag]},
+            litellm_metadata={"model_group": "coder", "tags": ["team-a"]},
             user_api_key_auth=None,
             llm_router=router,
             logging_kwargs={},
         )
-    assert evaluator is not None
-    reviewed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
-    outcomes: Final = {
-        json.dumps(_verdicts(await reviewed.evaluate((LS,))), sort_keys=True) for _ in range(8)
-    }
-    expected: Final = (
-        {"type": "evaluated", "outcome": "flagged", "explanation": f"answered by {tag}"}
-        if flagged
-        else {"type": "evaluated", "outcome": "not_flagged"}
+    assert (evaluator is not None) is reviewed
+
+
+@pytest.mark.asyncio
+async def test_a_configured_classifier_still_reviews_on_a_group_split_by_tags() -> None:
+    router: Final = Router(
+        model_list=[_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])],
+        enable_tag_filtering=True,
     )
-    assert outcomes == {json.dumps({"call_ls": expected}, sort_keys=True)}
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "coder"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "coder"},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None and evaluator.classifier_model == "coder"
 
 
 def test_build_evaluator_reviews_nothing_by_default_through_a_router_without_the_messages_endpoint() -> None:
