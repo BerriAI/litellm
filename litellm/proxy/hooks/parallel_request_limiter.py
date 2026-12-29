@@ -217,6 +217,7 @@ class CacheObject(TypedDict):
 _admission_write: Final[ContextVar["asyncio.Task[None] | None"]] = ContextVar(
     "legacy_parallel_request_admission_write", default=None
 )
+_admitted_team: Final[ContextVar[str | None]] = ContextVar("legacy_parallel_request_admitted_team", default=None)
 
 
 class _PROXY_MaxParallelRequestsHandler(CustomLogger):
@@ -543,6 +544,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
             )
 
+        _admitted_team.set(user_api_key_dict.team_id)
         _admission_write.set(
             asyncio.create_task(
                 self.internal_usage_cache.async_batch_set_cache(
@@ -788,6 +790,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             # ------------
             if user_api_key_team_id is not None:
                 request_count_api_key = f"{user_api_key_team_id}::{precise_minute}::request_count"
+                team_released: Final = (
+                    released if _admission_write.get() is None or _admitted_team.get() == user_api_key_team_id else 0
+                )
 
                 current = await self.internal_usage_cache.async_get_cache(
                     key=request_count_api_key,
@@ -799,7 +804,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 }
 
                 new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_requests": max(current["current_requests"] - team_released, 0),
                     "current_tpm": current["current_tpm"] + total_tokens,
                     "current_rpm": current["current_rpm"],
                 }
@@ -854,7 +859,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             )
             logged_key: Final = key_metadata.get("user_api_key")
             user_api_key: Final = _unless_session_key(logged_key if isinstance(logged_key, str) else None, key_metadata)
-            team_id: Final = key_metadata.get("user_api_key_team_id", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
 
             ## decrement call count if call failed
@@ -886,7 +890,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 if _admission_write.get() is None:
                     return
                 precise_minute: Final = _precise_minute(self._clock())
-                counter_owners: Final = tuple(owner for owner in (user_api_key, team_id) if owner is not None)
+                counter_owners: Final = tuple(
+                    owner for owner in (user_api_key, _admitted_team.get()) if owner is not None
+                )
                 for owner in counter_owners:
                     await self._free_failed_request_slot(
                         f"{owner}::{precise_minute}::request_count",

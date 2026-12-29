@@ -1107,9 +1107,9 @@ async def test_rejected_request_does_not_consume_parallel_slot_v3():
 async def test_team_max_parallel_requests_is_shared_across_the_team_keys_v3():
     local_cache: Final = DualCache()
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
-    first_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-team-a-1"), team_id="team-a", team_max_parallel_requests=1)
+    first_key: Final = UserAPIKeyAuth(api_key=hash_token("team-a-key-1"), team_id="team-a", team_max_parallel_requests=1)
     second_key: Final = UserAPIKeyAuth(
-        api_key=hash_token("sk-team-a-2"), team_id="team-a", team_max_parallel_requests=1
+        api_key=hash_token("team-a-key-2"), team_id="team-a", team_max_parallel_requests=1
     )
 
     await handler.async_pre_call_hook(
