@@ -3145,11 +3145,6 @@ async def test_native_tool_call_drops_callback_response_headers_whose_name_is_no
             {"x-custom-header": "custom-value"},
             id="a later value a client cannot receive drops the header",
         ),
-        pytest.param(
-            ({"X-Key": "1", "X-\u212aey": "2"},),
-            {"X-Key": "1"},
-            id="a non-ASCII name does not replace the ASCII name it lowercases to",
-        ),
     ],
 )
 async def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_name_two_callbacks_spell_in_different_case(
@@ -3170,6 +3165,10 @@ async def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_nam
     )
 
     assert dict(holder.headers()) == sent
+
+
+def test_native_tool_call_header_helper_keeps_the_ascii_name_a_non_ascii_name_lowercases_to() -> None:
+    assert operations._relayable_callback_headers((("X-Key", "1"), ("X-\u212aey", "2"))) == {"X-Key": "1"}
 
 
 def _scope_holding(holder: object) -> ServerRequestContext:
