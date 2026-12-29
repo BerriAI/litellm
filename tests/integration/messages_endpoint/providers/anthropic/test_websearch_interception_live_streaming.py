@@ -2,7 +2,7 @@ import base64
 import json
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -230,14 +230,12 @@ class _Harness:
     gateway: Gateway
     wire: Wire
     drain_copilot: Callable[[], tuple[Request, ...]]
-    responder: Callable[[Request], Reply] = field(
-        default=lambda req: Reply(status=500, body=f"no responder set for {req.target}".encode())
-    )
+    _bind_responder: Callable[[Callable[[Request], Reply]], None]
 
     def set_responder(self, responder: Callable[[Request], Reply]) -> None:
         self.wire.drain()
         self.drain_copilot()
-        self.responder = responder
+        self._bind_responder(responder)
 
     def drain(self, provider: str) -> tuple[Request, ...]:
         if provider == "github_copilot":
@@ -256,6 +254,9 @@ def websearch_stream_harness(session_gateway: Gateway, tmp_path_factory: pytest.
     def dispatch(request: Request) -> Reply:
         return active[0](request)
 
+    def _bind(responder: Callable[[Request], Reply]) -> None:
+        active[0] = responder
+
     with wire_server(dispatch) as wire, device_login_peers(directory, dispatch) as peers:
         config: Final = _proxy_config(directory, wire.url)
         with owned_proxy(
@@ -268,15 +269,7 @@ def websearch_stream_harness(session_gateway: Gateway, tmp_path_factory: pytest.
             config=config,
             workers=1,
         ) as proxy:
-            harness = _Harness(gateway=proxy, wire=wire, drain_copilot=peers.api.drain)
-
-            def _bind(responder: Callable[[Request], Reply]) -> None:
-                wire.drain()
-                peers.api.drain()
-                active[0] = responder
-
-            harness.set_responder = _bind  # type: ignore[method-assign]
-            yield harness
+            yield _Harness(gateway=proxy, wire=wire, drain_copilot=peers.api.drain, _bind_responder=_bind)
 
 
 @pytest.mark.parametrize(

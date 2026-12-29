@@ -2063,8 +2063,33 @@ async def test_prepend_blocks_to_anthropic_stream_shifts_coalesced_and_split_sse
     assert text_deltas == [(2, "Hi")]
 
 
-def test_websearch_logger_registers_server_fulfilled_tool_name() -> None:
-    assert LITELLM_WEB_SEARCH_TOOL_NAME in WebSearchInterceptionLogger.server_fulfilled_tool_names
+def test_websearch_logger_enables_holdback_discovery_for_litellm_web_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    logging_obj = LiteLLMLoggingObj(
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=0.0,
+        litellm_call_id="test-holdback-discovery",
+        function_id="test-fn",
+    )
+    discovered = BaseLLMHTTPHandler._server_fulfilled_tools_in_request(
+        logging_obj,
+        [
+            {"name": LITELLM_WEB_SEARCH_TOOL_NAME, "input_schema": {"type": "object"}},
+            {"name": "user_weather_tool", "input_schema": {"type": "object"}},
+        ],
+    )
+    assert discovered == frozenset({LITELLM_WEB_SEARCH_TOOL_NAME})
 
 
 @pytest.mark.asyncio
