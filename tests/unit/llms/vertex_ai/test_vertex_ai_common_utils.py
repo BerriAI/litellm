@@ -2315,12 +2315,13 @@ def _tools_limit_refusal_cost(tool: JsonValue) -> float:
 
 
 def test_the_tools_limit_refusal_stays_linear_on_many_unions_over_one_long_enum() -> None:
-    """4x the unions over a 4x longer enum must not cost 16x. The per-union enum scan this replaced grew 16x."""
-    growth: Final = _tools_limit_refusal_cost(_tool_with_many_unions_over_one_long_enum(2_000)) / _tools_limit_refusal_cost(
+    """8x the unions over an 8x longer enum must not cost 64x. The per-union enum scan this replaced grew 68x."""
+    growth: Final = _tools_limit_refusal_cost(_tool_with_many_unions_over_one_long_enum(4_000)) / _tools_limit_refusal_cost(
         _tool_with_many_unions_over_one_long_enum(500)
     )
 
-    assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
+    assert growth < 20.0, f"cost grew {growth:.1f}x for 8x the input"
+
 
 class _Priority(int, Enum):
     LOW = 1
