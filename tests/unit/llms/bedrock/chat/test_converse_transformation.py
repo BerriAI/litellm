@@ -11037,6 +11037,16 @@ def test_neutralize_orphaned_tool_blocks_rewrites_when_no_tools():
     assert "[tool result for call_abc: Sunny, 25C]" in result[2]["content"]
 
 
+def test_neutralize_orphaned_tool_blocks_keeps_a_failed_tool_result_marked_as_failed():
+    user, call, result_message, follow_up = _orphaned_tool_history_messages()
+
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        [user, call, {**result_message, "is_error": True}, follow_up], optional_params={}, guards_tool_results=False
+    )
+
+    assert "[tool result for call_abc: [tool error] Sunny, 25C]" in result[2]["content"]
+
+
 @pytest.mark.parametrize("tools_value", [[], None])
 def test_neutralize_orphaned_tool_blocks_rewrites_when_tools_empty(tools_value):
     """tools=[] and tools=None are 'no usable tools'; the gate must be on

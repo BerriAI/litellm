@@ -713,6 +713,11 @@ EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
 )
 
 
+def _carries_a_failed_tool_result(message: object) -> bool:
+    blocks: Final = _object_sequence((as_str_mapping(message) or {}).get("content")) or ()
+    return any((as_str_mapping(block) or {}).get("is_error") is True for block in blocks)
+
+
 def _reads_tool_error_flag(
     model: str | None,
     custom_llm_provider: str | None,
@@ -896,8 +901,10 @@ class LiteLLMAnthropicMessagesAdapter:
             if keeps_midturn_system
             else (*replayable_messages[:leading_count], *convert_mid_conversation_system_turns(trailing_messages))
         )
-        tool_error_form: Final = self._tool_error_form(
-            model, custom_llm_provider, deployment_model_info, route.api_base
+        tool_error_form: Final[_ToolErrorForm] = (
+            self._tool_error_form(model, custom_llm_provider, deployment_model_info, route.api_base)
+            if self.tool_errors != "for_target" or any(map(_carries_a_failed_tool_result, ordered_messages))
+            else "text"
         )
         for m in ordered_messages:
             user_message: ChatCompletionUserMessage | None = None

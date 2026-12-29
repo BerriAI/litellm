@@ -12142,6 +12142,25 @@ def test_two_failed_results_for_one_call_one_with_an_image_reach_bedrock_claude_
     assert cast(list[object], tool_result["content"])[0] == {"text": "[tool error]"}
 
 
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_a_failed_result_repeating_a_succeeded_one_for_the_same_call_reaches_bedrock_claude_as_failed(
+    failure_first: bool,
+) -> None:
+    succeeded: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content="exit code 1")
+    failed: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1", is_error=True
+    )
+    results: Final = (failed, succeeded) if failure_first else (succeeded, failed)
+
+    turns: Final = _bedrock_converse_messages_pt(
+        [{"role": "user", "content": "deploy to prod"}, _DEPLOY_CALL, *results],
+        "converse/us.anthropic.claude-haiku-5-5",
+        "bedrock",
+    )
+
+    assert cast(Mapping[str, object], turns[-1]["content"][0].get("toolResult"))["status"] == "error"
+
+
 @pytest.mark.parametrize(
     "model",
     [

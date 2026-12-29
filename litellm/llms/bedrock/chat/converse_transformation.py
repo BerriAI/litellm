@@ -943,6 +943,7 @@ class AmazonConverseConfig(BaseConfig):
         preserves_search_results: bool = False,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            TOOL_ERROR_MARKER,
             convert_content_list_to_str,
         )
 
@@ -955,8 +956,8 @@ class AmazonConverseConfig(BaseConfig):
             return f"[{label}: {name}({arguments})]"
 
         def _result_text(message: AllMessageValues) -> str:
-            rendered = convert_content_list_to_str(message).strip()
-            return rendered or "<non-text tool result omitted>"
+            rendered: Final = convert_content_list_to_str(message).strip() or "<non-text tool result omitted>"
+            return f"{TOOL_ERROR_MARKER} {rendered}" if message_field(message, "is_error") is True else rendered
 
         def _rewrite(message: AllMessageValues) -> AllMessageValues:
             role = message.get("role")

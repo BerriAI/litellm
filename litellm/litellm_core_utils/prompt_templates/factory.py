@@ -1,5 +1,6 @@
 import base64
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -5767,7 +5768,7 @@ def _build_bedrock_tool_result_content_blocks(
 def _convert_to_bedrock_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     drop_params: bool = False,
-    reads_status: bool = False,
+    reads_status: Callable[[], bool] = lambda: False,
 ) -> BedrockContentBlock:
     """
     OpenAI message with a tool result looks like:
@@ -5816,7 +5817,7 @@ def _convert_to_bedrock_tool_call_result(
     message.get("name", "")
     id: Final = _sanitize_bedrock_tool_use_id(str(message.get("tool_call_id", str(uuid.uuid4()))))
 
-    marks_failure: Final = reads_status and message.get("is_error") is True and not used_search_results
+    marks_failure: Final = message.get("is_error") is True and not used_search_results and reads_status()
     takes_status: Final = marks_failure and all("text" in block for block in tool_result_content_blocks)
     content: Final = (
         [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *tool_result_content_blocks]
@@ -5893,7 +5894,7 @@ def _deduplicate_bedrock_content_blocks(
 @dataclass(frozen=True, slots=True)
 class _AnsweredBedrockToolResult:
     sent: list[BedrockToolResultBlock]  # mutable-ok: search results cannot share a toolResult with other content
-    outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
+    outputs: list[tuple[Sequence[BedrockToolResultContentBlock], str | None]]  # mutable-ok: grows as outputs fold in
 
 
 def _on_a_new_line(
@@ -5929,7 +5930,8 @@ def _fold_repeated_bedrock_tool_results(
             kept.append(block)
             continue
         answer = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult([], []))
-        if tool_result["content"] in answer.outputs:
+        output = (tool_result["content"], tool_result.get("status"))
+        if output in answer.outputs:
             continue
         target = next(
             (sent for sent in answer.sent if not _mixes_search_results([*sent["content"], *tool_result["content"]])),
@@ -5940,14 +5942,14 @@ def _fold_repeated_bedrock_tool_results(
             if any(id(earlier.get("toolResult")) in sent_ids for earlier in kept):
                 continue
             answer.sent.append(tool_result)
-            answer.outputs.append(tool_result["content"])
+            answer.outputs.append(output)
             kept.append(block)
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
             tool_result["toolUseId"],
         )
-        answer.outputs.append(tool_result["content"])
+        answer.outputs.append(output)
         content = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
         failed = "error" in (target.get("status"), tool_result.get("status"))
         if failed and not all("text" in part for part in content):
@@ -6576,7 +6578,9 @@ class BedrockConverseMessagesProcessor:
         msg_i = 0
         to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
-        reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model, model_info)
+        reads_tool_status: Final = functools.cache(
+            functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
+        )
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
             messages, model, llm_provider, user_continue_message
@@ -7102,7 +7106,9 @@ def _bedrock_converse_messages_pt(
     msg_i = 0
     to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
-    reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model, model_info)
+    reads_tool_status: Final = functools.cache(
+        functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
+    )
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
         messages, model, llm_provider, user_continue_message
