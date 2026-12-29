@@ -1881,6 +1881,54 @@ def test_get_combined_tool_content_drops_the_caller_when_an_upstream_reuses_an_i
     assert [(tool_call.id, getattr(tool_call, "caller", None)) for tool_call in combined] == [("toolu_02Rome", None)]
 
 
+def test_get_combined_tool_content_resets_arguments_custom_input_and_provider_fields_on_reused_index() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                "provider_specific_fields": {"thought_signature": "sig_1"},
+            },
+            {
+                "index": 0,
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "get_local_time", "arguments": '{"tz":"UTC"}'},
+            },
+            {
+                "index": 1,
+                "id": "custom_1",
+                "type": "custom",
+                "custom": {"name": "ApplyPatch", "input": "old_patch"},
+            },
+            {
+                "index": 1,
+                "id": "custom_2",
+                "type": "custom",
+                "custom": {"name": "RunScript", "input": "new_script"},
+            },
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert (
+        combined[0].id,
+        combined[0].function.name,
+        combined[0].function.arguments,
+        combined[0].provider_specific_fields,
+    ) == ("call_2", "get_local_time", '{"tz":"UTC"}', None)
+    assert (combined[1].id, combined[1].custom.name, combined[1].custom.input) == (
+        "custom_2",
+        "RunScript",
+        "new_script",
+    )
+
+
 def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [

@@ -842,6 +842,7 @@ class ChunkProcessor:
         tool_calls_list: list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] = []
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
         name_pieces: Final[_NamePieces] = {}
+        fragment_pieces: Final[dict[tuple[_ToolCallKey, Literal["arguments", "custom_input"]], list[str]]] = {}
 
         for chunk in tool_call_chunks:
             choices = chunk["choices"]
@@ -882,9 +883,20 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+                        fragment_pieces.pop((index, "arguments"), None)
+                        fragment_pieces.pop((index, "custom_input"), None)
+                        tool_call_map[index] = replace(
+                            tool_call_map[index],
+                            type=None,
+                            provider_specific_fields=None,
+                            caller=None,
+                        )
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
+                    if isinstance(fragment_args := _field_of(_field_of(tool_call, "function"), "arguments"), str) and fragment_args:
+                        fragment_pieces.setdefault((index, "arguments"), []).append(fragment_args)
+                    if isinstance(fragment_input := _field_of(_field_of(tool_call, "custom"), "input"), str) and fragment_input:
+                        fragment_pieces.setdefault((index, "custom_input"), []).append(fragment_input)
 
                     if isinstance(tool_call, dict):
                         if fragment_id := tool_call.get("id"):
@@ -930,9 +942,10 @@ class ChunkProcessor:
                             ),
                         )
 
-        joined_fragments: Final = self._join_fragments_by_key_and_field(
-            self._iter_tool_call_fragments(tool_call_chunks)
-        )
+        joined_fragments: Final = {
+            frag_key: "".join(pieces)
+            for frag_key, pieces in fragment_pieces.items()
+        }
 
         # Convert the map to a list of tool calls
         for index in sorted(tool_call_map.keys()):
