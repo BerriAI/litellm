@@ -2329,11 +2329,11 @@ def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: Serve
 
 
 def _guardrails_for_listed_call(server_name: str, tool_name: str, listing: ServerOutcome | None) -> tuple[str, ...]:
-    """A failed listing cannot prove the tool is missing, so only a successful one reports it as not found."""
+    """Only a listing with tools proves this one is missing: an OpenAPI server whose spec did not load lists none."""
     try:
         return global_mcp_server_manager.guardrails_for_tool_call(server_name, tool_name)
     except ValueError as e:
-        if isinstance(listing, ServerListOk):
+        if isinstance(listing, ServerListOk) and listing.tool_count > 0:
             raise MCPToolNotFoundError(str(e)) from e
         raise
 

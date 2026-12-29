@@ -153,7 +153,6 @@ def test_configured_revision_blocks_unadvertised_handshake_and_keeps_allowed_con
     from pathlib import Path
 
     import yaml
-    from integration._support.mcp import mcp_peer
     from integration._support.process import owned_proxy
     from mcp import MCPError
     from mcp.types import CallToolRequestParams

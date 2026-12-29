@@ -5410,3 +5410,19 @@ async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_liste
 
     assert (response.status_code, response.json()) == (expected_status, {"detail": expected_detail})
     assert upstream.authorizations("tools/call") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_tool_of_an_openapi_server_whose_spec_did_not_load_is_not_reported_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = plain_server().model_copy(update={"spec_path": "https://plain.example.com/openapi.json"})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream(), warm=False))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
+    )
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (500, "internal_server_error")
