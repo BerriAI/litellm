@@ -2370,7 +2370,12 @@ class BaseLLMHTTPHandler:
         async_httpx_client: Final = (
             client
             if client is not None
-            else get_async_httpx_client(llm_provider=litellm.LlmProviders(custom_llm_provider))
+            else get_async_httpx_client(
+                llm_provider=next(
+                    (member for member in litellm.LlmProviders if member.value == custom_llm_provider),
+                    custom_llm_provider,
+                )
+            )
         )
         try:
             response: Final = await async_httpx_client.post(
