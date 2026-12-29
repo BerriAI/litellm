@@ -219,6 +219,19 @@
     "api_key_env": "COGNITION_API_KEY",
     "api_base_env": "COGNITION_API_BASE"
   },
+  "corethink": {
+    "base_url": "https://inference.corethink.ai/api/v1",
+    "api_key_env": "CORETHINK_API_KEY",
+    "api_base_env": "CORETHINK_API_BASE",
+    "special_handling": {
+      "preserve_cache_control": true
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/embeddings"]
+  },
   "coreweave": {
     "base_url": "https://api.inference.wandb.ai/v1",
     "api_key_env": ["FORGE_API_KEY", "COREWEAVE_API_KEY"],
