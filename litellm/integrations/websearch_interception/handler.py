@@ -2198,7 +2198,10 @@ class WebSearchInterceptionLogger(CustomLogger):
             for tool in reversed(tuple(settings.search_tools or ()))
             if (name := tool.get("search_tool_name")) and name != failed_tool_name
         }
-        return tuple(tools_by_name[name] for name in map(fallback_target_name, targets) if name in tools_by_name)
+        listed_tools: Final = (
+            tools_by_name[name] for name in map(fallback_target_name, targets) if name in tools_by_name
+        )
+        return tuple(tool for tool in listed_tools if (tool.get("litellm_params") or {}).get("search_provider"))
 
     async def _search_with_fallback_tools(
         self,

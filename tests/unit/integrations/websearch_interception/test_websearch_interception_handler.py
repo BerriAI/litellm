@@ -1959,3 +1959,32 @@ async def test_execute_search_falls_back_through_the_catch_all_router_fallback_e
     )
 
     assert [call.kwargs["api_key"] for call in mock_asearch.await_args_list] == ["key-of-search-a", "key-of-search-b"]
+
+
+@pytest.mark.asyncio
+async def test_execute_search_skips_a_fallback_tool_that_names_no_search_provider(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            _search_tool("search-a", "tavily"),
+            {"search_tool_name": "search-b", "litellm_params": {"api_key": "key-of-search-b"}},
+            _search_tool("search-c", "exa_ai"),
+        ],
+        fallbacks=[{"search-a": ["search-b", "search-c"]}],
+    )
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a")
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+        "what is litellm",
+        kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-b", "search-c")}},
+    )
+
+    assert [(call.kwargs["search_provider"], call.kwargs["api_key"]) for call in mock_asearch.await_args_list] == [
+        ("tavily", "key-of-search-a"),
+        ("exa_ai", "key-of-search-c"),
+    ]
