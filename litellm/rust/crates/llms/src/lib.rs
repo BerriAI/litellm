@@ -6,6 +6,7 @@ pub mod base_llm;
 pub mod bedrock;
 pub mod bedrock_mantle;
 pub mod bespoke;
+pub mod bivia;
 pub mod cloudflare;
 pub mod cohere;
 pub mod databricks;
