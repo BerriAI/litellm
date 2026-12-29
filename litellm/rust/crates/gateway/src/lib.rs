@@ -218,6 +218,12 @@ pub(crate) async fn inference_over(
             .turn_off_message_logging
             .is_some_and(IsTrueFlag::is_on),
     )
+    .with_files_stripped(
+        config
+            .litellm_settings
+            .strip_base64_files_from_logs
+            .is_some_and(IsTrueFlag::is_on),
+    )
     .recording_into(services.clone());
     let gateway = Gateway::new(
         resources.core.clone(),

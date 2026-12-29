@@ -19,6 +19,34 @@ const TRUNCATED_BASE64_MARKER: &str = "[base64_data truncated: ";
 /// `_MAX_TRUNCATION_DEPTH`: objects and lists nested deeper than this are logged as they are.
 const MAX_TRUNCATION_DEPTH: usize = 20;
 
+/// `_ATTACHMENT_PART_TYPES`: the content parts that hold a file, an image, audio or video.
+const ATTACHMENT_PART_TYPES: [&str; 18] = [
+    "image_url",
+    "input_image",
+    "image",
+    "image_file",
+    "file",
+    "input_file",
+    "document",
+    "container_upload",
+    "input_audio",
+    "audio",
+    "audio_url",
+    "video",
+    "video_url",
+    "input_video",
+    "media",
+    "document_url",
+    "computer_screenshot",
+    "image_generation_call",
+];
+
+/// `_PART_LIST_KEYS`: the keys whose value holds a message's parts, or a kept part's own.
+const PART_LIST_KEYS: [&str; 4] = ["content", "output", "outputs", IMAGE_LIST_KEY];
+
+/// `_IMAGE_LIST_KEY`: the key whose list holds nothing but images.
+const IMAGE_LIST_KEY: &str = "images";
+
 const BYTES_PER_KIB: f64 = 1024.0;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
@@ -138,6 +166,52 @@ fn truncate_data_uris(text: &mut String, max_length: usize) {
     if let std::borrow::Cow::Owned(truncated) = truncated {
         *text = truncated;
     }
+}
+
+/// `strip_file_parts_from_messages`: `messages` without the file, image, audio and video parts under
+/// each `content`, `output`, `outputs` or `images` key, those inside a kept part such as a tool
+/// result included. Messages that are not a list are left as they are.
+pub fn strip_file_parts(mut messages: Value) -> Value {
+    if let Value::Array(entries) = &mut messages {
+        strip_parts(entries);
+    }
+    messages
+}
+
+fn strip_parts(parts: &mut Vec<Value>) {
+    parts.retain(|part| !is_attachment(part));
+    for holder in parts.iter_mut().filter_map(Value::as_object_mut) {
+        strip_holder(holder);
+    }
+}
+
+/// One turn of `strip_file_parts_from_messages`'s walk, over a message or a part it keeps.
+fn strip_holder(holder: &mut Map<String, Value>) {
+    for key in PART_LIST_KEYS {
+        if holder.get(key).is_some_and(is_attachment) {
+            holder.shift_remove(key);
+            continue;
+        }
+        match holder.get_mut(key) {
+            Some(Value::Object(nested)) => strip_holder(nested),
+            Some(Value::Array(parts)) if key == IMAGE_LIST_KEY => parts.clear(),
+            Some(Value::Array(parts)) => strip_parts(parts),
+            _ => {}
+        }
+    }
+    if let Some(Value::Object(audio)) = holder.get_mut("audio") {
+        audio.shift_remove("data");
+    }
+}
+
+/// `_is_attachment_part`: a part of an attachment's `type`, or one with no text for a `type` that
+/// holds a `file`.
+fn is_attachment(part: &Value) -> bool {
+    part.as_object()
+        .is_some_and(|part| match part.get("type").and_then(Value::as_str) {
+            Some(kind) => ATTACHMENT_PART_TYPES.contains(&kind),
+            None => part.contains_key("file"),
+        })
 }
 
 /// `format_base64_size` (litellm/_logging.py): the bytes `chars` base64 characters decode to, in
@@ -289,6 +363,75 @@ mod tests {
         assert_eq!(
             truncate_base64(nested(depth, json!([uri])), MAX_BASE64_LENGTH_FOR_LOGGING),
             nested(depth, json!([expected]))
+        );
+    }
+
+    #[rstest]
+    #[case::parts_of_a_message(
+        json!([{"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"type": "url", "url": "https://files.test/a.png"}},
+            {"type": "document", "source": {"type": "base64", "data": "AAAA"}}
+        ]}]),
+        json!([{"role": "user", "content": [{"type": "text", "text": "look"}]}])
+    )]
+    #[case::parts_of_a_tool_result(
+        json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "image", "source": {}},
+            {"type": "text", "text": "done"}
+        ]}]}]),
+        json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "text", "text": "done"}
+        ]}]}])
+    )]
+    #[case::text_content(json!([{"role": "user", "content": "hi"}]), json!([{"role": "user", "content": "hi"}]))]
+    #[case::a_part_in_no_list(
+        json!([{"role": "user", "content": {"type": "image", "source": {}}, "name": "n"}]),
+        json!([{"role": "user", "name": "n"}])
+    )]
+    #[case::a_kept_part_in_no_list(
+        json!([{"content": {"type": "tool_result", "content": [{"type": "file"}]}}]),
+        json!([{"content": {"type": "tool_result", "content": []}}])
+    )]
+    #[case::a_file_of_no_type(
+        json!([{"content": [{"file": {}}, {"type": null, "file": {}}, {"type": "text", "file": {}}]}]),
+        json!([{"content": [{"type": "text", "file": {}}]}])
+    )]
+    #[case::a_type_that_is_no_text(json!([{"content": [{"type": ["image"]}]}]), json!([{"content": [{"type": ["image"]}]}]))]
+    #[case::an_attachment_among_the_messages(json!([{"type": "input_image"}, "hi", 1]), json!(["hi", 1]))]
+    #[case::every_image_of_a_list(
+        json!([{"images": ["a", {"type": "text"}], "output": [{"type": "audio"}], "outputs": {"type": "video"}}]),
+        json!([{"images": [], "output": []}])
+    )]
+    #[case::the_data_of_spoken_audio(
+        json!([{"role": "assistant", "audio": {"id": "a", "data": "AAAA", "transcript": "hi"}}]),
+        json!([{"role": "assistant", "audio": {"id": "a", "transcript": "hi"}}])
+    )]
+    #[case::a_part_under_another_key(json!([{"parts": [{"type": "image"}]}]), json!([{"parts": [{"type": "image"}]}]))]
+    #[case::messages_of_another_type(json!({"content": [{"type": "image"}]}), json!({"content": [{"type": "image"}]}))]
+    fn attachments_are_left_out_as_python_leaves_them_out(
+        #[case] messages: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(strip_file_parts(messages).to_string(), expected.to_string());
+    }
+
+    /// The part types the fixture lists, which a Python unit test holds against the ones Python
+    /// strips.
+    #[rstest]
+    fn a_part_of_each_type_python_strips_is_left_out() {
+        let types: Vec<String> =
+            serde_json::from_str(include_str!("../tests/fixtures/attachment_part_types.json"))
+                .unwrap();
+        let parts: Vec<Value> = types
+            .iter()
+            .map(|kind| json!({"type": kind}))
+            .chain([json!({"type": "text"})])
+            .collect();
+
+        assert_eq!(
+            strip_file_parts(json!([{"content": parts}])),
+            json!([{"content": [{"type": "text"}]}])
         );
     }
 

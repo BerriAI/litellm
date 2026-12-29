@@ -40,3 +40,8 @@ requests:
     expect: python
     reason: headers
     over: proxy_header
+
+  - name: logs without the prompt and answer
+    headers: {authorization: Bearer gateway-key, x-litellm-enable-message-redaction: "true"}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
