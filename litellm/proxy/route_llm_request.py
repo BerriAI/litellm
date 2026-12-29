@@ -18,7 +18,11 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
-from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    DISABLE_WORKLOAD_IDENTITY_PARAM,
+    is_blank_credential,
+    redirects_api_base,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -139,8 +143,10 @@ async def _route_user_config_request(
 ) -> object:
     """Route a request using the user-provided router config."""
     sent_config: Final = data.pop("user_config")
-    filtered_config: Final = _keeping_unbalanceable_deployments(
-        _router_init_config(sent_config if checked_config is None else checked_config)
+    filtered_config: Final = _marking_caller_api_bases(
+        _keeping_unbalanceable_deployments(
+            _router_init_config(sent_config if checked_config is None else checked_config)
+        )
     )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
@@ -148,6 +154,27 @@ async def _route_user_config_request(
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _marking_caller_api_bases(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    deployments: Final = as_object_list(router_config.get("model_list"))
+    if deployments is None:
+        return router_config
+    defaults_redirect: Final = redirects_api_base(as_str_mapping(router_config.get("default_litellm_params")) or {})
+    return {
+        **router_config,
+        "model_list": [_marked_if_caller_api_base(deployment, defaults_redirect) for deployment in deployments],
+    }
+
+
+def _marked_if_caller_api_base(deployment: object, defaults_redirect: bool) -> object:
+    stored: Final = as_str_mapping(deployment)
+    if stored is None:
+        return deployment
+    params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    if not (defaults_redirect or redirects_api_base(params)):
+        return deployment
+    return {**stored, "litellm_params": {**params, DISABLE_WORKLOAD_IDENTITY_PARAM: True}}
 
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:

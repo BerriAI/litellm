@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import redis
+import responses
 import respx
 from fakeredis import TcpFakeServer
 from fastapi import HTTPException
@@ -1311,6 +1312,92 @@ async def test_route_request_user_config_router_settings_beat_key_settings(
             await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     assert upstream.call_count == expected_upstream_calls
+
+
+_USER_CONFIG_ADMIN_WORKSPACE: Final = "https://user-config-admin.example"
+_USER_CONFIG_CALLER_HOST: Final = "https://user-config-caller.example"
+_USER_CONFIG_DATABRICKS_MODEL: Final = "databricks/databricks-claude-sonnet-5-5"
+
+
+@pytest.fixture
+def _databricks_env_oauth_m2m(monkeypatch: pytest.MonkeyPatch) -> Iterator[responses.RequestsMock]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DATABRICKS_API_BASE", f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints")
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "user-config-admin-service-principal")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "user-config-admin-service-principal-secret")
+    for name in ("DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoints:
+        for host in (_USER_CONFIG_ADMIN_WORKSPACE, _USER_CONFIG_CALLER_HOST):
+            token_endpoints.post(f"{host}/oidc/v1/token", json={"access_token": f"minted-at-{host}", "expires_in": 3600})
+        yield token_endpoints
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [
+        pytest.param(
+            {
+                "model_list": [
+                    {
+                        "model_name": "my-dbx",
+                        "litellm_params": {
+                            "model": _USER_CONFIG_DATABRICKS_MODEL,
+                            "api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints",
+                        },
+                    }
+                ]
+            },
+            id="deployment-api-base",
+        ),
+        pytest.param(
+            {
+                "default_litellm_params": {"api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"},
+                "model_list": [{"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}],
+            },
+            id="default-litellm-params-api-base",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_on_the_callers_api_base_never_gets_the_proxys_databricks_oauth_credentials(
+    user_config: dict[str, object], _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    data: Final = {"model": "my-dbx", "messages": list(_HELLO_MESSAGES), "user_config": user_config}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.AuthenticationError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_without_its_own_api_base_still_runs_on_the_env_oauth_token(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [{"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert upstream.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_USER_CONFIG_ADMIN_WORKSPACE}"
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == [
+        f"{_USER_CONFIG_ADMIN_WORKSPACE}/oidc/v1/token"
+    ]
 
 
 @pytest.mark.parametrize(
