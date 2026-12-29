@@ -12,6 +12,7 @@ from litellm.proxy.db.connection_budget import (
     ConnectionBudget,
     RustConnections,
     UnsplittableConnectionLimit,
+    prisma_connection_limit,
     rust_connections,
     rust_writer_reserve,
     with_configured_connection_budget,
@@ -74,6 +75,15 @@ def test_the_ledger_writer_reserve_is_carved_out_of_the_limit(total: int, python
     budget: Final = ConnectionBudget.of("DATABASE_URL", total, rust_writer_reserve(True))
 
     assert (budget.python, budget.rust) == (python, rust)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [("?connection_limit=1&pool_timeout=60", 1), ("?connection_limit=5&connection_limit=8", 8), ("?schema=x", None), ("", None)],
+    ids=["one", "the_last_one_wins", "other_params_only", "no_params"],
+)
+def test_the_prisma_limit_is_read_back_from_the_url(query: str, expected: int | None) -> None:
+    assert prisma_connection_limit(f"postgresql://user:password@db:5432/litellm{query}") == expected
 
 
 def test_prisma_params_carry_prisma_share() -> None:

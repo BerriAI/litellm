@@ -2872,6 +2872,39 @@ async def test_a_new_user_stays_only_when_the_membership_is_what_failed(
     assert (tables.budgets, tables.memberships) == ((), ())
 
 
+class _OneConnectionOrgMemberTables(_OrgMemberTables):
+    """An open transaction holds the only connection, so nothing outside it can be saved until it ends"""
+
+    transaction_is_open = False
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
+        async with super().tx(timeout=timeout) as db:
+            self.transaction_is_open = True
+            yield db
+        self.transaction_is_open = False
+
+    async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
+        if self.transaction_is_open:
+            raise ClientNotConnectedError()
+        return await super().insert_data(data, table_name)
+
+
+@pytest.mark.asyncio
+async def test_a_new_user_with_a_budget_is_added_when_prisma_has_one_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:password@db:5432/litellm?connection_limit=1&pool_timeout=60")
+    tables: Final = _OneConnectionOrgMemberTables(users=())
+
+    await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_id": "newcomer"}, max_budget_in_organization=7.0
+    )
+
+    assert [user.user_id for user in tables.users] == ["newcomer"]
+    assert [(row.user_id, row.budget_id) for row in tables.memberships] == [("newcomer", tables.budgets[0][0])]
+
+
 class _HeldOrgMemberTables(_OrgMemberTables):
     """Every transaction waits for its event before it saves anything, like one stuck on another database lock"""
 
