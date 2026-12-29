@@ -5635,7 +5635,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
-        teamless_caller=teamless_caller_auth(caller_auth),
+        teamless_caller=teamless_caller_auth(caller_auth.model_copy(update={"user_role": caller_user.user_role})),
     )
 
 
