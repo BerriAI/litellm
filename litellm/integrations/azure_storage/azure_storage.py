@@ -5,11 +5,11 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import cache
-from itertools import chain
+from itertools import chain, count
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
@@ -175,6 +175,7 @@ class AzureStorageLogQueueItem:
     created_etag: str | None = None
     first_failed_at: float | None = None
     retry_at: float = 0.0
+    queued: int = field(default_factory=count().__next__, compare=False)
 
 
 _date_folder_of_the_log_being_uploaded: Final[ContextVar[str | None]] = ContextVar(
@@ -523,7 +524,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             for item in tuple(held for held in self._held if held.retry_at <= now):
                 if _storage_is_failing(results):
                     break
-                results.append(await self._retried(item, now))
+                if any(held is item for held in self._held):
+                    results.append(await self._retried(item, now))
             given_up: Final = sum(result is not None and result.retry_at < now for result in results)
             if given_up:
                 verbose_logger.warning(
@@ -553,21 +555,20 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             return replace(log, retry_at=self._clock())
         self._files_being_written.add(file_path)
         try:
-            kept: Final = await self._uploaded_or_kept(attempt, retried_at)
+            return await self._uploaded_or_kept(attempt, retried_at)
         finally:
             self._files_being_written.discard(file_path)
-        if kept is None:
-            self._forget_older_logs_of(log, file_path)
-        return kept
 
-    def _forget_older_logs_of(self, uploaded: AzureStorageLogQueueItem, file_path: str) -> None:
+    def _forget_older_logs_of(self, uploaded: AzureStorageLogQueueItem) -> None:
         """A held log that was queued before the uploaded one and names the same file would write over it"""
-        older: Final = self._held[: next((at for at, held in enumerate(self._held) if held is uploaded), None)]
-        outdated: Final = tuple(
-            held for held in older if held.file_name == uploaded.file_name and self._file_path_of(held) == file_path
+        file_path: Final = self._file_path_of(uploaded)
+        self._held[:] = (
+            held
+            for held in self._held
+            if held.queued >= uploaded.queued
+            or held.file_name != uploaded.file_name
+            or self._file_path_of(held) != file_path
         )
-        if outdated:
-            self._held[:] = (held for held in self._held if not any(held is log for log in outdated))
 
     async def _uploaded_or_kept(
         self, attempt: AzureStorageLogQueueItem, retried_at: float
@@ -576,6 +577,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         report: Final = _UploadReport()
         error: Final = await self._upload_error(attempt, may_replace, report)
         if error is None:
+            self._forget_older_logs_of(attempt)
             return None
         refused: Final = may_replace is not None and _another_log_was_written_since(error)
         left_empty: Final = await self._etag_of_the_file_if_left_empty(attempt) if refused else ""

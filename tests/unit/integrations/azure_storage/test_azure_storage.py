@@ -1431,6 +1431,61 @@ async def test_log_held_untried_in_an_outage_is_not_written_over_the_newer_log_a
 
 
 @pytest.mark.asyncio
+async def test_retry_pass_skips_a_held_log_whose_newer_log_a_flush_stored_while_the_pass_was_running(data_lake):
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger._hold((*(_queued_log(*event) for event in _chat_events("chatcmpl-1")), older))
+
+    async def a_flush_stores_the_newer_log() -> None:
+        logger.log_queue.append(newer)
+        await logger.flush_queue()
+
+    data_lake.slow["chatcmpl-1.json"] = a_flush_stores_the_newer_log
+    await logger.retry_held_logs()
+
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json", "call-1.json"]
+    assert json.loads(next(content for path, content in data_lake.files.items() if "call-1" in path))["status"] == (
+        "success"
+    )
+
+
+@pytest.mark.asyncio
+async def test_newer_held_log_of_a_file_survives_an_older_retry_that_the_held_limit_dropped_mid_upload(data_lake):
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger._hold((older, newer))
+
+    async def an_outage_fills_the_held_logs() -> None:
+        ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY - 1))
+        logger._hold(tuple(replace(_queued_log(*event), retry_at=time.time() + 1_000) for event in _chat_events(*ids)))
+
+    data_lake.slow["call-1.json"] = an_outage_fills_the_held_logs
+    await logger._upload_or_keep(older)
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
+    assert [item.payload["status"] for item in logger._held if item.file_name == newer.file_name] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_retry_that_stored_nothing_leaves_the_older_held_logs_of_its_file_held(data_lake):
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger.log_queue.append(older)
+    await logger.flush_queue()
+    data_lake.unreadable.append("call-1.json")
+    logger._hold(
+        (
+            replace(older, first_failed_at=1.0, retry_at=time.time() + 1_000),
+            replace(newer, first_failed_at=1.0),
+        )
+    )
+
+    await logger.retry_held_logs()
+
+    assert [item.payload["status"] for item in logger._held] == ["failure"]
+
+
+@pytest.mark.asyncio
 async def test_failed_log_stays_held_when_the_clock_is_set_back_during_its_retry(data_lake):
     now: Final = [1_000.0]
 
