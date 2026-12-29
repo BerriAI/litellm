@@ -490,5 +490,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "martllm": {
+    "base_url": "https://api.martllm.com/v1",
+    "api_key_env": "MARTLLM_API_KEY",
+    "api_base_env": "MARTLLM_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ]
   }
 }
