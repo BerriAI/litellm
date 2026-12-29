@@ -1665,6 +1665,24 @@ def _check_team_budget_update_authority(
         if budget_explicitly_set
         else None
     )
+    if (
+        "max_budget_ceiling" in (getattr(data, "model_fields_set", None) or set())
+        and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "Only a proxy admin can set, modify, or remove a team's max_budget_ceiling."
+            },
+        )
+
+    if getattr(data, "max_budget_ceiling", None) is not None and (
+        not math.isfinite(data.max_budget_ceiling) or data.max_budget_ceiling < 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "max_budget_ceiling must be a non-negative finite number."},
+        )
     effective_ceiling = (
         data.max_budget_ceiling
         if "max_budget_ceiling" in (getattr(data, "model_fields_set", None) or set())
