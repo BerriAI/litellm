@@ -23,7 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACE
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
@@ -3999,15 +3999,20 @@ def _claude_stream(written: Sequence[Mapping[str, object]], stop_reason: str) ->
 
 
 class _ScriptedClaudeConversation:
-    """Claude writes ``first_turn``, then answers every later request with one sentence."""
+    """Claude writes ``first_turn``, then answers every later request with ``follow_up``."""
 
-    def __init__(self, first_turn: Sequence[Mapping[str, object]]) -> None:
+    def __init__(
+        self,
+        first_turn: Sequence[Mapping[str, object]],
+        follow_up: Sequence[Mapping[str, object]] = _CLAUDE_FOLLOW_UP_ANSWER,
+    ) -> None:
         self._first_turn: Final = first_turn
+        self._follow_up: Final = follow_up
         self.request_bodies: tuple[dict[str, object], ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
-        written: Final = _CLAUDE_FOLLOW_UP_ANSWER if self.request_bodies else self._first_turn
+        written: Final = self._follow_up if self.request_bodies else self._first_turn
         stop_reason: Final = "end_turn" if self.request_bodies else "tool_use"
         self.request_bodies = (*self.request_bodies, body)
         if body.get("stream"):
@@ -4488,6 +4493,105 @@ async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_
     resent: Final = server.request_bodies[1]
     assert resent["messages"][1] == {"role": "assistant", "content": list(written)}
     assert resent.get("container") == (None if stored_as_responses_output else "container_calc")
+
+
+async def _streamed_code_items(response: object) -> tuple[ResponsesAPIResponse, tuple[Mapping[str, object], ...]]:
+    if isinstance(response, ResponsesAPIResponse):
+        return response, ()
+    events: Final = [event async for event in cast(AsyncIterator[ResponsesAPIStreamingResponse], response)]
+    completed: Final = next(event.response for event in events if event.type == "response.completed")
+    streamed: Final = tuple(
+        cast(Mapping[str, object], event.item.model_dump())
+        for event in events
+        if event.type == "response.output_item.done" and getattr(event.item, "type", None) == "code_interpreter_call"
+    )
+    return completed, streamed
+
+
+_CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL: Final = (
+    _claude_bash_result("note", "SKU-63\n"),
+    {"type": "text", "text": "42 in stock of SKU-63."},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", ["resend", "previous_response_id"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_code_result_that_comes_a_reply_after_its_call_shows_the_code_that_ran(
+    stream: bool, continuation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude runs a code call written beside a client tool call once the client answers, in the next reply."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(
+        _CODE_CALL_BESIDE_A_CLIENT_CALL, _CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL
+    )
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}, first
+            ),
+        )
+    )
+    follow_up: Final = (
+        {"input": [_INVENTORY_COUNT], "previous_response_id": first.id}
+        if continuation == "previous_response_id"
+        else {
+            "input": [
+                *_COMPUTE_THEN_LOOK_UP,
+                *(item.model_dump(exclude_none=True) for item in first.output),
+                _INVENTORY_COUNT,
+            ]
+        }
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        second, streamed = await _streamed_code_items(
+            await litellm.aresponses(**follow_up, **_CODE_EXECUTION_REQUEST, **transport)
+        )
+
+    ran: Final = "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"
+    assert [
+        (getattr(item, "id", None), getattr(item, "code", None))
+        for item in second.output
+        if getattr(item, "type", None) == "code_interpreter_call"
+    ] == [("srvtoolu_note", ran)]
+    assert [(item["id"], item["code"]) for item in streamed] == ([("srvtoolu_note", ran)] if stream else [])
+
+
+def test_a_sync_resend_of_a_code_call_beside_a_client_call_shows_the_code_its_late_result_ran() -> None:
+    server: Final = _ScriptedClaudeConversation(
+        _CODE_CALL_BESIDE_A_CLIENT_CALL, _CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL
+    )
+    transport: Final = {
+        "api_key": "anthropic-test-key",
+        "client": HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(server))),
+    }
+    first: Final = cast(
+        ResponsesAPIResponse,
+        litellm.responses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport),
+    )
+
+    second: Final = cast(
+        ResponsesAPIResponse,
+        litellm.responses(
+            input=[
+                *_COMPUTE_THEN_LOOK_UP,
+                *(item.model_dump(exclude_none=True) for item in first.output),
+                _INVENTORY_COUNT,
+            ],
+            **_CODE_EXECUTION_REQUEST,
+            **transport,
+        ),
+    )
+
+    assert [
+        getattr(item, "code", None) for item in second.output if getattr(item, "type", None) == "code_interpreter_call"
+    ] == ["echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"]
 
 
 def test_a_stored_claude_reply_that_ran_code_beside_a_remote_mcp_tool_goes_back_as_claude_wrote_it() -> None:

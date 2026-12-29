@@ -246,9 +246,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        sent_code_commands: Mapping[str, str] = MappingProxyType({}),
     ):
         self.model: str = model
         self.earlier_searches: Final = earlier_searches
+        self.sent_code_commands: Final = sent_code_commands
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
         self.request_input: str | ResponseInputParam = request_input
@@ -1771,7 +1773,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         self._sent_code_interpreter_calls = True
         model_info: Final = as_str_mapping((self.litellm_metadata or {}).get("model_info")) or {}
-        calls: Final = LiteLLMCompletionResponsesConfig.code_interpreter_call_items(self.litellm_model_response)
+        calls: Final = LiteLLMCompletionResponsesConfig.code_interpreter_call_items(
+            self.litellm_model_response, self.sent_code_commands
+        )
         self._pending_response_events.extend(
             chain.from_iterable(self._code_interpreter_call_events(call, model_info.get("id")) for call in calls)
         )
@@ -2273,6 +2277,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
+                sent_code_commands=self.sent_code_commands,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -2298,6 +2303,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
+                    sent_code_commands=self.sent_code_commands,
                 )
             )
 

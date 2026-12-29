@@ -922,6 +922,46 @@ def hosted_searches_sent(messages: object) -> tuple[Mapping[str, object], ...]:
     return tuple(filter(None, map(_hosted_search_sent, server_tool_calls)))
 
 
+def _server_tool_use_of_call(call: ChatCompletionAssistantToolCall) -> Mapping[str, object]:
+    function: Final = call.get("function") or {}
+    try:
+        tool_input: Final = _STR_KEY_DICT_ADAPTER.validate_json(function.get("arguments") or "{}")
+    except ValidationError:
+        return {}
+    return {"type": "server_tool_use", "id": call.get("id"), "name": function.get("name"), "input": tool_input}
+
+
+def _blocks_sent_in(message: object) -> Iterator[Mapping[str, object]]:
+    yield from map(_server_tool_use_of_call, anthropic_server_tool_call_params(message))
+    yield from filter(None, map(as_str_mapping, as_object_list(message_field(message, "content")) or ()))
+
+
+def _bash_command_sent(block: Mapping[str, object]) -> tuple[str, str] | None:
+    call_id: Final = block.get("id")
+    command: Final = (as_str_mapping(block.get("input")) or {}).get("command")
+    if block.get("type") != "server_tool_use" or block.get("name") != "bash_code_execution":
+        return None
+    return (call_id, command) if isinstance(call_id, str) and isinstance(command, str) else None
+
+
+def code_commands_sent(messages: object) -> Mapping[str, str]:
+    """
+    The command of each bash code execution call the request sends back to
+    Claude, by call id. Claude runs a call written beside a client tool call once
+    the client answers, so its result comes a reply later with no call beside it.
+    """
+    blocks: Final = chain.from_iterable(map(_blocks_sent_in, as_object_list(messages) or ()))
+    return MappingProxyType(dict(filter(None, map(_bash_command_sent, blocks))))
+
+
+def _with_the_code_sent(
+    call: OutputCodeInterpreterCall, sent_code_commands: Mapping[str, str]
+) -> OutputCodeInterpreterCall:
+    if call.code or call.id not in sent_code_commands:
+        return call
+    return call.model_copy(update={"code": sent_code_commands[call.id]})
+
+
 def hosted_tool_results_of(
     provider_specific_fields: object, tool_use_ids: Container[object]
 ) -> tuple[Mapping[str, object], ...]:
@@ -4813,6 +4853,7 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams,
         chat_completion_response: ModelResponse | dict,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        sent_code_commands: Mapping[str, str] = MappingProxyType({}),
     ) -> ResponsesAPIResponse:
         """
         Transform a Chat Completion response into a Responses API response
@@ -4851,6 +4892,7 @@ class LiteLLMCompletionResponsesConfig:
                 responses_api_request=responses_api_request,
                 request_input=request_input,
                 earlier_searches=earlier_searches,
+                sent_code_commands=sent_code_commands,
             ),
             parallel_tool_calls=echoed.get("parallel_tool_calls", False),
             temperature=echoed.get("temperature"),
@@ -4896,6 +4938,7 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        sent_code_commands: Mapping[str, str] = MappingProxyType({}),
     ) -> list[
         GenericResponseOutputItem
         | OutputCodeInterpreterCall
@@ -4949,7 +4992,9 @@ class LiteLLMCompletionResponsesConfig:
         # Convert server-side tool results (e.g. Anthropic code execution)
         # into code_interpreter_call output items, replacing the corresponding
         # function_call items so the output matches OpenAI's native shape.
-        tool_result_items = LiteLLMCompletionResponsesConfig._extract_tool_result_output_items(chat_completion_response)
+        tool_result_items = LiteLLMCompletionResponsesConfig._extract_tool_result_output_items(
+            chat_completion_response, sent_code_commands
+        )
         if tool_result_items:
             result_by_id: Final = {item.id: item for item in tool_result_items}
             replaced_ids: Final = set(result_by_id.keys())
@@ -5006,12 +5051,15 @@ class LiteLLMCompletionResponsesConfig:
         return frozenset(tool_call.id for tool_call in server_tool_calls)
 
     @staticmethod
-    def code_interpreter_call_items(chat_completion_response: ModelResponse) -> tuple[OutputCodeInterpreterCall, ...]:
+    def code_interpreter_call_items(
+        chat_completion_response: ModelResponse, sent_code_commands: Mapping[str, str] = MappingProxyType({})
+    ) -> tuple[OutputCodeInterpreterCall, ...]:
         """
         Provider transformers (e.g. Anthropic) convert their native tool results
         into code_interpreter_call items and store them in
         provider_specific_fields["code_interpreter_results"], as plain dicts once a
-        stream is rebuilt.
+        stream is rebuilt. A result whose call the request sent back takes that
+        call's code from ``sent_code_commands``.
         """
         fields: Final = (
             as_str_mapping(getattr(getattr(choice, "message", None), "provider_specific_fields", None)) or {}
@@ -5021,18 +5069,23 @@ class LiteLLMCompletionResponsesConfig:
             as_object_list(choice_fields.get("code_interpreter_results")) or () for choice_fields in fields
         )
         return tuple(
-            result
-            if isinstance(result, OutputCodeInterpreterCall)
-            else OutputCodeInterpreterCall.model_validate(result)
+            _with_the_code_sent(
+                result
+                if isinstance(result, OutputCodeInterpreterCall)
+                else OutputCodeInterpreterCall.model_validate(result),
+                sent_code_commands,
+            )
             for result in results
             if isinstance(result, (OutputCodeInterpreterCall, dict))
         )
 
     @staticmethod
     def _extract_tool_result_output_items(
-        chat_completion_response: ModelResponse,
+        chat_completion_response: ModelResponse, sent_code_commands: Mapping[str, str] = MappingProxyType({})
     ) -> list:
-        return list(LiteLLMCompletionResponsesConfig.code_interpreter_call_items(chat_completion_response))
+        return list(
+            LiteLLMCompletionResponsesConfig.code_interpreter_call_items(chat_completion_response, sent_code_commands)
+        )
 
     @staticmethod
     def _extract_compaction_output_items(choices: Sequence[Choices]) -> tuple[ResponseCompactionItem, ...]:
