@@ -184,13 +184,14 @@ class RouterPodSessionStore:
     def _args(
         session: str | None, retry: int, attempt: str, ips: Sequence[str], cooled: frozenset[str]
     ) -> tuple[int | str, ...]:
+        live: Final = _live(ips, cooled)
         return (
             int(session is not None),
             retry,
             attempt,
             KUBERNETES_POD_SESSION_TTL_SECONDS,
             KUBERNETES_POD_ATTEMPT_TTL_SECONDS,
-            "".join("0" if ip in _live(ips, cooled) else "1" for ip in ips),
+            "".join("0" if ip in live else "1" for ip in ips),
         )
 
     @staticmethod
@@ -299,7 +300,8 @@ class RouterPodSessionStore:
         cooled: frozenset[str],
     ) -> PodReservation:
         pin_key, *pods = keys
-        live: Final = frozenset(pod for pod, ip in zip(pods, ips, strict=True) if ip in _live(ips, cooled))
+        live_ips: Final = _live(ips, cooled)
+        live: Final = frozenset(pod for pod, ip in zip(pods, ips, strict=True) if ip in live_ips)
         with self._lock:
             now: Final = self._clock()
             self._prune_idle(now)
