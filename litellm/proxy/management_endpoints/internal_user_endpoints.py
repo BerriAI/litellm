@@ -1268,7 +1268,9 @@ async def user_info(
                 model_max_budget=getattr(user_info, "model_max_budget", None),
                 cache=model_max_budget_limiter.dual_cache,
             ),
-            budget_limits_usage=await _user_budget_limits_usage(user_id, getattr(user_info, "budget_limits", None)),
+            budget_limits_usage=await _user_budget_limits_usage(
+                resolved_user_id, getattr(user_info, "budget_limits", None)
+            ),
         )
 
         return (
