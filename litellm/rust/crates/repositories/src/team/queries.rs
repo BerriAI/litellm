@@ -52,6 +52,14 @@ pub struct Team {
     pub litellm_model_table: Option<RawJson>,
 }
 
+/// A team and its `members_with_roles`, as stored: a list of members, or `{}` for a team that never had one.
+#[macro_rules_attribute::apply(crate::db_row)]
+#[derive(Serialize)]
+pub struct TeamRoster {
+    pub team_id: String,
+    pub members_with_roles: RawJson,
+}
+
 impl Team {
     /// The `spend` column, what a budget counter for this row is seeded and floored from.
     pub fn spend(&self) -> f64 {
@@ -81,6 +89,20 @@ pub(super) async fn find_teams_by_alias(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The roster of every team of `organization_id`, in no particular order.
+pub(super) async fn find_organization_team_rosters(
+    executor: impl PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<TeamRoster>, Error> {
+    Ok(sqlx::query_file_as!(
+        TeamRoster,
+        "src/team/queries/find_organization_team_rosters.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
 }
 
 /// Inserts `team`, or nothing when its id is already taken; the id when this call stored it.
@@ -189,7 +211,7 @@ pub(super) async fn detach_team_from_access_groups(
 mod tests {
     use std::error::Error as StdError;
 
-    use super::{find_team, find_teams_by_alias};
+    use super::{find_organization_team_rosters, find_team, find_teams_by_alias};
     use crate::Inserted;
     use crate::team::repository::{NewTeam, insert_once};
     use crate::test_support::{OneTransaction, database_pool, insert_budget, leave_utc};
@@ -303,6 +325,56 @@ mod tests {
             teams
                 .iter()
                 .map(|team| team.team_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::with_teams("roster-org", &[("roster-a", r#"[{"role": "admin", "user_id": "ü"}]"#), ("roster-b", "{}")])]
+    #[case::without_teams("no-such-org", &[])]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn reads_the_rosters_of_an_organizations_teams(
+        #[case] organization_id: &str,
+        #[case] expected: &[(&str, &str)],
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_budget(&mut tx, "roster-budget").await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture writes are outside the compile-checked query set"
+        )]
+        let _organization = sqlx::query(
+            r#"INSERT INTO "LiteLLM_OrganizationTable"
+                   (organization_id, organization_alias, budget_id, models, created_by, updated_by)
+               VALUES ('roster-org', 'org', 'roster-budget', '{}', 'a', 'a')"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture writes are outside the compile-checked query set"
+        )]
+        let _teams = sqlx::query(
+            r#"INSERT INTO "LiteLLM_TeamTable" (team_id, organization_id, members_with_roles, updated_at)
+               VALUES ('roster-a', 'roster-org', '[{"role": "admin", "user_id": "ü"}]', now()),
+                      ('roster-b', 'roster-org', DEFAULT, now()),
+                      ('roster-c', NULL, '[{"role": "user", "user_id": "u"}]', now())"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        let mut rosters = find_organization_team_rosters(&mut *tx, organization_id).await?;
+        rosters.sort_by(|left, right| left.team_id.cmp(&right.team_id));
+
+        assert_eq!(
+            rosters
+                .iter()
+                .map(|team| (team.team_id.as_str(), team.members_with_roles.get()))
                 .collect::<Vec<_>>(),
             expected
         );

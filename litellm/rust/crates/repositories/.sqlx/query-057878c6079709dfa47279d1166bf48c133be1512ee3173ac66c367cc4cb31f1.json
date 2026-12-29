@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded\nFROM \"LiteLLM_UserTable\"\nWHERE user_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "opted_out",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserTable\"",
+            "name": "lens_self_opted_out"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "excluded",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserTable\"",
+            "name": "lens_admin_excluded"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "057878c6079709dfa47279d1166bf48c133be1512ee3173ac66c367cc4cb31f1"
+}

@@ -8,9 +8,9 @@ budget-window value types and the team-model alias table). Re-exported from
 
 import json
 from datetime import datetime
-from typing import Final, Literal, Optional, TypeAlias
+from typing import Annotated, Final, Literal, Optional, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from litellm.models.budget import BudgetLimit
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
@@ -41,6 +41,21 @@ class Member(MemberBase):
     role: Literal["admin", "user"] = Field(
         description="The role of the user within the team. 'admin' users can manage team settings and members, 'user' is a regular team member"
     )
+
+
+def _stored_members(stored: object) -> object:
+    """``members_with_roles`` as a list. The column's default, ``{}``, is no members, and an old row may hold its
+    list as JSON text."""
+    return (json.loads(stored) if isinstance(stored, str) else stored) or ()
+
+
+class TeamRoster(BaseModel):
+    """A team and its members."""
+
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str
+    members_with_roles: Annotated[tuple[Member, ...], BeforeValidator(_stored_members)]
 
 
 BudgetLimitEntry: TypeAlias = BudgetLimit

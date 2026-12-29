@@ -1,10 +1,10 @@
 //! The team repository: one team by id, or the teams sharing an alias, each with its model aliases, read when the auth
-//! cache misses, and the insert `team_id_upsert` makes for a team no row has.
+//! cache misses, the rosters of an organization's teams, and the insert `team_id_upsert` makes for a team no row has.
 
 use jiff::Timestamp;
 use litellm_db::Call;
 
-use super::queries::{self, Team};
+use super::queries::{self, Team, TeamRoster};
 use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
@@ -18,6 +18,12 @@ const FIND_TEAMS_BY_ALIAS: Call = Call {
     call_type: "get_team_object_by_alias",
     table: None,
     operation: None,
+};
+
+const FIND_ORGANIZATION_TEAMS: Call = Call {
+    call_type: "find_many",
+    table: Some("LiteLLM_TeamTable"),
+    operation: Some("find_many"),
 };
 
 const CREATE_TEAM: Call = Call {
@@ -86,6 +92,22 @@ impl TeamRepository {
                 self.database
                     .query(Side::Read, DefaultSchema::Public, async |db| {
                         queries::find_teams_by_alias(db, alias).await
+                    })
+            })
+            .await
+    }
+
+    /// The roster of every team of `organization_id`, in no particular order.
+    pub async fn rosters_of_organization(
+        &self,
+        organization_id: &str,
+        side: Side,
+    ) -> Result<Vec<TeamRoster>, litellm_db::Error> {
+        self.database
+            .run(FIND_ORGANIZATION_TEAMS, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_organization_team_rosters(db, organization_id).await
                     })
             })
             .await
