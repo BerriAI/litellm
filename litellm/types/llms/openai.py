@@ -624,6 +624,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -631,6 +632,7 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
@@ -804,7 +806,7 @@ class ChatCompletionFileObjectFile(TypedDict, total=False):
     file_id: str
     filename: str
     format: str
-    detail: str  # For video/image resolution control (low, medium, high, ultra_high)
+    detail: str
     video_metadata: dict[str, object]  # For video-specific metadata (fps, start_offset, end_offset)
 
 
@@ -1309,6 +1311,10 @@ class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     continuation_id: ReadOnly[str]
 
 
+class ResponsesAPIStorageRouting(TypedDict, total=False):
+    routing_key: ReadOnly[str | None]
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 
@@ -1320,6 +1326,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
+    storage_routing: ReadOnly[ResponsesAPIStorageRouting | None]
     background: bool | None
     background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
     stream: bool | None
@@ -1518,7 +1525,7 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
 class ResponsesAPIAllowedToolsToolChoice(TypedDict):
     type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
     mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
-    tools: Sequence[Mapping[str, builtins.object]]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[builtins.object]  # writable-ok: pydantic warns on ReadOnly in a response model
 
 
 ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
@@ -2421,9 +2428,10 @@ class OpenAIRealtimeResponseDoneObject(TypedDict, total=False):
     modalities: list
     object: Literal["realtime.response"]
     output: list[OpenAIRealtimeStreamResponseOutputItem]
+    output_modalities: ReadOnly[Sequence[str]]
     output_audio_format: str
     status: Literal["completed", "cancelled", "failed", "incomplete"]
-    status_details: dict
+    status_details: ReadOnly[Mapping[str, builtins.object] | None]
     temperature: float
     usage: dict  # ResponseAPIUsage
     voice: str
@@ -2477,6 +2485,7 @@ class OpenAIRealtimeInputAudioBufferCleared(TypedDict):
 class OpenAIRealtimeErrorDetail(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
+    code: NotRequired[ReadOnly[str]]
 
 
 class OpenAIRealtimeErrorEvent(TypedDict):
@@ -2783,68 +2792,3 @@ class CreateVideoRequest(TypedDict, total=False):
     extra_headers: dict[str, str] | None
     extra_body: dict[str, str] | None
     timeout: float | None
-
-
-class OpenAIVideoObject(LiteLLMBaseModel):
-    """OpenAI Video Object representing a video generation job."""
-
-    id: str
-    """Unique identifier for the video job."""
-
-    object: Literal["video"]
-    """The object type, which is always 'video'."""
-
-    status: str
-    """Current lifecycle status of the video job."""
-
-    created_at: int
-    """Unix timestamp (seconds) for when the job was created."""
-
-    completed_at: int | None = None
-    """Unix timestamp (seconds) for when the job completed, if finished."""
-
-    expires_at: int | None = None
-    """Unix timestamp (seconds) for when the downloadable assets expire, if set."""
-
-    error: dict[str, _JsonValue] | None = None
-    """Error payload that explains why generation failed, if applicable."""
-
-    progress: int | None = None
-    """Approximate completion percentage for the generation task."""
-
-    remixed_from_video_id: str | None = None
-    """Identifier of the source video if this video is a remix."""
-
-    seconds: str | None = None
-    """Duration of the generated clip in seconds."""
-
-    size: str | None = None
-    """The resolution of the generated video."""
-
-    model: str | None = None
-    """The video generation model that produced the job."""
-
-    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default={})
-
-    @property
-    def hidden_params(self) -> dict[str, _JsonValue]:  # mutable-ok: API requires mutation
-        return self._hidden_params
-
-    @hidden_params.setter
-    def hidden_params(self, hidden_params: dict[str, _JsonValue]) -> None:  # mutable-ok: API requires mutation
-        self._hidden_params = hidden_params
-
-    def __contains__(self, key: str) -> bool:
-        return hasattr(self, key)
-
-    def get(self, key: str, default: _JsonValue = None) -> _JsonValue:
-        return getattr(self, key, default)
-
-    def __getitem__(self, key: str) -> _JsonValue:
-        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
-
-    def json(self, **kwargs):
-        try:
-            return self.model_dump(**kwargs)
-        except Exception:
-            return self.dict()

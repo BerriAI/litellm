@@ -29,12 +29,14 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
-/// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
+/// `require_key_mcp_access_defined` and `mcp_user_permissions_mode` only shape which MCP servers a key
+/// reaches, which `admit` never admits.
 /// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+const HONORED_GENERAL_SETTINGS: [&str; 11] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "mcp_user_permissions_mode",
     "maximum_spend_logs_cleanup_cron",
     "maximum_spend_logs_cleanup_target_size",
     "maximum_spend_logs_size_check_interval",
@@ -549,6 +551,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
+        strip_base64_files_from_logs,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -588,6 +591,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
+            strip_base64_files_from_logs => |flag: &bool| *flag,
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
@@ -919,6 +923,10 @@ mod tests {
         "general_settings:\n  return_raw_model_name: true\n",
         "general_settings.return_raw_model_name"
     )]
+    #[case::files_stripped_from_the_logging_payload(
+        "litellm_settings:\n  strip_base64_files_from_logs: true\n",
+        "litellm_settings.strip_base64_files_from_logs"
+    )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
         "litellm_settings.modify_params"
@@ -1045,7 +1053,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (

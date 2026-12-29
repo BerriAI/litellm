@@ -125,6 +125,19 @@ function useScopedRowSelection(scope: string) {
   return { rowSelection, onRowSelectionChange, selectionMode, setSelectionMode };
 }
 
+function useSelectedKey(keyList: readonly KeyResponse[], selectedKeyId: string | null) {
+  const fromList = useMemo(() => keyList.find((key) => key.token === selectedKeyId), [keyList, selectedKeyId]);
+  const listLacksWindowSpend = (fromList?.budget_limits?.length ?? 0) > 0 && fromList?.budget_limits_usage == null;
+  const { data: fetched, isError } = useKeyInfo(selectedKeyId, { enabled: !fromList || listLacksWindowSpend });
+  const windowUsage = fetched?.budget_limits_usage;
+  const selectedKey = useMemo(
+    () => (fromList && listLacksWindowSpend ? { ...fromList, budget_limits_usage: windowUsage } : fromList ?? fetched),
+    [fromList, listLacksWindowSpend, windowUsage, fetched],
+  );
+  const awaitingWindowSpend = listLacksWindowSpend && !fetched;
+  return { selectedKey, selectedKeyLoading: (!selectedKey || awaitingWindowSpend) && !isError };
+}
+
 export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const { t } = useTranslation();
   const { accessToken, token, userId, userRole, isViewOnly, isAuthorized, isLoading: isAuthLoading } = useAuthorized();
@@ -241,14 +254,7 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
     ];
   }, [columnDeps, t, bulkSelectionAllowed, selectionMode]);
 
-  const selectedKeyFromList = useMemo(
-    () => keyList.find((key) => key.token === selectedKeyId),
-    [keyList, selectedKeyId],
-  );
-  const { data: fetchedSelectedKey, isError: selectedKeyLoadFailed } = useKeyInfo(selectedKeyId, {
-    enabled: !selectedKeyFromList,
-  });
-  const selectedKey = selectedKeyFromList ?? fetchedSelectedKey;
+  const { selectedKey, selectedKeyLoading } = useSelectedKey(keyList, selectedKeyId);
 
   const teamOptions = useMemo(
     () =>
@@ -301,7 +307,7 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const statusFilterItems = STATUS_FILTER_ITEMS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
 
   if (selectedKeyId) {
-    if (!selectedKey && !selectedKeyLoadFailed) {
+    if (selectedKeyLoading) {
       return (
         <KeyDetailSkeleton
           keyId={selectedKeyId}

@@ -316,9 +316,9 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
         allowSharingWithEveryone={Boolean(firstPage?.allow_sharing_with_everyone)}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
-        onSave={(nextVisibility, shareWith) => {
+        onSave={async (nextVisibility, shareWith) => {
           if (sharing) {
-            shareMutation.mutate({ artifact: sharing, visibility: nextVisibility, shareWith });
+            await shareMutation.mutateAsync({ artifact: sharing, visibility: nextVisibility, shareWith });
           }
         }}
       />

@@ -17,10 +17,11 @@ const rateLimitOrEmpty = z
   .refine((value) => isBlank(value) || (Number.isSafeInteger(Number(value)) && Number(value) >= 0), {
     error: () => i18n.t("users.editView.errors.rateLimit"),
     abort: true,
-  })
-  .refine((value) => Number(value) <= MAX_PARALLEL_REQUESTS, {
-    error: () => i18n.t("users.editView.errors.maxParallelRequests"),
   });
+
+const maxParallelRequestsOrEmpty = rateLimitOrEmpty.refine((value) => Number(value) <= MAX_PARALLEL_REQUESTS, {
+  error: () => i18n.t("users.editView.errors.maxParallelRequests"),
+});
 
 const defaultTeamRowSchema = z.object({
   team_id: z
@@ -43,7 +44,9 @@ const defaultUserSettingsShape = {
   user_role: z.string(),
   max_budget: amountOrEmpty,
   budget_duration: z.string(),
-  max_parallel_requests: rateLimitOrEmpty,
+  tpm_limit: rateLimitOrEmpty,
+  rpm_limit: rateLimitOrEmpty,
+  max_parallel_requests: maxParallelRequestsOrEmpty,
   models: z.array(z.string()),
   teams: z.array(defaultTeamRowSchema),
 };

@@ -1,6 +1,7 @@
 import { KeyRound } from "lucide-react";
 import { useId, useState } from "react";
 import { CopyToClipboard } from "react-copy-to-clipboard";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import {
   useBulkGenerateTeamKeys,
@@ -15,17 +16,16 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import type { Member } from "@/components/networking";
+import { mapBulkGenerateKeysRequest } from "./bulk-generate-keys-form/mapper";
+import { bulkGenerateKeysSchema, emptyBulkGenerateKeysForm } from "./bulk-generate-keys-form/schema";
 import {
-  buildBulkGenerateKeysRequest,
   buildCreatedKeysCsv,
   downloadCreatedKeysCsv,
-  EMPTY_BULK_GENERATE_KEYS_FORM,
   keysNotEmailed,
   memberIdsWithoutEmail,
-  validateBulkGenerateKeysForm,
-  type BulkGenerateKeysFormValues,
 } from "./bulkGenerateTeamKeys";
 
 interface BulkGenerateKeysButtonProps {
@@ -79,24 +79,36 @@ export default function BulkGenerateKeysDialog({
 }: BulkGenerateKeysDialogProps) {
   const { t } = useTranslation();
   const fieldId = useId();
-  const [values, setValues] = useState<BulkGenerateKeysFormValues>(EMPTY_BULK_GENERATE_KEYS_FORM);
+  const form = useZodForm(bulkGenerateKeysSchema, { defaultValues: emptyBulkGenerateKeysForm });
+  const { field: aliasField } = useController({ control: form.control, name: "keyAliasTemplate" });
+  const { field: durationField } = useController({ control: form.control, name: "duration" });
+  const { field: budgetField } = useController({ control: form.control, name: "maxBudget" });
+  const { field: tpmField } = useController({ control: form.control, name: "tpmLimit" });
+  const { field: rpmField } = useController({ control: form.control, name: "rpmLimit" });
+  const { field: sendEmailField } = useController({ control: form.control, name: "sendInviteEmail" });
   const [result, setResult] = useState<BulkGenerateTeamKeysResponse | null>(null);
   const { mutate, isPending } = useBulkGenerateTeamKeys();
-  const errors = validateBulkGenerateKeysForm(values);
+  const values = {
+    keyAliasTemplate: aliasField.value,
+    duration: durationField.value,
+    maxBudget: budgetField.value,
+    tpmLimit: tpmField.value,
+    rpmLimit: rpmField.value,
+    sendInviteEmail: sendEmailField.value,
+  };
+  const parsed = bulkGenerateKeysSchema.safeParse(values);
+  const errors = parsed.success ? [] : parsed.error.issues.map((issue) => issue.message);
   const withoutEmail = memberIdsWithoutEmail(members);
   const notEmailed = result === null ? [] : keysNotEmailed(result.created_keys);
 
-  const setValue = <K extends keyof BulkGenerateKeysFormValues>(key: K, value: BulkGenerateKeysFormValues[K]) =>
-    setValues((current) => ({ ...current, [key]: value }));
-
   const close = () => {
-    setValues(EMPTY_BULK_GENERATE_KEYS_FORM);
+    form.reset(emptyBulkGenerateKeysForm);
     setResult(null);
     onClose();
   };
 
   const submit = () =>
-    mutate(buildBulkGenerateKeysRequest(teamId, values), {
+    mutate(mapBulkGenerateKeysRequest(teamId, form.getValues()), {
       onSuccess: (response) => {
         setResult(response);
         if (response.created_keys.length > 0) onKeysCreated();
@@ -123,9 +135,9 @@ export default function BulkGenerateKeysDialog({
                 <FieldLabel htmlFor={`${fieldId}-alias`}>{t("teams.bulkGenerateKeys.fields.alias.label")}</FieldLabel>
                 <Input
                   id={`${fieldId}-alias`}
-                  value={values.keyAliasTemplate}
+                  value={aliasField.value}
                   placeholder={codeSamples.bulkGenerateKeys.aliasPattern}
-                  onChange={(event) => setValue("keyAliasTemplate", event.target.value)}
+                  onChange={(event) => aliasField.onChange(event.target.value)}
                 />
                 <FieldDescription>{t("teams.bulkGenerateKeys.fields.alias.description")}</FieldDescription>
                 {errors.includes("aliasNeedsUserId") && (
@@ -138,9 +150,9 @@ export default function BulkGenerateKeysDialog({
                 </FieldLabel>
                 <Input
                   id={`${fieldId}-duration`}
-                  value={values.duration}
+                  value={durationField.value}
                   placeholder={codeSamples.bulkGenerateKeys.duration}
-                  onChange={(event) => setValue("duration", event.target.value)}
+                  onChange={(event) => durationField.onChange(event.target.value)}
                 />
                 <FieldDescription>{t("teams.bulkGenerateKeys.fields.duration.description")}</FieldDescription>
               </Field>
@@ -152,8 +164,8 @@ export default function BulkGenerateKeysDialog({
                   <Input
                     id={`${fieldId}-budget`}
                     inputMode="decimal"
-                    value={values.maxBudget}
-                    onChange={(event) => setValue("maxBudget", event.target.value)}
+                    value={budgetField.value}
+                    onChange={(event) => budgetField.onChange(event.target.value)}
                   />
                   {errors.includes("invalidBudget") && (
                     <FieldError>{t("teams.bulkGenerateKeys.fields.maxBudget.invalid")}</FieldError>
@@ -166,8 +178,8 @@ export default function BulkGenerateKeysDialog({
                   <Input
                     id={`${fieldId}-tpm`}
                     inputMode="numeric"
-                    value={values.tpmLimit}
-                    onChange={(event) => setValue("tpmLimit", event.target.value)}
+                    value={tpmField.value}
+                    onChange={(event) => tpmField.onChange(event.target.value)}
                   />
                   {errors.includes("invalidTpm") && (
                     <FieldError>{t("teams.bulkGenerateKeys.fields.wholeNumber")}</FieldError>
@@ -180,8 +192,8 @@ export default function BulkGenerateKeysDialog({
                   <Input
                     id={`${fieldId}-rpm`}
                     inputMode="numeric"
-                    value={values.rpmLimit}
-                    onChange={(event) => setValue("rpmLimit", event.target.value)}
+                    value={rpmField.value}
+                    onChange={(event) => rpmField.onChange(event.target.value)}
                   />
                   {errors.includes("invalidRpm") && (
                     <FieldError>{t("teams.bulkGenerateKeys.fields.wholeNumber")}</FieldError>
@@ -191,14 +203,14 @@ export default function BulkGenerateKeysDialog({
               <Field orientation="horizontal">
                 <Checkbox
                   id={`${fieldId}-email`}
-                  checked={values.sendInviteEmail}
-                  onCheckedChange={(checked) => setValue("sendInviteEmail", checked === true)}
+                  checked={sendEmailField.value}
+                  onCheckedChange={(checked) => sendEmailField.onChange(checked === true)}
                 />
                 <FieldLabel htmlFor={`${fieldId}-email`}>
                   {t("teams.bulkGenerateKeys.fields.sendEmail.label")}
                 </FieldLabel>
               </Field>
-              {values.sendInviteEmail && withoutEmail.length > 0 && (
+              {sendEmailField.value && withoutEmail.length > 0 && (
                 <Alert>
                   <AlertTitle>
                     {t("teams.bulkGenerateKeys.fields.sendEmail.noEmailTitle", { count: withoutEmail.length })}

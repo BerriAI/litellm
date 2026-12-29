@@ -24,7 +24,7 @@ from datetime import date
 from typing import Final
 
 import pytest
-from e2e_config import STREAM_MIN_LEAD_SECONDS, provider_paces_stream, unique_marker
+from e2e_config import STREAM_MIN_LEAD_SHARE, provider_paces_stream, unique_marker
 from e2e_http import StreamingResponse, require_successful_call, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
@@ -64,7 +64,8 @@ SECRET_QUESTION = "What is my favorite color? Answer with one word."
 REPLAY_ATTEMPTS: Final = 3
 
 ARITHMETIC_PROMPT = "What is 17 + 26? Answer with just the number."
-PERSON_PROMPT = "Invent a fictional person."
+PERSON: Final = {"name": "Mira Tolland", "age": 36}
+PERSON_PROMPT = f"Return the person whose name is exactly {PERSON['name']} and whose age is exactly {PERSON['age']}."
 CACHE_PREFIX_FACTS: Final = 600
 CACHE_ATTEMPTS: Final = 5
 
@@ -699,8 +700,7 @@ class TestTogetherChatCompletions:
             )
         )
         assert message.content, f"{HYBRID_REASONING_BACKEND} returned no content: {message}"
-        person = _Person.model_validate_json(message.content)
-        assert person.name, f"schema-shaped reply carries an empty name: {message.content!r}"
+        assert _Person.model_validate_json(message.content).model_dump() == PERSON
 
     @pytest.mark.covers("llm.chat_completions.together_ai.prompt_cache_5m.nonstream.cost_logged")
     @meta(
@@ -909,8 +909,9 @@ class TestTogetherMessages:
         first_delta_at: Final = result.stream_event_arrivals[delta_positions[0]]
         stop_at: Final = result.stream_event_arrivals[stop_position]
         if provider_paces_stream():
-            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SECONDS, (
+            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SHARE * stop_at, (
                 f"first content delta reached the client {first_delta_at:.2f}s after the request "
                 f"and message_stop {stop_at:.2f}s after it; a relayed stream shows the first delta "
-                f"at least {STREAM_MIN_LEAD_SECONDS}s before the end, so the response was buffered"
+                f"with at least {STREAM_MIN_LEAD_SHARE:.0%} of that time still to come, so the "
+                f"response was buffered"
             )

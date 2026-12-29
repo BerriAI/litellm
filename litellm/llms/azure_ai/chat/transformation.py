@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     drop_tool_reference_parts_from_tool_messages,
     filter_value_from_dict,
+    hoist_images_from_tool_messages,
     is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
@@ -56,7 +57,10 @@ from litellm.llms.azure_ai.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.fireworks_ai.common_utils import AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    refuses_tool_choice_without_the_flag,
+)
 from litellm.llms.openai.common_utils import drop_params_from_unprocessable_entity_error
 from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator, OpenAIConfig
 from litellm.llms.xai.chat.transformation import XAIChatConfig
@@ -419,7 +423,11 @@ class AzureAIStudioConfig(OpenAIConfig):
         if not supports_tool_choice(model=f"azure_ai/{model}"):
             model_supports_tool_choice = False
         supported_params = (
-            azureAIGPT5Config.get_supported_openai_params(model)
+            list(
+                azureAIGPT5Config.supported_openai_params(
+                    model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+                )
+            )
             if azureAIGPT5Config.is_model_gpt_5_model(model)
             else _with_reasoning_effort(
                 cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
@@ -667,6 +675,8 @@ class AzureAIStudioConfig(OpenAIConfig):
                last text part. Under drop_params each breakpoint goes out as `{"mode": "explicit"}`, the only
                shape Foundry takes, and a malformed one is dropped.
             3. If message contains an image, audio, or PDF file part, send as is (user-intended)
+            4. Moves PDF file parts out of tool messages into a following user message, since Foundry
+               tool messages only take text, refusal, image_url and input_audio parts.
 
         Operates on a deep copy so the caller's messages keep their thinking blocks
         and provider metadata, which a fallback to another provider still needs.
@@ -676,7 +686,9 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(drop_tool_reference_parts_from_tool_messages(messages))
+        copied_messages: Final = copy.deepcopy(
+            hoist_images_from_tool_messages(drop_tool_reference_parts_from_tool_messages(messages), is_pdf_file_part)
+        )
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]
             if deployment_reads_breakpoints
@@ -726,10 +738,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
         api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        skip_ambient_key: Final = (
-            chat_has_explicit_entra and AzureFoundryModelInfo.get_azure_ai_route(model) != "agents"
-        )
-        dynamic_api_key: Final = api_key or (None if skip_ambient_key else get_secret_str("AZURE_AI_API_KEY"))
+        dynamic_api_key: Final = api_key or (None if chat_has_explicit_entra else get_secret_str("AZURE_AI_API_KEY"))
 
         if self._is_azure_openai_model(model=model, api_base=api_base):
             verbose_logger.debug("Model=%s is Azure OpenAI model. Setting custom_llm_provider='azure'.", model)

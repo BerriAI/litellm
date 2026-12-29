@@ -60,7 +60,7 @@ from litellm.integrations.opentelemetry import (
     RAW_REQUEST_SPAN_NAME,
     _normalize_team_metadata_keys,
 )
-from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
@@ -1546,14 +1546,14 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertNotIn("gen_ai.usage.cache_creation.input_tokens", keys)
         self.assertNotIn("gen_ai.usage.cache_read.input_tokens", keys)
 
-    def _set_attributes_keys(self, h):
+    def _set_attributes_keys(self, h: OpenTelemetry, provider: str | None = "openai") -> dict[str, object]:
         """Run set_attributes with a minimal chat payload; return {key: value}."""
         span = MagicMock()
         kwargs = {
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
             "optional_params": {},
-            "litellm_params": {"custom_llm_provider": "openai"},
+            "litellm_params": {"custom_llm_provider": provider},
             "standard_logging_object": {
                 "id": "test-id",
                 "call_type": "completion",
@@ -1572,6 +1572,20 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         keys = self._set_attributes_keys(self._make(env="gen_ai_latest_experimental"))
         self.assertEqual(keys.get("gen_ai.provider.name"), "openai")
         self.assertNotIn("gen_ai.system", keys)
+
+    def test_a_request_with_no_resolved_provider_is_labelled_unknown(self) -> None:
+        self.assertEqual(self._set_attributes_keys(self._make(), provider=None).get("gen_ai.system"), "Unknown")
+        span: Final = MagicMock()
+        self._make().set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": None},
+                "additional_args": {"complete_input_dict": {"model": "gpt-4"}},
+            },
+            {},
+        )
+        names: Final = {c.args[0] for c in span.set_attribute.call_args_list if c.args}
+        self.assertIn("llm.Unknown.model", names)
 
     def test_legacy_mode_emits_system_not_provider_name(self):
         keys = self._set_attributes_keys(self._make())
@@ -2229,6 +2243,16 @@ class TestOpenTelemetry(unittest.TestCase):
         self.assertTrue(
             found_dp, "expected gen_ai.request.model attribute on a data point"
         )
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in duration_metric.data.data_points},
+            {MetricBuckets.OPERATION_DURATION},
+            "a one second call must not share the SDK default (0, 5] bucket with every faster call",
+        )
+        token_metric = self.wait_for_metric(metric_reader, "gen_ai.client.token.usage")
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in token_metric.data.data_points},
+            {MetricBuckets.TOKEN_USAGE},
+        )
 
         # ─── no events when only metrics enabled ─────────────────────────────────
         logs = log_exporter.get_finished_logs()
@@ -2289,6 +2313,59 @@ class TestOpenTelemetry(unittest.TestCase):
         )
 
         mock_tracer.start_span.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_fields", "dynamic_params", "prompt_is_exported"),
+    [
+        pytest.param(
+            "redact", {"no-log": True}, {"turn_off_message_logging": True}, False, id="redacted-no-log-request"
+        ),
+        pytest.param(
+            "redact", {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-the-span"
+        ),
+        pytest.param("redact", {}, {}, True, id="plain-request-keeps-the-span"),
+        pytest.param(
+            "skip", {"no-log": True}, {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"
+        ),
+    ],
+)
+def test_raw_provider_span_is_left_out_for_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_fields: dict[str, object],
+    dynamic_params: dict[str, object],
+    prompt_is_exported: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    spans: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    otel: Final = OpenTelemetry()
+    otel.message_logging = True
+    otel.tracer = provider.get_tracer(__name__)
+    messages: Final = [{"role": "user", "content": "VERMILION-42"}]
+
+    otel._maybe_log_raw_request(
+        {
+            "litellm_params": {
+                "metadata": {},
+                "custom_llm_provider": "openai",
+                "proxy_server_request": {"body": {"model": "gpt-5.6", "messages": messages, **client_fields}},
+            },
+            "standard_callback_dynamic_params": dynamic_params,
+            "additional_args": {"complete_input_dict": {"messages": messages}},
+        },
+        {},
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1),
+        otel.tracer.start_span("litellm_request"),
+    )
+
+    exported: Final = json.dumps([dict(span.attributes or {}) for span in spans.get_finished_spans()], default=str)
+    assert ("VERMILION-42" in exported) is prompt_is_exported
 
 
 class TestOpenTelemetryToNs(unittest.TestCase):
@@ -3796,6 +3873,42 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
             ],
         )
 
+    def test_system_instructions_that_are_not_content_blocks_do_not_stop_later_attributes(self):
+        span = MagicMock()
+        OpenTelemetry().set_attributes(
+            span=span,
+            kwargs={
+                "model": "claude-opus-5-5",
+                "system": ["be nice"],
+                "optional_params": {},
+                "litellm_params": {"custom_llm_provider": "anthropic"},
+                "standard_logging_object": {"id": "test-id", "call_type": "acompletion", "metadata": {}},
+            },
+            response_obj={"model": "claude-opus-5-5"},
+        )
+
+        attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+        self.assertIn("gen_ai.operation.name", attributes)
+        self.assertNotIn("gen_ai.system_instructions", attributes)
+
+    def test_embedding_token_array_input_does_not_stop_later_attributes(self):
+        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], [{"role": "user", "content": "hi"}, [1, 2, 3]]):
+            with self.subTest(tokens=tokens):
+                span = MagicMock()
+                kwargs = {
+                    "model": "text-embedding-3-small",
+                    "messages": tokens,
+                    "optional_params": {},
+                    "litellm_params": {"custom_llm_provider": "openai"},
+                    "standard_logging_object": {"id": "test-id", "call_type": "aembedding", "metadata": {}},
+                }
+
+                OpenTelemetry().set_attributes(span=span, kwargs=kwargs, response_obj={"model": "text-embedding-3-small"})
+
+                attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+                self.assertIn("gen_ai.operation.name", attributes)
+                self.assertNotIn("gen_ai.input.messages", attributes)
+
     def test_usage_tokens_use_new_naming_convention(self):
         """
         Test that token usage uses the OTEL 1.38 naming convention:
@@ -3835,11 +3948,9 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         mock_span.set_attribute.assert_any_call("gen_ai.usage.output_tokens", 50)
         mock_span.set_attribute.assert_any_call("gen_ai.usage.total_tokens", 150)
 
-    def test_finish_reasons_is_json_array(self):
+    def test_finish_reasons_is_string_array(self):
         """
-        Test that gen_ai.response.finish_reasons is a proper JSON array.
-
-        Expected: '["stop"]' (not "['stop']")
+        Test that gen_ai.response.finish_reasons is a string array, as the GenAI semantic conventions define it.
         """
         otel = OpenTelemetry()
         mock_span = MagicMock()
@@ -3882,11 +3993,7 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
             "Should have exactly one gen_ai.response.finish_reasons attribute",
         )
 
-        finish_reasons_value = finish_reasons_calls[0][0][1]
-
-        # Verify it's valid JSON (not Python repr)
-        parsed = json.loads(finish_reasons_value)
-        self.assertEqual(parsed, ["stop"])
+        self.assertEqual(finish_reasons_calls[0][0][1], ["stop"])
 
     def test_operation_name_is_chat_for_completion(self):
         """
@@ -4879,10 +4986,7 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
             response_obj=self._responses_api_response_obj(status="completed"),
         )
 
-        raw = self._get_attr(mock_span, "gen_ai.response.finish_reasons")
-        self.assertIsNotNone(raw)
-        parsed = json.loads(raw)
-        self.assertEqual(parsed, ["completed"])
+        self.assertEqual(self._get_attr(mock_span, "gen_ai.response.finish_reasons"), ["completed"])
 
     def test_finish_reasons_incomplete_status(self):
         """Non-completed status values should still be captured."""
@@ -4895,9 +4999,7 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
             response_obj=self._responses_api_response_obj(status="incomplete"),
         )
 
-        raw = self._get_attr(mock_span, "gen_ai.response.finish_reasons")
-        parsed = json.loads(raw)
-        self.assertEqual(parsed, ["incomplete"])
+        self.assertEqual(self._get_attr(mock_span, "gen_ai.response.finish_reasons"), ["incomplete"])
 
     # ------------------------------------------------------------------
     # gen_ai.system_instructions
@@ -4928,6 +5030,35 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
 
         value = self._get_attr(mock_span, "gen_ai.system_instructions")
         self.assertEqual(value, "You are a helpful assistant.")
+
+    def test_system_instructions_keep_the_text_of_a_content_block_system_kwarg(self):
+        otel = OpenTelemetry()
+        mock_span = MagicMock()
+
+        kwargs = self._base_kwargs(
+            system=[
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are a helpful assistant."},
+            ]
+        )
+
+        otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=self._responses_api_response_obj())
+
+        self.assertEqual(
+            json.loads(self._get_attr(mock_span, "gen_ai.system_instructions")),
+            [
+                {
+                    "role": "system",
+                    "parts": [
+                        {
+                            "type": "text",
+                            "content": "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli;",
+                        },
+                        {"type": "text", "content": "You are a helpful assistant."},
+                    ],
+                }
+            ],
+        )
 
     def test_system_instructions_from_system_instructions_kwarg(self):
         """Vertex AI Gemini path uses kwargs['system_instructions'] (existing behavior)."""
@@ -7690,6 +7821,35 @@ def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[Histogra
 
 
 @patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_every_histogram_gets_the_bucket_boundaries_for_its_own_unit() -> None:
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(meter_provider=MeterProvider(metric_readers=[metric_reader]))
+    expected: Final = {
+        "gen_ai.client.operation.duration": MetricBuckets.OPERATION_DURATION,
+        "gen_ai.client.token.usage": MetricBuckets.TOKEN_USAGE,
+        "gen_ai.usage.cost": MetricBuckets.TOKEN_COST,
+        "gen_ai.server.time_to_first_token": MetricBuckets.TIME_TO_FIRST_TOKEN,
+        "gen_ai.server.time_per_output_token": MetricBuckets.TIME_PER_OUTPUT_TOKEN,
+        "gen_ai.client.response.duration": MetricBuckets.RESPONSE_DURATION,
+    }
+
+    for histogram in (
+        otel._operation_duration_histogram,
+        otel._token_usage_histogram,
+        otel._cost_histogram,
+        otel._time_to_first_token_histogram,
+        otel._time_per_output_token_histogram,
+        otel._response_duration_histogram,
+    ):
+        assert histogram is not None
+        histogram.record(1)
+
+    assert {
+        name: {tuple(point.explicit_bounds) for point in _histogram_points(metric_reader, name)} for name in expected
+    } == {name: {boundaries} for name, boundaries in expected.items()}
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
 def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
     span_exporter: Final = InMemorySpanExporter()
     tracer_provider: Final = TracerProvider()
@@ -8738,6 +8898,221 @@ def test_successful_span_reports_provider_usage_without_failure_usage_flags(
     assert response_obj["usage"]["prompt_tokens"] in input_tokens
     assert not any(USAGE_PROVIDER_STATUS_ATTRIBUTE in attrs for attrs in span_attributes)
     assert not any(ESTIMATED_INPUT_TOKENS_ATTRIBUTE in attrs for attrs in span_attributes)
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_QUESTION_PART: Final = {"type": "text", "content": "What does this chart show?"}
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_MESSAGES_WITH_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            _CHART_IMAGE,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+        ],
+    }
+]
+_MESSAGES_WITHOUT_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+        ],
+    }
+]
+_STRIP_SETTING_CASES: Final = pytest.mark.parametrize(
+    ("strip", "exported_messages"),
+    [(True, _MESSAGES_WITHOUT_ATTACHMENTS), (False, _MESSAGES_WITH_ATTACHMENTS)],
+    ids=["strip_on", "strip_off"],
+)
+
+
+def _semantic_log_records(config: OpenTelemetryConfig) -> tuple[ReadableLogRecord, ...]:
+    log_exporter: Final = InMemoryLogExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    otel: Final = OpenTelemetry(config=config, tracer_provider=TracerProvider(), logger_provider=logger_provider)
+    span: Final = otel.tracer.start_span("inference")
+    otel._emit_semantic_logs(
+        {"messages": _MESSAGES_WITH_ATTACHMENTS, "litellm_params": {"custom_llm_provider": "anthropic"}},
+        {"choices": []},
+        span,
+    )
+    span.end()
+    return tuple(log_exporter.get_finished_logs())
+
+
+@_STRIP_SETTING_CASES
+def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "messages": _MESSAGES_WITH_ATTACHMENTS,
+                "standard_logging_object": {"id": "chart-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+def test_sdk_message_objects_are_still_recorded_once_strip_base64_files_from_logs_converts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    assistant_turn: Final = ResponseOutputMessage(
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        type="message",
+        content=[ResponseOutputText(type="output_text", text="blue", annotations=[])],
+    )
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "a color"}, assistant_turn, {"role": "user", "content": "why"}],
+                "standard_logging_object": {"id": "multi-turn", "call_type": "aresponses", "metadata": {}},
+            },
+            {"model": "gpt-4o-mini", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    recorded: Final = json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value])
+    assert [message["role"] for message in recorded] == ["user", "assistant", "user"], recorded
+
+
+@pytest.mark.parametrize(("strip", "exported_parts"), [(True, [_CHART_QUESTION_PART]), (False, [_CHART_QUESTION_PART, _CHART_IMAGE])])
+def test_system_instructions_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_parts: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "system": [_CHART_QUESTION, _CHART_IMAGE],
+                "standard_logging_object": {"id": "chart-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert json.loads(finished.attributes[SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value]) == [
+        {"role": "system", "parts": exported_parts}
+    ]
+
+
+@pytest.mark.parametrize(
+    "system", ["You are a helpful assistant.", [{"type": "text", "text": "You are a helpful assistant."}]]
+)
+def test_system_instructions_hide_the_system_kwarg_when_the_request_asks_for_redaction(system: object) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "system": system,
+                "litellm_params": {"metadata": {"headers": {"litellm-enable-message-redaction": "true"}}},
+                "standard_logging_object": {"id": "redacted-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert finished.attributes[SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value] == "redacted-by-litellm"
+
+
+@_STRIP_SETTING_CASES
+def test_prompt_events_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+
+    records: Final = _semantic_log_records(OpenTelemetryConfig(exporter="console", enable_events=True))
+
+    assert [
+        record.log_record.body
+        for record in records
+        if (record.log_record.attributes or {}).get("event_name") == "gen_ai.content.prompt"
+    ] == exported_messages
+
+
+@_STRIP_SETTING_CASES
+def test_semconv_inference_event_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    (record,) = _semantic_log_records(
+        OpenTelemetryConfig(
+            exporter="console",
+            enable_events=True,
+            semconv_stability_opt_in={OTELSemconvCategory.GEN_AI_LATEST_EXPERIMENTAL},
+        )
+    )
+
+    assert json.loads(str((record.log_record.attributes or {})["gen_ai.input.messages"])) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_raw_request_span_leaves_out_the_provider_body_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    contents: Final = [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": "QUJD"}}]}]
+
+    with provider.get_tracer(__name__).start_as_current_span("raw_gen_ai_request") as span:
+        OpenTelemetry(tracer_provider=provider).set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": "gemini"},
+                "additional_args": {"complete_input_dict": {"contents": contents}},
+                "original_response": '{"responseId": "r1"}',
+            },
+            None,
+        )
+
+    (raw,) = exporter.get_finished_spans()
+    assert set(raw.attributes or {}) == {"llm.gemini.responseId"} | (set() if strip else {"llm.gemini.contents"})
 
 
 class _ErrorLogRecorder(logging.Handler):

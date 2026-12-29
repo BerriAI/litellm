@@ -90,6 +90,7 @@ CALLBACK_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingProx
         "arize_success_sampling_rate": NotSecret("sampling rate"),
         "arize_error_sampling_rate": NotSecret("sampling rate"),
         "arize_otlp_protocol": NotSecret("transport protocol enum"),
+        "arize_project_name": NotSecret("project name"),
         "posthog_api_key": Unplanted(),
         "posthog_api_url": NotSecret("sink endpoint URL"),
         "wandb_api_key": Unplanted(),
@@ -153,15 +154,11 @@ DEPLOYMENT_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingPr
 REQUEST_BODY_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingProxyType(
     {
         "api_key": Secret("D1"),
-        "aws_access_key_id": Unplanted(),
-        "aws_secret_access_key": Unplanted(),
-        "aws_session_token": Unplanted(),
         "s3_access_key_id": Unplanted(),
         "s3_secret_access_key": Unplanted(),
         "valkey_password": Unplanted(),
         "databricks_client_secret": Unplanted(),
         "s3_encryption_key_id": NotSecret("KMS key identifier, not key material"),
-        "litellm_credential_name": NotSecret("name of a credentials table entry, not a credential"),
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
         "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),

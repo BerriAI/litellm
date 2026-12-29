@@ -4375,18 +4375,6 @@ class ComplexityRouter(CustomLogger):
 
         return resolve_structured_messages(messages=messages, request_kwargs=request_kwargs)
 
-    @staticmethod
-    def _extract_user_message_and_system_prompt(
-        messages: Sequence[Mapping[str, object]],
-    ) -> tuple[str | None, str | None]:
-        """
-        Deprecated: use _extract_current_ask_and_system_prompt instead.
-
-        Kept for backward compatibility. Returns the last real user ask (skipping tool results
-        and harness messages) and the last system prompt.
-        """
-        return _extract_current_ask_and_system_prompt(messages)
-
     def _reminder_markers_for_request(self, request_kwargs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
         if self.config.reminder_markers is not None:
             return self._reminder_markers

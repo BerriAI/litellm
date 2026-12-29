@@ -4459,6 +4459,32 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
         )
 
     @pytest.mark.asyncio
+    async def test_the_bill_skips_the_callbacks_the_key_and_the_create_header_disabled(self, local_model_cost_map):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+        create: Final = _identified_logging_obj(
+            CREATE_CALL_ID,
+            CREATOR_METADATA,
+            litellm_params={"proxy_server_request": {"headers": {"x-litellm-disable-callbacks": "Langfuse"}}},
+        )
+        create.standard_callback_dynamic_params["litellm_disabled_callbacks"] = ["datadog"]
+        await _background_create(passthrough_logging, logging_obj=create)
+
+        fetch.outcomes.put_nowait(Fetched(body=_stored_response("completed", True, RESPONSES_USAGE)))
+        await _poll_settled(creators)
+
+        (bill,) = rows.billed()
+        _assert_billed_to_the_creator(bill, rows.spend_rows()[0], await _reader_paid_spend())
+        disabled: Final = EnterpriseCallbackControls.get_disabled_callbacks(
+            bill.logging_obj.model_call_details["litellm_params"], bill.logging_obj.standard_callback_dynamic_params
+        )
+        assert set(disabled) == {"datadog", "langfuse"}
+
+    @pytest.mark.asyncio
     async def test_a_read_that_cannot_look_up_the_creator_bills_nobody_and_a_later_read_bills_the_creator_once(
         self, local_model_cost_map
     ):
@@ -4589,6 +4615,34 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
         monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
 
         assert await proxy_creator_logging_wiring(_creator_context(metadata)) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("logged_key", "wired_callbacks"),
+        [
+            pytest.param("jwt-session-alice", None, id="jwt_session_reads_no_key"),
+            pytest.param("cli-session-alice", ["langfuse"], id="cli_session_still_reads_its_key"),
+        ],
+    )
+    async def test_the_proxy_wiring_reads_no_creator_key_for_a_jwt_session(
+        self, monkeypatch, logged_key: str, wired_callbacks: list[str] | None
+    ):
+        key_cache: Final = UserApiKeyCache()
+        key_cache.set_cache(
+            AuthObject.virtual_key(logged_key),
+            UserAPIKeyAuth(
+                token=logged_key,
+                metadata={"logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": {}}]},
+            ),
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", key_cache)
+
+        wiring: Final = await proxy_creator_logging_wiring(
+            _creator_context({**CREATOR_METADATA, "user_api_key": logged_key})
+        )
+
+        assert (None if wiring is None else wiring.success_callbacks) == wired_callbacks
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
