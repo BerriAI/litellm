@@ -41,10 +41,12 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
@@ -61,6 +63,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
@@ -86,6 +89,7 @@ from litellm.proxy.common_request_processing import (
     cost_headers,
     create_response,
     proxy_exception_from_route_error,
+    refuse_response_vector_stores_the_key_may_not_use,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
@@ -113,9 +117,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     ROUTER_RESERVED_METADATA_FIELDS,
     add_guardrails_from_policy_engine,
+    caller_alias_target,
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
+    request_served_model,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
@@ -135,12 +142,14 @@ from litellm.responses.streaming_iterator import (
     GuardedResponsesWsFrame,
     ResponsesWsFrameGuard,
     ResponsesWsFrameRejection,
+    ResponsesWsModelCheck,
     is_warmup_response_create,
     responses_ws_error_frame,
     responses_ws_error_type,
     spawn_logging_task,
     turn_refusal_frame,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router import Router
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -148,6 +157,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.responses.main import DeleteResponseResult
+from litellm.types.router import Deployment
 from litellm.types.token_count import TokenCountSourceFields
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, CallTypes, TokenCountResponse
 from litellm.utils import get_base_model_from_metadata
@@ -159,6 +169,7 @@ router: Final = APIRouter()
 _RESPONSES_WS_CONFIG_VALUE_ADAPTER: Final[TypeAdapter[object | None]] = TypeAdapter(object | None)
 _DECODED_JSON: Final = TypeAdapter(object)
 _PROXY_SERVER_REQUEST_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_MODEL_GROUP_ALIAS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _RETRIEVE_QUERY_PARAMS: Final = tuple(sorted(RETRIEVE_INCLUDE_QUERY_KEYS | RETRIEVE_STREAM_QUERY_KEYS))
 _INPUT_ITEMS_QUERY_PARAMS: Final = tuple(sorted(INPUT_ITEMS_QUERY_KEYS))
 _RETRIEVE_QUERY_OPENAPI: Final = {
@@ -602,14 +613,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -847,6 +859,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -986,7 +999,9 @@ async def get_response(
 
     # Normal provider response flow
     data: Final[dict[str, object]] = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
+    read_settles_billing: Final = not carries_client_side_overrides(
+        data, serving_deployment=_serving_deployment(response_id, llm_router)
+    )
     data["response_id"] = response_id
     retrieve_extra_query: Final = _extra_query_with_query_params(
         data.get("extra_query"), request, _RETRIEVE_QUERY_PARAMS
@@ -1131,6 +1146,8 @@ _UntrackedResponseTracker: TypeAlias = Callable[[ResponsesAPIResponse], Awaitabl
 
 
 class _BackgroundCostCheck(Protocol):
+    async def is_tracked(self, response_id: str) -> bool: ...
+
     async def bill_from_deployment(
         self, response_id: str, track_untracked: _UntrackedResponseTracker | None = None
     ) -> _BilledCharge | None: ...
@@ -1141,6 +1158,13 @@ class _BackgroundCostCheck(Protocol):
         response: ResponsesAPIResponse,
         track_untracked: _UntrackedResponseTracker | None = None,
     ) -> _BilledCharge | None: ...
+
+
+def _serving_deployment(response_id: str, llm_router: Router | None) -> Deployment | None:
+    model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(response_id)
+    if llm_router is None or model_id is None:
+        return None
+    return llm_router.registry().deployment(model_id)
 
 
 def _background_cost_check() -> _BackgroundCostCheck | None:
@@ -1247,6 +1271,28 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The request's `background_options` replace the provider's, and
+    its completion window picks the rate the finished response is billed at. Only the scalar values of the options
+    the API defines are kept, so a nested value the client sent cannot stop the row from being stored and no other
+    key can be stored as the window."""
+    background_options: Final = requested_background_options(data)
+    if background_options is None:
+        return response
+    return response.model_copy(
+        update={
+            "background_options": {
+                key: value
+                for key, value in background_options.items()
+                if key in ("completion_window", "continuation_id")
+                and (value is None or isinstance(value, (str, int, float, bool)))
+            }
+        }
+    )
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1261,11 +1307,27 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
+    async def track_unfinished(unfinished: object) -> bool:
+        """Whether the cost poll will bill this job or a read already has. With the poll off nothing but a read
+        would, so the job is not left to it."""
+        cost_check: Final = _background_cost_check()
+        if not isinstance(unfinished, ResponsesAPIResponse) or cost_check is None or not PROXY_BATCH_POLLING_ENABLED:
+            return False
+        return await track_untracked(unfinished.id, unfinished) or await cost_check.is_tracked(unfinished.id)
+
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.settle_unfinished_background_response = track_unfinished
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1672,6 +1734,7 @@ def _proxy_response_id_security() -> ResponsesIDSecurity | None:
 _response_id_security_dep: Final = Depends(_proxy_response_id_security)
 
 
+@runtime_checkable
 class _ManagedFileAccess(Protocol):
     async def async_pre_call_hook(
         self,
@@ -1685,7 +1748,8 @@ class _ManagedFileAccess(Protocol):
 def _proxy_managed_files_hook() -> _ManagedFileAccess | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    return proxy_logging_obj.get_proxy_hook("managed_files")
+    managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+    return managed_files if isinstance(managed_files, _ManagedFileAccess) else None
 
 
 _managed_files_hook_dep: Final = Depends(_proxy_managed_files_hook)
@@ -1955,8 +2019,18 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    from litellm.proxy.proxy_server import proxy_config
+
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        request.headers.get("user-agent", ""), "drop_params" in data, proxy_config
+    )
     counted_fields: Final = {
-        name: data[name] for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS) if name in data
+        **{
+            name: data[name]
+            for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS)
+            if name in data
+        },
+        **({"drop_params": True} if auto_drop_params else {}),
     }
     token_fields: Final = resolve_counted_tool_fields(counted_fields, llm_router, user_api_key_dict.team_id)
     if isinstance(token_fields, ProxyException):
@@ -1985,6 +2059,14 @@ async def _responses_input_tokens(
                 param=str(e.errors(include_url=False)[0]["loc"][0]),
                 code=None,
                 body_call_id=body_call_id,
+            ),
+            litellm_call_id,
+            model_name,
+        )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
             ),
             litellm_call_id,
             model_name,
@@ -2122,7 +2204,9 @@ async def cancel_response(
 
     # Normal provider response flow
     data: Final = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
+    read_settles_billing: Final = not carries_client_side_overrides(
+        data, serving_deployment=_serving_deployment(response_id, llm_router)
+    )
     data["response_id"] = response_id
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
@@ -2176,6 +2260,16 @@ def _resolve_responses_ws_session_limit_seconds() -> float:
         return default
 
 
+_RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
+    {
+        "response.create",
+        "content_part_buffer.create",
+        "content_part_buffer.append",
+        "content_part_buffer.delete",
+    }
+)
+
+
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
@@ -2203,10 +2297,13 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
 
-    if first_event is None or first_event.get("type") != "response.create":
+    first_type: Final = first_event.get("type") if first_event is not None else None
+    if not isinstance(first_type, str) or first_type not in _RESPONSES_WS_FIRST_FRAME_TYPES:
         await websocket.send_text(
             responses_ws_error_frame(
-                400, "invalid_request_error", "First message must be a response.create JSON object."
+                400,
+                "invalid_request_error",
+                "First message must be a response.create or content_part_buffer JSON object.",
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")
@@ -2237,6 +2334,20 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
         return None
     nested: Final = first_event.get("response")
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
+
+
+def _is_response_create(first_message: str) -> bool:
+    first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    return first_event is not None and first_event.get("type") == "response.create"
+
+
+async def _release_admission_budget_hold(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A socket that opens with a buffer event starts no turn, so nothing would settle the budget its admission
+    reserved until it closes. Every turn it runs later charges its cost directly, like the turns after the first."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+    user_api_key_dict.budget_reservation = None  # rebind-ok: the released hold must not reach the turn's metadata
 
 
 def _none_unless(*kinds: type[object]) -> BeforeValidator:
@@ -2278,11 +2389,35 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
+def _ws_pre_call_request(
+    websocket: WebSocket, model: str, turn: Mapping[str, object] = MappingProxyType({})
+) -> Request:
+    scope: Final[dict[str, object]] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/responses",
+        "headers": list(websocket.scope.get("headers") or []),
+        "client": websocket.scope.get("client"),
+    }
+    request: Final = Request(scope=scope)
+    request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
+    body: Final = json.dumps({**turn, "model": model}).encode()
+
+    async def return_body() -> bytes:
+        return body
+
+    request.body = return_body
+    return request
+
+
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
     model: str,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
+    *,
+    sub_call: bool = False,
+    turn: Mapping[str, object] = MappingProxyType({}),
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
@@ -2295,7 +2430,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         user_custom_auth,
     )
 
-    request_data: Final[dict[str, object]] = {"model": model}
+    request_data: Final[dict[str, object]] = {**turn, "model": model}
     route: Final = request.scope.get("path") or "/v1/responses"
     if master_key is None and not (
         general_settings.get("enable_jwt_auth", False)
@@ -2318,10 +2453,12 @@ async def _enforce_responses_ws_first_frame_model_auth(
         request=request,
         request_data=request_data,
         route=route,
+        sub_call=sub_call,
     )
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])
+_MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
@@ -2399,6 +2536,23 @@ async def _refuse_s3_media_this_proxy_bars(data: Mapping[str, object], user_api_
     )
 
 
+async def _refuse_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await refuse_response_vector_stores_the_key_may_not_use(
+        data, user_api_key_dict, proxy_logging_obj.get_proxy_hook("managed_files")
+    )
+
+
+async def _managed_file_ids_the_key_may_read(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
+) -> Mapping[str, Mapping[str, str]]:
+    mapped: Final = await _with_managed_file_id_mapping(data, managed_files, user_api_key_dict)
+    return _MODEL_FILE_ID_MAPPING.validate_python(mapped.get(MODEL_FILE_ID_MAPPING_FIELD) or {})
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2409,6 +2563,10 @@ def _responses_ws_frame_guard(
     refuse_s3_media: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_s3_media_this_proxy_bars
     ),
+    refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_vector_stores_the_key_may_not_use
+    ),
+    managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2483,6 +2641,10 @@ def _responses_ws_frame_guard(
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
+            model_file_id_mapping: Final = await _managed_file_ids_the_key_may_read(
+                {**body, "model": model}, user_api_key_dict, managed_files()
+            )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2524,9 +2686,95 @@ def _responses_ws_frame_guard(
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            model_file_id_mapping=model_file_id_mapping,
         )
 
     return guard
+
+
+def _caller_model_group_alias(router_settings: Mapping[str, object] | None) -> Mapping[str, object]:
+    aliases: Final = router_settings.get("model_group_alias") if router_settings is not None else None
+    return _MODEL_GROUP_ALIAS_ADAPTER.validate_python(aliases) if isinstance(aliases, Mapping) else MappingProxyType({})
+
+
+def _has_string_target(aliases: Mapping[str, object], name: str) -> bool:
+    return isinstance(aliases.get(name, ""), str)
+
+
+def _served_group(
+    name: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    router_aliases: Mapping[str, object],
+    llm_router: Router | None,
+) -> str | None:
+    staged: Final = resolve_model_group_alias(caller_group_alias, name) or name
+    if not _has_string_target(litellm.model_alias_map, caller_alias_target(staged, user_api_key_dict, llm_router)):
+        return None
+    served: Final = request_served_model(staged, user_api_key_dict, caller_group_alias, llm_router)
+    return resolve_model_group_alias(router_aliases, served) or served
+
+
+async def _turn_model_refusal(
+    websocket: WebSocket,
+    model: str,
+    turn: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    llm_router: Router | None,
+) -> ProxyException | None:
+    from litellm.proxy.auth.auth_exception_handler import (
+        _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
+    )
+    from litellm.proxy.proxy_server import current_general_settings
+
+    routed: Final = resolve_model_group_alias(caller_group_alias, model) or model
+    try:
+        await _enforce_responses_ws_first_frame_model_auth(
+            request=_ws_pre_call_request(websocket, routed, turn),
+            model=routed,
+            user_api_key_dict=user_api_key_dict.model_copy(),
+            llm_router=llm_router,
+            sub_call=True,
+            turn=turn,
+        )
+    except Exception as refusal:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and the turn answers with the refusal HTTP gives
+        return _as_proxy_exception(refusal, current_general_settings())
+    return None
+
+
+def _router_aliases(llm_router: Router | None) -> Mapping[str, object]:
+    return llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
+
+
+def _socket_model_check(
+    websocket: WebSocket,
+    opened_as: str,
+    routed_as: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    llm_router: Router | None,
+) -> ResponsesWsModelCheck:
+    opening_aliases: Final = _router_aliases(llm_router)
+    group: Final = (
+        resolve_model_group_alias(opening_aliases, routed_as) or routed_as
+        if isinstance(routed_as, str)
+        else _served_group(opened_as, user_api_key_dict, caller_group_alias, opening_aliases, llm_router)
+    )
+
+    async def is_socket_model(name: str, turn: Mapping[str, object]) -> bool | ProxyException:
+        if (
+            group is None
+            or _served_group(name, user_api_key_dict, caller_group_alias, _router_aliases(llm_router), llm_router)
+            != group
+        ):
+            return False
+        refusal: Final = await _turn_model_refusal(
+            websocket, name, turn, user_api_key_dict, caller_group_alias, llm_router
+        )
+        return True if refusal is None else refusal
+
+    return is_socket_model
 
 
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
@@ -2851,6 +3099,7 @@ async def _responses_websocket_session(
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
+        prisma_client,
         proxy_config,
         proxy_logging_obj,
         user_api_base,
@@ -2873,24 +3122,7 @@ async def _responses_websocket_session(
         "first_message": first_message,
     }
 
-    # Construct a synthetic Request for pre-call processing
-    headers_list: Final = list(websocket.scope.get("headers") or [])
-    scope: Final[dict[str, object]] = {
-        "type": "http",
-        "method": "POST",
-        "path": "/v1/responses",
-        "headers": headers_list,
-        "client": websocket.scope.get("client"),
-    }
-    request: Final = Request(scope=scope)
-    request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
-
-    _body_bytes: Final = json.dumps({"model": resolved_model}).encode()
-
-    async def return_body():
-        return _body_bytes
-
-    request.body = return_body
+    request: Final = _ws_pre_call_request(websocket, resolved_model)
 
     # Phase 1: pre-call processing (auth, guardrails, rate limits)
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -2902,6 +3134,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,
@@ -2919,6 +3153,17 @@ async def _responses_websocket_session(
             user_api_base=user_api_base,
             route_type="_aresponses_websocket",
             skip_guardrails=True,
+        )
+        router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+            user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+        )
+        socket_model_check: Final = _socket_model_check(
+            websocket,
+            resolved_model,
+            data.get("model"),
+            user_api_key_dict,
+            _caller_model_group_alias(router_settings),
+            llm_router,
         )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
@@ -2952,6 +3197,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
+        responses_ws_socket_model_check=socket_model_check,
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

@@ -308,6 +308,8 @@ export const useMcpOAuthFlow = ({
     // an edit-page authorization. Bail out without clearing RESULT_KEY so the matching
     // instance can still process it.
     if (flowState?.flowSource !== flowSource) {
+      // A partial view cannot start a sign-in, so one the whole view left is dropped, not exchanged by a later form.
+      if (flowSource === "edit-partial-view" && flowState?.flowSource === "edit") clearStoredFlow();
       processingRef.current = false;
       return;
     }

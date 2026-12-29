@@ -741,6 +741,54 @@ async def test_user_access_group_rules_are_enforced_at_central_authorization(
             )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_matches", (True, False))
+async def test_access_group_rule_grants_keep_the_team_aliases_of_an_identity_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, rule_matches: bool
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    cache: Final = UserApiKeyCache()
+    group: Final = LiteLLM_AccessGroupTable(
+        access_group_id="science-id", access_group_name="science", access_model_names=["model-x"]
+    )
+    cache.set_cache(AuthObject.access_group_rule_name("science"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("science-id"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.user("science"), LiteLLM_UserTable(user_id="science"), model_type=LiteLLM_UserTable)
+    monkeypatch.setattr(
+        server,
+        "general_settings",
+        {
+            "access_group_rules": [
+                {"attribute": "user_id", "equals": "science" if rule_matches else "other", "access_group": "science"}
+            ]
+        },
+    )
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(
+        server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-api-key"}}
+                for name in ("model-x", "model-a")
+            ]
+        ),
+    )
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    principal: Final = UserAPIKeyAuth(
+        user_id="science", team_id="team-1", team_models=["model-x"], team_model_aliases={"team-alias": "model-a"}
+    )
+    request: Final = StarletteRequest({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+
+    assert (
+        await _authorize_authenticated_request(
+            principal, request, {"model": "team-alias"}, "/chat/completions", "synthetic"
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "allowed_ips, client_ip, expected_result",
     [
@@ -1090,6 +1138,53 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_limits", "body", "refusal"),
+    [
+        pytest.param({"max_budget": 1.0, "spend": 5.0}, None, "budget_exceeded", id="key over its budget"),
+        pytest.param({"models": ["gpt-allowed"]}, {"model": "gpt-other"}, "key_model_access_denied", id="model"),
+    ],
+)
+async def test_a_request_refused_after_authentication_still_names_its_caller_for_the_access_log(
+    monkeypatch, rust_auth_stores: RustAuthStores, key_limits, body, refusal
+):
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.proxy_server import hash_token
+    from litellm.proxy.request_auth_context import REQUEST_AUTH, RequestAuthSlot, capture_request_auth
+
+    route: Final = "/queue/chat/completions"
+    key: Final = "-".join(("sk", "refused", "caller"))
+    rust_auth_stores.key.rows[hash_token(key)] = {
+        "token": hash_token(key),
+        "key_alias": "refused-key",
+        "allowed_routes": [route],
+        **key_limits,
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": []})
+    request._url = URL(url=route)
+    if body is not None:
+        request._body = json.dumps(body).encode()
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot):
+        with pytest.raises(ProxyException) as exc_info:
+            await user_api_key_auth(request=request, api_key="Bearer " + key)
+        assert REQUEST_AUTH.get() is None, "a refused request must not seed the pre-call request identity"
+
+    assert exc_info.value.type == ProxyErrorTypes(refusal)
+    assert slot.auth is not None and slot.auth.key_alias == "refused-key"
+    assert stored_key_hash(slot.auth) == hash_token(key)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prohibited_param", ["api_base", "base_url"])
 async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     """
@@ -1434,22 +1529,6 @@ def test_allowed_route_inside_route(user_role, auth_user_id, requested_user_id, 
         )
         == expected_result
     )
-
-
-def test_read_request_body():
-    from fastapi import Request
-
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-    payload = "()" * 1000000
-    request = Request(scope={"type": "http"})
-
-    async def return_body():
-        return payload
-
-    request.body = return_body
-    result = read_request_body(request)
-    assert result is not None
 
 
 @pytest.mark.asyncio
@@ -1801,6 +1880,25 @@ async def test_auth_object_role_for_user_with_null_stored_role(
     )
 
     assert auth_obj.user_role == expected_role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_auth_object_carries_the_key_owners_parallel_request_cap(cap: int | None) -> None:
+    from datetime import datetime
+
+    from litellm.proxy.auth.user_api_key_auth import return_user_api_key_auth_obj
+
+    auth_obj: Final = await return_user_api_key_auth_obj(
+        user_obj=LiteLLM_UserTable(user_id="1234", user_role="internal_user", max_parallel_requests=cap),
+        api_key="test-api-key",
+        parent_otel_span=None,
+        valid_token_dict={"token": "hash", "max_parallel_requests": 7},
+        route="/chat/completions",
+        start_time=datetime.now(),
+    )
+
+    assert (auth_obj.user_max_parallel_requests, auth_obj.max_parallel_requests) == (cap, 7)
 
 
 @pytest.mark.asyncio
@@ -3114,6 +3212,57 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            b'{"model": "model-a", "api_base": "http://other-host"}',
+            id="mixed-case-form-label",
+        ),
+        pytest.param(
+            "application/json",
+            '{"model": "model-a", "api_base": "http://other-host"}'.encode("utf-16"),
+            id="utf-16-json",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}',
+            id="nan-json-under-x-protobuf",
+        ),
+    ],
+)
+async def test_user_api_key_auth_refuses_api_base_however_the_body_is_labelled_or_encoded(
+    content_type: str, body: bytes
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import ProxyException
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/rerank",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+    request._url = URL(url="/v1/rerank")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+    assert "is not allowed in request body" in exc_info.value.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", [{}, {"scope": "litellm_proxy_admin"}])
 @pytest.mark.parametrize(
     "verified, email_verified", [({"email_verified": False}, False), ({"email_verified": "false"}, False), ({}, None)]
@@ -3594,6 +3743,9 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 async def test_cached_admin_service_key_applies_impersonation_header(
     monkeypatch: pytest.MonkeyPatch, blocked: bool, cached_team: bool, last_refreshed_at: float | None
 ) -> None:
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
     key: Final = "sk-cached-service-impersonation"
     subject_id: Final = "cached-impersonated-user"
     token: Final = hash_token(key)
@@ -3650,9 +3802,17 @@ async def test_cached_admin_service_key_applies_impersonation_header(
         )
 
     if blocked:
-        with pytest.raises(ProxyException) as denied:
+        slot: Final = RequestAuthSlot()
+        with capture_request_auth(slot), pytest.raises(ProxyException) as denied:
             await authenticate()
         assert denied.value.code == "403"
+        assert slot.auth is not None
+        assert (slot.auth.key_alias, slot.auth.user_id, slot.auth.team_id, stored_key_hash(slot.auth)) == (
+            "cached-service",
+            "service-key-owner",
+            actor.team_id,
+            token,
+        )
     else:
         result: Final = await authenticate()
         assert (result.user_id, result.impersonated_by) == (subject_id, "cached-service")

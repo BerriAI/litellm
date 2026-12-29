@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from typing_extensions import ReadOnly
@@ -20,8 +21,10 @@ from typing_extensions import ReadOnly
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
+    assistant_content_in_written_order,
     convert_to_anthropic_tool_result,
     create_anthropic_image_param,
     select_anthropic_content_block_type_for_file,
@@ -61,6 +64,13 @@ ANTHROPIC_VERSION: Final = "2023-06-01"
 _CLAUDE_MODEL_PREFIXES: Final = (
     "claude-",
     "claude_",
+)
+
+_CORTEX_MESSAGES_ROUTE: Final = "cortex/v1/messages"
+_CORTEX_CHAT_COMPLETIONS_ROUTE: Final = "cortex/v1/chat/completions"
+_CORTEX_ENDPOINT_SUFFIXES: Final = (
+    f"/{_CORTEX_MESSAGES_ROUTE}",
+    f"/{_CORTEX_CHAT_COMPLETIONS_ROUTE}",
 )
 
 
@@ -109,6 +119,20 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
+    parts: Final = urlsplit(api_base)
+    normalized_path: Final = parts.path.rstrip("/")
+    matched_suffix: Final = next(
+        (suffix for suffix in _CORTEX_ENDPOINT_SUFFIXES if normalized_path.endswith(suffix)),
+        None,
+    )
+    if matched_suffix is None:
+        return None
+    base_path: Final = normalized_path.removesuffix(matched_suffix).rstrip("/")
+    rewritten_path: Final = f"{base_path}/{route}"
+    return urlunsplit((parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment))
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -205,21 +229,36 @@ def _convert_tool_result_to_anthropic(
     return {**converted, "cache_control": cache_control}
 
 
-def _signed_thinking_blocks(msg: object) -> list[dict[str, object]]:  # mutable-ok: JSON wire blocks
+def _replayable_thinking_blocks(msg: object) -> tuple[Mapping[str, object], ...]:
     """The assistant turn's thinking blocks that can legally be echoed back.
 
     Only signed blocks round-trip: Cortex rejects a thinking block whose signature is
     missing, which is what an unsigned block from a non-thinking turn would produce.
     """
-    blocks: Final = msg.get("thinking_blocks") if isinstance(msg, dict) else getattr(msg, "thinking_blocks", None)
+    fields: Final = as_str_mapping(msg) or {
+        name: getattr(msg, name, None) for name in ("thinking_blocks", "provider_specific_fields")
+    }
+    blocks: Final = with_forwarded_text_offsets(fields, fields.get("thinking_blocks"))
     if not isinstance(blocks, list):
-        return []
+        return ()
     mappings: Final = tuple(filter(None, map(as_str_mapping, blocks)))
+    return tuple(block for block in mappings if block.get("signature") or block.get("type") == "redacted_thinking")
+
+
+def _signed_thinking_blocks(msg: object) -> list[dict[str, object]]:  # mutable-ok: JSON wire blocks
     return [
-        {key: value for key, value in block.items() if key != "index"}
-        for block in mappings
-        if block.get("signature") or block.get("type") == "redacted_thinking"
+        {key: value for key, value in block.items() if key not in ("index", "text_offset")}
+        for block in _replayable_thinking_blocks(msg)
     ]
+
+
+def _thinking_and_text_in_written_order(
+    msg: object, content: object
+) -> list[dict[str, object]] | None:  # mutable-ok: JSON wire blocks
+    written: Final = assistant_content_in_written_order(
+        {"content": content, "thinking_blocks": _replayable_thinking_blocks(msg)}
+    )
+    return None if written is None else [dict(part) for part in written]
 
 
 def _clean_input_schema(schema: object) -> object:
@@ -268,10 +307,13 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        api_base = self._get_api_base(api_base, optional_params)
-        if is_snowflake_claude_model(model):
-            return join_api_base(api_base, "cortex/v1/messages")
-        return join_api_base(api_base, "cortex/v1/chat/completions")
+        route: Final = _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
+        if api_base:
+            rewritten_url: Final = _rewrite_full_cortex_endpoint_url(api_base, route)
+            if rewritten_url is not None:
+                return rewritten_url
+        resolved_base: Final = self._get_api_base(api_base, optional_params)
+        return join_api_base(resolved_base, route)
 
     def validate_environment(
         self,
@@ -369,9 +411,12 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                     msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
                 )
                 thinking_blocks = _signed_thinking_blocks(msg)
+                written_order = _thinking_and_text_in_written_order(msg, content)
                 if tool_calls:
-                    content_blocks: list[dict[str, object]] = list(thinking_blocks)  # mutable-ok: JSON wire blocks
-                    if content:
+                    content_blocks: list[dict[str, object]] = [  # mutable-ok: JSON wire blocks
+                        *(written_order or thinking_blocks)
+                    ]
+                    if content and written_order is None:
                         content_blocks.append({"type": "text", "text": content})
                     for tc in iter_items(tool_calls):
                         func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
@@ -393,6 +438,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                             }
                         )
                     conversation.append({"role": "assistant", "content": content_blocks})
+                elif written_order is not None:
+                    conversation.append({"role": "assistant", "content": written_order})
                 elif thinking_blocks:
                     thinking_content = (
                         [
@@ -479,7 +526,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
-            "messages": messages,
+            "messages": [without_text_offsets(message) for message in messages],
             "stream": stream,
             **optional_params,
             **extra_body,

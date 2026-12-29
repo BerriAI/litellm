@@ -16,7 +16,7 @@ export function DeploymentMountedProvider({
   rules,
   value,
   children,
-}: PropsWithChildren<{ rules: Map<string, FieldValidation> | null; value: MountedFormContextValue }>) {
+}: PropsWithChildren<{ rules: Map<string, FieldValidation>; value: MountedFormContextValue }>) {
   return (
     <MountedValidationProvider value={rules}>
       <MountedFormProvider value={value}>{children}</MountedFormProvider>

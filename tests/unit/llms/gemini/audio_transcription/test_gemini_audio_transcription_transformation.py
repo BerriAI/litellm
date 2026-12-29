@@ -123,6 +123,32 @@ class TestGetCompleteUrl:
         )
         assert url == "http://localhost:8080/v1beta/interactions"
 
+    @pytest.mark.parametrize(
+        ("api_base", "expected_url"),
+        [
+            ("https://my-proxy.example.com/v1beta", "https://my-proxy.example.com/v1beta/interactions"),
+            ("https://my-proxy.example.com/v1beta/", "https://my-proxy.example.com/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini/v1beta", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://my-proxy.example.com/v1alpha", "https://my-proxy.example.com/v1alpha/interactions"),
+            ("https://my-proxy.example.com/v1", "https://my-proxy.example.com/v1/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini/", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://v1beta.example.com", "https://v1beta.example.com/v1beta/interactions"),
+        ],
+    )
+    @respx.mock
+    def test_api_base_carrying_an_api_version_is_not_given_a_second_one(self, api_base, expected_url):
+        route = respx.post(expected_url).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+        response = litellm.transcription(
+            model="gemini/gemini-3.5-transcribe",
+            file=("call.wav", AUDIO_BYTES, "audio/wav"),
+            api_base=api_base,
+            api_key="test-key",
+            num_retries=0,
+        )
+        assert route.call_count == 1
+        assert response.text == COMPLETED_RESPONSE["steps"][0]["content"][0]["text"]
+
 
 class TestTransformRequest:
     def test_builds_json_interaction_request(self, config):

@@ -66,7 +66,7 @@ class AmazonCohereConfig(AmazonInvokeConfig, CohereChatConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        return CohereChatConfig.map_openai_params(
+        return CohereChatConfig.map_params_cohere_v1_can_send(
             self,
             non_default_params=non_default_params,
             optional_params=optional_params,

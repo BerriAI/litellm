@@ -21,6 +21,7 @@ import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useMode
 const editViewMocks = vi.hoisted(() => ({
   onSubmit: undefined as ((v: Record<string, any>) => Promise<void>) | undefined,
   editingMemberKeyAsTeamAdmin: undefined as boolean | undefined,
+  isViewOnly: undefined as boolean | undefined,
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }), usePathname: () => "/ui/alerts" }));
@@ -33,12 +34,15 @@ vi.mock("./key_edit_view", () => ({
   KeyEditView: ({
     onSubmit,
     editingMemberKeyAsTeamAdmin,
+    isViewOnly,
   }: {
     onSubmit: (v: Record<string, any>) => Promise<void>;
     editingMemberKeyAsTeamAdmin?: boolean;
+    isViewOnly?: boolean;
   }) => {
     editViewMocks.onSubmit = onSubmit;
     editViewMocks.editingMemberKeyAsTeamAdmin = editingMemberKeyAsTeamAdmin;
+    editViewMocks.isViewOnly = isViewOnly;
     return <div data-testid="key-edit-view-stub" />;
   },
 }));
@@ -1019,6 +1023,16 @@ describe("KeyInfoView", () => {
       await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
       expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
       expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
+    });
+
+    it.each([true, false])("opens the edit form as view only %s for an admin session that is", async (isViewOnly) => {
+      vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin", isViewOnly });
+
+      await renderAndOpenSettingsTab();
+
+      await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+      expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+      expect(editViewMocks.isViewOnly).toBe(isViewOnly);
     });
 
     it("should show the Edit Settings button when the user is the key owner", async () => {
