@@ -1378,6 +1378,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._close_open_reasoning()
         elif self.sent_content_part_added_event:
             self._close_open_message()
+        self.sent_output_item_added_event = False
 
     def _close_open_reasoning(self) -> None:
         self._queue_reasoning_done_events()
@@ -1802,7 +1803,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not chunk.choices:
             return
         delta: Final = chunk.choices[0].delta
-        opens_on_finish: Final = chunk.choices[0].finish_reason is not None and self._compaction_summary is None
+        opens_on_finish: Final = (
+            chunk.choices[0].finish_reason is not None
+            and self._compaction_summary is None
+            and not self._code_interpreter_calls_added
+        )
         if not opens_on_finish and not _delta_carries_output(delta):
             return
 

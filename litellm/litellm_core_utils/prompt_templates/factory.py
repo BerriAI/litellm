@@ -2594,6 +2594,46 @@ def _server_step_positions(positions: object) -> Mapping[str, tuple[int, int]]:
         return MappingProxyType({})
 
 
+def _is_client_tool_use(block: object) -> bool:
+    return message_field(block, "type") == "tool_use"
+
+
+def _belongs_to_one_of(block: object, step_ids: frozenset[str]) -> bool:
+    return any(
+        isinstance(ref, str) and ref in step_ids
+        for ref in (message_field(block, "id"), message_field(block, "tool_use_id"))
+    )
+
+
+def _with_client_tool_uses_after_run_steps(
+    blocks: Sequence[AnthropicMessagesAssistantMessageValues],
+) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
+    """
+    Claude's client tool calls end a turn after every hosted step that already
+    ran in it, so a call the history lists ahead of a step and its result goes
+    back after them. A hosted step that has not run yet keeps its place, since
+    Anthropic runs it only after the client answers.
+    """
+    run_step_ids: Final = frozenset(
+        tool_use_id
+        for block in blocks
+        if str(message_field(block, "type") or "").endswith("_tool_result")
+        and isinstance(tool_use_id := message_field(block, "tool_use_id"), str)
+    )
+    run_step_places: Final = tuple(
+        index for index, block in enumerate(blocks) if _belongs_to_one_of(block, run_step_ids)
+    )
+    if not run_step_places:
+        return tuple(blocks)
+    last_run_step: Final = run_step_places[-1]
+    moved: Final = tuple(block for block in blocks[:last_run_step] if _is_client_tool_use(block))
+    return (
+        *(block for block in blocks[: last_run_step + 1] if not _is_client_tool_use(block)),
+        *moved,
+        *blocks[last_run_step + 1 :],
+    )
+
+
 def _runs_claude_code(group: Sequence[_AnthropicToolInvokeItem]) -> bool:
     from litellm.types.llms.anthropic import CLAUDE_CODE_EXECUTION_TOOL_NAMES
 
@@ -4675,7 +4715,9 @@ def anthropic_messages_pt(
                             "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
                         ),
                         *carried_late_results,
-                        *_without_repeated_thinking(rest_of_turn, _thinking_identity),
+                        *_with_client_tool_uses_after_run_steps(
+                            _without_repeated_thinking(rest_of_turn, _thinking_identity)
+                        ),
                     ],
                 }
             )

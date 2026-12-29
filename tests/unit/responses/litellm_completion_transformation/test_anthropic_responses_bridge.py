@@ -4582,6 +4582,10 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
     ], "the stored turn holds the query of the search this result-only response finishes"
 
 
+_SECOND_CODE_EXECUTION_USE: Final = {**_CODE_EXECUTION_USE, "id": "srvtoolu_run_again"}
+_SECOND_CODE_EXECUTION_RESULT: Final = {**_CODE_EXECUTION_RESULT, "tool_use_id": "srvtoolu_run_again"}
+
+
 def _thinking(signature: str) -> dict[str, str]:
     return {"type": "thinking", "thinking": f"thought {signature}", "signature": signature}
 
@@ -4683,8 +4687,32 @@ def test_a_resent_reply_that_runs_code_reaches_claude_in_the_order_it_was_writte
             _CODE_EXECUTION_ANSWER,
         ),
         (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _SECOND_CODE_EXECUTION_USE,
+            _SECOND_CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _SECOND_CODE_EXECUTION_USE,
+            _SECOND_CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
     ],
-    ids=["step_between_thinking", "text_on_both_sides_of_the_step", "no_thinking_after_the_step", "step_then_answer"],
+    ids=[
+        "step_between_thinking",
+        "text_on_both_sides_of_the_step",
+        "no_thinking_after_the_step",
+        "step_then_answer",
+        "two_steps_in_a_row_between_thinking",
+        "two_steps_in_a_row_then_thinking",
+    ],
 )
 def test_a_streamed_claude_reply_that_thinks_and_runs_code_streams_the_items_it_completes_with(
     respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...]
@@ -5028,6 +5056,50 @@ async def test_a_previous_response_id_turn_that_replays_a_claude_code_step_reads
         return prisma_client.db.queries
 
     assert await spend_log_reads(code_turn) == await spend_log_reads(plain_turn)
+
+
+@pytest.mark.parametrize("step_listed_first", [False, True], ids=["function_call_first", "code_step_first"])
+def test_a_resent_reply_with_a_code_step_and_a_client_tool_call_ends_its_claude_turn_on_the_tool_call(
+    respx_mock: respx.MockRouter, step_listed_first: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Sunny, and 2**100 is large."})
+    )
+    code_step: Final = {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_run",
+        "code": "python3 -c 'print(2**100)'",
+        "container_id": "cntr_run",
+        "status": "completed",
+        "outputs": [{"type": "logs", "logs": "1267650600228229401496703205376\n"}],
+    }
+    function_call: Final = {
+        "type": "function_call",
+        "call_id": "toolu_weather",
+        "name": "get_weather",
+        "arguments": '{"city": "Tokyo"}',
+    }
+
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "Compute 2**100 and check the weather in Tokyo."},
+            *((code_step, function_call) if step_listed_first else (function_call, code_step)),
+            {"type": "function_call_output", "call_id": "toolu_weather", "output": "sunny"},
+        ],
+        tools=[
+            _CODE_INTERPRETER,
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+        ],
+        api_key="mock_api_key",
+    )
+
+    assistant_turn: Final = json.loads(route.calls.last.request.content)["messages"][1]["content"]
+    assert [block["type"] for block in assistant_turn] == [
+        "server_tool_use",
+        "bash_code_execution_tool_result",
+        "tool_use",
+    ], "Anthropic needs the client tool call last, with its result in the next user turn"
 
 
 def test_a_client_field_named_like_the_bridges_own_argument_reaches_claude_without_a_500(
