@@ -2554,7 +2554,7 @@ class _OrgMemberTables:
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
-            litellm_budgettable=SimpleNamespace(create=self._create_budget),
+            litellm_budgettable=SimpleNamespace(create=self._create_budget, delete=self._delete_budget),
             litellm_usertable=SimpleNamespace(
                 find_unique=AsyncMock(return_value=None), find_many=AsyncMock(return_value=[])
             ),
@@ -2621,6 +2621,9 @@ class _OrgMemberTables:
     async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
         self.budgets = (*self.budgets, (cast(str, data["budget_id"]), cast(float, data["max_budget"])))
         return SimpleNamespace(**data)
+
+    async def _delete_budget(self, where: dict[str, str]) -> None:
+        self.budgets = tuple(budget for budget in self.budgets if budget[0] != where["budget_id"])
 
     @asynccontextmanager
     async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
@@ -2850,14 +2853,16 @@ async def test_a_negative_member_budget_is_refused_before_the_user_is_created(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("connections", (1, 8), ids=("one connection", "eight connections"))
 @pytest.mark.parametrize(
     ("failure", "users_left"),
     (("outage", []), ("user", []), ("membership outage", ["newcomer"])),
     ids=("the budget", "the user", "the membership"),
 )
 async def test_a_new_user_stays_only_when_the_membership_is_what_failed(
-    monkeypatch: pytest.MonkeyPatch, failure: str, users_left: list[str]
+    monkeypatch: pytest.MonkeyPatch, failure: str, users_left: list[str], connections: int
 ) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"postgresql://db:5432/litellm?connection_limit={connections}")
     tables: Final = _FailingOrgMemberTables(users=(), failure=failure)
 
     with pytest.raises(ProxyException):
@@ -2894,7 +2899,7 @@ class _OneConnectionOrgMemberTables(_OrgMemberTables):
 async def test_a_new_user_with_a_budget_is_added_when_prisma_has_one_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:password@db:5432/litellm?connection_limit=1&pool_timeout=60")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db:5432/litellm?connection_limit=1&pool_timeout=60")
     tables: Final = _OneConnectionOrgMemberTables(users=())
 
     await _add_org_members(

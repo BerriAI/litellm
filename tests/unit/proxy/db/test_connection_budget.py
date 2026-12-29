@@ -83,7 +83,7 @@ def test_the_ledger_writer_reserve_is_carved_out_of_the_limit(total: int, python
     ids=["one", "the_last_one_wins", "other_params_only", "no_params"],
 )
 def test_the_prisma_limit_is_read_back_from_the_url(query: str, expected: int | None) -> None:
-    assert prisma_connection_limit(f"postgresql://user:password@db:5432/litellm{query}") == expected
+    assert prisma_connection_limit(f"postgresql://db:5432/litellm{query}") == expected
 
 
 def test_prisma_params_carry_prisma_share() -> None:

@@ -57,7 +57,6 @@ from litellm.proxy.db.connection_budget import prisma_connection_limit
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
-    validate_budget_amounts,
 )
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -1566,19 +1565,27 @@ async def _saved_member_budget(
         yield OrganizationMembershipRepository(prisma_client), MappingProxyType({})
         return
 
+    budget_id: Final = str(uuid.uuid4())
+    budget: Final = BudgetNewRequest(budget_id=budget_id, max_budget=member_budget.max_budget)
+    linked: Final = MappingProxyType({"budget_id": budget_id})
+    if creates_user and prisma_connection_limit(os.environ.get("DATABASE_URL", "")) == 1:
+        # An open transaction would hold the only connection, and creating the user needs one
+        await new_budget(budget_obj=budget, user_api_key_dict=member_budget.created_by)
+        try:
+            yield OrganizationMembershipRepository(prisma_client), linked
+        except Exception:
+            await BudgetRepository(prisma_client).table.delete(where={"budget_id": budget_id})
+            raise
+        return
+
     async with (
         _NEW_USER_ADD_SLOT if creates_user else nullcontext(),
         _MEMBER_ADD_SLOTS,
         prisma_client.db.tx(max_wait=_MEMBER_ADD_MAX_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx,
     ):
         transaction: Final = TransactionDatabase(tx)
-        budget_id: Final = str(uuid.uuid4())
-        await new_budget(
-            budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=member_budget.max_budget),
-            user_api_key_dict=member_budget.created_by,
-            transaction=transaction,
-        )
-        yield OrganizationMembershipRepository(transaction), MappingProxyType({"budget_id": budget_id})
+        await new_budget(budget_obj=budget, user_api_key_dict=member_budget.created_by, transaction=transaction)
+        yield OrganizationMembershipRepository(transaction), linked
 
 
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
@@ -1904,8 +1911,7 @@ async def add_member_to_organization(
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
 
-    member_budget is undone when the member is not added. A new user is created once the budget is saved, or before it
-    when Prisma has one connection, because the open transaction holds that one
+    member_budget is saved before a new user is created, and undone when the member is not added
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
@@ -1952,21 +1958,15 @@ async def add_member_to_organization(
             if existing_membership is not None:
                 return None
 
-        if member_budget is not None:
-            validate_budget_amounts(BudgetNewRequest(max_budget=member_budget.max_budget))
-
-        saved_user: Final = (
-            LiteLLM_UserTable.model_validate(existing_user.model_dump())
-            if existing_user is not None
-            else await _create_user(member, prisma_client)
-            if prisma_connection_limit(os.environ.get("DATABASE_URL", "")) == 1
-            else None
-        )
-        async with _saved_member_budget(member_budget, prisma_client, creates_user=saved_user is None) as (
+        async with _saved_member_budget(member_budget, prisma_client, creates_user=existing_user is None) as (
             membership_repository,
             budget,
         ):
-            user_object: Final = saved_user or await _create_user(member, prisma_client)
+            user_object: Final = (
+                LiteLLM_UserTable.model_validate(existing_user.model_dump())
+                if existing_user is not None
+                else await _create_user(member, prisma_client)
+            )
 
             # Add user to organization
             try:
