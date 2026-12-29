@@ -40,6 +40,7 @@ from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX, Experim
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
 
 ADD: Final = {"a": 4, "b": 5}
+GATEWAY_SALT: Final = "-".join(("sk", "integration", "salt"))
 
 
 def _dashboard_ui_session_token(user_id: str) -> str:
@@ -500,8 +501,9 @@ def _team_of_two_servers(scenario: Scenario, peer: McpPeer) -> tuple[str, str, s
 
 
 def test_a_key_whose_toolset_never_existed_is_denied_like_a_team_instead_of_inheriting_the_team(
-    gateway: Gateway,
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", GATEWAY_SALT)
     with mcp_peer() as peer, gateway.scenario() as scenario:
         team_id, first, second = _team_of_two_servers(scenario, peer)
         unknown: Final = str(uuid.uuid4())
