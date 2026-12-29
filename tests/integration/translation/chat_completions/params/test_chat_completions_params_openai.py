@@ -1,8 +1,10 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from itertools import chain
 from typing import Final
 
 import pytest
+from _pytest.mark.structures import ParameterSet
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
@@ -144,6 +146,15 @@ MODEL_PARAM_CONTRACTS: Final[
     (GPT_6_1_SOL_PARAMS_BASE, GPT_6_1_PARAM_CONTRACTS),
 )
 
+def _param_cases(
+    base: TranslationTestCase, contracts: Mapping[str, ParamContract | RefusedWhileReasoning]
+) -> tuple[ParameterSet, ...]:
+    return tuple(
+        pytest.param(base, param, contract, id=f"{base.litellm_request['model']}-{param}")
+        for param, contract in contracts.items()
+    )
+
+
 SILENTLY_DROPPED: Final = {
     "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so OpenAI never receives it and the caller gets "
     "a 200 with or without drop_params",
@@ -168,11 +179,7 @@ def test_param_table_covers_every_openai_chat_completion_param(
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
 @pytest.mark.parametrize(
     ("base", "param", "contract"),
-    [
-        pytest.param(base, param, contract, id=f"{base.litellm_request['model']}-{param}")
-        for base, contracts in MODEL_PARAM_CONTRACTS
-        for param, contract in contracts.items()
-    ],
+    tuple(chain.from_iterable(_param_cases(base, contracts) for base, contracts in MODEL_PARAM_CONTRACTS)),
 )
 def test_chat_completions_params_openai(
     base: TranslationTestCase,
