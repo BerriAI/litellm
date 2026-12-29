@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_OrganizationMembership\" (user_id, organization_id, user_role, created_at, updated_at)\nSELECT $1::text, t.organization_id, $3::text, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC'\nFROM \"LiteLLM_TeamTable\" AS t\nWHERE t.team_id = $2 AND t.organization_id IS NOT NULL\nON CONFLICT (user_id, organization_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1872544877287fbb905392d88d884af945a13dd10a7c6f5ef1f2aac2420663f"
+}

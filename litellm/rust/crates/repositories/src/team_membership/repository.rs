@@ -148,17 +148,22 @@ impl TeamMembershipRepository {
     /// Adds `user_id` to `team_id` as a `user` in one transaction: the team on the user's `teams`, the member's
     /// budget when it is a new one, the membership row linked to it, and the user on the team's roster. It holds
     /// the advisory lock the management endpoints take on the team, so neither side overwrites the other's roster.
+    ///
+    /// With `organization_role`, the user also joins the organization the team is in as read under that lock, with
+    /// that role, unless they are in it already.
     pub async fn add_member(
         &self,
         user_id: &str,
         team_id: &str,
         budget: MemberBudget<'_>,
+        organization_role: Option<&str>,
     ) -> Result<MemberAdd, litellm_db::Error> {
         self.database
             .run(UPSERT_TEAM_MEMBERSHIP, || async {
                 self.database
                     .transaction(async |transaction| {
-                        add_member_once(transaction, user_id, team_id, budget).await
+                        add_member_once(transaction, user_id, team_id, budget, organization_role)
+                            .await
                     })
                     .await
             })
@@ -212,19 +217,20 @@ impl TeamMembershipRepository {
 }
 
 /// The steps every member add starts with, in the lock order the management endpoints use: the team's advisory
-/// lock, the roster check, then the user row, locked, and the team on its `teams`. The user's email, or how the add
-/// ended without writing.
+/// lock, the roster check, then the user row, locked, the organization membership when `organization_role` asks for
+/// one, and the team on its `teams`. The user's email, or how the add ended without writing.
 async fn claim_member(
     connections: &mut impl Connections,
     user_id: &str,
     team_id: &str,
+    organization_role: Option<&str>,
 ) -> Result<Result<Option<String>, MemberAdd>, litellm_db::Error> {
     connections
         .with(Side::Writer, async |db| {
             queries::lock_team(db, team_id).await
         })
         .await?;
-    claim_locked_member(connections, user_id, team_id).await
+    claim_locked_member(connections, user_id, team_id, organization_role).await
 }
 
 /// [`claim_member`] once the team's advisory lock is held.
@@ -232,6 +238,7 @@ async fn claim_locked_member(
     connections: &mut impl Connections,
     user_id: &str,
     team_id: &str,
+    organization_role: Option<&str>,
 ) -> Result<Result<Option<String>, MemberAdd>, litellm_db::Error> {
     let listed = connections
         .with(Side::Writer, async |db| {
@@ -245,12 +252,22 @@ async fn claim_locked_member(
     }
     let locked = connections
         .with(Side::Writer, async |db| {
-            queries::lock_user(db, user_id).await
+            match organization_role {
+                Some(_) => queries::lock_user_allowing_references(db, user_id).await,
+                None => queries::lock_user(db, user_id).await,
+            }
         })
         .await?;
     let Some(user_email) = locked else {
         return Ok(Err(MemberAdd::UserMissing));
     };
+    if let Some(role) = organization_role {
+        connections
+            .with(Side::Writer, async |db| {
+                queries::insert_organization_membership(db, user_id, team_id, role).await
+            })
+            .await?;
+    }
     connections
         .with(Side::Writer, async |db| {
             queries::add_team_to_user(db, user_id, team_id).await
@@ -266,8 +283,9 @@ pub(super) async fn add_member_once(
     user_id: &str,
     team_id: &str,
     budget: MemberBudget<'_>,
+    organization_role: Option<&str>,
 ) -> Result<MemberAdd, litellm_db::Error> {
-    let user_email = match claim_member(connections, user_id, team_id).await? {
+    let user_email = match claim_member(connections, user_id, team_id, organization_role).await? {
         Ok(user_email) => user_email,
         Err(ended) => return Ok(ended),
     };
@@ -325,7 +343,7 @@ pub(super) async fn add_member_as_once(
     if !accepts(&roster) {
         return Ok(Err(RefusedRoster(roster)));
     }
-    let user_email = match claim_locked_member(connections, user_id, team_id).await? {
+    let user_email = match claim_locked_member(connections, user_id, team_id, None).await? {
         Ok(user_email) => user_email,
         Err(ended) => return Ok(Ok(ended)),
     };

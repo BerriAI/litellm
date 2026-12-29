@@ -561,16 +561,16 @@ class _RawStatements(Protocol):
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
-async def add_missing_organization_memberships(db: _RawStatements, team_id: str, user_ids: Sequence[str]) -> int:
+async def add_missing_organization_memberships(db: _RawStatements, team_id: str, user_ids: Sequence[str]) -> None:
     """Make users an identity provider puts on a team members of its organization, when strict membership is on.
 
-    A user already in the organization keeps their role and budget. Returns how many memberships were added.
+    A user already in the organization keeps their role and budget. Call it in the transaction that holds the
+    team's lock, so the organization it reads is the one the team is in when the roster is written.
     """
-    if not user_ids or not strict_org_membership_enabled():
-        return 0
-    return await db.execute_raw(
-        _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL, team_id, list(user_ids), LitellmUserRoles.INTERNAL_USER.value
-    )
+    if user_ids and strict_org_membership_enabled():
+        _ = await db.execute_raw(
+            _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL, team_id, list(user_ids), LitellmUserRoles.INTERNAL_USER.value
+        )
 
 
 async def caller_org_admin_scope(

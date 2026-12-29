@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, Scenario, eventually, string_value
 from integration._support.ldap_directory import GROUP_BASE, PEOPLE_BASE, Directory, ldap_directory
 from integration._support.process import OwnedState, owned_proxy
-from integration._support.scim import add_to_group, replace_group
+from integration._support.scim import TAKE_TEAM_LOCK_SQL, add_to_group, replace_group
 from integration._support.wire import Reply, Request, wire_server
 from psycopg import sql
 from pydantic import JsonValue
@@ -344,50 +344,85 @@ def test_a_jwt_request_whose_organization_membership_fails_stays_off_the_team_un
         assert (seeded.newcomer in _organization_members(gateway, seeded.organization)) is identities.strict
 
 
-def _await_waiting_sessions(gateway: Gateway, count: int) -> None:
-    _ = eventually(
-        lambda: int(string_value(gateway.rows(_SESSIONS_WAITING_FOR_A_LOCK_SQL, ())[0]["waiting"])),
-        lambda waiting: waiting >= count,
-        seconds=30,
-    )
+def _waiting_sessions(gateway: Gateway) -> int:
+    return int(string_value(gateway.rows(_SESSIONS_WAITING_FOR_A_LOCK_SQL, ())[0]["waiting"]))
 
 
 @pytest.mark.timeout(300)
-def test_a_first_jwt_request_during_a_group_push_for_the_same_user_leaves_both_of_them_done(
+def test_an_organization_add_during_a_group_push_for_the_same_user_leaves_both_of_them_done(
     identities: _Identities,
 ) -> None:
     gateway: Final = identities.gateway
     assert gateway.database_url is not None
     with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=2) as pool:
         seeded: Final = _org_team(scenario)
-        model: Final = scenario.model()
-        login_team: Final = scenario.team(organization_id=seeded.organization)
-        gateway.post("/team/update", {"team_id": login_team, "models": [model]})
-        request: Final[dict[str, JsonValue]] = {
-            "model": model,
-            "messages": [{"role": "user", "content": "strict organization control"}],
-        }
         with psycopg.connect(gateway.database_url) as holder:
             _ = holder.execute(
                 'INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id) VALUES (%s, %s)',
                 (seeded.newcomer, seeded.team),
             )
             pushing: Final = pool.submit(replace_group, gateway, seeded.team, (seeded.newcomer,))
-            _await_waiting_sessions(gateway, 1)
-            asking: Final = pool.submit(
+            _ = eventually(lambda: _waiting_sessions(gateway), lambda waiting: waiting >= 1, seconds=30)
+            adding: Final = pool.submit(
                 gateway.request,
                 "POST",
-                "/v1/chat/completions",
-                request,
-                key=identities.token(seeded.newcomer, login_team),
+                "/organization/member_add",
+                {
+                    "organization_id": seeded.organization,
+                    "member": {"role": "org_admin", "user_id": seeded.newcomer},
+                },
             )
-            _await_waiting_sessions(gateway, 2)
+            _ = eventually(
+                lambda: adding.done() or _waiting_sessions(gateway) >= 2, lambda settled: settled, seconds=30
+            )
             holder.rollback()
 
-        assert (pushing.result().status_code, asking.result().status_code) == (200, 200), pushing.result().text
+        assert (pushing.result().status_code, adding.result().status_code) == (200, 200), pushing.result().text
         assert _team_members(gateway, seeded.team) == frozenset((seeded.newcomer,))
-        assert _team_members(gateway, login_team) == frozenset((seeded.newcomer,))
-        assert (seeded.newcomer in _organization_members(gateway, seeded.organization)) is identities.strict
+        assert _organization_members(gateway, seeded.organization)[seeded.newcomer] == ("org_admin", None)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("route", ["scim", "jwt"])
+def test_a_user_added_while_the_team_moves_joins_the_organization_the_team_moved_to(
+    identities: _Identities, route: str
+) -> None:
+    gateway: Final = identities.gateway
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        seeded: Final = _org_team(scenario)
+        destination: Final = scenario.organization()
+        model: Final = scenario.model()
+        gateway.post("/team/update", {"team_id": seeded.team, "models": [model]})
+        request: Final[dict[str, JsonValue]] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "strict organization control"}],
+        }
+        with psycopg.connect(gateway.database_url) as mover:
+            _ = mover.execute(TAKE_TEAM_LOCK_SQL, (seeded.team,))
+            pending: Final = (
+                pool.submit(replace_group, gateway, seeded.team, (seeded.newcomer,))
+                if route == "scim"
+                else pool.submit(
+                    gateway.request,
+                    "POST",
+                    "/v1/chat/completions",
+                    request,
+                    key=identities.token(seeded.newcomer, seeded.team),
+                )
+            )
+            _ = eventually(lambda: _waiting_sessions(gateway), lambda waiting: waiting >= 1, seconds=30)
+            _ = mover.execute(
+                'UPDATE "LiteLLM_TeamTable" SET organization_id = %s WHERE team_id = %s', (destination, seeded.team)
+            )
+            mover.commit()
+
+        assert pending.result().status_code == 200, pending.result().text
+        assert _team_members(gateway, seeded.team) == frozenset((seeded.newcomer,))
+        assert seeded.newcomer not in _organization_members(gateway, seeded.organization)
+        assert _organization_members(gateway, destination) == (
+            {seeded.newcomer: ("internal_user", None)} if identities.strict else {}
+        )
 
 
 @pytest.mark.timeout(400)

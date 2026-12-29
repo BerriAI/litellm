@@ -55,11 +55,18 @@ class TeamMembershipRepository(PrismaTableRepository["prisma_models.LiteLLM_Team
         return rust_database.decode(LiteLLM_TeamMembership, found)
 
     async def add_member(
-        self, user_id: str, team_id: str, *, budget_id: str | None, own_budget: NewMemberBudget | None
+        self,
+        user_id: str,
+        team_id: str,
+        *,
+        budget_id: str | None,
+        own_budget: NewMemberBudget | None,
+        organization_role: str | None = None,
     ) -> MemberAdded | MemberNotAdded:
         """Adds the user to the team as a ``user`` in one transaction under the team's advisory lock: the team on
         the user's ``teams``, ``own_budget`` when the member gets a budget of its own, the membership row linked to
-        ``budget_id``, and the user on the team's roster."""
+        ``budget_id``, and the user on the team's roster. With ``organization_role`` the user also joins the
+        organization the team is in, unless they are in it already."""
         outcome, membership, roster = await rust_database.required_repository(RustTeamMembershipRepository).add_member(
             user_id,
             team_id,
@@ -73,6 +80,7 @@ class TeamMembershipRepository(PrismaTableRepository["prisma_models.LiteLLM_Team
                 own_budget.created_by,
                 own_budget.updated_by,
             ),
+            organization_role=organization_role,
         )
         if outcome != "added":
             return outcome

@@ -417,7 +417,7 @@ async def sync_team_roster(
             added: Final = await _add_members(tx, team, sorted(to_add), user_api_key_dict, litellm_proxy_admin_name)
             if isinstance(added, MembersMissing):
                 return added
-            _ = await add_missing_organization_memberships(tx, team_id, sorted(to_add | to_restore))
+            await add_missing_organization_memberships(tx, team_id, sorted(to_add | to_restore))
             await _restore_team_on_members(tx, team_id, sorted(to_restore))
             removal: Final = await _remove_members(tx, prisma_client, team_id, sorted(to_remove), user_api_key_dict)
             after: Final = (*(member for member in roster if member.user_id not in to_remove), *added)

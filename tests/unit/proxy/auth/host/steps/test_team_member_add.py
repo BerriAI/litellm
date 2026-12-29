@@ -25,30 +25,11 @@ TEAM: Final = {
 }
 
 
-class _OrganizationWriter:
-    """The writer connection, recording who the step adds to the team's organization and who was on the team by then."""
-
-    def __init__(self, stores: RustAuthStores, error: Exception | None = None, inserted: int = 1) -> None:
-        self._stores: Final = stores
-        self._error: Final = error
-        self._inserted: Final = inserted
-        self.added: tuple[tuple[object, ...], ...] = ()
-
-    async def execute_raw(self, query: str, *args: object) -> int:
-        assert 'INSERT INTO "LiteLLM_OrganizationMembership"' in query
-        assert self._stores.team_membership.adds == []
-        if self._error is not None:
-            raise self._error
-        self.added = (*self.added, args)
-        return self._inserted
-
-
-async def _add(cache: UserApiKeyCache | None = None, writer: object = None) -> None:
-    """Runs the step with a Prisma client that has no table, so any statement it sent through Prisma would fail
-    unless ``writer`` takes it."""
+async def _add(cache: UserApiKeyCache | None = None) -> None:
+    """Runs the step with a Prisma client that has no table, so any statement it sent through Prisma would fail."""
     user_api_key_cache: Final = cache or UserApiKeyCache()
     await add_team_member(
-        SimpleNamespace(writer_db=writer),  # pyright: ignore[reportArgumentType]  # the step must not reach Prisma
+        SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the step must not reach Prisma
         user_api_key_cache,
         ProxyLogging(user_api_key_cache=user_api_key_cache),
         "default_user_id",
@@ -255,66 +236,14 @@ async def test_an_add_whose_team_or_user_was_deleted_meanwhile_is_refused_naming
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [True, False])
-async def test_strict_membership_adds_the_user_to_the_teams_organization_before_the_team(
-    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, strict: bool
+@pytest.mark.parametrize(("strict", "role"), [(True, "internal_user"), (False, None)])
+async def test_strict_membership_adds_the_user_to_the_teams_organization_in_the_member_add(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, strict: bool, role: str | None
 ) -> None:
     monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
     rust_auth_stores.team.rows["team-a"] = {**TEAM, "organization_id": "org-1"}
-    writer: Final = _OrganizationWriter(rust_auth_stores)
 
-    await _add(writer=writer)
+    await _add()
 
-    assert writer.added == ((("team-a", ["new"], "internal_user"),) if strict else ())
     assert rust_auth_stores.team_membership.adds == [("new", "team-a", None)]
-
-
-@pytest.mark.asyncio
-async def test_a_user_whose_organization_membership_fails_stays_off_the_team(
-    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
-    rust_auth_stores.team.rows["team-a"] = {**TEAM, "organization_id": "org-1"}
-    outage: Final = ConnectionError("database unreachable")
-
-    with pytest.raises(ConnectionError) as raised:
-        await _add(writer=_OrganizationWriter(rust_auth_stores, outage))
-
-    assert raised.value is outage
-    assert rust_auth_stores.team_membership.adds == []
-
-
-@pytest.mark.asyncio
-async def test_strict_membership_costs_a_user_already_on_the_team_no_statement(
-    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
-    rust_auth_stores.team.rows["team-a"] = {
-        **TEAM,
-        "organization_id": "org-1",
-        "members_with_roles": [{"user_id": "new", "role": "user"}],
-    }
-    writer: Final = _OrganizationWriter(rust_auth_stores)
-
-    await _add(writer=writer)
-
-    assert writer.added == ()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("already_in_the_organization", "cached"), [(False, None), (True, {"cached": "user"})])
-async def test_an_add_that_does_not_land_drops_the_cached_user_only_when_it_added_an_organization_membership(
-    rust_auth_stores: RustAuthStores,
-    monkeypatch: pytest.MonkeyPatch,
-    already_in_the_organization: bool,
-    cached: dict[str, str] | None,
-) -> None:
-    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
-    rust_auth_stores.team.rows["team-a"] = {**TEAM, "organization_id": "org-1"}
-    rust_auth_stores.team_membership.add_outcome = "already_member"
-    cache: Final = UserApiKeyCache()
-    await cache.async_set_cache(key=AuthObject.user("new"), value={"cached": "user"})
-
-    await _add(cache, _OrganizationWriter(rust_auth_stores, inserted=0 if already_in_the_organization else 1))
-
-    assert await cache.async_get_cache(key=AuthObject.user("new")) == cached
+    assert rust_auth_stores.team_membership.organization_roles == [role]

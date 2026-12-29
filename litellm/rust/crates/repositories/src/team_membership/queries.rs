@@ -85,6 +85,39 @@ pub(super) async fn lock_user(
     )
 }
 
+/// [`lock_user`] for an add that also writes an organization membership. `FOR UPDATE` would hold up the foreign key
+/// check of anyone else inserting the same membership, while this transaction's own insert waits for that row.
+pub(super) async fn lock_user_allowing_references(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<Option<String>>, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/lock_user_allowing_references.sql",
+        user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Adds the user with `role` to the organization `team_id` is in now, if it is in one. A user already there keeps
+/// their role and budget.
+pub(super) async fn insert_organization_membership(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+    role: &str,
+) -> Result<(), Error> {
+    sqlx::query_file!(
+        "src/team_membership/queries/insert_organization_membership.sql",
+        user_id,
+        team_id,
+        role
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 /// Puts `team_id` on the user's `teams` unless it is there already.
 pub(super) async fn add_team_to_user(
     executor: impl PgExecutor<'_>,
@@ -493,6 +526,7 @@ mod tests {
             "member-add-user",
             "member-add-team",
             MemberBudget::None,
+            None,
         )
         .await?;
 
@@ -540,6 +574,7 @@ mod tests {
             "member-add-user",
             "member-add-team",
             MemberBudget::Existing("member-budget"),
+            None,
         )
         .await?;
 
@@ -592,6 +627,7 @@ mod tests {
             "member-add-user",
             "member-add-team",
             MemberBudget::New(&own_budget()?),
+            None,
         )
         .await?;
 
@@ -675,6 +711,7 @@ mod tests {
             "member-add-user",
             "member-add-team",
             MemberBudget::New(&own_budget()?),
+            None,
         )
         .await?;
 
@@ -738,6 +775,7 @@ mod tests {
             user_id,
             team_id,
             MemberBudget::New(&own_budget()?),
+            None,
         )
         .await?;
 
@@ -761,6 +799,82 @@ mod tests {
     }
 
     #[rstest]
+    #[case::joins_as_the_role_given(Some("member-add-org"), Some("internal_user"), None, Some("internal_user"))]
+    #[case::keeps_the_role_already_held(
+        Some("member-add-org"),
+        Some("internal_user"),
+        Some("org_admin"),
+        Some("org_admin")
+    )]
+    #[case::stays_out_without_a_role(Some("member-add-org"), None, None, None)]
+    #[case::joins_nothing_when_the_team_has_no_organization(None, Some("internal_user"), None, None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn member_add_given_an_organization_role_adds_the_user_to_the_teams_organization(
+        #[case] organization: Option<&str>,
+        #[case] role: Option<&str>,
+        #[case] role_before: Option<&str>,
+        #[case] role_after: Option<&str>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_team_and_user(&mut tx, serde_json::json!([]), None, &[]).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        {
+            sqlx::query(
+                r#"
+                INSERT INTO "LiteLLM_OrganizationTable"
+                    (organization_id, organization_alias, budget_id, models, created_by, updated_by)
+                VALUES ('member-add-org', 'member-add-org', 'member-budget', '{}', 'creator', 'creator')
+                "#,
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"UPDATE "LiteLLM_TeamTable" SET organization_id = $1 WHERE team_id = 'member-add-team'"#,
+            )
+            .bind(organization)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role)
+                SELECT 'member-add-user', 'member-add-org', $1 WHERE $1 IS NOT NULL
+                "#,
+            )
+            .bind(role_before)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let added = add_member_once(
+            &mut OneTransaction(&mut tx),
+            "member-add-user",
+            "member-add-team",
+            MemberBudget::None,
+            role,
+        )
+        .await?;
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Assertion reads are outside the compile-checked query set"
+        )]
+        let roles: Vec<String> = sqlx::query_scalar(
+            r#"SELECT user_role FROM "LiteLLM_OrganizationMembership" WHERE user_id = 'member-add-user'"#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        assert!(matches!(added, MemberAdd::Added(_)));
+        assert_eq!(roles, role_after.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn member_add_holds_the_advisory_lock_the_management_endpoints_take_on_the_team(
@@ -775,6 +889,7 @@ mod tests {
             "member-add-user",
             "member-add-team",
             MemberBudget::None,
+            None,
         )
         .await?;
 

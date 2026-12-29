@@ -2792,7 +2792,7 @@ async def _restore_team_on_roster_member(user_id: str, team_id: str) -> None:
             data={"teams": {"push": [team_id]}},
         )
         if restored:
-            _ = await add_missing_organization_memberships(tx, team_id, (user_id,))
+            await add_missing_organization_memberships(tx, team_id, (user_id,))
     if restored:
         from litellm.proxy.proxy_server import user_api_key_cache
 
