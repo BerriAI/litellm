@@ -261,9 +261,22 @@ def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: objec
     return network is not None and client_address in network
 
 
-# Read once at import, before the config file or the database can add environment_variables to os.environ. The server
-# resolved the forwarders it trusts from the process environment before that, so a value set later changes nothing.
-_FORWARDED_ALLOW_IPS_AT_SERVER_START: Final = os.environ.get("FORWARDED_ALLOW_IPS")
+@cache
+def _forwarded_allow_ips_at_server_start() -> str | None:
+    return os.environ.get("FORWARDED_ALLOW_IPS")
+
+
+def record_forwarded_allow_ips_at_server_start() -> None:
+    """Remember the FORWARDED_ALLOW_IPS the server is about to resolve the forwarders it trusts from.
+
+    Runs at import and again once the CLI has decrypted KMS environment variables, both before the config file or the
+    database can add environment_variables to os.environ. A value set after that changes nothing in the server.
+    """
+    _forwarded_allow_ips_at_server_start.cache_clear()
+    _forwarded_allow_ips_at_server_start()
+
+
+record_forwarded_allow_ips_at_server_start()
 
 
 @cache
@@ -305,7 +318,7 @@ def enforce_key_ip_allowlist(
     if not allowed_ips:
         return
 
-    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_FORWARDED_ALLOW_IPS_AT_SERVER_START, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
         client_address: Final = _parse_client_address(client_ip)
@@ -337,7 +350,7 @@ def _check_valid_ip(
     if allowed_ips is None:  # if not set, assume true
         return True, None
 
-    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_FORWARDED_ALLOW_IPS_AT_SERVER_START, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 

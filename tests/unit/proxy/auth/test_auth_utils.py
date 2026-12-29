@@ -7,7 +7,7 @@ import json
 import logging
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
@@ -26,7 +26,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import common_checks
-from litellm.proxy.auth import auth_utils
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
     _check_valid_ip,
@@ -40,6 +39,7 @@ from litellm.proxy.auth.auth_utils import (
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
     enforce_key_ip_allowlist,
+    record_forwarded_allow_ips_at_server_start,
     enforce_team_s3_bucket_allowlist,
     get_customer_user_header_from_mapping,
     get_end_user_id_from_request_body,
@@ -161,6 +161,12 @@ LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS 
 EVERY_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is *"
 
 
+@pytest.fixture
+def forwarded_allow_ips_recorded_again_after_the_test() -> Iterator[None]:
+    yield
+    record_forwarded_allow_ips_at_server_start()
+
+
 @pytest.mark.parametrize(
     ("at_server_start", "set_after_start", "allowlist", "use_xff", "warning_seen"),
     [
@@ -183,6 +189,7 @@ EVERY_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is 
 )
 @pytest.mark.parametrize("check", ["general", "key"])
 def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_address_it_sees(
+    forwarded_allow_ips_recorded_again_after_the_test: None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     check: str,
@@ -192,7 +199,10 @@ def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_addr
     use_xff: bool | None,
     warning_seen: str | None,
 ) -> None:
-    monkeypatch.setattr(auth_utils, "_FORWARDED_ALLOW_IPS_AT_SERVER_START", at_server_start)
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if at_server_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", at_server_start)
+    record_forwarded_allow_ips_at_server_start()
     monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
     if set_after_start is not None:
         monkeypatch.setenv("FORWARDED_ALLOW_IPS", set_after_start)
