@@ -396,6 +396,8 @@ impl Sent {
 #[case::virtual_key_budgets_alerting("virtual_key_budgets_alerting")]
 #[case::virtual_key_budgets_without_database("virtual_key_budgets_without_database")]
 #[case::end_user("end_user")]
+#[case::end_user_header_name("end_user_header_name")]
+#[case::end_user_header_mappings("end_user_header_mappings")]
 #[case::end_user_token_database("end_user_token_database")]
 #[case::outage_handling_token_database("outage_handling_token_database")]
 #[case::outage_handling_healthy_database("outage_handling_healthy_database")]
