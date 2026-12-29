@@ -92,6 +92,32 @@ class GracefulShutdownManager:
         )
 
     @classmethod
+    async def wait_for_shutdown(cls, poll_interval: float = _DRAIN_POLL_INTERVAL) -> None:
+        while not cls._is_shutting_down:
+            await asyncio.sleep(poll_interval)
+
+    @staticmethod
+    @contextmanager
+    def keep_sse_streams_open_on_sigterm() -> Generator[None, None, None]:
+        """
+        sse-starlette ends every SSE response as soon as SIGTERM arrives, which
+        drops the result of an in-flight MCP ``tools/call``. Turn that off so
+        those requests drain like any other, within ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+        """
+        try:
+            from sse_starlette.sse import AppStatus
+        except ImportError:
+            yield
+            return
+
+        previous: Final = AppStatus.enable_automatic_graceful_drain
+        AppStatus.enable_automatic_graceful_drain = False
+        try:
+            yield
+        finally:
+            AppStatus.enable_automatic_graceful_drain = previous
+
+    @classmethod
     def remaining(cls, cap: float | None = None, *, clock: Callable[[], float] = time.monotonic) -> float:
         elapsed: Final = 0.0 if cls._shutdown_started_at is None else clock() - cls._shutdown_started_at
         remaining: Final = max(0.0, cls.get_timeout() - elapsed)

@@ -1860,7 +1860,10 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with GracefulShutdownManager.capture_sigterm():
+    with (
+        GracefulShutdownManager.keep_sse_streams_open_on_sigterm(),
+        GracefulShutdownManager.capture_sigterm(),
+    ):
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))

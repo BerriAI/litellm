@@ -14,13 +14,14 @@ import re
 import time
 import types
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
 import httpx
+from anyio.abc import AsyncResource
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.requests import Request as StarletteRequest
@@ -655,6 +656,7 @@ if MCP_AVAILABLE:
         ListMCPToolsRestAPIResponseObject,
     )
     from litellm.proxy.mcp_server.sse_transport import SseServerTransport
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     def _gateway_create_initialization_options(
         self: "MCPProtocolServer[object]",
@@ -3174,6 +3176,23 @@ if MCP_AVAILABLE:
                 # If we can't send a proper response, re-raise the original error
                 raise e
 
+    async def _serve_legacy_sse_until_shutdown(
+        serve: Coroutine[object, object, object],
+        write_stream: AsyncResource,
+    ) -> None:
+        """An idle legacy ``/sse`` stream never finishes on its own, so close it once the proxy starts draining."""
+        serve_task: Final = asyncio.create_task(serve)
+        shutdown_task: Final = asyncio.create_task(GracefulShutdownManager.wait_for_shutdown())
+        try:
+            await asyncio.wait((serve_task, shutdown_task), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            serve_task.cancel()
+            shutdown_task.cancel()
+            await asyncio.gather(serve_task, shutdown_task, return_exceptions=True)
+            await write_stream.aclose()
+        if not serve_task.cancelled():
+            serve_task.result()
+
     async def handle_sse_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through SSE."""
         try:
@@ -3300,12 +3319,15 @@ if MCP_AVAILABLE:
                 ):
                     request_token: Final = legacy_subscription_request.set(StarletteRequest(scope))
                     try:
-                        await serve_loop(
-                            server,
-                            read_stream,
+                        await _serve_legacy_sse_until_shutdown(
+                            serve_loop(
+                                server,
+                                read_stream,
+                                write_stream,
+                                lifespan_state=connection_auth,
+                                init_options=server.create_initialization_options(),
+                            ),
                             write_stream,
-                            lifespan_state=connection_auth,
-                            init_options=server.create_initialization_options(),
                         )
                     finally:
                         legacy_subscription_request.reset(request_token)
