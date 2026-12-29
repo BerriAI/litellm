@@ -1439,6 +1439,49 @@ def test_codex_reads_a_login_only_where_the_lite_it_starts_with_no_environment_f
     assert (outcome is None) if refusal is None else (outcome is not None and refusal in outcome)
 
 
+def _login_kept_in_a_keyring_codex_cannot_reach() -> str | None:
+    return codex_login_refusal(platform="linux", secret_in_file=lambda: False)
+
+
+def _login_codex_would_move_into_the_keychain() -> str | None:
+    return codex_login_refusal(platform="darwin", opted_out=lambda: True)
+
+
+@pytest.mark.parametrize(
+    ("version", "codex_login"),
+    [
+        ("codex-cli 0.147.0\n", _login_readable),
+        ("codex-cli 0.148.0\n", _login_kept_in_a_keyring_codex_cannot_reach),
+        ("codex-cli 0.148.0\n", _login_codex_would_move_into_the_keychain),
+        ("codex-cli 0.149.0\n", _login_kept_in_a_keyring_codex_cannot_reach),
+    ],
+)
+def test_a_codex_skip_note_offers_a_key_run_only_where_it_would_write_codex_or_with_the_codex_it_needs(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], version: str, codex_login: Callable[[], str | None]
+) -> None:
+    configure_mcp_servers(
+        _context(base_url_explicit=False),
+        _logged_in(),
+        get=_serving("github"),
+        helper=_lite_helper,
+        codex_version=lambda: version,
+        codex_login=codex_login,
+    )
+    notes: Final = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Codex: skipped")]
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github"),
+        codex_version=lambda: version,
+        codex_login=codex_login,
+    )
+
+    key_run_wrote_codex: Final = tools.codex.exists()
+    assert len(notes) == 1, notes
+    assert "--api-key" not in notes[0] or key_run_wrote_codex or "0.149.0" in notes[0], notes[0]
+
+
 @pytest.mark.parametrize(
     "arguments,explanation",
     [

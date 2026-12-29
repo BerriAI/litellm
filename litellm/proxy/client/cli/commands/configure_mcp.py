@@ -489,12 +489,13 @@ def codex_login_refusal(
     if not native_keychain and not secret_in_file():
         return (
             "Codex starts `lite` without your desktop session, so it cannot read a login kept in the system "
-            "keyring. Pass --api-key, or run `lite login` again with LITELLM_CLI_DISABLE_KEYRING=1."
+            "keyring. Pass --api-key, which needs Codex 0.149.0 or newer, or run `lite login` again with "
+            "LITELLM_CLI_DISABLE_KEYRING=1."
         )
     if native_keychain and opted_out():
         return (
             "Codex starts `lite` without LITELLM_CLI_DISABLE_KEYRING, so it would move your login into the "
-            "keychain. Pass --api-key to write Codex."
+            "keychain. Pass --api-key, which needs Codex 0.149.0 or newer, to write Codex."
         )
     return None
 
@@ -508,7 +509,7 @@ def _codex_refusal(
                 return (
                     "Codex 0.148.0 or newer (stable) must be installed for an MCP entry that follows your "
                     "`lite login`, since older versions ignore `http_headers_helper`. Update Codex and check "
-                    "`codex --version`, or pass --api-key."
+                    "`codex --version`."
                 )
             return codex_login()
         case StaticToken():
