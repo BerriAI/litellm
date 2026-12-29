@@ -259,9 +259,11 @@ mod tests {
             .map(Number::as_f64)
     }
 
+    /// A counter another pod already holds `spend` in, written the way a pod seeds one, so no
+    /// spend reset's fence comes with it.
     async fn held(store: &SpendCounters, counter: &SpendCounter, spend: f64) {
         store
-            .set(counter, Number::Float(spend), None)
+            .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
             .await
             .unwrap();
     }

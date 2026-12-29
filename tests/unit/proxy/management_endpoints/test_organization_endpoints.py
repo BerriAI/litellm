@@ -1666,7 +1666,8 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
 
 
 @pytest.mark.asyncio
-async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_teams(monkeypatch):
+async def test_delete_organization_drops_the_spend_counters_of_the_org_and_its_teams(monkeypatch):
+    """An org or team recreated under a deleted one's id must start from its own row, not the old counters."""
     from litellm.proxy._types import DeleteOrganizationRequest, LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
@@ -1675,8 +1676,11 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
     spend: Final = FakeSpendCounters(
         redis=None,
         memory={
+            "spend:org:org-doomed": 7.0,
+            "spend:team:team-in-org": 5.0,
             "spend:committed:org:org-doomed": 7.0,
             "spend:committed:team:team-in-org": 5.0,
+            "spend:org:org-kept": 3.0,
             "spend:committed:org:org-kept": 3.0,
             "spend:committed:team:team-elsewhere": 2.0,
         },
@@ -1705,7 +1709,11 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
-    assert spend.memory == {"spend:committed:org:org-kept": 3.0, "spend:committed:team:team-elsewhere": 2.0}
+    assert spend.memory == {
+        "spend:org:org-kept": 3.0,
+        "spend:committed:org:org-kept": 3.0,
+        "spend:committed:team:team-elsewhere": 2.0,
+    }
 
 
 @pytest.mark.asyncio

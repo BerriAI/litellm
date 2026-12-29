@@ -75,7 +75,7 @@ from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
 )
-from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend, drop_deleted_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
 from litellm.repositories.base_repository import is_unique_violation
@@ -1167,7 +1167,7 @@ async def delete_organization(
 
     from litellm.proxy.proxy_server import spend_counter_store
 
-    await drop_committed_spend(
+    await drop_deleted_spend(
         spend_counter_store,
         (
             *(org_counter(organization_id) for organization_id in data.organization_ids),

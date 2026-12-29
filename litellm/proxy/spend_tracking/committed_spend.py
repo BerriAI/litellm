@@ -29,6 +29,7 @@ from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
     committed_counter,
 )
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend, EntitySpendCounterKeys
 
 if TYPE_CHECKING:
@@ -138,6 +139,17 @@ async def drop_committed_spend(spend_counter_store: SpendCounterStore, counter_k
         await spend_counter_store.delete(twin_keys)
     except Exception as e:  # noqa: BLE001  # the write already committed; a kept twin lasts until charges stop for its TTL
         verbose_proxy_logger.warning("committed spend drop failed: %s", e)
+
+
+async def drop_deleted_spend(spend_counter_store: SpendCounterStore, counter_keys: Sequence[str]) -> None:
+    """A deleted entity's counters and their twins, so one recreated under the same id starts from its own row
+    instead of the spend the deleted one left in Redis for as long as its counters live."""
+    if not counter_keys:
+        return
+    try:
+        await spend_counter_store.delete((*counter_keys, *committed_spend_keys(counter_keys)))
+    except RedisStoreError as e:
+        verbose_proxy_logger.warning("spend counter drop after a delete failed: %s", e)
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)

@@ -10056,14 +10056,20 @@ async def test_delete_validated_team_rows_deletes_only_the_keys_its_rostered_mem
 
 
 @pytest.mark.asyncio
-async def test_delete_validated_team_rows_drops_the_committed_spend_of_the_teams_it_deleted(
+async def test_delete_validated_team_rows_drops_the_spend_counters_of_the_teams_it_deleted(
     monkeypatch,
     disable_audit_logging_for_mocked_team,
 ):
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
     spend: Final = FakeSpendCounters(
-        redis=None, memory={"spend:committed:team:team-doomed": 7.0, "spend:committed:team:team-kept": 3.0}
+        redis=None,
+        memory={
+            "spend:team:team-doomed": 7.0,
+            "spend:committed:team:team-doomed": 7.0,
+            "spend:team:team-kept": 3.0,
+            "spend:committed:team:team-kept": 3.0,
+        },
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     team = LiteLLM_TeamTable(team_id="team-doomed", members_with_roles=[], metadata={}, model_max_budget={}, model_spend={})
@@ -10083,7 +10089,7 @@ async def test_delete_validated_team_rows_drops_the_committed_spend_of_the_teams
         litellm_changed_by=None,
     )
 
-    assert spend.memory == {"spend:committed:team:team-kept": 3.0}
+    assert spend.memory == {"spend:team:team-kept": 3.0, "spend:committed:team:team-kept": 3.0}
 
 
 @pytest.mark.asyncio

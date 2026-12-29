@@ -713,7 +713,7 @@ async fn the_request_sees_its_committed_charge_settle_when_the_deadline_sends_th
 #[case::committed_twin(committed)]
 #[case::enforcement_counter(std::convert::identity)]
 #[tokio::test]
-async fn a_charge_gives_a_counter_the_counter_ttl_and_a_seed_or_repair_the_redis_ttl(
+async fn a_charge_gives_a_counter_the_counter_ttl_and_a_seed_repair_or_renewal_the_redis_ttl(
     #[case] counter_of: fn(SpendCounter) -> SpendCounter,
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {
@@ -765,7 +765,7 @@ async fn a_charge_gives_a_counter_the_counter_ttl_and_a_seed_or_repair_the_redis
     assert!(within(remaining(&incremented).await, charged));
     assert!(within(remaining(&pipelined).await, charged));
     assert!(within(remaining(&post_call).await, charged));
-    assert!(within(remaining(&refreshed).await, charged));
+    assert!(within(remaining(&refreshed).await, TTL.as_secs()));
     assert!(within(remaining(&seeded).await, TTL.as_secs()));
     assert!(within(remaining(&repaired).await, TTL.as_secs()));
 }
@@ -1177,4 +1177,79 @@ async fn a_retried_reset_never_overwrites_a_newer_one() {
             .unwrap(),
         Some("5.0".to_owned())
     );
+}
+
+/// A worker that dies mid-request leaves its hold in the counter, so a hold must not keep a counter
+/// alive past the Redis TTL on its own, nor cut short the TTL a charge gave it.
+#[rstest]
+#[tokio::test]
+async fn a_hold_keeps_the_longer_of_the_redis_ttl_and_the_ttl_a_charge_gave(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    pod.set_counter_ttl(COUNTER_TTL);
+    let [fresh, charged] = [team("fresh"), team("charged")];
+    pod.seed(&fresh, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+    pod.increment(&charged, Number::Float(1.0)).await.unwrap();
+
+    let totals = pod
+        .hold_many(&[
+            (fresh.clone(), Number::Float(2.0)),
+            (charged.clone(), Number::Float(2.0)),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        totals
+            .iter()
+            .map(|total| total.as_f64())
+            .collect::<Vec<_>>(),
+        [2.0, 3.0]
+    );
+    assert_eq!(pod.get_local(&charged).unwrap(), Some(Number::Float(3.0)));
+    let remaining =
+        async |counter: &SpendCounter| match raw.send(commands::ttl(&counter.key())).await.unwrap()
+        {
+            Ttl::Expires(remaining) => remaining,
+            other => panic!("{} has no TTL: {other:?}", counter.key()),
+        };
+    assert!(within(remaining(&fresh).await, TTL.as_secs()));
+    assert!(within(remaining(&charged).await, COUNTER_TTL.as_secs()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_lease_renewal_keeps_a_held_counter_alive_without_cutting_a_charged_ttl(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    pod.set_counter_ttl(COUNTER_TTL);
+    let [held, charged, gone] = [team("held"), team("charged"), team("gone")];
+    raw.send(commands::set(&held.key(), "1.0", Duration::from_secs(5)))
+        .await
+        .unwrap();
+    pod.increment(&charged, Number::Float(1.0)).await.unwrap();
+
+    let renewed = [
+        pod.refresh_ttl(&held).await.unwrap(),
+        pod.refresh_ttl(&charged).await.unwrap(),
+        pod.refresh_ttl(&gone).await.unwrap(),
+    ];
+
+    assert_eq!(renewed, [true, true, false]);
+    let remaining =
+        async |counter: &SpendCounter| match raw.send(commands::ttl(&counter.key())).await.unwrap()
+        {
+            Ttl::Expires(remaining) => remaining,
+            other => panic!("{} has no TTL: {other:?}", counter.key()),
+        };
+    assert!(within(remaining(&held).await, TTL.as_secs()));
+    assert!(within(remaining(&charged).await, COUNTER_TTL.as_secs()));
 }
