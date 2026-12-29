@@ -19468,6 +19468,54 @@ def test_record_native_bedrock_guardrail_bills_when_the_metadata_is_none() -> No
     assert entry["guardrail_cost"] > 0
 
 
+_PROXY_GUARDRAIL_ENTRY: Final = {"guardrail_name": "proxy-bedrock", "guardrail_mode": "pre_call", "guardrail_cost": 0.00015}
+_KEY_GUARDRAIL_ENTRY: Final = {"guardrail_name": "key-bedrock", "guardrail_mode": "pre_call", "guardrail_cost": 0.0002}
+
+
+@pytest.mark.parametrize(
+    ("metadata", "litellm_metadata", "visible_proxy_entry"),
+    [
+        ({}, {"standard_logging_guardrail_information": [_PROXY_GUARDRAIL_ENTRY]}, _PROXY_GUARDRAIL_ENTRY),
+        ({"standard_logging_guardrail_information": [_PROXY_GUARDRAIL_ENTRY]}, {}, _PROXY_GUARDRAIL_ENTRY),
+        (
+            {"standard_logging_guardrail_information": [_KEY_GUARDRAIL_ENTRY]},
+            {"standard_logging_guardrail_information": [_PROXY_GUARDRAIL_ENTRY]},
+            _KEY_GUARDRAIL_ENTRY,
+        ),
+    ],
+    ids=["entry-in-litellm-metadata", "entry-in-metadata", "entries-in-both"],
+)
+def test_record_native_bedrock_guardrail_keeps_the_proxy_guardrail_entry_the_logged_metadata_shows(
+    metadata: dict[str, object], litellm_metadata: dict[str, object], visible_proxy_entry: dict[str, object]
+) -> None:
+    import copy
+    import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
+
+    logging_obj = Logging(
+        model="bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="call-proxy-guardrail-entry",
+        function_id="fn",
+    )
+    sent_litellm_metadata = copy.deepcopy(litellm_metadata)
+    logging_obj.model_call_details["litellm_params"] = {"metadata": metadata, "litellm_metadata": litellm_metadata}
+    trace = {"guardrail": {"inputAssessment": {"gid": {"invocationMetrics": {"usage": {"contentPolicyUnits": 2}}}}}}
+
+    logging_obj.record_native_bedrock_guardrail({"trace": trace})
+
+    merged = StandardLoggingPayloadSetup.merge_litellm_metadata(logging_obj.model_call_details["litellm_params"])
+    (kept, native) = merged["standard_logging_guardrail_information"]
+    assert kept == visible_proxy_entry
+    assert native["guardrail_usage"] == {"contentPolicyUnits": 2}
+    assert native["guardrail_cost"] > 0
+    assert litellm_metadata == sent_litellm_metadata
+
+
 def test_record_native_bedrock_guardrail_bills_nothing_for_a_response_served_from_cache() -> None:
     import datetime
 

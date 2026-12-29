@@ -1537,6 +1537,17 @@ class _RetryRequestContext(AbstractContextManager[None]):
         self._on_exit(self._previous)
 
 
+def _holds_guardrail_information(bucket: object) -> bool:
+    return is_str_keyed_dict(bucket) and "standard_logging_guardrail_information" in bucket
+
+
+def _guardrail_information_bucket(litellm_params: Mapping[str, object]) -> str:
+    return next(
+        (name for name in ("metadata", "litellm_metadata") if _holds_guardrail_information(litellm_params.get(name))),
+        "metadata",
+    )
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         promptLayerLogger, \
@@ -4867,9 +4878,10 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")
         if entry is None or not is_str_keyed_dict(litellm_params):
             return
-        metadata: Final[object] = litellm_params.get("metadata")
-        bucket: Final = {**metadata} if is_str_keyed_dict(metadata) else {}
-        litellm_params["metadata"] = bucket
+        bucket_name: Final = _guardrail_information_bucket(litellm_params)
+        current: Final[object] = litellm_params.get(bucket_name)
+        bucket: Final = {**current} if is_str_keyed_dict(current) else {}
+        litellm_params[bucket_name] = bucket
         with_guardrail_entry(bucket, entry)
 
     def _merge_hidden_params_from_response_into_metadata(self, logging_result: object) -> None:

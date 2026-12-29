@@ -1173,20 +1173,33 @@ async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_ho
     assert body["min_p"] == 0.2
 
 
-@pytest.mark.parametrize(
-    "hook_params",
-    [{"min_p": 0.2}, {"min_p": 0.2, "chat_template_kwargs": {"enable_thinking": True}}],
-    ids=["hook-leaves-it", "hook-sets-an-equal-copy"],
-)
 @pytest.mark.asyncio
 async def test_generate_content_through_the_proxy_keeps_the_deployment_value_over_a_caller_value_no_hook_changed(
-    _httpx_transport: None, hook_params: Mapping[str, object]
+    _httpx_transport: None,
 ):
     body: Final = await _upstream_body_after_hooks(
         _routed_to_upstream({"chat_template_kwargs": {"enable_thinking": False}}),
         {"chat_template_kwargs": {"enable_thinking": True}},
-        hook_params,
+        {"min_p": 0.2},
     )
 
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert body["min_p"] == 0.2
+
+
+@pytest.mark.parametrize(
+    "deployment_params",
+    [{"chat_template_kwargs": {"enable_thinking": False}}, {}],
+    ids=["deployment-sets-it", "deployment-leaves-it"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_a_setting_a_pre_call_hook_assigns_equal_to_the_callers(
+    _httpx_transport: None, deployment_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params),
+        {"chat_template_kwargs": {"enable_thinking": True}},
+        {"chat_template_kwargs": {"enable_thinking": True}},
+    )
+
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}

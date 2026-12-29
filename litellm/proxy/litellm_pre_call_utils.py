@@ -3644,6 +3644,8 @@ _NOT_IN_BODY: Final = object()
 def _unchanged(name: str, previous: Mapping[str, object], current: Mapping[str, object]) -> bool:
     before: Final = previous.get(name, _NOT_IN_BODY)
     after: Final = current.get(name, _NOT_IN_BODY)
+    if isinstance(before, (dict, list)):
+        return before is after
     return before is after or before == after
 
 
