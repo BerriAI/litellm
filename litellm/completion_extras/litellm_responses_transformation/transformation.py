@@ -47,6 +47,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     responses_allowed_tools_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -55,7 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -2660,6 +2661,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         return result if result else None
 
 
+def _carrying_upstream_usage_cost(
+    event: object, chunk: "GenericStreamingChunk | ModelResponseStream"
+) -> "GenericStreamingChunk | ModelResponseStream":
+    hidden: Final = as_str_mapping(getattr(getattr(event, "response", None), "_hidden_params", None))
+    if hidden is not None and UPSTREAM_USAGE_COST in hidden and isinstance(chunk, ModelResponseStream):
+        set_hidden_param(chunk, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
+    return chunk
+
+
 class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def __init__(
         self,
@@ -2707,7 +2717,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         from pydantic import BaseModel
 
         if isinstance(str_line, BaseModel):
-            return self.chunk_parser(str_line.model_dump())
+            return _carrying_upstream_usage_cost(str_line, self.chunk_parser(str_line.model_dump()))
 
         index: Final = str_line.find("data:")
         if index != -1:

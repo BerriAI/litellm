@@ -720,7 +720,12 @@ def _provider_hidden_params(
             if value is not None
         }
     )
-    return params or None
+    upstream_cost: Final[Mapping[str, object]] = (
+        MappingProxyType({UPSTREAM_USAGE_COST: hidden[UPSTREAM_USAGE_COST]})
+        if hidden is not None and UPSTREAM_USAGE_COST in hidden
+        else MappingProxyType({})
+    )
+    return MappingProxyType({**params, **upstream_cost}) or None
 
 
 _CallbackArgs = ParamSpec("_CallbackArgs")

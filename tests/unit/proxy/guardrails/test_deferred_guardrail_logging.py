@@ -2868,3 +2868,50 @@ class TestArmDeferredStreamDispatch:
         )
 
         assert logging_obj._on_deferred_stream_complete is None
+
+
+@pytest.mark.asyncio
+async def test_a_chatgpt_stream_priced_by_its_deployment_logs_its_input_and_output_costs_apart_after_the_guardrails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """litellm's own bill on the terminal usage must not read back as a charge ChatGPT reported, or the deferred
+    success row books the whole cost as output for a model the cost map does not price"""
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+    _serve_chatgpt_reply(respx_mock, monkeypatch, tmp_path, _chatgpt_reply_stream("resp_chatgpt_priced"))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    request_data: Final[dict[str, object]] = {"model": "chatgpt-luna", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/chat/completions")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chatgpt-luna",
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6-luna",
+                    "input_cost_per_token": 1e-7,
+                    "output_cost_per_token": 5e-7,
+                },
+            }
+        ]
+    )
+    GLOBAL_LOGGING_WORKER.start()
+
+    with patch("litellm.callbacks", []):
+        stream: Final = await router.acompletion(
+            model="chatgpt-luna", messages=[{"role": "user", "content": "hi"}], stream=True, litellm_logging_obj=logging_obj
+        )
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "acompletion", user_api_key_dict, logging_obj
+        )
+        running_before: Final = frozenset(asyncio.all_tasks())
+        frames: Final = proxy_server.async_data_generator(stream, user_api_key_dict, request_data)
+        async for _ in frames:
+            pass
+        await frames.aclose()
+        await _settle_stream_logging(running_before)
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert recorder.standard_logging_object is not None
+    breakdown: Final = recorder.standard_logging_object["cost_breakdown"]
+    assert breakdown is not None
+    assert (breakdown["input_cost"], breakdown["output_cost"]) == pytest.approx((11 * 1e-7, 4 * 5e-7))
