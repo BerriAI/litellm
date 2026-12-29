@@ -281,7 +281,7 @@ def _check_rejected_image_config(response: httpx.Response) -> None:
     error: Final = _error(response)
     assert error["type"] == "invalid_request_error" and error["code"] == "400", response.text
     assert str(error["message"]).startswith(
-        "litellm.UnsupportedParamsError: `imageConfig` must be valid JSON when provided as a string."
+        "litellm.UnsupportedParamsError: `imageConfig` must be a JSON object for "
     ), response.text
 
 
