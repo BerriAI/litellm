@@ -20080,6 +20080,34 @@ async def test_team_admin_patch_null_on_an_unblocked_team_is_allowed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved_since", "written"),
+    [
+        (_ABSENT, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+        ({"region": "us", "blocked_ai_tools": ["cursor"]}, {"region": "eu", "blocked_ai_tools": ["cursor"]}),
+        ({"region": "us"}, {"region": "eu"}),
+    ],
+    ids=["block-unchanged", "admin-replaced-it-since", "admin-cleared-it-since"],
+)
+async def test_team_admin_patch_leaving_the_block_out_saves_the_other_keys_and_keeps_the_stored_block(
+    saved_since: object, written: dict[str, object]
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(
+            stack, {"region": "us", "blocked_ai_tools": ["copilot"]}, locked_metadata=saved_since
+        )
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        await patch_team(
+            team_id="test_team_id",
+            data=PatchTeamRequest.model_validate({"metadata": {"region": "eu"}}),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+
+
+@pytest.mark.asyncio
 async def test_update_team_team_admin_metadata_still_goes_through_the_configured_validator():
     import contextlib
 

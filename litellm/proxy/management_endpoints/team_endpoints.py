@@ -195,7 +195,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     invalid_blocked_ai_tools,
     member_budget_patch,
     metadata_sends_blocked_ai_tools,
-    metadata_without_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
@@ -2920,6 +2919,7 @@ async def update_team(
     ```
     """
     try:
+        leaves_block_out: Final = isinstance(data, _TeamMergePatchLeavingBlockOut)
         _raise_on_unsendable_mixpanel_callback(
             data.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
         )
@@ -3396,7 +3396,10 @@ async def update_team(
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
         team_block_write: Final = BlockedAiToolsWrite(
-            user_api_key_dict, "team", data.blocked_ai_tools, metadata_sends_blocked_ai_tools(requested_metadata)
+            user_api_key_dict,
+            "team",
+            data.blocked_ai_tools,
+            metadata_sends_blocked_ai_tools(requested_metadata) and not leaves_block_out,
         )
         if data.blocked_ai_tools is not None or "metadata" in updated_kv:
             updated_kv["metadata"] = team_block_write.metadata_over(
@@ -3540,13 +3543,13 @@ async def patch_team(
             else {}
         )
 
-        update_request: Final = UpdateTeamRequest.model_validate(
-            {
-                "team_id": team_id,
-                **cleared_block,
-                **patch_fields,
-                **_without_kept_block(merged_metadata, patch_fields.get("metadata")),
-            }
+        request_model: Final = (
+            UpdateTeamRequest
+            if metadata_sends_blocked_ai_tools(patch_fields.get("metadata"))
+            else _TeamMergePatchLeavingBlockOut
+        )
+        update_request: Final = request_model.model_validate(
+            {"team_id": team_id, **cleared_block, **patch_fields, **merged_metadata}
         )
 
         result: Final = await update_team(
@@ -3574,10 +3577,8 @@ def _merged_team_metadata(stored_metadata: Mapping[str, object], patch_metadata:
     return {} if patch_metadata is None else apply_json_merge_patch(stored_metadata, patch_metadata)
 
 
-def _without_kept_block(merged_metadata: Mapping[str, object], patch_metadata: object) -> Mapping[str, object]:
-    if "metadata" not in merged_metadata or metadata_sends_blocked_ai_tools(patch_metadata):
-        return merged_metadata
-    return {"metadata": metadata_without_blocked_ai_tools(merged_metadata["metadata"])}
+class _TeamMergePatchLeavingBlockOut(UpdateTeamRequest):
+    pass
 
 
 def _merge_cleared_blocked_ai_tools(stored_metadata: Mapping[str, object], merged_metadata: object) -> bool:
