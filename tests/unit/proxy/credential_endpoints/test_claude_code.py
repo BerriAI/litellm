@@ -84,9 +84,11 @@ def test_personal_route_only_forwards_client_auth_to_anthropic(connected, suffix
     "role,owner",
     [
         ("internal_user", "second"),
-        ("proxy_admin", "owner"),
+        ("proxy_admin", "second"),
+        ("org_admin", "second"),
+        ("proxy_admin", "default_user_id"),
         ("proxy_admin_viewer", "owner"),
-        ("org_admin", "owner"),
+        ("internal_user_viewer", "owner"),
     ],
 )
 def test_other_principals_cannot_replay_the_owners_grant_even_with_a_misplaced_row(connected, role, owner):
@@ -96,6 +98,30 @@ def test_other_principals_cannot_replay_the_owners_grant_even_with_a_misplaced_r
     response = client.post(_AREA, headers=headers, json={"user": "owner", "metadata": {"user_id": "owner"}})
     assert response.status_code == 403
     upstream.assert_not_awaited()
+
+
+@pytest.mark.parametrize("role", ["proxy_admin", "org_admin"])
+def test_an_admin_connects_and_uses_their_own_account(connected, role):
+    client, headers, auth, _, upstream = connected
+    auth.user_role = role
+    assert client.post("/credentials/personal/user_connection").status_code == 200
+    assert client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"}).status_code == 204
+    upstream.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "role,user_id",
+    [("proxy_admin", "default_user_id"), ("proxy_admin_viewer", "owner"), ("internal_user_viewer", "owner")],
+)
+def test_shared_admin_identity_and_view_only_accounts_cannot_connect(connected, role, user_id):
+    client, _, auth, table, _ = connected
+    table.upsert.reset_mock()
+    auth.user_id = user_id
+    auth.user_role = role
+    response = client.post("/credentials/personal/user_connection")
+    assert response.status_code == 403
+    assert "own LiteLLM user account" in response.text
+    table.upsert.assert_not_awaited()
 
 
 @pytest.mark.parametrize("missing", [_GRANT, "x-litellm-api-key", "anthropic-beta", "authorization"])
@@ -176,7 +202,10 @@ def test_unstreamed_success_after_keepalive_pings_reaches_claude_code_as_an_erro
 
     async def slow_upstream(**_: object) -> Response:
         await asyncio.sleep(0.3)
-        return Response(json.dumps({"type": "message", "content": [{"type": "text", "text": "content_filter"}]}), media_type="application/json")
+        return Response(
+            json.dumps({"type": "message", "content": [{"type": "text", "text": "content_filter"}]}),
+            media_type="application/json",
+        )
 
     upstream.side_effect = slow_upstream
     response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})

@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.claude_subscription import MESSAGES_URL
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -20,6 +21,9 @@ from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_
 from .user_provider_credentials import get_claude_connection
 
 _MARKER: Final = "claude_subscription_per_user"
+_OWNER_ROLES: Final = frozenset(
+    {LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.ORG_ADMIN}
+)
 _INFO: Final = TypeAdapter(dict[str, object])
 _NAMES: Final = TypeAdapter(tuple[str, ...])
 _NAME: Final = re.compile(r"[a-zA-Z0-9_-]{1,128}")
@@ -62,9 +66,13 @@ def require_claude_marker(name: str) -> None:
 
 
 def claude_owner(auth: UserAPIKeyAuth) -> str:
-    if not auth.user_id or auth.user_role != LitellmUserRoles.INTERNAL_USER or not auth.api_key:
-        raise HTTPException(403, "A personal LiteLLM user account is required.")
-    return auth.user_id
+    """The caller's own user ID. The built-in admin identity is shared by the master key and the UI password login."""
+    personal: Final = auth.user_id and auth.user_id != LITELLM_PROXY_ADMIN_NAME and auth.api_key
+    if not personal or auth.user_role not in _OWNER_ROLES:
+        raise HTTPException(
+            403, "Sign in with your own LiteLLM user account. The master key and view-only accounts cannot connect."
+        )
+    return str(auth.user_id)
 
 
 async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> None:
