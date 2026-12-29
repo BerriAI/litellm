@@ -10,6 +10,7 @@ use litellm_llms::{
 };
 use litellm_llms_types::formats::decisions::{
     DecisionsIRAnswer, DecisionsIRQuestion, DecisionsIRRequest, DecisionsIRResponse,
+    DecisionsIRUsage,
 };
 
 use bytes::Bytes;
@@ -22,11 +23,12 @@ use litellm_host::observation::ObservationSender;
 
 use litellm_cost::candidates::TokenPricing;
 use litellm_secret_value::SecretValue;
+use serde_json::Number;
 
 use crate::{
     Error,
     prepare::{CallerFormat, PreparedCall},
-    pricing::PricedDecision,
+    pricing::{PricedDecision, ReportedCost},
     refuse,
     types::{DecisionsReply, DecisionsResponseBody},
 };
@@ -120,6 +122,7 @@ pub(crate) async fn send(
                     .after_send()
             }
         })?;
+    let response = with_told_usage(response, call.format);
     let provider_cost = call.config.provider_reported_cost(&response);
     let cost = cost(&call, &response, provider_cost, pricing);
     let reply = reply(response, call, provider_cost);
@@ -136,6 +139,16 @@ pub(crate) async fn send(
     Ok(reply)
 }
 
+/// An OpenAI answer always tells its caller a usage, zeros when the provider reported none, and is billed and logged by
+/// the usage it tells
+fn with_told_usage(response: DecisionsIRResponse, format: CallerFormat) -> DecisionsIRResponse {
+    let told = (format == CallerFormat::OpenAi).then(DecisionsIRUsage::default);
+    DecisionsIRResponse {
+        usage: response.usage.or(told),
+        ..response
+    }
+}
+
 /// The provider's own figure, or the call priced over the host's price table
 fn cost(
     call: &PreparedCall,
@@ -143,12 +156,15 @@ fn cost(
     provider_cost: Option<f64>,
     pricing: Option<&dyn TokenPricing>,
 ) -> Cost {
-    let reported = provider_cost.and_then(serde_json::Number::from_f64);
-    if reported.is_some() {
-        return Cost::settle(&ResultSource::Provider, reported);
-    }
+    let reported = ReportedCost::of(
+        call.provider,
+        provider_cost,
+        response.usage.as_ref(),
+        call.format,
+    );
     let (Some(pricing), Some(identity)) = (pricing, &call.pricing) else {
-        return Cost::Deferred;
+        let amount = reported.and_then(|reported| Number::from_f64(reported.amount.get()));
+        return Cost::settle(&ResultSource::Provider, amount);
     };
     PricedDecision {
         provider: call.provider,
@@ -157,6 +173,7 @@ fn cost(
         identity,
         usage: response.usage.as_ref(),
         format: call.format,
+        reported,
     }
     .cost(pricing, jiff::Timestamp::now())
 }

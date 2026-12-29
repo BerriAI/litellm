@@ -48,6 +48,10 @@ pub struct Receipt {
     pub additional: Usd,
     pub discount: Discount,
     pub margin: Margin,
+    /// False for a cost the provider stated that the discount and margin config does not apply to
+    pub adjusted: bool,
+    /// The provider's own figure when the call bills it, which `prompt` and `completion` split once adjusted
+    pub reported: Option<Usd>,
     pub breakdown: Breakdown,
     /// Read discount minus write premium, Python's `calculate_prompt_caching_savings`. `None` for custom pricing
     pub cache_savings: Option<f64>,
@@ -87,7 +91,9 @@ impl Receipt {
 
     /// The cost before discount and margin, Python's `original_cost`
     pub fn original(&self) -> f64 {
-        (self.token_subtotal() + self.tools + self.additional).get()
+        self.reported
+            .unwrap_or(self.token_subtotal() + self.tools + self.additional)
+            .get()
     }
 }
 
@@ -107,6 +113,8 @@ impl Receipt {
             additional: Usd::ZERO,
             discount: Discount::default(),
             margin: Margin::default(),
+            adjusted: true,
+            reported: None,
             breakdown: Breakdown::default(),
             cache_savings: None,
             basis: Basis {

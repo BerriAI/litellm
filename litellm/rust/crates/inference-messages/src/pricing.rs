@@ -76,6 +76,7 @@ impl PricedCall {
                 region: identity.region.as_deref().map(Into::into),
             }),
             channel: litellm_cost::price::Channel::Online,
+            reported: None,
         }
     }
 }
