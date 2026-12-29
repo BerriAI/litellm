@@ -62,8 +62,10 @@ def assert_param_contract(
         return
     response: Final = gateway.request("POST", base.litellm_endpoint, litellm_request)
     assert provider.received() == ()
-    reason: Final = outcome.reason if isinstance(outcome, RejectedBecause) else _unsupported_params_reason(
-        litellm_provider, base, list(outcome.unsupported_params)
+    reason: Final = (
+        outcome.reason
+        if isinstance(outcome, RejectedBecause)
+        else _unsupported_params_reason(litellm_provider, base, list(outcome.unsupported_params))
     )
     assert (response.status_code, response.json()) == (
         400,
@@ -83,7 +85,8 @@ def assert_param_contract(
 def _unsupported_params_reason(litellm_provider: str, base: TranslationTestCase, unsupported: list[str]) -> str:
     return (
         f"{litellm_provider} does not support parameters: {unsupported}, for "
-        f"model={base.expected_provider_request['model']}. To drop these, set `litellm.drop_params=True` or for "
+        f"model={str(base.litellm_request['model']).removeprefix(f'{litellm_provider}/')}. "
+        "To drop these, set `litellm.drop_params=True` or for "
         "proxy:\n\n`litellm_settings:\n drop_params: true`\n. \n If you want to use these params dynamically send "
         f"allowed_openai_params={unsupported} in your request."
     )
