@@ -252,6 +252,7 @@ from litellm.proxy.management_helpers.team_organization_move import (
     TeamOrganizationChange,
     TeamOrganizationMoved,
     move_team_keys,
+    rotated_key_tokens,
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
     MASKED_SECRET_WITHOUT_STORED_VALUE,
@@ -3431,6 +3432,11 @@ async def update_team(
         if written_team.stale_key_tokens:
             await delete_cache_key_objects(
                 hashed_tokens=written_team.stale_key_tokens,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+            await delete_cache_key_objects(
+                hashed_tokens=await rotated_key_tokens(prisma_client.writer_db, data.team_id),
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
             )
