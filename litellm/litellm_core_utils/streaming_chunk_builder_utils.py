@@ -18,7 +18,7 @@ from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VL
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -2232,7 +2232,6 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         yield "provider_specific_fields", combined_provider_fields
 
 
-_LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 _REPLY_REWRITING_HOOKS: Final = (
     "async_post_call_streaming_iterator_hook",
     "async_post_call_streaming_hook",
@@ -2243,7 +2242,7 @@ _REPLY_REWRITING_HOOKS: Final = (
 def _can_rewrite_replies(callback: CustomLogger) -> bool:
     if isinstance(callback, CustomGuardrail):
         return True
-    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in _LITELLM_PACKAGES
+    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in LITELLM_PACKAGES
     return not ships_with_litellm and any(
         subclass_overrides_hook(type(callback), hook) for hook in _REPLY_REWRITING_HOOKS
     )
