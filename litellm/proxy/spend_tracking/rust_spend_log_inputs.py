@@ -224,7 +224,8 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
     if not isinstance(auth, UserAPIKeyAuth) or not isinstance(exception, Exception):
         return None
     completed_cost: Final = _mapping(request.get("standard_logging_object")).get("cost_finalized") is True
-    track: Final = tracks_failure_spend(request, exception, auth, completed_cost) and not (
+    track: Final = tracks_failure_spend(request, exception, auth, completed_cost)
+    success_log_writes_the_row: Final = (
         completed_cost
         and request.get(SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY) is True
         and not request.get("billed_failed_attempts")
@@ -236,7 +237,7 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
     committed: Final = list(_committed_spend_scope(auth).tracked())
     document: Final = {
         "kind": "failure",
-        "settings": _settings(),
+        "settings": {**_settings(), "disable_error_logs": True} if success_log_writes_the_row else _settings(),
         "identity": {
             "token": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
             "user_id": auth.user_id,

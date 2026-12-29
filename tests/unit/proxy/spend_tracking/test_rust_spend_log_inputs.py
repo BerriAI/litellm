@@ -9,11 +9,11 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import spend_log_failure
 
 
 @pytest.mark.parametrize(
-    ("success_log_writes_the_row", "cost_left_for_the_failure", "writes_a_failure_row"),
+    ("success_log_writes_the_row", "cost_left_for_the_failure", "keeps_the_failure_row"),
     [(True, 0.0, False), (True, 0.25, True), (False, 0.0, True)],
 )
-def test_a_rejected_call_the_success_log_bills_writes_no_zero_cost_failure_row(
-    success_log_writes_the_row: bool, cost_left_for_the_failure: float, writes_a_failure_row: bool
+def test_a_rejected_call_the_success_log_bills_keeps_no_zero_cost_failure_row(
+    success_log_writes_the_row: bool, cost_left_for_the_failure: float, keeps_the_failure_row: bool
 ) -> None:
     request: Final = {
         "model": "gpt-4",
@@ -34,6 +34,10 @@ def test_a_rejected_call_the_success_log_bills_writes_no_zero_cost_failure_row(
         )
     )
     assert call is not None
-    assert (call.document["track"], len(call.rows)) == (writes_a_failure_row, int(writes_a_failure_row)), (
-        "spend rows are first write wins per request id, so a $0 failure row would hide the cost the success log bills"
-    )
+    settings: Final = call.document["settings"]
+    assert isinstance(settings, dict)
+    assert (call.document["track"], len(call.rows), settings["disable_error_logs"]) == (
+        True,
+        1,
+        not keeps_the_failure_row,
+    ), "the failure still counts as a request error, but its $0 row must not take the request id of the paid row"
