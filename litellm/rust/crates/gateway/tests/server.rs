@@ -1417,12 +1417,34 @@ fn reported_model(body: &str) -> Value {
 }
 
 #[rstest]
-#[case::served_by_its_own_group("backup", false, "backup", "0")]
-#[case::served_by_a_fallback("primary", false, "claude-unlisted-9", "1")]
-#[case::a_stream_served_by_its_own_group("backup", true, "backup", "0")]
-#[case::a_stream_served_by_a_fallback("primary", true, "primary", "1")]
+#[case::served_by_its_own_group("", "backup", false, "backup", "0")]
+#[case::served_by_a_fallback("", "primary", false, "claude-unlisted-9", "1")]
+#[case::a_stream_served_by_its_own_group("", "backup", true, "backup", "0")]
+#[case::a_stream_served_by_a_fallback("", "primary", true, "primary", "1")]
+#[case::raw(
+    "  return_raw_model_name: true\n",
+    "backup",
+    false,
+    "claude-unlisted-9",
+    "0"
+)]
+#[case::a_raw_stream(
+    "  return_raw_model_name: true\n",
+    "backup",
+    true,
+    "claude-unlisted-9",
+    "0"
+)]
+#[case::a_raw_stream_served_by_a_fallback(
+    "  return_raw_model_name: true\n",
+    "primary",
+    true,
+    "claude-unlisted-9",
+    "1"
+)]
 #[tokio::test]
 async fn a_messages_answer_reports_the_model_the_client_asked_for_and_how_it_was_routed(
+    #[case] settings: &str,
     #[case] model: &str,
     #[case] stream: bool,
     #[case] expected: &str,
@@ -1444,7 +1466,7 @@ async fn a_messages_answer_reports_the_model_the_client_asked_for_and_how_it_was
         .mount(&healthy)
         .await;
     let config = Config::from_yaml(&format!(
-        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n",
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n{settings}",
         deployment("primary", "primary-1", &failing),
         deployment("backup", "backup-1", &healthy),
     ))
