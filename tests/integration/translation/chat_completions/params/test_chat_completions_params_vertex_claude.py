@@ -14,6 +14,7 @@ from integration.translation.chat_completions.params.harness import (
     assert_param_contract,
 )
 from integration.translation.chat_completions.params.param_values import CHAT_COMPLETIONS_PARAMS
+from integration.translation.runner import assert_translation
 from integration.translation.templates.vertex_ai import VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST
 from pydantic import JsonValue
 
@@ -131,6 +132,20 @@ UNSUPPORTED_VALUE_FALLBACKS: Final[Mapping[str, Forwarded]] = {
     "tool_choice": Forwarded({"tools": [_WEATHER_TOOL], "tool_choice": {"type": "auto"}}),
 }
 
+_OPENAI_WEATHER_TOOL: Final = CHAT_COMPLETIONS_PARAMS["tools"]["tools"]
+
+ACCEPTED_VALUES: Final[Mapping[str, tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]]] = {
+    "temperature-1": ({"temperature": 1}, {"temperature": 1}),
+    "tool_choice-auto": (
+        {"tools": _OPENAI_WEATHER_TOOL, "tool_choice": "auto"},
+        {"tools": [_WEATHER_TOOL], "tool_choice": {"type": "auto"}},
+    ),
+    "tool_choice-none": (
+        {"tools": _OPENAI_WEATHER_TOOL, "tool_choice": "none"},
+        {"tools": [_WEATHER_TOOL], "tool_choice": {"type": "none"}},
+    ),
+}
+
 SILENTLY_DROPPED: Final = {
     "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so Vertex never receives it and the caller gets "
     "a 200 with or without drop_params",
@@ -220,6 +235,28 @@ def test_vertex_claude_drop_params_falls_back_for_values_the_model_cannot_take(
         param,
         ParamContract(drop_params_off=fallback, drop_params_on=fallback),
         True,
+        gateway,
+        provider,
+    )
+
+
+@pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
+@pytest.mark.parametrize("value", ACCEPTED_VALUES)
+def test_vertex_claude_forwards_values_the_model_can_take(
+    value: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
+) -> None:
+    litellm_fragment, provider_fragment = ACCEPTED_VALUES[value]
+    assert_translation(
+        replace(
+            CLAUDE_OPUS_5_5_PARAMS_BASE,
+            scenario=f"{value}-drop_params-{drop_params}",
+            litellm_request={
+                **CLAUDE_OPUS_5_5_PARAMS_BASE.litellm_request,
+                **litellm_fragment,
+                **({} if drop_params is None else {"drop_params": drop_params}),
+            },
+            expected_provider_request={**CLAUDE_OPUS_5_5_PARAMS_BASE.expected_provider_request, **provider_fragment},
+        ),
         gateway,
         provider,
     )
