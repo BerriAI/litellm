@@ -116,7 +116,7 @@ prompts_only = safe_dumps({**copy, "messages": None, "response": None})
 fn keeper() -> Arc<Keeper> {
     Arc::new(Keeper {
         manifest: Manifest {
-            selection: Selection::named("payload_keeper"),
+            selection: Selection::with_name("payload_keeper"),
             subscriptions: vec![Subscription {
                 reads: FieldSet::of(&[Field::StandardLoggingPayloadRef]),
                 ..Subscription::on(Hook::AttemptEnded)

@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -29,9 +29,13 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
+
+if TYPE_CHECKING:
+    from litellm.proxy.utils import PrismaClient
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,7 +664,7 @@ class AgentRequestHandler:
 
     @staticmethod
     async def _get_db_agent_ids_for_access_groups(
-        prisma_client, access_groups: Sequence[str], *, check_db_only: bool = False
+        prisma_client: "PrismaClient | None", access_groups: Sequence[str], *, check_db_only: bool = False
     ) -> set[str]:
         """
         Helper to get agent_ids from DB agents that match any of the given access groups.
@@ -710,108 +714,6 @@ class AgentRequestHandler:
 
         return list(config_agent_ids | db_agent_ids)
 
-    @staticmethod
-    async def get_agent_access_groups(
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-    ) -> list[str]:
-        """
-        Get list of agent access groups for the given user/key based on permissions.
-        """
-        access_groups: list[str] = []
-        access_groups_for_key: Final = await AgentRequestHandler._get_agent_access_groups_for_key(user_api_key_auth)
-        access_groups_for_team: Final = await AgentRequestHandler._get_agent_access_groups_for_team(user_api_key_auth)
-
-        # If team has access groups, then key must have a subset of the team's access groups
-        if len(access_groups_for_team) > 0:
-            for access_group in access_groups_for_key:
-                if access_group in access_groups_for_team:
-                    access_groups.append(access_group)
-        else:
-            access_groups = access_groups_for_key
-
-        return list(set(access_groups))
-
-    @staticmethod
-    async def _get_agent_access_groups_for_key(
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-    ) -> list[str]:
-        """Get agent access groups for the key."""
-        from litellm.proxy.auth.auth_checks import get_object_permission
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
-
-        if user_api_key_auth is None:
-            return []
-
-        if user_api_key_auth.object_permission_id is None:
-            return []
-
-        if prisma_client is None:
-            verbose_logger.debug("prisma_client is None")
-            return []
-
-        try:
-            key_object_permission: Final = await get_object_permission(
-                object_permission_id=user_api_key_auth.object_permission_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-            )
-            if key_object_permission is None:
-                return []
-
-            return key_object_permission.agent_access_groups or []
-        except Exception as e:
-            verbose_logger.warning("Failed to get agent access groups for key: %s", e)
-            return []
-
-    @staticmethod
-    async def _get_agent_access_groups_for_team(
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-    ) -> list[str]:
-        """Get agent access groups for the team."""
-        from litellm.proxy.auth.auth_checks import get_team_object
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
-
-        if user_api_key_auth is None:
-            return []
-
-        if user_api_key_auth.team_id is None:
-            return []
-
-        if prisma_client is None:
-            verbose_logger.debug("prisma_client is None")
-            return []
-
-        try:
-            team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
-                team_id=user_api_key_auth.team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-            )
-            if team_obj is None:
-                verbose_logger.debug("team_obj is None")
-                return []
-
-            object_permissions: Final = team_obj.object_permission
-            if object_permissions is None:
-                return []
-
-            return object_permissions.agent_access_groups or []
-        except Exception as e:
-            verbose_logger.warning("Failed to get agent access groups for team: %s", e)
-            return []
-
 
 def _granted_ids(access: AgentAccess) -> frozenset[str]:
     match access:
@@ -829,14 +731,64 @@ async def _granted_agent_ids(
     user_api_key_auth: UserAPIKeyAuth,
     resolve_access: ResolveAgentAccess,
     effective_contexts: EffectiveAuthContexts,
+    listed: Sequence[AgentResponse] = (),
+    database: "PrismaClient | None" = None,
 ) -> frozenset[str]:
     """Union of the explicit grants reachable from the key, its team, or (for a dashboard session)
     the user's real teams and user row. No grant anywhere yields the empty set, unlike the
-    open-by-default ``resolve_agent_access`` that guards direct access."""
-    accesses: Final = await asyncio.gather(
-        *(resolve_access(auth_context) for auth_context in await effective_contexts(user_api_key_auth))
-    )
-    return frozenset().union(*(_granted_ids(access) for access in accesses))
+    open-by-default ``resolve_agent_access`` that guards direct access. While change requests are on, the agents
+    in ``listed`` that an open team of the user created count too."""
+    contexts: Final = await effective_contexts(user_api_key_auth)
+    accesses: Final = await asyncio.gather(*(resolve_access(auth_context) for auth_context in contexts))
+    if listed and change_requests_enabled():
+        granted: Final = frozenset[str]().union(*(_granted_ids(access) for access in accesses))
+        open_team_ids: Final = tuple(
+            context.team_id
+            for context, access in zip(contexts, accesses, strict=True)
+            if isinstance(access, UnrestrictedAgentAccess) and context.team_id and context.team_id != UI_TEAM_ID
+        )
+        candidates: Final = tuple(
+            agent.agent_id for agent in listed if not agent.identity_managed and agent.agent_id not in granted
+        )
+        return granted | await _created_by_teams(database, user_api_key_auth.user_id, open_team_ids, candidates)
+    return frozenset[str]().union(*(_granted_ids(access) for access in accesses))
+
+
+# A team with no agent rules gets no grant for an agent approved for it, since a first grant would take away the
+# others. A team ID can be used again after a deletion, so the creation time has to match as well.
+_CREATED_BY_OPEN_TEAMS: Final = """SELECT r.resource_id
+  FROM "LiteLLM_AgentRevision" r
+  JOIN "LiteLLM_TeamTable" t ON t.team_id = r.team_id AND t.created_at AT TIME ZONE 'UTC' = r.team_created_at
+  LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id = t.object_permission_id
+ WHERE r.resource_type = 'agent' AND r.resource_id = ANY($1::text[]) AND r.version = 1
+   AND r.kind = 'proposal_create' AND r.team_id = ANY($2::text[]) AND NOT t.blocked
+   AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text))
+   AND COALESCE(cardinality(t.access_group_ids), 0) = 0
+   AND COALESCE(cardinality(p.agents), 0) = 0 AND COALESCE(cardinality(p.agent_access_groups), 0) = 0"""
+
+
+async def _created_by_teams(
+    database: "PrismaClient | None",
+    user_id: str | None,
+    team_ids: tuple[str, ...],
+    agent_ids: tuple[str, ...],
+) -> frozenset[str]:
+    """Which of ``agent_ids`` were approved from a proposal of one of ``team_ids`` that the user is in and that
+    still has no agent rules. None of them while the database is unavailable."""
+    from litellm.proxy.agent_endpoints.agent_transaction import is_outage
+    from litellm.proxy.proxy_server import prisma_client
+
+    client: Final = prisma_client if database is None else database
+    if client is None or not (user_id and team_ids and agent_ids):
+        return frozenset()
+    try:
+        rows: Final = await client.writer_db.query_raw(_CREATED_BY_OPEN_TEAMS, list(agent_ids), list(team_ids), user_id)
+    except Exception as error:  # noqa: BLE001  # re-raised below unless the database is unavailable
+        if not is_outage(error):
+            raise
+        verbose_logger.warning("Cannot list the agents a team created: %s", type(error).__name__)
+        return frozenset()
+    return frozenset(str(row["resource_id"]) for row in rows)
 
 
 async def accessible_agents(
@@ -844,8 +796,10 @@ async def accessible_agents(
     all_agents: tuple[AgentResponse, ...] | None = None,
     resolve_access: ResolveAgentAccess | None = None,
     effective_contexts: EffectiveAuthContexts = build_effective_auth_contexts,
+    database: "PrismaClient | None" = None,
 ) -> tuple[AgentResponse, ...]:
-    """Every registry agent for proxy admins, else only the agents the caller was granted."""
+    """Every registry agent for proxy admins, else only the agents the caller was granted and, while change
+    requests are on, the ones their open team created."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
     agents: Final = global_agent_registry.get_agent_list() if all_agents is None else all_agents
@@ -855,6 +809,8 @@ async def accessible_agents(
         user_api_key_auth,
         AgentRequestHandler.resolve_agent_access if resolve_access is None else resolve_access,
         effective_contexts,
+        agents,
+        database,
     )
     allowed: Final = await asyncio.gather(
         *(
@@ -919,7 +875,7 @@ async def verified_human_agent_grants(user_id: str | None, team_id: str | None =
     sources: Final = await _verified_human_agent_sources(
         user_id, allowed_team_ids=frozenset((team_id,)) if team_id else frozenset()
     )
-    return frozenset().union(*(grants for source, grants in sources if source is None or source == team_id))
+    return frozenset[str]().union(*(grants for source, grants in sources if source is None or source == team_id))
 
 
 async def resolve_delegated_agent_team(

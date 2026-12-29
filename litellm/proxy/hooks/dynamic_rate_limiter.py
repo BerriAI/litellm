@@ -51,7 +51,7 @@ class DynamicRateLimiterCache:
         return response
 
     @with_service_target(RATE_LIMITS_TARGET)
-    async def async_set_cache_sadd(self, model: str, value: list):
+    async def async_set_cache_sadd(self, model: str, value: list[str]):
         """
         Add value to set.
 
@@ -107,7 +107,9 @@ class _PROXY_DynamicRateLimitHandler(CustomLogger):
         """
         try:
             # Get model info first for conversion
-            model_group_info: Final[ModelGroupInfo | None] = self.llm_router.registry().group(model)
+            model_group_info: Final[ModelGroupInfo | None] = self.llm_router.registry().group(
+                model, field="cached_info"
+            )
 
             weight: float = 1
             if litellm.priority_reservation is None or priority not in litellm.priority_reservation:
@@ -242,7 +244,7 @@ class _PROXY_DynamicRateLimitHandler(CustomLogger):
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_post_call_success_hook(
-        self, data: dict, user_api_key_dict: UserAPIKeyAuth, response: LLMResponseTypes
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: LLMResponseTypes
     ) -> LLMResponseTypes | None:
         try:
             if isinstance(response, ModelResponse):

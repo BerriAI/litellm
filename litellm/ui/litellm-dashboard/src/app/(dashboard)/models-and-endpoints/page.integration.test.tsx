@@ -86,6 +86,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(() => ({ data: { data: [] }, isLoading: false })),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
 }));
 
@@ -161,7 +165,6 @@ vi.mock("@/app/(dashboard)/hooks/keys/useKeys", () => {
 vi.mock("@/components/key_team_helpers/filter_helpers", () => ({
   fetchTeamFilterOptions: vi.fn().mockResolvedValue({ keyAliases: [], organizationIds: [], userIds: [] }),
   fetchAllKeyAliases: vi.fn().mockResolvedValue([]),
-  fetchAllOrganizations: vi.fn().mockResolvedValue([]),
 }));
 
 const createMockTeamData = (overrides = {}) => ({

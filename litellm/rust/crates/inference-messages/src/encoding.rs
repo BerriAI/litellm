@@ -188,7 +188,7 @@ pub(crate) fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn decoded(response: reqwest::Response) -> reqwest::Response {
+pub(crate) fn decode_response(response: reqwest::Response) -> reqwest::Response {
     let Some(decoder) = Decoder::detect(response.headers()) else {
         return response;
     };
@@ -229,7 +229,7 @@ mod tests {
 
     use reqwest::header::{HeaderMap, HeaderValue};
 
-    use super::{decoded, header_pairs};
+    use super::{decode_response, header_pairs};
 
     fn encoded(encoding: &str, body: &[u8]) -> Vec<u8> {
         match encoding {
@@ -265,7 +265,7 @@ mod tests {
         let body = br#"{"type":"message"}"#;
         let wire = encoded(encoding, body);
         let length = wire.len().to_string();
-        let response = decoded(response(encoding, wire.clone()));
+        let response = decode_response(response(encoding, wire.clone()));
 
         assert_eq!(response.headers()["content-encoding"], encoding);
         assert_eq!(response.headers()["content-length"], length.as_str());
@@ -324,7 +324,9 @@ mod tests {
         #[values(7, 4096)] chunk: usize,
     ) {
         assert_eq!(
-            read(decoded(chunked(encoding, wire, chunk))).await.unwrap(),
+            read(decode_response(chunked(encoding, wire, chunk)))
+                .await
+                .unwrap(),
             BODY
         );
     }
@@ -336,7 +338,7 @@ mod tests {
     async fn codings_httpx_has_no_decoder_for_pass_through(#[case] encoding: &str) {
         let wire = encoded("gzip", BODY);
         assert_eq!(
-            read(decoded(chunked(encoding, wire.clone(), 4096)))
+            read(decode_response(chunked(encoding, wire.clone(), 4096)))
                 .await
                 .unwrap(),
             wire
@@ -359,7 +361,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(
-            read(decoded(chunked(encoding, wire, 4096)))
+            read(decode_response(chunked(encoding, wire, 4096)))
                 .await
                 .unwrap_err(),
             expected
@@ -378,7 +380,7 @@ mod tests {
             encoded("gzip", &zeros)
         };
         let wire = encoded("gzip", &inner);
-        let sizes: Vec<usize> = decoded(chunked(encoding, wire, 4096))
+        let sizes: Vec<usize> = decode_response(chunked(encoding, wire, 4096))
             .bytes_stream()
             .map_ok(|chunk| chunk.len())
             .try_collect()
@@ -395,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn a_truncated_body_yields_what_it_holds_without_an_error() {
         let wire = encoded("gzip", BODY);
-        let decoded_body = read(decoded(chunked(
+        let decoded_body = read(decode_response(chunked(
             "gzip",
             wire[..wire.len() - 8].to_vec(),
             4096,

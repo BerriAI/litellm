@@ -19,7 +19,7 @@ Plugin iframe auth:
   identity, never their credential.  LITELLM_SALT_KEY itself is never shared
   with plugins — each plugin holds only its own derived key.
 
-  With general_settings.fips_mode on, the per-plugin key is instead
+  With fips_mode on, the per-plugin key is instead
   derive_key_from_salt_key(b"litellm-plugin:session-claim:", plugin_name), and
   the Fernet token is built from the FIPS provider's DRBG, AES-CBC and HMAC.
 """
@@ -46,6 +46,7 @@ from litellm.proxy._types import PluginConfig, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 router: Final = APIRouter()
@@ -258,11 +259,11 @@ async def list_plugins(
     ]
 
 
-@router.get("/api/plugins/auth-token", tags=["plugins"])
+@router.get("/api/plugins/auth-token", openapi_extra=route_category(RouteCategory.AUTH), tags=["plugins"])
 async def plugin_auth_token(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     plugin_name: str = "litellm-platform-plugin",
-) -> dict:
+) -> dict[str, object]:
     """Issue a short-lived, audience-scoped plugin session claim.
 
     The claim contains {user_id, user_role, plugin, exp}.  It does NOT

@@ -270,7 +270,9 @@ async def resolve_policies_for_context(
 
         # Get matching policies with reasons
         match_results: Final = get_attachment_registry().get_attached_policies_with_reasons(
-            context=context, policy_applies=PolicyMatcher.policy_applies(context)
+            context=context,
+            policy_applies=PolicyMatcher.policy_applies(context),
+            policy_hooks=PolicyMatcher.policy_hooks(),
         )
 
         if not match_results:
@@ -287,8 +289,8 @@ async def resolve_policies_for_context(
         )
 
         # Resolve guardrails for each applied policy
-        matched_policies: Final = []
-        all_guardrails: Final[set] = set()
+        matched_policies: Final[list[PolicyMatchDetail]] = []
+        all_guardrails: Final[set[str]] = set()
         for result in match_results:
             pname = result["policy_name"]
             if pname not in applied_policy_names:

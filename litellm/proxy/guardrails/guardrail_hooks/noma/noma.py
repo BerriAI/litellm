@@ -9,13 +9,15 @@ import asyncio
 import json
 import os
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Final,
     Literal,
     TypeVar,
+    cast,  # noqa: TID251  # a message copy with only its content parts replaced
 )
 from urllib.parse import urljoin
 
@@ -29,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     LiteLLMResponsesTransformationHandler,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
+from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, as_str_mapping, require_get
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -54,12 +56,47 @@ SENSITIVE_DATA_DETECTOR_KEYS: Final[list[str]] = ["sensitiveData", "dataDetector
 # Type aliases
 MessageRole = Literal["user", "assistant"]
 LLMResponse = object
-_LLMResponseT: Final = TypeVar("_LLMResponseT")
+_LLMResponseT = TypeVar("_LLMResponseT")
 _LEGACY_NOMA_DEPRECATION_WARNED = False
 _DECODED_JSON: Final = TypeAdapter(object)
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.proxy.guardrails.guardrail_hooks.noma import NomaGuardrailConfigModel
+
+
+def _reasoning_summary_texts(summary: object) -> tuple[str, ...]:
+    if isinstance(summary, str):
+        return (summary,) if summary else ()
+    return tuple(
+        text
+        for part in as_object_list(summary) or ()
+        if isinstance(text := (as_str_mapping(part) or {}).get("text"), str) and text
+    )
+
+
+def _scannable_parts(part: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(part)
+    if fields is None or fields.get("type") != "reasoning" or fields.get("text"):
+        return (part,)
+    return tuple({"type": "text", "text": text} for text in _reasoning_summary_texts(fields.get("summary")))
+
+
+def _with_reasoning_summary_as_text(message: "AllMessageValues") -> "AllMessageValues":
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    if fields is None or content is None:
+        return message
+    scannable_content: Final = tuple(chain.from_iterable(_scannable_parts(part) for part in content))
+    return cast(  # cast-ok: the same message with only its reasoning parts replaced by text parts
+        "AllMessageValues", {**fields, "content": list(scannable_content)}
+    )
+
+
+def _with_reasoning_summaries_as_text(messages: Sequence["AllMessageValues"]) -> tuple["AllMessageValues", ...]:
+    """The Responses conversion drops a replayed reasoning item that has no ``text``, while a chat provider such as
+    Databricks is still sent its summary, so the summary is scanned as text."""
+    return tuple(_with_reasoning_summary_as_text(message) for message in messages)
 
 
 class NomaBlockedMessage(HTTPException):
@@ -158,7 +195,7 @@ class NomaGuardrail(CustomGuardrail):
 
     def _create_background_noma_check(
         self,
-        coro,
+        coro: Coroutine[object, object, None],
     ) -> None:
         """Create a background task for Noma API calls without blocking the main flow"""
         try:
@@ -174,14 +211,14 @@ class NomaGuardrail(CustomGuardrail):
     ) -> str | None:
         """Shared logic for processing user message checks"""
         start_time: Final = datetime.now()
-        extra_data: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        extra_data: Final[dict[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data)
 
         messages: Final = request_data.get("messages") or []
         if not messages:
             return None
 
         input_items, instructions = self._responses_transform_handler.convert_chat_completion_messages_to_responses_api(
-            messages
+            list(_with_reasoning_summaries_as_text(messages))
         )
 
         if instructions:
@@ -246,7 +283,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _process_llm_response_check(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         response: LLMResponse,
         user_auth: UserAPIKeyAuth,
         event_type: GuardrailEventHooks | None = None,
@@ -284,7 +321,7 @@ class NomaGuardrail(CustomGuardrail):
         event_type: GuardrailEventHooks | None,
     ) -> str:
         start_time: Final = datetime.now()
-        extra_data: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        extra_data: Final[dict[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data)
 
         payload: Final = {
             "input": [
@@ -378,7 +415,7 @@ class NomaGuardrail(CustomGuardrail):
             verbose_proxy_logger.error("Error determining NOMA guardrail status: %s", e)
             return "guardrail_failed_to_respond"
 
-    def _should_only_sensitive_data_failed(self, classification_obj: dict) -> bool:
+    def _should_only_sensitive_data_failed(self, classification_obj: Mapping[object, object]) -> bool:
         """
         Check if only sensitive data detectors (PII, PCI, secrets) have result=true in the classification.
 
@@ -525,7 +562,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _check_user_message_background(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         user_auth: UserAPIKeyAuth,
     ) -> None:
         """Check user message in background for monitor mode - non-blocking"""
@@ -536,7 +573,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _check_llm_response_background(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         response: LLMResponse,
         user_auth: UserAPIKeyAuth,
     ) -> None:
@@ -572,9 +609,9 @@ class NomaGuardrail(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         verbose_proxy_logger.debug("Running Noma pre-call hook")
 
         event_type = GuardrailEventHooks.pre_call
@@ -621,10 +658,10 @@ class NomaGuardrail(CustomGuardrail):
 
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         event_type: GuardrailEventHooks = GuardrailEventHooks.during_call
         if call_type == CallTypes.call_mcp_tool.value:
             event_type = GuardrailEventHooks.pre_mcp_call
@@ -669,7 +706,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         response: LLMResponse,
     ):
@@ -715,10 +752,10 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _check_user_message(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         user_auth: UserAPIKeyAuth,
         event_type: GuardrailEventHooks | None = None,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         """Check user message for policy violations"""
         user_message: Final = await self._process_user_message_check(request_data, user_auth, event_type)
         if not user_message:
@@ -728,7 +765,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _check_llm_response(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         response: _LLMResponseT,
         user_auth: UserAPIKeyAuth,
         event_type: GuardrailEventHooks | None = None,
@@ -742,14 +779,14 @@ class NomaGuardrail(CustomGuardrail):
 
     async def _call_noma_api(
         self,
-        payload: dict,
+        payload: Mapping[str, object],
         llm_request_id: str | None,
         request_data: dict,
         user_auth: UserAPIKeyAuth,
-        extra_data: dict,
+        extra_data: Mapping[str, object],
     ) -> object:
         call_id: Final = request_data.get("litellm_call_id")
-        headers: Final = {
+        headers: Final[Mapping[str, object]] = {
             **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
             **({"X-Noma-Request-ID": call_id} if call_id else {}),
         }
@@ -809,7 +846,7 @@ class NomaGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(msg)
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[NomaGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.noma import (
             NomaGuardrailConfigModel,
         )
@@ -820,7 +857,7 @@ class NomaGuardrail(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         response: AsyncIterable[ModelResponseStream],
-        request_data: dict,
+        request_data: dict[str, object],
     ) -> AsyncGenerator[ModelResponseStream, None]:
         """Process streaming response chunks with Noma guardrail."""
 

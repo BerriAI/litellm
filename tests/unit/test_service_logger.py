@@ -212,6 +212,36 @@ async def test_service_span_emitted_for_v2_logger_in_service_callback(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("traces_only", [False, True])
+async def test_another_requests_share_of_a_call_is_traced_but_not_counted_again(
+    monkeypatch: pytest.MonkeyPatch, failed: bool, traces_only: bool
+) -> None:
+    v2_logger, exporter = _make_otel_v2_logger()
+    parent: Final = v2_logger.tracer.start_span("POST /key/generate")
+    monkeypatch.setattr(litellm, "service_callback", ["prometheus_system", v2_logger])
+    service_logger: Final = ServiceLogging()
+    counted: Final = AsyncMock()
+    service_logger.prometheusServicesLogger = counted
+    event: Final = {
+        "service": ServiceTypes.DB,
+        "call_type": "insert",
+        "duration": 0.01,
+        "parent_otel_span": parent,
+        "traces_only": traces_only,
+    }
+
+    if failed:
+        await service_logger.async_service_failure_hook(error="pool timed out", **event)
+    else:
+        await service_logger.async_service_success_hook(**event)
+
+    counts: Final = counted.async_service_success_hook.await_count, counted.async_service_failure_hook.await_count
+    assert counts == ((0, 0) if traces_only else (0, 1) if failed else (1, 0))
+    assert [span.parent.span_id for span in exporter.get_finished_spans()] == [parent.get_span_context().span_id]
+
+
+@pytest.mark.asyncio
 async def test_service_span_not_duplicated_for_string_and_instance(monkeypatch):
     """``service_callback`` can hold the ``"otel"`` string AND the registered
     logger instance — the V2 logger self-registers its instance even when the

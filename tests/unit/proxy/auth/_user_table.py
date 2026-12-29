@@ -7,7 +7,7 @@ from typing import Final
 
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustUserRepository
+from litellm.rust_bridge._rust import RustUserRepository
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.rust_auth_stores import FakeUserStore
 

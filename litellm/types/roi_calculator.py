@@ -324,12 +324,6 @@ class ROIPullEvidence(TypedDict):
     incomplete_metadata: ReadOnly[bool]
 
 
-class ROIIdentityMatch(TypedDict):
-    email: ReadOnly[str]
-    match_method: ReadOnly[str]
-    matched: ReadOnly[bool]
-
-
 class ROIPersonSummary(TypedDict):
     id: ReadOnly[str]
     email: ReadOnly[str]

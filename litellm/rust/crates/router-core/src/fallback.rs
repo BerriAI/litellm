@@ -7,10 +7,27 @@
 //! bare names (`"claude"`, a chain for every group) and, in a client-side list, dict targets
 //! (`{"model": "x", "messages": [...]}`), which override request params for their attempt.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
+
+use crate::registry::Registry;
+
+pub(crate) fn fallback_lookup_groups<'a>(
+    groups: impl IntoIterator<Item = &'a str>,
+    aliases: Option<&'a Registry>,
+) -> Vec<&'a str> {
+    let mut lookup = Vec::new();
+    for group in groups.into_iter().flat_map(|group| {
+        std::iter::once(group).chain(aliases.and_then(|registry| registry.alias_of(group)))
+    }) {
+        if !lookup.contains(&group) {
+            lookup.push(group);
+        }
+    }
+    lookup
+}
 
 /// One item of a fallback list, kept as Python holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,10 +59,11 @@ impl From<Vec<Value>> for Fallbacks {
 }
 
 /// One target of a chain: a group name, or a dict target that also overrides request params.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, veil::Redact)]
+#[serde(untagged)]
 pub enum FallbackTarget {
     Name(String),
-    Params(Map<String, Value>),
+    Params(#[redact(with = "[REDACTED]")] Map<String, Value>),
 }
 
 impl FallbackTarget {
@@ -88,6 +106,11 @@ impl FallbackTarget {
     }
 
     /// The params a dict target merges into the request (`kwargs.update(target)`).
+    /// `_target_order` of a dict target: the order level of its group the hop picks from.
+    pub fn target_order(&self) -> Option<i64> {
+        self.params()?.get("_target_order")?.as_i64()
+    }
+
     pub fn params(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Params(dict) => Some(dict),
@@ -236,6 +259,27 @@ impl Fallbacks {
             })
     }
 
+    /// `get_fallback_model_group` for one group on this list with `defaults` appended as a `"*"`
+    /// entry, as the Python router folds `default_fallbacks` into `fallbacks`. The last `"*"`
+    /// entry wins there, so `defaults` replace a `"*"` the list writes itself.
+    pub(crate) fn chain_with_defaults(
+        &self,
+        group: &str,
+        keys: &FallbackKeys,
+        defaults: &[String],
+    ) -> Option<Vec<FallbackTarget>> {
+        match self.lookup(group, keys) {
+            Some(Found {
+                targets,
+                generic: false,
+            }) => Some(targets),
+            _ if !defaults.is_empty() => {
+                Some(defaults.iter().cloned().map(FallbackTarget::Name).collect())
+            }
+            found => found.map(|found| found.targets),
+        }
+    }
+
     /// `get_fallback_model_group_for_lookup_groups`: the first lookup group with its own chain
     /// wins; `"*"` applies only after every group missed.
     pub fn lookup_groups(
@@ -275,6 +319,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    fn debug_output_hides_the_params_of_a_dict_target() {
+        let target = json!({"model": "b", "api_key": "credential-value"});
+        let debug = format!("{:?}", FallbackTarget::of(&target).unwrap());
+        assert!(!debug.contains("credential-value"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
 
     #[rstest]
     #[case::an_int(json!({"model": 5}), true)]

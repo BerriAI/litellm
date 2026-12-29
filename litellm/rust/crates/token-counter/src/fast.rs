@@ -9,7 +9,7 @@ pub trait FastCounter: TextCodec {
 #[cfg(feature = "huggingface")]
 impl FastCounter for crate::huggingface::HuggingFaceTokenizer {
     fn fast_counter(&self) -> Option<FastTokenizer> {
-        Some(FastTokenizer::from_shared(self.shared()))
+        Some(FastTokenizer::from_shared(self.tokenizer()))
     }
 }
 
@@ -65,7 +65,7 @@ mod tests {
         "<SOS>system<EOT> a\u{301} ﬁ",
     ];
 
-    fn packaged(file: &str) -> String {
+    fn read_packaged(file: &str) -> String {
         std::fs::read_to_string(format!(
             "{}/../../../litellm_core_utils/tokenizers/{file}",
             env!("CARGO_MANIFEST_DIR")
@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn fast_counters_derived_from_codecs_count_like_the_codecs() {
         let huggingface =
-            HuggingFaceTokenizer::from_json(&packaged("anthropic_tokenizer.json")).unwrap();
+            HuggingFaceTokenizer::from_json(&read_packaged("anthropic_tokenizer.json")).unwrap();
         let fast = huggingface.fast_counter().unwrap();
         for text in TEXTS {
             assert_eq!(
@@ -88,7 +88,7 @@ mod tests {
 
         for name in ["cl100k_base", "o200k_base", "o200k_harmony"] {
             let tiktoken =
-                TiktokenTokenizer::from_cached_ranks(name, |file| Ok(packaged(file))).unwrap();
+                TiktokenTokenizer::from_cached_ranks(name, |file| Ok(read_packaged(file))).unwrap();
             let fast = tiktoken.fast_counter().unwrap();
             for text in TEXTS {
                 assert_eq!(
@@ -103,7 +103,8 @@ mod tests {
     #[test]
     fn encodings_without_a_fast_scanner_keep_the_codec() {
         let tiktoken =
-            TiktokenTokenizer::from_cached_ranks("p50k_base", |file| Ok(packaged(file))).unwrap();
+            TiktokenTokenizer::from_cached_ranks("p50k_base", |file| Ok(read_packaged(file)))
+                .unwrap();
         assert!(tiktoken.fast_counter().is_none());
         assert!(
             TiktokenTokenizer::from_name("cl100k_base")

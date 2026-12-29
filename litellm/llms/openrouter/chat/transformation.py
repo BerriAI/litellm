@@ -7,16 +7,19 @@ Docs: https://openrouter.ai/docs/parameters
 """
 
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.llms.openrouter import OpenRouterErrorMessage
 from litellm.types.utils import ModelResponse, ModelResponseStream
@@ -73,7 +76,7 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
 
 
 class OpenrouterConfig(OpenAIGPTConfig):
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Include reasoning parameters regardless of model-map capabilities.
         """
@@ -83,10 +86,10 @@ class OpenrouterConfig(OpenAIGPTConfig):
     def map_openai_params(
         self,
         non_default_params: dict[str, object],
-        optional_params: dict,
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         # OpenRouter expects "xhigh" instead of "max" for reasoning_effort.
         if non_default_params.get("reasoning_effort") == "max":
             non_default_params = {**non_default_params, "reasoning_effort": "xhigh"}
@@ -174,9 +177,9 @@ class OpenrouterConfig(OpenAIGPTConfig):
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform the overall request to be sent to the API.
 
@@ -203,10 +206,10 @@ class OpenrouterConfig(OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: "LiteLLMLoggingObj",
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -277,7 +280,9 @@ class OpenrouterConfig(OpenAIGPTConfig):
 
         return model_response
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         return OpenRouterException(
             message=error_message,
             status_code=status_code,
@@ -294,6 +299,28 @@ class OpenrouterConfig(OpenAIGPTConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("OPENROUTER_API_BASE")
+            or "https://openrouter.ai/api/v1",
+            api_key=target.api_key
+            or litellm.api_key
+            or litellm.openrouter_key
+            or get_secret_str("OPENROUTER_API_KEY")
+            or get_secret_str("OR_API_KEY"),
+            headers={
+                "HTTP-Referer": get_secret_str("OR_SITE_URL") or "https://litellm.ai",
+                "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
+                **(target.headers or litellm.headers or {}),
+            },
+            optional_params=with_class_defaults(
+                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+            ),
         )
 
 
@@ -316,6 +343,7 @@ class OpenRouterChatCompletionStreamingHandler(BaseModelResponseIterator):
                     message=error_message["message"],
                     status_code=error_message["code"],
                     headers=error_message["metadata"].get("headers", {}),
+                    body=error_chunk if isinstance(error_chunk, dict) else None,
                 )
 
             new_choices: Final = []

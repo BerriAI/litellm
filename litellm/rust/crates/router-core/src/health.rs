@@ -15,7 +15,7 @@ use tracing::debug;
 
 use crate::{
     cache::{Outcomes, RouterCache, UsageWindow},
-    error::{AttemptError, Error, FailureKind},
+    error::{AttemptError, Error, FailedPod, FailureKind},
     outcome::{OutcomeCallbacks, OutcomeWrite},
     registry::{Deployment, Registry},
     settings::Settings,
@@ -95,6 +95,28 @@ pub fn is_cooldown_required(failure: &AttemptError) -> bool {
     }
 }
 
+fn caller_owned(failure: &AttemptError) -> bool {
+    matches!(
+        failure.kind,
+        FailureKind::Declined
+            | FailureKind::CallerCredentialAuthentication
+            | FailureKind::CallerCredentialRateLimit
+    ) || failure.caller_scoped
+        || failure.is_proxy_model_access_denial()
+}
+
+fn says_nothing_about_the_pod(failure: &AttemptError) -> bool {
+    caller_owned(failure)
+        || (matches!(failure.cooldown_status(), 400..500) && !is_cooldown_required(failure))
+}
+
+fn shared_by_every_pod(failure: &AttemptError) -> bool {
+    matches!(
+        failure.kind,
+        FailureKind::Authentication | FailureKind::PermissionDenied | FailureKind::NotFound
+    ) || failure.cooldown_status() == 402
+}
+
 /// `SensitiveDataMasker(visible_prefix=50, visible_suffix=0, mask_short_values=False)`.
 fn mask_exception(text: &str) -> String {
     let length = text.chars().count();
@@ -139,18 +161,59 @@ pub fn deployment_allowed_fails(
         .find_map(|(_, field)| policy.get(*field).and_then(serde_json::Value::as_f64))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cooled {
+    Deployment(Duration),
+    Pod(Arc<str>, Duration),
+}
+
 /// What the cooldown rules need to know about the deployment's group.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GroupShape {
-    /// The deployment is the only one in its model group.
+    /// The deployment is the only one in its model group that could take the failed call.
     pub single_deployment: bool,
     /// The requested group has a fallback configured.
     pub has_fallback_group: bool,
+    /// The failed batch or file call had other deployments to go to, while the deployment alone
+    /// serves the group's other calls: its cooldown covers only batch and file calls
+    /// ([`batch_cooldown_id`]), so those move on and the other calls keep their only deployment.
+    pub batch_calls_only: bool,
+}
+
+impl GroupShape {
+    /// The shape of a failed call, `batch_call` when it was a batch or file call: `alone` says
+    /// whether the deployment was the only one that could take a call of the kind it is given.
+    pub(crate) fn of_failure(
+        batch_call: bool,
+        has_fallback_group: bool,
+        alone: impl Fn(bool) -> bool,
+    ) -> Self {
+        let alone_outside_batches = alone(false);
+        let single_deployment = if batch_call {
+            alone(true)
+        } else {
+            alone_outside_batches
+        };
+        Self {
+            single_deployment,
+            has_fallback_group,
+            batch_calls_only: alone_outside_batches && !single_deployment,
+        }
+    }
+}
+
+/// The cache key of a cooldown covering only the batch and file calls of deployment `id`.
+pub(crate) fn batch_cooldown_id(id: &str) -> String {
+    format!("{id}:batch-calls")
 }
 
 /// `_core_team_model_has_alternatives`: another routable deployment serves the deployment's team
 /// public name.
-pub(crate) fn team_model_has_alternatives(registry: &Registry, deployment: &Deployment) -> bool {
+pub(crate) fn team_model_has_alternatives(
+    registry: &Registry,
+    deployment: &Deployment,
+    batch_call: bool,
+) -> bool {
     let info = &deployment.model_info;
     let (Some(team_id), Some(public_name)) = (&info.team_id, &info.team_public_model_name) else {
         return false;
@@ -161,20 +224,30 @@ pub(crate) fn team_model_has_alternatives(registry: &Registry, deployment: &Depl
             siblings
                 .iter()
                 .filter(|sibling| !sibling.model_info.blocked)
+                .filter(|sibling| deployment.shares_calls_with(sibling, batch_call))
                 .count()
                 > 1
         })
 }
 
 /// `_core_routing_group_has_alternatives`: `model_group` names a callable routing group whose
-/// members span more than one deployment.
-pub(crate) fn routing_group_has_alternatives(registry: &Registry, model_group: &str) -> bool {
+/// members span more than one deployment that could take `deployment`'s place on the failed call.
+pub(crate) fn routing_group_has_alternatives(
+    registry: &Registry,
+    model_group: &str,
+    deployment: &Deployment,
+    batch_call: bool,
+) -> bool {
     let resolved = registry.alias_of(model_group).unwrap_or(model_group);
     registry.routing_group_named(resolved).is_some_and(|group| {
         group
             .models
             .iter()
-            .map(|member| registry.named(member).map_or(0, |members| members.len()))
+            .map(|member| {
+                registry
+                    .core_deployments_named(member)
+                    .map_or(0, |members| deployment.peers_in(&members, batch_call))
+            })
             .sum::<usize>()
             > 1
     })
@@ -203,6 +276,13 @@ pub(crate) enum CooldownRule {
 }
 
 impl CooldownRule {
+    fn counted(&self) -> Option<(Option<&str>, Duration)> {
+        match self {
+            CooldownRule::Counter { suffix, ttl, .. } => Some((suffix.as_deref(), *ttl)),
+            _ => None,
+        }
+    }
+
     /// `_should_cooldown_deployment` without an `allowed_fails`: a 429 with other deployments
     /// to serve the group, a status no retry clears, or a minute that mostly failed. A group's
     /// only deployment needs a busy minute in which every request failed.
@@ -231,19 +311,13 @@ fn skips_cooldown_logic(
     failure: &AttemptError,
     cooldown: Duration,
 ) -> bool {
-    let caller_owned = matches!(
-        failure.kind,
-        FailureKind::Declined
-            | FailureKind::CallerCredentialAuthentication
-            | FailureKind::CallerCredentialRateLimit
-    ) || failure.caller_scoped;
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
     let provider_default = settings
         .provider_default_deployment_ids
         .contains(&deployment.id);
-    caller_owned
+    caller_owned(failure)
         || cooldown.is_zero()
         || settings.disable_cooldowns
         || !status_cools
@@ -326,14 +400,7 @@ pub(crate) fn cooldown_rule(
 /// cooldown and the TTL of the deployment's `allowed_fails:generic` counter.
 fn configured_cooldown(deployment: &Deployment) -> Option<Duration> {
     deployment
-        .model_info
-        .cooldown_time
-        .or_else(|| {
-            deployment
-                .raw_params
-                .get("cooldown_time")
-                .and_then(|v| v.as_f64())
-        })
+        .cooldown_time()
         .filter(|seconds| *seconds >= 0.0)
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
 }
@@ -345,19 +412,18 @@ pub enum Outcome {
     Failure(AttemptError),
 }
 
-#[derive(Clone)]
-pub struct Health<C> {
-    cache: C,
+pub struct Health<'a, C> {
+    cache: &'a C,
     clock: Arc<dyn Clock>,
 }
 
-impl<C: RouterCache> Health<C> {
-    pub fn new(cache: C, clock: Arc<dyn Clock>) -> Self {
+impl<'a, C: RouterCache> Health<'a, C> {
+    pub fn new(cache: &'a C, clock: Arc<dyn Clock>) -> Self {
         Self { cache, clock }
     }
 
-    pub fn cache(&self) -> &C {
-        &self.cache
+    pub fn cache(&self) -> &'a C {
+        self.cache
     }
 
     pub(crate) fn now_time(&self) -> SystemTime {
@@ -377,7 +443,7 @@ impl<C: RouterCache> Health<C> {
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.cooldowns(ids).await?;
+        let values = self.cache.get_cooldowns(ids).await?;
         let now = self.now();
         Ok(ids
             .iter()
@@ -385,6 +451,32 @@ impl<C: RouterCache> Health<C> {
             .filter_map(|(id, value)| {
                 let value = value?;
                 (value.timestamp + value.cooldown_time - now > 0.0).then(|| (id.clone(), value))
+            })
+            .collect())
+    }
+
+    /// [`Self::active_cooldowns`] for a call, which on a batch or file call (`batch_call`) also
+    /// finds the cooldowns covering only those calls, each under its deployment's own id.
+    pub async fn cooling(
+        &self,
+        ids: &[String],
+        batch_call: bool,
+    ) -> Result<Vec<(String, CooldownValue)>, Error> {
+        if !batch_call {
+            return self.active_cooldowns(ids).await;
+        }
+        let batch_ids: Vec<String> = ids.iter().map(|id| batch_cooldown_id(id)).collect();
+        let found = self
+            .active_cooldowns(&[ids, batch_ids.as_slice()].concat())
+            .await?;
+        Ok(ids
+            .iter()
+            .zip(&batch_ids)
+            .filter_map(|(id, batch_id)| {
+                found
+                    .iter()
+                    .find(|(cooled, _)| cooled == id || cooled == batch_id)
+                    .map(|(_, value)| (id.clone(), value.clone()))
             })
             .collect())
     }
@@ -408,7 +500,7 @@ impl<C: RouterCache> Health<C> {
 
     /// The successes and fails this worker saw this minute.
     pub async fn outcomes_this_minute(&self, id: &str) -> Result<Outcomes, Error> {
-        Ok(self.cache.outcomes(id).await?)
+        Ok(self.cache.get_outcomes(id).await?)
     }
 
     /// `increment_deployment_successes_for_current_minute`.
@@ -419,6 +511,18 @@ impl<C: RouterCache> Health<C> {
     /// `increment_deployment_failures_for_current_minute`.
     pub async fn count_failure(&self, id: &str) -> Result<(), Error> {
         Ok(self.cache.count_failure(id).await?)
+    }
+
+    pub async fn count_attempt_failure(
+        &self,
+        id: &str,
+        failure: &AttemptError,
+    ) -> Result<(), Error> {
+        self.count_failure(id).await?;
+        match &failure.pod {
+            Some(pod) if !says_nothing_about_the_pod(failure) => self.count_failure(&pod.id).await,
+            _ => Ok(()),
+        }
     }
 
     /// Cooldown duration precedence from `deployment_callback_on_failure`: the deployment's
@@ -443,12 +547,7 @@ impl<C: RouterCache> Health<C> {
             .model_info
             .cooldown_time
             .or(call_cooldown)
-            .or_else(|| {
-                deployment
-                    .raw_params
-                    .get("cooldown_time")
-                    .and_then(|v| v.as_f64())
-            })
+            .or_else(|| deployment.params_cooldown_time())
             .filter(|seconds| *seconds >= 0.0)
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
         configured
@@ -465,11 +564,11 @@ impl<C: RouterCache> Health<C> {
         shape: GroupShape,
         call_cooldown: Option<f64>,
         failure: &AttemptError,
-    ) -> Result<Option<Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         if failure.outside_deployment {
             return Ok(None);
         }
-        self.count_failure(&deployment.id).await?;
+        self.count_attempt_failure(&deployment.id, failure).await?;
         let cooldown = Self::cooldown_for_call(settings, deployment, call_cooldown, failure);
         self.cool_down_after(settings, deployment, shape, failure, cooldown)
             .await
@@ -484,35 +583,100 @@ impl<C: RouterCache> Health<C> {
         shape: GroupShape,
         failure: &AttemptError,
         cooldown: Duration,
-    ) -> Result<Option<Duration>, Error> {
-        let cools = match cooldown_rule(settings, deployment, shape, failure, cooldown) {
+    ) -> Result<Option<Cooled>, Error> {
+        let pod = failure
+            .pod
+            .as_deref()
+            .filter(|_| !shared_by_every_pod(failure));
+        let pod_shape = GroupShape {
+            single_deployment: false,
+            batch_calls_only: false,
+            ..shape
+        };
+        let deployment_rule = cooldown_rule(settings, deployment, shape, failure, cooldown);
+        let pod_rule = pod
+            .filter(|pod| !pod.siblings.is_empty())
+            .map(|_| cooldown_rule(settings, deployment, pod_shape, failure, cooldown));
+        let fails = match [Some(&deployment_rule), pod_rule.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(CooldownRule::counted)
+        {
+            // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
+            Some((suffix, ttl)) => Some(
+                self.cache
+                    .increment_allowed_fails(&deployment.id, suffix, ttl)
+                    .await?,
+            ),
+            None => None,
+        };
+        let deployment_cools = self
+            .rule_cools(&deployment_rule, &deployment.id, fails)
+            .await?
+            && !self.has_live_sibling(pod, &deployment.id).await?;
+        let pod_cools = match (pod, &pod_rule) {
+            (Some(pod), Some(rule)) if !deployment_cools => {
+                self.rule_cools(rule, &pod.id, fails).await?
+            }
+            _ => false,
+        };
+        let (id, cooled) = match pod {
+            Some(pod) if pod_cools => (pod.id.to_string(), Cooled::Pod(pod.id.clone(), cooldown)),
+            _ if !deployment_cools => return Ok(None),
+            _ if shape.batch_calls_only => (
+                batch_cooldown_id(&deployment.id),
+                Cooled::Deployment(cooldown),
+            ),
+            _ => (deployment.id.clone(), Cooled::Deployment(cooldown)),
+        };
+        debug!(deployment_id = %deployment.id, cooled = %id, cooldown_seconds = cooldown.as_secs_f64(), "cooling down");
+        self.add_cooldown(&id, failure, cooldown).await?;
+        Ok(Some(cooled))
+    }
+
+    async fn rule_cools(
+        &self,
+        rule: &CooldownRule,
+        outcomes_of: &str,
+        fails: Option<f64>,
+    ) -> Result<bool, Error> {
+        Ok(match rule {
             CooldownRule::Never => false,
             CooldownRule::Ratio {
                 status,
                 single_deployment,
             } => {
-                let outcomes = self.outcomes_this_minute(&deployment.id).await?;
-                CooldownRule::ratio_cools(status, single_deployment, outcomes)
+                let outcomes = self.outcomes_this_minute(outcomes_of).await?;
+                CooldownRule::ratio_cools(*status, *single_deployment, outcomes)
             }
-            // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
-            CooldownRule::Counter {
-                allowed,
-                suffix,
-                ttl,
-            } => {
-                let fails = self
-                    .cache
-                    .increment_allowed_fails(&deployment.id, suffix.as_deref(), ttl)
-                    .await?;
-                fails > allowed
-            }
+            CooldownRule::Counter { allowed, .. } => fails.is_some_and(|fails| fails > *allowed),
+        })
+    }
+
+    /// Another pod can still serve the deployment: one not cooling, unless this minute the
+    /// deployment answered nothing and that pod failed too.
+    async fn has_live_sibling(
+        &self,
+        pod: Option<&FailedPod>,
+        deployment_id: &str,
+    ) -> Result<bool, Error> {
+        let Some(pod) = pod.filter(|pod| !pod.siblings.is_empty()) else {
+            return Ok(false);
         };
-        if !cools {
-            return Ok(None);
+        let cooling = self.active_cooldowns(&pod.siblings).await?;
+        let mut uncooled = pod
+            .siblings
+            .iter()
+            .filter(|sibling| !cooling.iter().any(|(id, _)| id == *sibling));
+        if self.outcomes_this_minute(deployment_id).await?.successes > 0 {
+            return Ok(uncooled.next().is_some());
         }
-        debug!(deployment_id = %deployment.id, cooldown_seconds = cooldown.as_secs_f64(), "cooling deployment down");
-        self.add_cooldown(&deployment.id, failure, cooldown).await?;
-        Ok(Some(cooldown))
+        for sibling in uncooled {
+            if self.outcomes_this_minute(sibling).await?.fails == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Count a success, and the tokens and request against the deployment's per-minute usage
@@ -573,10 +737,10 @@ impl<C: RouterCache> Health<C> {
     }
 
     /// This minute's (tpm, rpm) for a deployment.
-    pub async fn usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
+    pub async fn read_minute_usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
         let counts = self
             .cache
-            .usage(&self.usage_window(deployment, None))
+            .get_usage(&self.usage_window(deployment, None))
             .await?;
         let count = |value: Option<f64>| value.map_or(0, |count| count as u64);
         Ok((count(counts.tokens), count(counts.requests)))
@@ -625,6 +789,82 @@ mod tests {
             is_cooldown_required(&AttemptError::new(kind, status)),
             expected
         );
+    }
+
+    fn raised(body: &str) -> String {
+        format!("litellm.NotFoundError: AnthropicException - {body}")
+    }
+
+    fn relayed(body: &str) -> String {
+        let message = format!(
+            "{}\n\nLiteLLM: model group 'm' failed with the error above.",
+            raised(body)
+        );
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    fn proxy_denial(proxy_type: &str) -> String {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "The requested model 'claude-opus-5-5' is not available for this API key.",
+                "litellm_error_type": proxy_type,
+            },
+        })
+        .to_string()
+    }
+
+    fn provider_model_not_found(model: &str) -> String {
+        let message = format!("model: {model}");
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    const MODEL_NAMING_A_DENIAL: &str = r#"x","litellm_error_type":"team_model_access_denied"#;
+
+    #[rstest]
+    #[case::a_proxy_model_denial(raised(&proxy_denial("team_model_access_denied")), false)]
+    #[case::a_compact_proxy_model_denial(
+        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#.to_owned(),
+        false
+    )]
+    #[case::a_proxy_model_denial_another_proxy_relayed(
+        raised(&relayed(&proxy_denial("customer_model_access_denied"))),
+        false
+    )]
+    #[case::a_proxy_model_denial_two_proxies_relayed(
+        raised(&relayed(&relayed(&proxy_denial("team_model_access_denied")))),
+        false
+    )]
+    #[case::another_proxy_error_relayed(raised(&relayed(&proxy_denial("not_found_error"))), true)]
+    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#.to_owned(), true)]
+    #[case::a_provider_not_found(raised(&provider_model_not_found("claude-x")), true)]
+    #[case::a_model_name_the_provider_echoed(raised(&provider_model_not_found(MODEL_NAMING_A_DENIAL)), true)]
+    #[case::a_model_name_echoed_then_relayed(
+        raised(&relayed(&provider_model_not_found(MODEL_NAMING_A_DENIAL))),
+        true
+    )]
+    #[case::a_model_name_echoed_with_another_proxys_prefix(
+        raised(&provider_model_not_found(&raised(r#"{"error":{"litellm_error_type":"team_model_access_denied"}}"#))),
+        true
+    )]
+    #[case::a_model_name_echoed_in_plain_text(
+        r#"litellm.NotFoundError: GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist."#.to_owned(),
+        true
+    )]
+    fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
+        #[case] detail: String,
+        #[case] cools: bool,
+    ) {
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        let failure = AttemptError::from_provider(404, &detail, None);
+        let rule = cooldown_rule(&defaults(), &deployment, AMONG_OTHERS, &failure, MINUTE);
+        let expected = if cools {
+            ratio(404, false)
+        } else {
+            CooldownRule::Never
+        };
+        assert_eq!(rule, expected);
     }
 
     /// An exception with no `status_code` is Python's status `""`, which no rule cools down.
@@ -677,8 +917,8 @@ mod tests {
         .unwrap()
     }
 
-    fn health() -> Health<InMemoryRouterCache> {
-        Health::new(InMemoryRouterCache::default(), Arc::new(SystemClock))
+    fn health(cache: &InMemoryRouterCache) -> Health<'_, InMemoryRouterCache> {
+        Health::new(cache, Arc::new(SystemClock))
     }
 
     fn settings(dynamic: RouterDynamicConfig) -> Settings {
@@ -696,7 +936,8 @@ mod tests {
         #[case] counted: u64,
         #[case] cooled: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let mut failure = AttemptError::new(FailureKind::RateLimit, Some(429));
         failure.outside_deployment = outside_deployment;
@@ -733,7 +974,8 @@ mod tests {
         #[case] status: u16,
         #[case] base_class: &str,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let failure = AttemptError::new(kind, Some(status));
 
@@ -771,7 +1013,8 @@ mod tests {
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let failure = AttemptError::new(FailureKind::RateLimit, Some(429));
 
-        let cooldown = health()
+        let cache = InMemoryRouterCache::default();
+        let cooldown = health(&cache)
             .record_failure(
                 &settings,
                 &deployment,
@@ -801,6 +1044,18 @@ mod tests {
         failure
     }
 
+    fn proxy_model_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"{"error":{"type":"not_found_error","litellm_error_type":"team_model_access_denied"}}"#,
+            None,
+        )
+    }
+
+    fn provider_not_found() -> AttemptError {
+        AttemptError::from_provider(404, r#"{"error":{"type":"not_found_error"}}"#, None)
+    }
+
     fn allowed_fails(allowed: u32) -> RouterDynamicConfig {
         RouterDynamicConfig {
             allowed_fails: Some(allowed),
@@ -827,14 +1082,17 @@ mod tests {
     const ALONE: GroupShape = GroupShape {
         single_deployment: true,
         has_fallback_group: false,
+        batch_calls_only: false,
     };
     const ALONE_WITH_A_FALLBACK: GroupShape = GroupShape {
         single_deployment: true,
         has_fallback_group: true,
+        batch_calls_only: false,
     };
     const AMONG_OTHERS: GroupShape = GroupShape {
         single_deployment: false,
         has_fallback_group: false,
+        batch_calls_only: false,
     };
 
     fn ratio(status: u16, single_deployment: bool) -> CooldownRule {
@@ -943,6 +1201,18 @@ mod tests {
     #[case::a_failure_of_the_callers_own_credential(
         defaults(), serde_json::json!({}), AMONG_OTHERS, caller_scoped(), CooldownRule::Never
     )]
+    #[case::a_proxy_model_denial_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_router_not_found_policy(
+        router(serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), RouterDynamicConfig::default()),
+        serde_json::json!({}), AMONG_OTHERS, proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_provider_404_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        provider_not_found(), counter(0.0, Some("NotFoundError"), default_window())
+    )]
     #[case::cooldowns_are_off(
         router(serde_json::json!({"disable_cooldowns": true}), RouterDynamicConfig::default()),
         serde_json::json!({}), AMONG_OTHERS, server_error(), CooldownRule::Never
@@ -1019,7 +1289,8 @@ mod tests {
         #[case] first_cools: bool,
         #[case] second_cools: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let settings = settings(allowed_fails(allowed));
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
@@ -1042,7 +1313,8 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_failure_ratio_spares_a_lone_deployment_that_fails_with_500s() {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
             health
@@ -1065,7 +1337,8 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_failure_ratio_cools_one_of_several_on_the_fifth_failure_of_a_minute() {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
             health
@@ -1114,7 +1387,8 @@ mod tests {
         #[case] shape: GroupShape,
         #[case] next_counts: [f64; 3],
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", info)).unwrap();
         health
             .record_failure(
@@ -1126,7 +1400,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let cache = health.cache();
+        let cache = &cache;
         let next = |suffix| async move {
             cache
                 .increment_allowed_fails("a", suffix, MINUTE)
@@ -1140,6 +1414,338 @@ mod tests {
                 next(Some("RateLimitError")).await
             ],
             next_counts
+        );
+    }
+
+    const POD: &str = "kubernetes_pod:vllm:8000:10.0.0.3";
+    const SIBLING: &str = "kubernetes_pod:vllm:8000:10.0.0.4";
+
+    fn pod_failure(kind: FailureKind, status: u16, siblings: &[&str]) -> AttemptError {
+        let mut failure = failed(kind, status);
+        failure.pod = Some(Arc::new(FailedPod {
+            id: POD.into(),
+            siblings: siblings.iter().map(|id| (*id).to_owned()).collect(),
+        }));
+        failure
+    }
+
+    const BATCH_ONLY: GroupShape = GroupShape {
+        single_deployment: false,
+        has_fallback_group: false,
+        batch_calls_only: true,
+    };
+
+    fn cooling_ids() -> Vec<String> {
+        vec![
+            "a".to_owned(),
+            batch_cooldown_id("a"),
+            POD.to_owned(),
+            SIBLING.to_owned(),
+        ]
+    }
+
+    #[rstest]
+    #[case::lone_deployment(ALONE)]
+    #[case::among_others(AMONG_OTHERS)]
+    #[case::batch_calls_only(BATCH_ONLY)]
+    #[tokio::test]
+    async fn a_pod_rate_limit_cools_the_pod_and_never_the_deployment(#[case] shape: GroupShape) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                shape,
+                None,
+                &pod_failure(FailureKind::RateLimit, 429, &[SIBLING]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cooled,
+            Some(Cooled::Pod(POD.into(), defaults().cooldown_time))
+        );
+        let cooling = health.active_cooldowns(&cooling_ids()).await.unwrap();
+        assert_eq!(
+            cooling
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec![POD]
+        );
+        assert_eq!(
+            (
+                health.outcomes_this_minute("a").await.unwrap().fails,
+                health.outcomes_this_minute(POD).await.unwrap().fails
+            ),
+            (1, 1)
+        );
+    }
+
+    #[rstest]
+    #[case::no_other_pod(&[], false)]
+    #[case::every_other_pod_cooling(&[SIBLING], true)]
+    #[tokio::test]
+    async fn the_last_live_pod_fails_as_its_deployment(
+        #[case] siblings: &[&str],
+        #[case] sibling_cooling: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        if sibling_cooling {
+            health
+                .add_cooldown(
+                    SIBLING,
+                    &failed(FailureKind::RateLimit, 429),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                AMONG_OTHERS,
+                None,
+                &pod_failure(FailureKind::RateLimit, 429, siblings),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cooled, Some(Cooled::Deployment(defaults().cooldown_time)));
+        let cooling = health.active_cooldowns(&cooling_ids()).await.unwrap();
+        assert!(cooling.iter().any(|(id, _)| id == "a"));
+        assert!(!cooling.iter().any(|(id, _)| id == POD));
+    }
+
+    #[rstest]
+    #[case::no_other_pod(&[], None, &[])]
+    #[case::every_other_pod_cooling(&[SIBLING], Some(POD), &[POD, SIBLING])]
+    #[tokio::test]
+    async fn a_rate_limit_on_the_last_live_pod_of_a_lone_deployment_never_cools_the_deployment(
+        #[case] siblings: &[&str],
+        #[case] cooled_pod: Option<&str>,
+        #[case] cooling: &[&str],
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        for sibling in siblings {
+            health
+                .add_cooldown(
+                    sibling,
+                    &failed(FailureKind::RateLimit, 429),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                ALONE,
+                None,
+                &pod_failure(FailureKind::RateLimit, 429, siblings),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cooled,
+            cooled_pod.map(|pod| Cooled::Pod(pod.into(), defaults().cooldown_time))
+        );
+        assert_eq!(
+            health
+                .active_cooldowns(&cooling_ids())
+                .await
+                .unwrap()
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            cooling
+        );
+    }
+
+    fn failure_of(pod: &str, sibling: &str) -> AttemptError {
+        let mut failure = failed(FailureKind::RateLimit, 429);
+        failure.pod = Some(Arc::new(FailedPod {
+            id: pod.into(),
+            siblings: [sibling.to_owned()].into(),
+        }));
+        failure
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_deployments_allowed_fails_is_spent_by_every_pods_failures() {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment =
+            Deployment::from_spec(deployment("a", serde_json::json!({"allowed_fails": 1})))
+                .unwrap();
+        health.count_success("a").await.unwrap();
+        let fail = |failure: AttemptError| {
+            let (health, deployment) = (&health, &deployment);
+            async move {
+                health
+                    .record_failure(&defaults(), deployment, AMONG_OTHERS, None, &failure)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let first = fail(failure_of(POD, SIBLING)).await;
+        let second = fail(failure_of(SIBLING, POD)).await;
+        let last = fail(failure_of(POD, SIBLING)).await;
+
+        let cooldown = defaults().cooldown_time;
+        assert_eq!(
+            (first, second, last),
+            (
+                None,
+                Some(Cooled::Pod(SIBLING.into(), cooldown)),
+                Some(Cooled::Deployment(cooldown))
+            )
+        );
+    }
+
+    const THIRD_POD: &str = "kubernetes_pod:vllm:8000:10.0.0.5";
+
+    #[rstest]
+    #[case::another_pod_not_yet_tried(&[SIBLING], server_error(), 0, false)]
+    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], server_error(), 0, true)]
+    #[case::every_other_pod_failed_but_one_answered_earlier(&[SIBLING, THIRD_POD], server_error(), 1, false)]
+    #[case::every_other_pod_got_a_bad_request(&[SIBLING, THIRD_POD], failed(FailureKind::BadRequest, 400), 0, false)]
+    #[case::every_other_pod_hit_the_callers_own_rate_limit(&[SIBLING, THIRD_POD], failed(FailureKind::CallerCredentialRateLimit, 429), 0, false)]
+    #[case::every_other_pod_relayed_a_proxy_model_denial(
+        &[SIBLING, THIRD_POD],
+        AttemptError::from_provider(404, &proxy_denial("team_model_access_denied"), None),
+        0,
+        false
+    )]
+    #[case::every_other_pod_timed_out(&[SIBLING, THIRD_POD], failed(FailureKind::Timeout, 408), 0, true)]
+    #[tokio::test]
+    async fn a_pod_failure_cools_the_deployment_once_every_pod_failed_and_none_answered(
+        #[case] failed_siblings: &[&str],
+        #[case] sibling_failure: AttemptError,
+        #[case] deployment_successes: u32,
+        #[case] deployment_cooled: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        for _ in 0..deployment_successes {
+            health.count_success("a").await.unwrap();
+        }
+        for sibling in failed_siblings {
+            let mut failure = sibling_failure.clone();
+            failure.pod = Some(Arc::new(FailedPod {
+                id: (*sibling).into(),
+                siblings: [POD.to_owned()].into(),
+            }));
+            health.count_attempt_failure("a", &failure).await.unwrap();
+        }
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                AMONG_OTHERS,
+                None,
+                &pod_failure(FailureKind::RateLimit, 429, &[SIBLING, THIRD_POD]),
+            )
+            .await
+            .unwrap();
+
+        let cooldown = defaults().cooldown_time;
+        assert_eq!(
+            cooled,
+            Some(if deployment_cooled {
+                Cooled::Deployment(cooldown)
+            } else {
+                Cooled::Pod(POD.into(), cooldown)
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::a_rejected_key(FailureKind::Authentication, 401, AMONG_OTHERS, true)]
+    #[case::a_model_no_pod_serves(FailureKind::NotFound, 404, AMONG_OTHERS, true)]
+    #[case::an_unpaid_bill(FailureKind::Other, 402, AMONG_OTHERS, true)]
+    #[case::an_unpaid_bill_on_the_groups_only_deployment(FailureKind::Other, 402, ALONE, false)]
+    #[tokio::test]
+    async fn a_failure_every_pod_shares_is_judged_on_the_deployment_while_other_pods_are_up(
+        #[case] kind: FailureKind,
+        #[case] status: u16,
+        #[case] shape: GroupShape,
+        #[case] deployment_cools: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                shape,
+                None,
+                &pod_failure(kind, status, &[SIBLING]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cooled,
+            deployment_cools.then(|| Cooled::Deployment(defaults().cooldown_time))
+        );
+    }
+
+    #[rstest]
+    #[case::a_failing_pod_of_a_healthy_deployment((0, 4), (20, 0), true)]
+    #[case::a_healthy_pod_of_a_failing_deployment((20, 0), (0, 10), false)]
+    #[tokio::test]
+    async fn a_pod_cools_down_by_its_own_failure_rate(
+        #[case] pod_outcomes: (u32, u32),
+        #[case] deployment_outcomes: (u32, u32),
+        #[case] cooled: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        for (id, (successes, fails)) in [(POD, pod_outcomes), ("a", deployment_outcomes)] {
+            for _ in 0..successes {
+                health.count_success(id).await.unwrap();
+            }
+            for _ in 0..fails {
+                health.count_failure(id).await.unwrap();
+            }
+        }
+
+        let cooldown = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                AMONG_OTHERS,
+                None,
+                &pod_failure(FailureKind::InternalServer, 500, &[SIBLING]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cooldown.is_some(), cooled);
+        assert_eq!(
+            health.active_cooldowns(&["a".to_owned()]).await.unwrap(),
+            vec![]
         );
     }
 
@@ -1166,7 +1772,10 @@ mod tests {
         )
         .unwrap();
         let first = registry.deployment("a").unwrap();
-        assert_eq!(team_model_has_alternatives(&registry, &first), expected);
+        assert_eq!(
+            team_model_has_alternatives(&registry, &first, false),
+            expected
+        );
     }
 
     #[rstest]
@@ -1192,8 +1801,9 @@ mod tests {
             vec![group],
         )
         .unwrap();
+        let first = registry.deployment("a").unwrap();
         assert_eq!(
-            routing_group_has_alternatives(&registry, requested),
+            routing_group_has_alternatives(&registry, requested, &first, false),
             expected
         );
     }
@@ -1211,7 +1821,8 @@ mod tests {
         #[case] info: serde_json::Value,
         #[case] cooled: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", info)).unwrap();
         let mut failure = AttemptError::new(FailureKind::BadRequest, None);
         failure.status_absent = true;
@@ -1238,7 +1849,7 @@ mod tests {
     async fn usage_is_keyed_by_the_model_served(#[case] model: Option<&str>, #[case] keyed: &str) {
         let cache = InMemoryRouterCache::default();
         let clock = Arc::new(SystemClock);
-        let health = Health::new(cache.clone(), clock.clone());
+        let health = Health::new(&cache, clock.clone());
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
 
         health
@@ -1252,7 +1863,7 @@ mod tests {
             minute: current_minute(clock.now()),
         };
         assert_eq!(
-            cache.counted(&window),
+            cache.usage_counts(&window),
             UsageCounts {
                 tokens: Some(15.0),
                 requests: Some(1.0),

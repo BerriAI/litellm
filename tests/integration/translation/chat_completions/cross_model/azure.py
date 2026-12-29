@@ -66,24 +66,14 @@ GPT_5_4_MINI_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_d8z67veoQLDjeKe3peLFNYvC",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_yL8qxv5wZi6Eoesr69xs2UBd",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -952,24 +942,14 @@ GPT_5_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_4MLZtLJ85gCWH7mi9P1twZB4",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_RZ9vuE6JysYX2WnCJdW5uDET",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -1498,24 +1478,14 @@ GPT_5_6_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_Axfr9xZFZpF7vnPZpcKc0h7R",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_ETq10m3CDCDbOZnHquM329UY",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -2056,24 +2026,14 @@ GPT_5_6_TERRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_AQnAECWqPckZwylX3qZBzlY5",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_msUupLfFYClJSMSOaK3Oq57h",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -2687,24 +2647,14 @@ GPT_6_ASTRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_gqwDRArJmmOo4biwCSHfRKC3",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_ATuKGX5x8rBXnJcB1sWNJGGW",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -3257,24 +3207,14 @@ GPT_6_LUNA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_eXvJbbJr4vYTWZVzcZEWWfes",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_JVDRMpVXHX7CaSEnKsvodfeO",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",
@@ -3825,24 +3765,14 @@ GPT_6_1_SOL_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
             {
                 "type": "function_call_output",
                 "call_id": "call_dqmp0EOXveDO6b806CZWmBpr",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
-                        'retries_remaining(3, attempts)"}]}',
-                    }
-                ],
+                "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = '
+                'retries_remaining(3, attempts)"}]}',
             },
             {
                 "type": "function_call_output",
                 "call_id": "call_FFRmRg2YAqlhfkzgSDVzQq6u",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
-                        'assert 4 == 2"}',
-                    }
-                ],
+                "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - '
+                'assert 4 == 2"}',
             },
             {
                 "type": "message",

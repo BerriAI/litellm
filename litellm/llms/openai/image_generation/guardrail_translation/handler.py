@@ -5,11 +5,14 @@ This module provides guardrail translation support for OpenAI's image generation
 The handler processes the 'prompt' parameter for guardrails.
 """
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping, Sequence
+from enum import Enum
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -17,6 +20,24 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import ImageResponse
+
+
+_ROLES: Final = ("assistant", "developer", "function", "system", "tool", "user")
+
+
+def _role(message: AllMessageValues) -> str | None:
+    match dict(message).get("role"):
+        case Enum(value=str() as role) | role:
+            return next((name for name in _ROLES if name == role), None)
+
+
+def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
+    texts: Final = map(convert_content_list_to_str, messages)
+    roles_and_texts: Final = [(_role(message), text) for message, text in zip(messages, texts) if text]
+    placed: Final = [{"role": role, "content": text} for role, text in roles_and_texts if role is not None]
+    if len(placed) == len(roles_and_texts):
+        return placed
+    return [{"role": "user", "content": "".join(text for _, text in roles_and_texts)}]
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -31,9 +52,11 @@ class OpenAIImageGenerationHandler(BaseTranslation):
     the text description for image generation.
     """
 
+    prompt_is_mirrored_in_messages: ClassVar[bool] = True
+
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
@@ -52,33 +75,49 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             verbose_proxy_logger.debug("OpenAI Image Generation: No prompt found in request data")
             return data
 
-        # Apply guardrail to the prompt
         if isinstance(prompt, str):
-            inputs: Final = GenericGuardrailAPIInputs(texts=[prompt])
-            # Include model information if available
+            messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
+            prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
+            guarded_messages: Final[Sequence[Mapping[str, str]]] = (
+                _text_messages(messages)  # pyright: ignore[reportArgumentType]  # same untyped hook output the endpoint rebuilds its prompt from
+                if prompt_is_rebuilt_from_messages
+                else ()
+            )
+            text: Final = (
+                "".join(message["content"] for message in guarded_messages)
+                if prompt_is_rebuilt_from_messages
+                else prompt
+            )
+            guarded_request: Final = {**data, "messages": guarded_messages} if prompt_is_rebuilt_from_messages else data
+            inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
-            if model:
+            if isinstance(model, str) and model:
                 inputs["model"] = model
             guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                 inputs=inputs,
-                request_data=data,
+                request_data=guarded_request,
                 input_type="request",
                 logging_obj=litellm_logging_obj,
             )
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            data["prompt"] = guardrailed_texts[0] if guardrailed_texts else prompt
+            guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
+            mirrored_messages: Final = (
+                {"messages": [{"role": "user", "content": guardrailed_prompt}]}
+                if prompt_is_rebuilt_from_messages
+                else {}
+            )
 
             verbose_proxy_logger.debug(
                 "OpenAI Image Generation: Applied guardrail to prompt. Original length: %d, New length: %d",
-                len(prompt),
-                len(data["prompt"]),
+                len(text),
+                len(guardrailed_prompt),
             )
-        else:
-            verbose_proxy_logger.debug(
-                "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
-                type(prompt),
-            )
+            return {**guarded_request, "prompt": guardrailed_prompt, **mirrored_messages}
 
+        verbose_proxy_logger.debug(
+            "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
+            type(prompt),
+        )
         return data
 
     async def process_output_response(
@@ -87,7 +126,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         user_api_key_dict: "UserAPIKeyAuth | None" = None,
-        request_data: dict | None = None,
+        request_data: Mapping[str, object] | None = None,
     ) -> "ImageResponse":
         """
         Process output response - typically not needed for image generation.
@@ -107,3 +146,11 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         """
         verbose_proxy_logger.debug("OpenAI Image Generation: Output processing not needed for image responses")
         return response
+
+
+class OpenAIImageEditHandler(OpenAIImageGenerationHandler):
+    """
+    Image edits carry `messages` straight from the caller, so only `prompt` is scanned.
+    """
+
+    prompt_is_mirrored_in_messages: ClassVar[bool] = False

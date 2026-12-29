@@ -4,6 +4,7 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { usePathname, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
+import { navMenuButtonClassName } from "@/components/shared/sidebarStyles";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -11,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Check, ChevronDown, ChevronsUpDown } from "lucide-react";
+import { SidebarMenuButton } from "@/components/ui/sidebar";
 import BetaBadge from "@/components/BetaBadge";
 import { BUILT_IN_MODES, usePluginMode } from "@/contexts/PluginModeContext";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
@@ -22,6 +24,7 @@ import { productNames } from "@/i18n/untranslated/productNames";
 const GATEWAY = "ai-gateway";
 const CUSTOMER_PORTAL = "customer-portal";
 const CHAT = "chat";
+const CHAT_PAGE = "conversations";
 const MOYAI = "moyai";
 const LENS = "lens";
 
@@ -29,10 +32,14 @@ function isWorkspaceRoute(pathname: string, workspace: string): boolean {
   return routeSegmentForPathname(pathname) === workspace;
 }
 
+function isChatWorkspace(pathname: string): boolean {
+  return isWorkspaceRoute(pathname, CHAT) || isWorkspaceRoute(pathname, CHAT_PAGE);
+}
+
 function routeWorkspaceLabel(pathname: string): string | undefined {
-  if (isWorkspaceRoute(pathname, CHAT)) return i18n.t("shell.viewSwitcher.chat");
+  if (isChatWorkspace(pathname)) return i18n.t("shell.viewSwitcher.chat");
   if (isWorkspaceRoute(pathname, MOYAI)) return productNames.moyai;
-  if (isWorkspaceRoute(pathname, LENS)) return i18n.t("shell.nav.items.lens");
+  if (isWorkspaceRoute(pathname, LENS)) return productNames.lens;
   return undefined;
 }
 
@@ -52,6 +59,55 @@ interface ViewSwitcherProps {
 const pluginLabel = (mode: string, plugins: readonly { name: string; display_name: string }[], portalLabel: string) =>
   mode === CUSTOMER_PORTAL ? portalLabel : plugins.find((p) => p.name === mode)?.display_name;
 
+function WorkspaceSwitcherTrigger({
+  activeLabel,
+  className,
+  collapsed,
+  compactLens,
+}: {
+  activeLabel: string;
+  className?: string;
+  collapsed: boolean;
+  compactLens: boolean;
+}) {
+  const { t } = useTranslation();
+  const triggerLabel = t("shell.viewSwitcher.trigger", { workspace: activeLabel });
+  return (
+    <DropdownMenuTrigger
+      aria-label={triggerLabel}
+      render={
+        compactLens ? (
+          <SidebarMenuButton type="button" title={triggerLabel} className={navMenuButtonClassName} />
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            title={collapsed ? triggerLabel : undefined}
+            className={cn(
+              "max-w-[220px] gap-1.5 px-3 dark:bg-transparent",
+              className,
+              collapsed &&
+                "mx-auto flex size-9 justify-center gap-0 border-sidebar-border p-0 text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            )}
+          />
+        )
+      }
+    >
+      {collapsed ? (
+        <ChevronDown aria-hidden className={compactLens ? undefined : "size-4 text-muted-foreground"} />
+      ) : (
+        <>
+          <span data-slot="workspace-label" className="truncate">
+            {activeLabel}
+          </span>
+          <ChevronsUpDown data-slot="workspace-chevron" className="size-3.5 flex-none text-muted-foreground" />
+        </>
+      )}
+    </DropdownMenuTrigger>
+  );
+}
+
 export default function ViewSwitcher({ className, contentClassName, collapsed = false }: ViewSwitcherProps) {
   const { t } = useTranslation();
   const term = useTerminology();
@@ -61,10 +117,11 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const router = useRouter();
 
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
+  const chatHref = uiHref(uiSettings?.values?.enable_new_chat_ui ? CHAT_PAGE : CHAT);
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
-  const isChatRoute = isWorkspaceRoute(normalizedPathname, CHAT);
+  const isChatRoute = isChatWorkspace(normalizedPathname);
   const isMoyaiRoute = isWorkspaceRoute(normalizedPathname, MOYAI);
   const isLensRoute = isWorkspaceRoute(normalizedPathname, LENS);
   const isStandaloneRoute = isChatRoute || isMoyaiRoute;
@@ -124,7 +181,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
         {isChatRoute && <Check className="size-4 text-info" />}
       </div>
     ),
-    onClick: chatEnabled ? () => window.location.assign(uiHref(CHAT)) : undefined,
+    onClick: chatEnabled ? () => window.location.assign(chatHref) : undefined,
   };
 
   const customerPortalItem: ViewSwitcherItem = {
@@ -132,9 +189,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
     label: (
       <div className="flex w-full items-center justify-between gap-6 py-0.5">
         <span className="flex flex-col">
-          <span className="font-medium">
-            {t("customerPortal.switcher.label")} <BetaBadge />
-          </span>{" "}
+          <span className="font-medium">{t("customerPortal.switcher.label")}</span>{" "}
           <span className="text-xs leading-snug text-muted-foreground">{t("customerPortal.switcher.description")}</span>
         </span>
         {isGatewayModeActive && mode === CUSTOMER_PORTAL && <Check className="size-4 text-info" />}
@@ -161,7 +216,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
         <div className="flex w-full items-center justify-between gap-6 py-0.5">
           <span className="flex flex-col">
             <span className="font-medium">
-              {t("shell.nav.items.lens")} <BetaBadge />
+              {productNames.lens} <BetaBadge />
             </span>{" "}
             <span className="text-xs leading-snug text-muted-foreground">
               {t("shell.viewSwitcher.lensDescription")}
@@ -176,40 +231,12 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger
-        aria-label={t("shell.viewSwitcher.trigger", { workspace: activeLabel })}
-        render={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            title={collapsed ? t("shell.viewSwitcher.trigger", { workspace: activeLabel }) : undefined}
-            className={cn(
-              "max-w-[220px] gap-1.5 px-3 dark:bg-transparent",
-              className,
-              collapsed &&
-                "mx-auto flex size-9 justify-center gap-0 border-sidebar-border p-0 text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-            )}
-          />
-        }
-      >
-        {collapsed ? (
-          <ChevronDown className="size-4 text-muted-foreground" />
-        ) : (
-          <>
-            <span data-slot="workspace-label" className="truncate">
-              {activeLabel}
-              {isGatewayModeActive && mode === CUSTOMER_PORTAL && (
-                <>
-                  {" "}
-                  <BetaBadge />
-                </>
-              )}
-            </span>
-            <ChevronsUpDown data-slot="workspace-chevron" className="size-3.5 flex-none text-muted-foreground" />
-          </>
-        )}
-      </DropdownMenuTrigger>
+      <WorkspaceSwitcherTrigger
+        activeLabel={activeLabel}
+        className={className}
+        collapsed={collapsed}
+        compactLens={collapsed && isLensRoute}
+      />
       <DropdownMenuContent className={cn("w-auto", contentClassName)}>
         {items.map((item) => (
           <DropdownMenuItem key={item.key} disabled={item.disabled} onClick={item.onClick} className="w-full">

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { DailyData } from "@/components/UsagePage/types";
@@ -39,6 +39,11 @@ interface UsageBreakdownChartProps {
   compact?: boolean;
   colorByModel?: ReadonlyMap<string, string>;
   dimension?: BreakdownDimension;
+  metric?: UsageMetric;
+  onMetricChange?: (metric: UsageMetric) => void;
+  action?: ReactNode;
+  chartClassName?: string;
+  showLeaderboard?: boolean;
 }
 
 export default function UsageBreakdownChart({
@@ -47,15 +52,25 @@ export default function UsageBreakdownChart({
   compact = false,
   colorByModel,
   dimension = "model_groups",
+  metric: controlledMetric,
+  onMetricChange,
+  action,
+  chartClassName,
+  showLeaderboard = true,
 }: UsageBreakdownChartProps) {
-  const { t } = useTranslation();
-  const [metric, setMetric] = useState<UsageMetric>("spend");
+  const { t, i18n } = useTranslation();
+  const [localMetric, setLocalMetric] = useState<UsageMetric>("spend");
+  const metric = controlledMetric ?? localMetric;
+  const setMetric = onMetricChange ?? setLocalMetric;
   const state: BreakdownState = { metric, dimension };
   const [granularity, setGranularity] = useState<Granularity>("day");
   const [scale, setScale] = useState<StackedUsageScale>("linear");
   const modelColors = useMemo(() => colorByModel ?? modelColorMap(results), [colorByModel, results]);
   const { series: dailySeries, ranking } = useBreakdown(results, state, 8, modelColors);
-  const series = useMemo(() => bucketSeries(dailySeries, granularity), [dailySeries, granularity]);
+  const series = useMemo(
+    () => bucketSeries(dailySeries, granularity, i18n.language, t),
+    [dailySeries, granularity, i18n.language, t],
+  );
   const totalsByBucket = useMemo(() => bucketTotals(series), [series]);
   const format = (value: number) => formatMetricValue(value, state.metric);
 
@@ -75,7 +90,7 @@ export default function UsageBreakdownChart({
         metric: t(METRIC_NOUN[state.metric]),
       })}
       action={
-        <>
+        <div role="group" aria-label={t("usage.overview.trendControls")} className="flex flex-wrap items-center gap-2">
           <BreakdownControls state={state} onChange={(next) => setMetric(next.metric)} showDimension={false} />
           <Segmented
             label={t("usage.breakdownChart.bucketSize")}
@@ -89,13 +104,14 @@ export default function UsageBreakdownChart({
             options={SCALE_OPTIONS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }))}
             onChange={setScale}
           />
-        </>
+          {action}
+        </div>
       }
       bodyClassName="px-0 pt-4 pb-0"
     >
       <div className="px-2 pb-2">
         {loading ? (
-          <ChartSkeleton className={cn("mx-3 w-auto", compact ? "h-56" : "h-[380px]")} />
+          <ChartSkeleton className={cn("mx-3 w-auto", compact ? "h-56" : "h-[380px]", chartClassName)} />
         ) : (
           <StackedUsageChart
             data={series.data}
@@ -107,28 +123,30 @@ export default function UsageBreakdownChart({
             scale={scale}
             format={format}
             totalFor={(date) => totalsByBucket.get(date)}
-            className={compact ? "h-56" : undefined}
+            className={cn(compact && "h-56", chartClassName)}
           />
         )}
       </div>
-      <div className={cn("border-t pt-3 pb-2", PANEL_INSET_X)}>
-        <h4 className="text-sm leading-5 font-medium text-foreground">{t("usage.breakdownChart.topModels")}</h4>
-        {loading ? (
-          <div role="status" aria-label={t("usage.breakdownChart.loadingTopModels")}>
-            <ChartSkeleton className="my-2 h-20" />
-          </div>
-        ) : (
-          <Leaderboard
-            ranking={ranking}
-            series={dailySeries}
-            metric={state.metric}
-            dimension={state.dimension}
-            colorByKey={modelColors}
-            columns={compact ? 1 : 2}
-            limit={10}
-          />
-        )}
-      </div>
+      {showLeaderboard && (
+        <div className={cn("border-t pt-3 pb-2", PANEL_INSET_X)}>
+          <h4 className="text-sm leading-5 font-medium text-foreground">{t("usage.breakdownChart.topModels")}</h4>
+          {loading ? (
+            <div role="status" aria-label={t("usage.breakdownChart.loadingTopModels")}>
+              <ChartSkeleton className="my-2 h-20" />
+            </div>
+          ) : (
+            <Leaderboard
+              ranking={ranking}
+              series={dailySeries}
+              metric={state.metric}
+              dimension={state.dimension}
+              colorByKey={modelColors}
+              columns={compact ? 1 : 2}
+              limit={10}
+            />
+          )}
+        </div>
+      )}
     </Panel>
   );
 }

@@ -34,6 +34,7 @@ from litellm.types.decisions import (
     DecisionsIRChoiceProbability,
     DecisionsIRChoiceQuestion,
     DecisionsIRMessages,
+    DecisionsIRMultiChoiceAnswer,
     DecisionsIRPredicateAnswer,
     DecisionsIRPredicateQuestion,
     DecisionsIRQuestion,
@@ -50,11 +51,13 @@ from litellm.types.decisions import (
     DecisionsRequestBody,
     DecisionsResponse,
     DecisionsUsage,
+    MultiChoiceAnswer,
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
     OpenAIDecisionCustomToolCallOutput,
     OpenAIDecisionFunctionCallOutput,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -64,7 +67,8 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
-from litellm.types.utils import is_decisions_model_mode
+from litellm.types.utils import is_decisions_model_mode, normalize_legacy_decisions_mode
+from litellm.utils import get_model_info_helper
 
 _PAYLOAD_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
 _SYSTEMONE_RESPONSE_ADAPTER: Final[TypeAdapter[DecisionsResponse]] = TypeAdapter(DecisionsResponse)
@@ -122,6 +126,7 @@ def systemone_request_to_ir(request: DecisionsRequestBody) -> DecisionsIRRequest
         assets=MappingProxyType(dict(request.assets or {})),
         audio=request.audio,
         videos=request.videos,
+        documents=request.documents,
         questions=tuple(_ir_question(name, question) for name, question in request.questions.items()),
     )
 
@@ -202,6 +207,26 @@ def with_images_where(
             assert_never(decision_input)
 
 
+def kept_image_positions(request: DecisionsIRRequest) -> tuple[int, ...]:
+    total: Final = len(input_images(request.input)) + len(request.dropped_image_positions)
+    return tuple(position for position in range(1, total + 1) if position not in request.dropped_image_positions)
+
+
+def with_request_images_where(
+    request: DecisionsIRRequest, keep: Callable[[DecisionsImage], bool]
+) -> DecisionsIRRequest:
+    dropped: Final = frozenset(
+        position
+        for image, position in zip(input_images(request.input), kept_image_positions(request))
+        if not keep(image)
+    )
+    return replace(
+        request,
+        input=with_images_where(request.input, keep),
+        dropped_image_positions=request.dropped_image_positions | dropped,
+    )
+
+
 def _is_json_part(part: OpenAIDecisionContentPart) -> bool:
     return isinstance(part, OpenAIDecisionInputJSON)
 
@@ -220,6 +245,26 @@ def without_json_input(
     if isinstance(decision_input, DecisionsIRState):
         return decision_input
     return _messages_with_parts_where(decision_input, lambda part: not _is_json_part(part))
+
+
+def _is_file_part(part: OpenAIDecisionContentPart) -> bool:
+    return isinstance(part, OpenAIDecisionInputFile)
+
+
+def _has_file_part(message: OpenAIDecisionInputMessage) -> bool:
+    return not isinstance(message.content, str) and any(map(_is_file_part, message.content))
+
+
+def has_file_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> bool:
+    return isinstance(decision_input, DecisionsIRMessages) and any(map(_has_file_part, decision_input.messages))
+
+
+def without_file_input(
+    decision_input: DecisionsIRState | DecisionsIRMessages,
+) -> DecisionsIRState | DecisionsIRMessages:
+    if isinstance(decision_input, DecisionsIRState):
+        return decision_input
+    return _messages_with_parts_where(decision_input, lambda part: not _is_file_part(part))
 
 
 def remote_image_urls(decision_input: DecisionsIRState | DecisionsIRMessages) -> tuple[str, ...]:
@@ -290,7 +335,7 @@ def without_prompt_cache_breakpoints(
 
 _RAW_ENTRIES_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _RAW_FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-_INPUT_PART_TYPES: Final = ("input_text", "input_image", "input_json")
+_INPUT_PART_TYPES: Final = ("input_text", "input_image", "input_file", "input_json")
 
 
 def _raw_entries(value: object) -> tuple[object, ...] | None:
@@ -327,7 +372,7 @@ def _raw_part_with_readable_breakpoint(part: object) -> object:
     if fields is None or marker is None:
         return part
     without_breakpoint: Final = {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
-    if fields.get("type") == "input_json":
+    if fields.get("type") in {"input_json", "input_file"}:
         return without_breakpoint
     marker_fields: Final = _raw_fields(marker)
     readable: Final = prompt_cache_breakpoint_for_wire(
@@ -365,30 +410,38 @@ def with_readable_raw_prompt_cache_breakpoints(decision_input: object) -> object
     return _raw_input_with_parts(decision_input, _raw_part_with_readable_breakpoint)
 
 
-def _keeps_raw_part(part: object, keep: Callable[[DecisionsImage], bool]) -> bool:
-    fields: Final = _raw_fields(part) or MappingProxyType({})
-    image_url: Final = fields.get("image_url") if fields.get("type") == "input_image" else None
-    return not isinstance(image_url, str) or keep(image_url)
-
-
-def _raw_message_with_images_where(message: object, keep: Callable[[DecisionsImage], bool]) -> object | None:
+def _raw_message_with_parts_where(message: object, keep: Callable[[Mapping[str, object]], bool]) -> object | None:
     fields: Final = _raw_fields(message) or MappingProxyType({})
     part_list: Final = "output" if "output" in fields else "content"
     parts: Final = _raw_entries(fields.get(part_list))
     if parts is None:
         return message
-    kept_parts: Final = tuple(part for part in parts if _keeps_raw_part(part, keep))
+    kept_parts: Final = tuple(part for part in parts if keep(_raw_fields(part) or MappingProxyType({})))
     return {**fields, part_list: kept_parts} if kept_parts or part_list == "output" else None
+
+
+def _raw_messages_with_parts_where(
+    decision_input: object, keep: Callable[[Mapping[str, object]], bool]
+) -> tuple[object, ...]:
+    return tuple(
+        kept
+        for message in _RAW_ENTRIES_ADAPTER.validate_python(decision_input)
+        if (kept := _raw_message_with_parts_where(message, keep)) is not None
+    )
 
 
 def raw_messages_with_images_where(
     decision_input: object, keep: Callable[[DecisionsImage], bool]
 ) -> tuple[object, ...]:
-    return tuple(
-        kept
-        for message in _RAW_ENTRIES_ADAPTER.validate_python(decision_input)
-        if (kept := _raw_message_with_images_where(message, keep)) is not None
-    )
+    def keeps_part(part: Mapping[str, object]) -> bool:
+        image_url: Final = part.get("image_url") if part.get("type") == "input_image" else None
+        return not isinstance(image_url, str) or keep(image_url)
+
+    return _raw_messages_with_parts_where(decision_input, keeps_part)
+
+
+def without_raw_file_input(decision_input: object) -> tuple[object, ...]:
+    return _raw_messages_with_parts_where(decision_input, lambda part: part.get("type") != "input_file")
 
 
 def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
@@ -419,7 +472,7 @@ def image_media_type(image: DecisionsImage) -> str | None:
     return _media_type(image[len(_DATA_URL_PREFIX) :])
 
 
-def _systemone_image(image: DecisionsImage) -> str | Mapping[str, object]:
+def systemone_image(image: DecisionsImage) -> str | Mapping[str, object]:
     if isinstance(image, DecisionsBase64Image):
         return {"content_type": image_media_type(image), "base64": image.base64}
     media_type: Final = image_media_type(image)
@@ -482,8 +535,13 @@ def ir_to_systemone_request(model: str, request: DecisionsIRRequest) -> Mapping[
             if request.videos
             else {}
         ),
+        **(
+            {"documents": [doc if isinstance(doc, str) else doc.model_dump() for doc in request.documents]}
+            if request.documents
+            else {}
+        ),
         "questions": {key: _systemone_question(question) for key, question in keyed_questions},
-        **({"images": [_systemone_image(image) for image in images]} if images else {}),
+        **({"images": [systemone_image(image) for image in images]} if images else {}),
         **(
             {"assets": {key: asset.model_dump(exclude_none=True) for key, asset in request.assets.items()}}
             if request.assets
@@ -497,6 +555,20 @@ def _ir_choice_answer(question: DecisionsIRChoiceQuestion, answer: ChoiceAnswer)
     return DecisionsIRChoiceAnswer(
         choice=typed_values.get(answer.choice, answer.choice),
         confidence=answer.confidence,
+        probabilities=tuple(
+            DecisionsIRChoiceProbability(value=typed_values.get(key, key), probability=probability)
+            for key, probability in answer.probabilities.items()
+        ),
+        extra=MappingProxyType(answer.model_extra or {}),
+    )
+
+
+def _ir_multi_choice_answer(
+    question: DecisionsIRChoiceQuestion, answer: MultiChoiceAnswer
+) -> DecisionsIRMultiChoiceAnswer:
+    typed_values: Final = {systemone_choice_key(option.value): option.value for option in question.choices}
+    return DecisionsIRMultiChoiceAnswer(
+        choices=tuple(typed_values.get(choice, choice) for choice in answer.choices),
         probabilities=tuple(
             DecisionsIRChoiceProbability(value=typed_values.get(key, key), probability=probability)
             for key, probability in answer.probabilities.items()
@@ -528,11 +600,16 @@ def _ir_answer(question: DecisionsIRQuestion, answer: DecisionAnswer | None) -> 
             return DecisionsIRPredicateAnswer(probability=answer.noul, extra=MappingProxyType(answer.model_extra or {}))
         case DecisionsIRChoiceQuestion(), ChoiceAnswer():
             return _ir_choice_answer(question, answer)
+        case DecisionsIRChoiceQuestion(), MultiChoiceAnswer():
+            return _ir_multi_choice_answer(question, answer)
         case DecisionsIRScoreQuestion(), ScoreAnswer():
             return _ir_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), BoxAnswer():
             return DecisionsIRBoxAnswer(
-                box=answer.box, confidence=answer.confidence, extra=MappingProxyType(answer.model_extra or {})
+                box=answer.box,
+                confidence=answer.confidence,
+                found=answer.found,
+                extra=MappingProxyType(answer.model_extra or {}),
             )
         case _:
             return DecisionsIRRefusal()
@@ -632,6 +709,18 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
                     },
                 }
             )
+        case DecisionsIRMultiChoiceAnswer():
+            return MultiChoiceAnswer.model_validate(
+                {
+                    **answer.extra,
+                    "type": "choice",
+                    "multiple": True,
+                    "choices": tuple(map(systemone_choice_key, answer.choices)),
+                    "probabilities": {
+                        systemone_choice_key(item.value): item.probability for item in answer.probabilities
+                    },
+                }
+            )
         case DecisionsIRScoreAnswer():
             return ScoreAnswer.model_validate(
                 {
@@ -645,7 +734,13 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
             )
         case DecisionsIRBoxAnswer():
             return BoxAnswer.model_validate(
-                {**answer.extra, "type": "box", "box": answer.box, "confidence": answer.confidence}
+                {
+                    **answer.extra,
+                    "type": "box",
+                    "box": answer.box,
+                    "confidence": answer.confidence,
+                    "found": answer.found,
+                }
             )
         case DecisionsIRRefusal():
             return None
@@ -679,8 +774,10 @@ def ir_to_systemone_response(response: DecisionsIRResponse, request: DecisionsIR
 
 def catalog_mode(model: str, custom_llm_provider: str) -> str | None:
     try:
-        key: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)["key"]
-    except Exception:  # noqa: BLE001  # get_model_info raises bare Exception for an unmapped model, which the catalog does not list
+        key: Final = get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)[
+            "key"
+        ]
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for an unmapped model, which the catalog does not list
         return None
     entry: Final = GetModelCostMap.loaded_model_cost_map().get(key)
     mode: Final = entry.get("mode") if entry is not None else None
@@ -689,10 +786,12 @@ def catalog_mode(model: str, custom_llm_provider: str) -> str | None:
 
 def _is_decisions_model(model: str, custom_llm_provider: str) -> bool:
     try:
-        model_mode: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider).get("mode")
-    except Exception:  # noqa: BLE001  # get_model_info raises bare Exception for an unmapped model, which has no mode
+        model_mode: Final = get_model_info_helper(
+            model=model, custom_llm_provider=custom_llm_provider, catalog_only=True
+        ).get("mode")
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for an unmapped model, which has no mode
         return False
-    return is_decisions_model_mode(model_mode)
+    return is_decisions_model_mode(normalize_legacy_decisions_mode(model_mode))
 
 
 def usage_reported_cost(response: DecisionsIRResponse) -> float | None:
@@ -714,6 +813,7 @@ class BaseDecisionsConfig(ABC):
     api_base_env: tuple[str, ...] = ()
     api_key_required: bool = True
     supports_safety_identifier: bool = False
+    safety_identifier_max_length: int | None = None
     supports_prompt_cache: bool = False
     supports_developer_and_system_messages: bool = False
     supports_images: bool = False
@@ -723,7 +823,10 @@ class BaseDecisionsConfig(ABC):
     max_total_image_bytes: int | None = None
     image_media_types: frozenset[str] | None = None
     inlines_remote_images: bool = False
+    takes_google_requests: bool = False
+    sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
+    provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}
@@ -769,6 +872,15 @@ class BaseDecisionsConfig(ABC):
     def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
         self.validate_client_connection(api_base, api_key)
         return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
+
+    def resolve_call_api_base(
+        self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return api_base
+
+    def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        """The provider location the call is sent to, when it changes the price (Vertex regional uplift)."""
+        return None
 
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
@@ -857,6 +969,13 @@ class BaseDecisionsConfig(ABC):
         if deployment_flag is not None:
             return deployment_flag
         return _is_decisions_model(model, custom_llm_provider) and litellm.supports_video_input(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
+
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        if deployment_flag is not None:
+            return deployment_flag
+        return _is_decisions_model(model, custom_llm_provider) and litellm.supports_pdf_input(
             model=model, custom_llm_provider=custom_llm_provider
         )
 

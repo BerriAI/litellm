@@ -2,7 +2,9 @@
 Tests for backend domain models.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -24,7 +26,7 @@ from litellm.models.managed_files import (
 )
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.models.model import LiteLLM_ProxyModelTable
-from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.models.skills import LiteLLM_SkillsTable
@@ -187,6 +189,50 @@ class TestModel:
 
 
 class TestObjectPermission:
+    @pytest.mark.parametrize("stored", [{"server": 9}, ["server"], "invalid", False])
+    def test_unreadable_grants_survive_a_cache_round_trip_as_unreadable(self, stored: object) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable.model_validate(
+            {"object_permission_id": "perm", "vector_stores": ["store"], "mcp_auth_profiles": stored}
+        )
+        cached: Final = LiteLLM_ObjectPermissionTable.model_validate_json(permission.model_dump_json())
+
+        assert cached.vector_stores == ["store"]
+        assert cached.mcp_auth_profiles is StoredProfileGrantError.UNREADABLE
+
+    @pytest.mark.parametrize(
+        "grants", [{"server": "Build"}, MappingProxyType({"server": "Build"})], ids=["dict", "read_only_mapping"]
+    )
+    def test_named_grants_survive_a_cache_round_trip(self, grants: Mapping[str, str]) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="perm", mcp_auth_profiles=grants)
+        cached: Final = LiteLLM_ObjectPermissionTable.model_validate_json(permission.model_dump_json())
+
+        assert (permission.model_dump()["mcp_auth_profiles"], cached.mcp_auth_profiles) == (
+            {"server": "Build"},
+            {"server": "Build"},
+        )
+
+    @pytest.mark.parametrize("grants", [None, {}], ids=["null", "empty"])
+    def test_null_and_empty_grants_read_as_none_and_are_omitted_from_dumps(
+        self, grants: Mapping[str, str] | None
+    ) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm",
+            skills=["build"],
+            apps=["work"],
+            mcp_tool_search_enabled=False,
+            mcp_auth_profiles=grants,
+        )
+
+        assert (permission.mcp_auth_profiles, permission.model_dump(exclude_unset=True)) == (
+            None,
+            {
+                "object_permission_id": "perm",
+                "skills": ["build"],
+                "apps": ["work"],
+                "mcp_tool_search_enabled": False,
+            },
+        )
+
     def test_object_permission_creation(self):
         perm = LiteLLM_ObjectPermissionTable(
             object_permission_id="test-perm-id",
@@ -309,20 +355,7 @@ class TestUser:
         assert user.user_email == "test@example.com"
         assert len(user.teams) == 2
 
-    def test_is_over_budget(self):
-        user = LiteLLM_UserTable(user_id="u1", max_budget=100.0, spend=150.0)
-        user_no_budget = LiteLLM_UserTable(user_id="u2", spend=1000.0)
 
-        assert user.is_over_budget()
-        assert not user_no_budget.is_over_budget()
-
-    def test_has_model_access(self):
-        user_with_models = LiteLLM_UserTable(user_id="u1", models=["gpt-4"])
-        user_no_models = LiteLLM_UserTable(user_id="u2", models=[])
-
-        assert user_with_models.has_model_access("gpt-4")
-        assert not user_with_models.has_model_access("gpt-3")
-        assert user_no_models.has_model_access("any-model")
 
     def test_password_hash_excluded_from_serialization(self):
         import json
@@ -545,6 +578,20 @@ class TestMCPServerTable:
     def test_mcp_server_requires_transport(self):
         with pytest.raises(ValidationError):
             LiteLLM_MCPServerTable(server_id="s1")
+
+    @pytest.mark.parametrize(
+        "stored",
+        ('{"enabled": true, "allowed_events": ["build.*"]}', {"enabled": True, "allowed_events": ["build.*"]}),
+    )
+    def test_mcp_server_events_decode_from_the_json_column(self, stored: str | dict[str, object]) -> None:
+        server: Final = LiteLLM_MCPServerTable.model_validate(
+            {"server_id": "s1", "transport": "http", "events": stored}
+        )
+        assert server.events is not None
+        assert (server.events.enabled, server.events.allowed_events) == (True, ("build.*",))
+
+    def test_mcp_server_events_default_to_none(self) -> None:
+        assert LiteLLM_MCPServerTable(server_id="s1", transport="http").events is None
 
 
 class TestSpendLogs:

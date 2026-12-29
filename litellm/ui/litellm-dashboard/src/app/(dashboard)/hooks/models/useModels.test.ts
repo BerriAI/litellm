@@ -1,16 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import React, { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  AUTO_ROUTER_LIST_STALE_MS,
   isAutoRouterDeployment,
   selectAutoRouterModelGroups,
+  selectModelAccessGroupMembers,
   selectPlainChatModelGroups,
   useAllProxyModels,
   useAutoRouterModelGroups,
   useAutoRouters,
+  useShowCreatedAutoRouter,
   useInfiniteModelInfo,
   useModelHub,
+  useModelAccessGroupMembers,
   useModelAccessGroupNames,
   useModelsInfo,
   usePlainChatModelGroups,
@@ -1336,6 +1340,54 @@ describe("useAutoRouterModelGroups", () => {
     expect(result.current.size).toBe(0);
   });
 
+  it("refetches the whole auto-router list after a create when the list never loaded", async () => {
+    const existing: AutoRouterDeployment = {
+      model_name: "existing-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "existing-1", db_model: true },
+    };
+    const created: AutoRouterDeployment = {
+      model_name: "created-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "created-1", db_model: true },
+    };
+    vi.mocked(modelInfoCall).mockRejectedValueOnce(new Error("list unavailable"));
+    const { result } = renderHook(() => ({ list: useAutoRouters(), showCreated: useShowCreatedAutoRouter() }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.list.isError).toBe(true));
+
+    vi.mocked(modelInfoCall).mockResolvedValueOnce({
+      data: [existing, created],
+      total_count: 2,
+      current_page: 1,
+      total_pages: 1,
+      size: 1000,
+    });
+    await act(() => result.current.showCreated(created));
+
+    await waitFor(() => expect(result.current.list.data).toEqual([existing, created]));
+    expect(modelInfoCall).toHaveBeenCalledTimes(2);
+  });
+
+  it("serves a remount from the cached auto-router list until it is a minute old", async () => {
+    vi.mocked(modelInfoCall).mockResolvedValue(mockPaginatedModelInfoResponse);
+    const loadedAt = Date.parse("2026-08-02T00:00:00Z");
+    const now = vi.spyOn(Date, "now").mockReturnValue(loadedAt);
+    onTestFinished(() => now.mockRestore());
+    const first = renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(first.result.current.isSuccess).toBe(true));
+    first.unmount();
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS - 1);
+    renderHook(() => useAutoRouters(), { wrapper }).unmount();
+    expect(modelInfoCall).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS + 1);
+    renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(2));
+  });
+
   // The Auto-Routers tab and the models table read the same /v2/model/info data. Six call
   // sites across the app invalidate ["models","list"] after a write; if the auto-router query
   // sits in its own namespace, an edit through ModelInfoView leaves the tab stale until a full
@@ -1353,6 +1405,68 @@ describe("useAutoRouterModelGroups", () => {
         .map((query) => query.queryKey);
 
       expect(keys.some((key) => JSON.stringify(key).includes("autoRouters"))).toBe(true);
+    });
+  });
+
+  describe("selectModelAccessGroupMembers and useModelAccessGroupMembers", () => {
+    it("maps each access group to its unique member model names", () => {
+      const deployments: AutoRouterDeployment[] = [
+        { model_name: "model-A", model_info: { access_groups: ["group-X", "group-shared"] } },
+        { model_name: "model-B", model_info: { access_groups: ["group-X"] } },
+        { model_name: "model-A", model_info: { access_groups: ["group-X"] } },
+        { model_name: "model-outside", model_info: { access_groups: null } },
+      ];
+
+      const result = selectModelAccessGroupMembers(deployments);
+
+      expect(result.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.membersByGroup.get("group-shared")).toEqual(new Set(["model-A"]));
+      expect(result.membersByGroup.has("model-outside")).toBe(false);
+      expect(result.deployedModelNames).toEqual(new Set(["model-A", "model-B", "model-outside"]));
+    });
+
+    it("fetches deployments with includeTeamModels disabled and suppresses error toasts", async () => {
+      const deploymentsResponse: PaginatedModelInfoResponse = {
+        data: [
+          { model_name: "model-A", model_info: { access_groups: ["group-X"] } },
+          { model_name: "model-B", model_info: { access_groups: ["group-X"] } },
+        ],
+        total_count: 2,
+        current_page: 1,
+        total_pages: 1,
+        size: 1000,
+      };
+      (modelInfoCall as any).mockResolvedValue(deploymentsResponse);
+
+      const { result } = renderHook(() => useModelAccessGroupMembers({ enabled: true }), { wrapper });
+
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      expect(result.current.data?.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.current.data?.deployedModelNames).toEqual(new Set(["model-A", "model-B"]));
+      expect(modelInfoCall).toHaveBeenCalledWith(
+        "test-access-token",
+        "test-user-id",
+        "Admin",
+        1,
+        1000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { includeTeamModels: false, suppressToast: true },
+      );
+    });
+
+    it("does not fetch when enabled is false", () => {
+      renderHook(() => useModelAccessGroupMembers({ enabled: false }), { wrapper });
+      expect(modelInfoCall).not.toHaveBeenCalled();
     });
   });
 });

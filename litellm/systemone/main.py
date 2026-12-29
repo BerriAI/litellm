@@ -9,6 +9,7 @@ from litellm.decisions.call import (
     DecisionsAssetEntries,
     DecisionsAudioClips,
     DecisionsCall,
+    DecisionsDocumentInputs,
     DecisionsImages,
     DecisionsVideoClips,
     NativeOpenAIDecisionsCall,
@@ -40,9 +41,10 @@ def _prepare_systemone_call(
     custom_llm_provider: str | None,
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
+    documents: DecisionsDocumentInputs | None = None,
 ) -> DecisionsCall | NativeOpenAIDecisionsCall:
     fields: Final = SystemOneRequestFields(
-        state=state, questions=questions, images=images, assets=assets, audio=audio, videos=videos
+        state=state, questions=questions, images=images, assets=assets, audio=audio, videos=videos, documents=documents
     )
     log_caller_request(kwargs, fields)
     reject_other_format(model=model, kwargs=kwargs, field_name="input", other_function="decisions")
@@ -79,6 +81,7 @@ async def asystemone(
     videos: DecisionsVideoClips | None = None,
     images: DecisionsImages | None = None,
     assets: DecisionsAssetEntries | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,  # kwargs-ok: litellm_params forwarded by @client
 ) -> DecisionsResponse:
     call: Final = await asyncio.to_thread(
@@ -92,6 +95,7 @@ async def asystemone(
             safety_identifier=safety_identifier,
             audio=audio,
             videos=videos,
+            documents=documents,
             api_key=api_key,
             api_base=api_base,
             timeout=timeout,
@@ -118,6 +122,7 @@ def systemone(
     videos: DecisionsVideoClips | None = None,
     images: DecisionsImages | None = None,
     assets: DecisionsAssetEntries | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,  # kwargs-ok: litellm_params forwarded by @client
 ) -> DecisionsResponse:
     call: Final = _prepare_systemone_call(
@@ -129,6 +134,7 @@ def systemone(
         safety_identifier=safety_identifier,
         audio=audio,
         videos=videos,
+        documents=documents,
         api_key=api_key,
         api_base=api_base,
         timeout=timeout,

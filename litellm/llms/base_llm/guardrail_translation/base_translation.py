@@ -31,8 +31,10 @@ class StreamTransformSink:
     accumulated text per choice (``mutated_text_per_choice``, keyed by
     ``StreamingChoices.index``) and the per-choice trailing holdback the guardrail
     requested (``holdback_per_choice``, from ``stream_holdback_chars``) are
-    reported here instead of in place. Only the OpenAI chat handler populates this
-    today; the hook passes a fresh sink per round and reads it afterwards. A
+    reported here instead of in place. The OpenAI chat handler populates both, and
+    the A2A handler reports the rewritten text of each streamed reply keyed by its
+    position, since an A2A event is sent as soon as it is scanned. The hook passes
+    a fresh sink per round and reads it afterwards. A
     mutable dataclass is deliberate: it is a write-once output parameter for a
     single call, not shared state.
     """
@@ -118,7 +120,7 @@ class BaseTranslation(ABC):
         transformed: Final[dict[str, object]] = {}
         for key, value in user_dict.items():
             # Skip None values and internal fields
-            if value is None or key.startswith("_"):
+            if value is None or key.startswith("_") or key in ("parent_otel_span", "user_api_key_parent_otel_span"):
                 continue
 
             # If key already has the prefix, use as-is, otherwise add prefix
@@ -157,7 +159,7 @@ class BaseTranslation(ABC):
     @abstractmethod
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> Any:
@@ -174,7 +176,7 @@ class BaseTranslation(ABC):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> Any:
         """
         Process output response with guardrails.
@@ -192,7 +194,7 @@ class BaseTranslation(ABC):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
         stream_transform_sink: StreamTransformSink | None = None,
         deliver_ended_stream_rewrites: bool = False,
     ) -> object:
@@ -285,7 +287,9 @@ class BaseTranslation(ABC):
         """
         return None
 
-    def get_structured_messages(self, data: dict, *, keep_tool_errors: bool = False) -> list["AllMessageValues"] | None:
+    def get_structured_messages(
+        self, data: dict[str, object], *, keep_tool_errors: bool = False
+    ) -> list["AllMessageValues"] | None:
         """
         Convert request data to OpenAI-spec structured messages.
 
@@ -296,7 +300,7 @@ class BaseTranslation(ABC):
         """
         return None
 
-    def extract_request_tool_names(self, data: dict) -> list[str]:
+    def extract_request_tool_names(self, data: dict[str, object]) -> list[str]:
         """
         Extract tool names from the request body for allowlist/policy checks.
         Override in tool-capable handlers; default returns [].

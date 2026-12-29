@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from litellm.decisions.call import (
     DecisionsAudioClips,
     DecisionsCall,
+    DecisionsDocumentInputs,
     DecisionsPromptCacheOptions,
     DecisionsVideoClips,
     NativeOpenAIDecisionsCall,
@@ -42,6 +43,7 @@ def _request_fields(
     prompt_cache_key: str | None,
     prompt_cache_options: DecisionsPromptCacheOptions | None,
     kwargs: Mapping[str, object],
+    documents: DecisionsDocumentInputs | None = None,
 ) -> RequestFields:
     if "state" not in kwargs:
         reject_images_next_to_input(model=model, kwargs=kwargs)
@@ -50,6 +52,7 @@ def _request_fields(
             questions=questions,
             audio=audio,
             videos=videos,
+            documents=documents,
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
             assets=kwargs.get("assets"),
@@ -66,6 +69,7 @@ def _request_fields(
         assets=kwargs.get("assets"),
         audio=audio,
         videos=videos,
+        documents=documents,
     )
 
 
@@ -85,6 +89,7 @@ def _prepare_decisions_call(
     custom_llm_provider: str | None,
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
+    documents: DecisionsDocumentInputs | None = None,
 ) -> DecisionsCall | NativeOpenAIDecisionsCall:
     log_caller_request(
         kwargs,
@@ -93,6 +98,7 @@ def _prepare_decisions_call(
             "questions": questions,
             "audio": audio,
             "videos": videos,
+            "documents": documents,
             "prompt_cache_key": prompt_cache_key,
             "prompt_cache_options": prompt_cache_options,
             **{key: kwargs[key] for key in _SYSTEMONE_FIELDS if key in kwargs},
@@ -106,6 +112,7 @@ def _prepare_decisions_call(
             questions=questions,
             audio=audio,
             videos=videos,
+            documents=documents,
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
             kwargs=kwargs,
@@ -135,6 +142,7 @@ async def adecisions(
     videos: DecisionsVideoClips | None = None,
     prompt_cache_key: str | None = None,
     prompt_cache_options: DecisionsPromptCacheOptions | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,
 ) -> OpenAIDecisionResponse | DecisionsResponse:
     call: Final = await asyncio.to_thread(
@@ -146,6 +154,7 @@ async def adecisions(
             safety_identifier=safety_identifier,
             audio=audio,
             videos=videos,
+            documents=documents,
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
             api_key=api_key,
@@ -174,6 +183,7 @@ def decisions(
     videos: DecisionsVideoClips | None = None,
     prompt_cache_key: str | None = None,
     prompt_cache_options: DecisionsPromptCacheOptions | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,
 ) -> OpenAIDecisionResponse | DecisionsResponse:
     call: Final = _prepare_decisions_call(
@@ -183,6 +193,7 @@ def decisions(
         safety_identifier=safety_identifier,
         audio=audio,
         videos=videos,
+        documents=documents,
         prompt_cache_key=prompt_cache_key,
         prompt_cache_options=prompt_cache_options,
         api_key=api_key,

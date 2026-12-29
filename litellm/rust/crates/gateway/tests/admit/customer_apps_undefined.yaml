@@ -1,0 +1,27 @@
+# A definition that names no resource type attaches apps to nothing, so Python checks no caller
+# against an app and the gateway serves them.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {auto_create_customers_without_app: false}}
+
+requests:
+  - name: a key
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

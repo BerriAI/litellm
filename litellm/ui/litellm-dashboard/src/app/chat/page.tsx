@@ -10,6 +10,7 @@ import { useChatShell } from "@/contexts/ChatShellContext";
 import { getChatRoutes } from "@/components/chat/ChatShell";
 import ChatMessages from "@/components/chat/ChatMessages";
 import MCPConnectPicker from "@/components/chat/MCPConnectPicker";
+import { useChatToolDiscovery } from "@/components/chat/useChatToolDiscovery";
 import { fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import type { AssistantMessageUpdate, ChatAttachment, ChatMessage } from "@/components/chat/types";
 import ChatModelPicker, { isChatModel, modelChatMode, type ChatMode } from "@/components/chat/ChatModelPicker";
@@ -26,12 +27,14 @@ const LOCALSTORAGE_MODEL_KEY = "litellm_chat_selected_model";
 
 type ReplayMessage = Pick<ChatMessage, "role" | "content" | "attachments" | "generatedImages" | "mcpEvents">;
 
-function getPreviousMessages(
+function requestHistories(
   override: ReplayMessage[] | undefined,
   previousResponseId: string | null,
   conversation: { messages: ReplayMessage[] } | undefined | null,
-): ReplayMessage[] {
-  return override ?? (previousResponseId ? [] : conversation?.messages ?? []);
+  userMessage: ReplayMessage,
+): { fullHistory: ReplayMessage[]; history: ReplayMessage[] } {
+  const fullHistory = [...(override ?? conversation?.messages ?? []), userMessage];
+  return { fullHistory, history: previousResponseId ? [userMessage] : fullHistory };
 }
 
 function hasMessageContent(text: string, images: ChatAttachment[], mode: ChatMode): boolean {
@@ -86,7 +89,6 @@ export default function ChatConversationPage() {
   const router = useRouter();
   const {
     accessToken,
-    conversations,
     selectedMCPServers,
     setSelectedMCPServers,
     activeConversationId,
@@ -98,6 +100,7 @@ export default function ChatConversationPage() {
     updateLastAssistantMessage,
     truncateFromMessage,
   } = useChatShell();
+  const discoverTools = useChatToolDiscovery(accessToken);
 
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [models, setModels] = useState<ModelGroup[]>([]);
@@ -112,6 +115,7 @@ export default function ChatConversationPage() {
   const [isLoadingModels, setIsLoadingModels] = useState(true);
 
   const [responsesSessionId, setResponsesSessionId] = useState<string | null>(null);
+  const [resendsHistory, setResendsHistory] = useState(false);
   const responsesSessionGenerationRef = useRef(0);
   const previousResponsesConversationRef = useRef(activeConversationId);
   const [prevConversationIdForSessionReset, setPrevConversationIdForSessionReset] = useState(activeConversationId);
@@ -203,6 +207,7 @@ export default function ChatConversationPage() {
   if (activeConversationId !== prevConversationIdForSessionReset) {
     setPrevConversationIdForSessionReset(activeConversationId);
     setResponsesSessionId(null);
+    setResendsHistory(false);
     setAttachments([]);
     setAttachmentError(null);
     setInputText("");
@@ -226,6 +231,7 @@ export default function ChatConversationPage() {
       setSelectedModel(model.model_group);
       setMode(modelChatMode(model));
       setResponsesSessionId(null);
+      setResendsHistory(false);
       setAttachmentError(null);
       try {
         localStorage.setItem(LOCALSTORAGE_MODEL_KEY, model.model_group);
@@ -305,6 +311,7 @@ export default function ChatConversationPage() {
       if (!convId) {
         convId = createConversation(model);
         setResponsesSessionId(null); // new conversation starts a fresh session
+        setResendsHistory(false);
         setConversationIdInUrl(convId);
       }
 
@@ -341,12 +348,14 @@ export default function ChatConversationPage() {
       // user message (sending the full history would double-count it).
       //
       // On the very first turn (no session yet), we send the full history.
-      const previousResponseId = historyOverride ? null : responsesSessionId;
+      const previousResponseId = historyOverride || resendsHistory ? null : responsesSessionId;
 
-      const history: ReplayMessage[] = [
-        ...getPreviousMessages(historyOverride, previousResponseId, activeConversation),
+      const { fullHistory, history } = requestHistories(
+        historyOverride,
+        previousResponseId,
+        activeConversation,
         userMessage,
-      ];
+      );
       const requestController = abortControllerRef.current;
 
       const request = {
@@ -357,6 +366,10 @@ export default function ChatConversationPage() {
         signal: requestController.signal,
         messages: history,
         previousResponseId,
+        resendHistory: () => {
+          setResendsHistory(true);
+          return fullHistory;
+        },
         background: requestMode === "chat" && useBackground,
         research: doResearch,
         mcpServers: selectedMCPServers,
@@ -390,6 +403,7 @@ export default function ChatConversationPage() {
       updateLastAssistantMessage,
       isStreaming,
       responsesSessionId,
+      resendsHistory,
       useBackground,
       setConversationIdInUrl,
       t,
@@ -604,12 +618,17 @@ export default function ChatConversationPage() {
                       </Button>
                     }
                   />
-                  <PopoverContent side="top" align="start" className="p-0 w-auto">
-                    <div className="border-b p-2">
+                  <PopoverContent
+                    side="top"
+                    align="start"
+                    aria-label={t("chat.page.tools")}
+                    className="chat-theme max-h-[min(26rem,var(--available-height))] w-80 max-w-[calc(100vw-2rem)] gap-0 p-1"
+                  >
+                    <div className="border-b pb-1">
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="w-full justify-start"
+                        className="w-full justify-start gap-3 px-2"
                         aria-pressed={research}
                         disabled={!canResearch}
                         onClick={() => {
@@ -621,11 +640,13 @@ export default function ChatConversationPage() {
                         {t("chat.page.deepResearch")}
                       </Button>
                       {!canResearch && (
-                        <p className="max-w-64 px-2 pb-1 text-xs text-muted-foreground">{researchUnavailableReason}</p>
+                        <p className="pb-2 pl-9 pr-2 text-xs text-muted-foreground">{researchUnavailableReason}</p>
                       )}
                     </div>
                     <MCPConnectPicker
+                      key={accessToken}
                       accessToken={accessToken}
+                      discoverTools={discoverTools}
                       selectedServers={selectedMCPServers}
                       onChange={setSelectedMCPServers}
                     />

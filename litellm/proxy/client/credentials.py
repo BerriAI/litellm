@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from typing import Any, Final
 from urllib.parse import quote
@@ -5,15 +6,28 @@ from urllib.parse import quote
 import requests
 from pydantic import TypeAdapter
 
-from litellm.models.credentials import UserConnectionPollResponse, UserConnectionStartResponse
+from litellm.models.credentials import (
+    ClaudeCodeConnectionRequest,
+    ClaudeCodeConnectionResponse,
+    UserConnectionPollResponse,
+    UserConnectionStartResponse,
+)
 
 from .exceptions import UnauthorizedError
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+_PERCENT_ESCAPE: Final = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _name_in_path(credential_name: str) -> str:
+    every_percent_is_an_escape: Final = len(_PERCENT_ESCAPE.findall(credential_name)) == credential_name.count("%")
+    return quote(credential_name, safe="/%" if every_percent_is_an_escape else "/")
+
+
 class CredentialsManagementClient:
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 30):
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 30, *, strict_transport: bool = False):
         """
         Initialize the CredentialsManagementClient.
 
@@ -21,7 +35,10 @@ class CredentialsManagementClient:
             base_url (str): The base URL of the LiteLLM proxy server (e.g., "http://localhost:8000")
             api_key (Optional[str]): API key for authentication. If provided, it will be sent as a Bearer token.
             timeout (int): Request timeout in seconds (default: 30)
+            strict_transport (bool): Create and update only at base_url itself: fail on a redirect, and reach a
+                plain-HTTP base_url without the environment's proxy
         """
+        self._strict_transport = strict_transport
         self._base_url = base_url.rstrip("/")  # Remove trailing slash if present
         self._api_key = api_key
         self._timeout = timeout
@@ -112,15 +129,7 @@ class CredentialsManagementClient:
         if return_request:
             return request
 
-        session: Final = requests.Session()
-        try:
-            response: Final = session.send(request.prepare(), timeout=self._timeout)
-            response.raise_for_status()
-            return _DECODED_JSON.validate_python(response.json())
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 401:
-                raise UnauthorizedError(e)
-            raise
+        return self._send_json(request)
 
     def delete(
         self,
@@ -142,7 +151,7 @@ class CredentialsManagementClient:
             UnauthorizedError: If the request fails with a 401 status code
             requests.exceptions.RequestException: If the request fails with any other error
         """
-        url: Final = f"{self._base_url}/credentials/{credential_name}"
+        url: Final = f"{self._base_url}/credentials/{_name_in_path(credential_name)}"
 
         request: Final = requests.Request("DELETE", url, headers=self._get_headers())
 
@@ -183,6 +192,21 @@ class CredentialsManagementClient:
                 raise UnauthorizedError(e)
             raise
 
+    def update_values(
+        self,
+        credential_name: str,
+        credential_info: Mapping[str, object],
+        credential_values: Mapping[str, object],
+    ) -> object:
+        """Replace the given info and values of a stored credential, leaving its other fields alone."""
+        request: Final = requests.Request(
+            "PATCH",
+            f"{self._base_url}/credentials/{quote(credential_name, safe='')}",
+            headers=self._get_headers(),
+            json={"credential_info": credential_info, "credential_values": credential_values},
+        )
+        return self._send_json(request)
+
     def get(
         self,
         credential_name: str,
@@ -203,7 +227,7 @@ class CredentialsManagementClient:
             UnauthorizedError: If the request fails with a 401 status code
             requests.exceptions.RequestException: If the request fails with any other error
         """
-        url: Final = f"{self._base_url}/credentials/by_name/{credential_name}"
+        url: Final = f"{self._base_url}/credentials/by_name/{_name_in_path(credential_name)}"
 
         request: Final = requests.Request("GET", url, headers=self._get_headers())
 
@@ -220,9 +244,16 @@ class CredentialsManagementClient:
                 raise UnauthorizedError(e)
             raise
 
+    def _session(self) -> requests.Session:
+        session: Final = requests.Session()
+        if self._strict_transport:
+            session.max_redirects = 0
+            session.trust_env = not self._base_url.lower().startswith("http://")
+        return session
+
     def _send_json(self, request: requests.Request) -> object:
         try:
-            response: Final = requests.Session().send(request.prepare(), timeout=self._timeout)
+            response: Final = self._session().send(request.prepare(), timeout=self._timeout)
             response.raise_for_status()
             return _DECODED_JSON.validate_python(response.json())
         except requests.exceptions.HTTPError as e:
@@ -232,6 +263,15 @@ class CredentialsManagementClient:
 
     def _user_connection_url(self, credential_name: str, action: str) -> str:
         return f"{self._base_url}/credentials/{quote(credential_name, safe='')}/user_connection/{action}"
+
+    def claude_code_connection(self, credential_name: str, body: ClaudeCodeConnectionRequest) -> bool:
+        request: Final = requests.Request(
+            "POST",
+            self._user_connection_url(credential_name, "claude_code"),
+            headers=self._get_headers(),
+            json=body.model_dump(),
+        )
+        return ClaudeCodeConnectionResponse.model_validate(self._send_json(request)).connected
 
     def start_user_connection(self, credential_name: str) -> UserConnectionStartResponse:
         """Start the GitHub device login that connects the calling key's user to a per-user credential."""

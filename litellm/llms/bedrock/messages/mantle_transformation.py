@@ -54,13 +54,16 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return False
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return True
+
     def get_complete_url(
         self,
         api_base: str | None,
         api_key: str | None,
         model: str,
         optional_params: dict,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         region: Final = self._get_aws_region_name(optional_params=optional_params, model=model)
@@ -73,11 +76,11 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     def transform_anthropic_messages_request(
         self,
         model: str,
-        messages: list[dict],
-        anthropic_messages_optional_request_params: dict,
+        messages: list[dict[str, object]],
+        anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> dict:
+        headers: dict[str, str],
+    ) -> dict[str, object]:
         model_id: Final = model.replace("mantle/", "", 1)
         request: Final = _MANTLE_REQUEST.validate_python(
             super().transform_anthropic_messages_request(

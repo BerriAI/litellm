@@ -14,17 +14,20 @@ sys.path.insert(
 import configparser
 import contextlib
 import hashlib
+import importlib
 import itertools
 import json
 import re
 import tempfile
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from functools import partial
+from functools import cache, partial
+from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
@@ -115,7 +118,7 @@ _default_detect_secrets_config = {
         },
         {
             "name": "BittrexDetector",
-            "path": _custom_plugins_path + "/beamer_api_token.py",
+            "path": _custom_plugins_path + "/bittrex.py",
         },
         {
             "name": "BitbucketDetector",
@@ -123,7 +126,7 @@ _default_detect_secrets_config = {
         },
         {
             "name": "BeamerApiTokenDetector",
-            "path": _custom_plugins_path + "/bittrex.py",
+            "path": _custom_plugins_path + "/beamer_api_token.py",
         },
         {
             "name": "ClojarsApiTokenDetector",
@@ -459,6 +462,136 @@ _default_detect_secrets_config = {
 }
 
 
+class _RemovedPlugin(TypedDict):
+    name: ReadOnly[str]
+
+
+_PLUGINS: Final = TypeAdapter(list[dict[str, JsonValue]])
+
+_PLUGIN_NAMES: Final = TypeAdapter(list[str])
+
+_REMOVED_PLUGINS: Final = TypeAdapter(list[_RemovedPlugin])
+
+_BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
+    {plugin["name"]: plugin["path"] for plugin in _default_detect_secrets_config["plugins_used"] if "path" in plugin}
+)
+
+
+def _with_plugin_path(
+    plugin: Mapping[str, JsonValue], own_classes: Mapping[str, frozenset[str] | None]
+) -> Mapping[str, JsonValue]:
+    """``plugin`` as given when its path loads the class it names or is one of the guardrail's own plugin files
+    (``own_classes``) that cannot be imported, whose scan then reports that, or else with the path of the first of
+    those files that defines that class, or else of the bundled detector it names, since detect-secrets loads a
+    file detector only from its path."""
+    name: Final = plugin.get("name")
+    given: Final = plugin.get("path")
+    given_classes: Final = own_classes.get(given, frozenset()) if isinstance(given, str) else frozenset[str]()
+    if (
+        isinstance(name, str)
+        and isinstance(given, str)
+        and (given == _BUNDLED_PLUGIN_PATHS.get(name) or given_classes is None or name in given_classes)
+    ):
+        return plugin
+    own_path: Final = next(
+        (path for path, names in own_classes.items() if names is not None and name in names), None
+    )
+    if own_path is not None:
+        return {**plugin, "path": own_path}
+    if not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
+        return plugin
+    if plugin.get("path", _BUNDLED_PLUGIN_PATHS[name]) != _BUNDLED_PLUGIN_PATHS[name]:
+        verbose_proxy_logger.warning(
+            "hide-secrets plugin %s: %s does not load a class of that name, so the bundled detector is used",
+            name,
+            plugin["path"],
+        )
+    return {**plugin, "path": _BUNDLED_PLUGIN_PATHS[name]}
+
+
+def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue]] | None:
+    """``plugins_used`` by detector name, keeping the last entry of each name as detect-secrets does,
+    or None when it is not a list of plugin entries, which detect-secrets then rejects on every scan."""
+    try:
+        plugins: Final = _PLUGINS.validate_python(plugins_used)
+        names: Final = _PLUGIN_NAMES.validate_python([plugin.get("name") for plugin in plugins])
+    except ValidationError:
+        return None
+    return dict(zip(names, plugins, strict=True))
+
+
+def _plugin_class_names(path: str) -> frozenset[str] | None:
+    """``__name__`` of each plugin class the file at a detect-secrets plugin ``path`` binds, by which detect-secrets
+    finds a plugin, read from the file's module imported once per worker; none when there is no file there, and
+    None when the path cannot be resolved, importing the file or listing its classes raises or exits, or
+    detect-secrets is not installed, which its scans then report."""
+    try:
+        from detect_secrets.core.plugins.util import (
+            get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+        )
+
+        file: Final = path[len("file://") :]
+        module: Final = _plugin_module(file) if os.path.isfile(os.path.realpath(file)) else None
+        with _exits_as_import_error("while its classes were listed"):
+            names: Final[frozenset[str]] = (
+                frozenset[str]()
+                if module is None
+                else frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+            )
+    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything; its scans import it again and raise it
+        return None
+    return names
+
+
+def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
+    """``plugins`` with each entry passed through `_with_plugin_path`, so the class each entry names loads from
+    a plugin file of the guardrail's own that defines it, or else from the bundled file."""
+    entries: Final = list(plugins)
+    paths: Final = (plugin.get("path") for plugin in entries)
+    own_classes: Final = {
+        path: _plugin_class_names(path)
+        for path in paths
+        if isinstance(path, str) and path not in _BUNDLED_PLUGIN_PATHS.values()
+    }
+    return [_with_plugin_path(plugin, own_classes) for plugin in entries]
+
+
+def _resolve_detect_secrets_config(
+    config: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    """Return ``config`` over the bundled default ``plugins_used``, without the
+    detectors ``plugins_removed`` names."""
+    if not config:
+        return _default_detect_secrets_config
+    resolved: Final = {
+        "plugins_used": _default_detect_secrets_config["plugins_used"],
+        **config,
+    }
+    plugins: Final = _plugin_entries(resolved["plugins_used"])
+    if plugins is None:
+        return resolved
+    if "plugins_removed" not in config:
+        return {**resolved, "plugins_used": _with_bundled_paths(plugins.values())}
+    try:
+        removed_plugins: Final = _REMOVED_PLUGINS.validate_python(config["plugins_removed"])
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "hide-secrets detect_secrets_config.plugins_removed is not a list of {name: <detector>} entries, so it is ignored"
+        )
+        return {**resolved, "plugins_used": _with_bundled_paths(plugins.values())}
+    removed: Final = frozenset(plugin["name"] for plugin in removed_plugins)
+    unknown: Final = removed.difference(plugins)
+    if unknown:
+        verbose_proxy_logger.warning(
+            "hide-secrets detect_secrets_config.plugins_removed names no detector in plugins_used: %s",
+            sorted(unknown),
+        )
+    return {
+        **resolved,
+        "plugins_used": _with_bundled_paths(plugin for name, plugin in plugins.items() if name not in removed),
+    }
+
+
 _CONFIG_SECTION: Final = "litellm-prompt"
 
 _JSON_STRING: Final = TypeAdapter(str)
@@ -499,6 +632,86 @@ def _temp_file(text: str) -> Generator[str, None, None]:
     finally:
         temp_file.close()
         os.remove(temp_file.name)
+
+
+def _build_plugin_lookup() -> None:
+    """Build detect-secrets' process-wide plugin class lookup outside any scan, where no plugin file is
+    configured, so the first scan imports each of its plugin files once instead of also building it."""
+    from detect_secrets.core.plugins.util import (
+        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    get_mapping_from_secret_type_to_class()
+
+
+def _register_plugin_classes() -> None:
+    """Make detect-secrets' process-wide plugin class lookup the one it builds for the
+    current settings, since another guardrail's settings may have built or changed it."""
+    from detect_secrets.core.plugins.util import (
+        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+    from detect_secrets.settings import (
+        get_settings,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    lookup: Final = get_mapping_from_secret_type_to_class()  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    paths: Final = tuple(plugin["path"] for plugin in get_settings().plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    classes: Final = _plugin_classes(paths)  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    if list(lookup.items()) != list(classes.items()):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+        lookup.clear()  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
+        lookup.update(classes)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
+
+
+@cache
+def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
+    """detect-secrets' plugin class lookup for the active settings, whose file plugins are `paths` in order, built
+    as detect-secrets builds it, once per ordered list of paths, from each plugin file imported once per worker."""
+    from detect_secrets import plugins  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    from detect_secrets.core.plugins.util import (
+        get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+    from detect_secrets.util.importlib import (
+        get_modules_from_package,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    bundled: Final = map(importlib.import_module, get_modules_from_package(plugins))  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    files: Final = (path[len("file://") :] for path in paths)
+    modules: Final = itertools.chain(bundled, (_plugin_module(file) for file in files))
+    classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    with _exits_as_import_error("while its classes were listed"):
+        return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+
+
+@contextlib.contextmanager
+def _exits_as_import_error(when: str) -> Generator[None, None, None]:
+    """Run an admin's plugin file code, raising ImportError when it exits or raises a BaseException that is not an
+    Exception, so a scan that runs it fails instead of stopping the worker or escaping the handlers around it."""
+    try:
+        yield
+    except Exception:
+        raise
+    except BaseException as exc:
+        raise ImportError(f"a hide-secrets plugin file exited {when}") from exc  # noqa: TRY003  # the one place this is raised; a failed scan reports this message
+
+
+# Each imported plugin file's module by the file's real path.
+_plugin_modules: Final[dict[str, ModuleType]] = {}  # mutable-ok: a cache filled once per plugin file per worker
+
+
+def _plugin_module(file: str) -> ModuleType:
+    """The module of the plugin file at ``file``, imported from ``file`` as detect-secrets imports it, once per
+    worker however a plugin path spells the file; ImportError when the file exits on import."""
+    from detect_secrets.util.importlib import (
+        import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    real_file: Final = os.path.realpath(file)
+    if real_file in _plugin_modules:
+        return _plugin_modules[real_file]
+    with _exits_as_import_error("on import"):
+        module: Final = import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    _plugin_modules[real_file] = module  # rebind-ok: a cache filled once per plugin file per worker
+    return module  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
@@ -617,8 +830,13 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     # path skips should_run_check and never sees data["prompt"]).
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
-    def __init__(self, detect_secrets_config: Optional[dict] = None, **kwargs):
+    def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
         self.user_defined_detect_secrets_config = detect_secrets_config
+        self._detect_secrets_config: Final = _resolve_detect_secrets_config(
+            detect_secrets_config
+        )
+        with contextlib.suppress(ModuleNotFoundError):  # without detect-secrets installed each scan raises this
+            _build_plugin_lookup()
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
         super().__init__(**kwargs)
 
@@ -629,10 +847,8 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if digest in self._clean_scans:
             self._clean_scans.move_to_end(digest)
             return []
-        detect_secrets_config = (
-            self.user_defined_detect_secrets_config or _default_detect_secrets_config
-        )
-        with transient_settings(detect_secrets_config):
+        with transient_settings(self._detect_secrets_config):
+            _register_plugin_classes()
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
@@ -718,7 +934,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -731,7 +947,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
         return {**inputs, "texts": [self.redact_text(text) for text in texts]}
 
-    def _redact_prompt(self, data: dict) -> int:
+    def _redact_prompt(self, data: dict[str, object]) -> int:
         """Redact ``data["prompt"]`` (the text-completion shape, which
         ``walk_user_text`` does not cover) and return how many non-empty
         strings were inspected."""
@@ -791,7 +1007,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         end_time: Optional[float] = None,
         duration: Optional[float] = None,
         event_type: Optional[GuardrailEventHooks] = None,
-        original_inputs: Optional[dict] = None,
+        original_inputs: Optional[Mapping[str, object]] = None,
     ):
         """Record allow/mask plus the masked-entity tally for a completed run.
 

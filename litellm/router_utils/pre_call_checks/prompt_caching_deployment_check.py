@@ -201,11 +201,16 @@ async def _cacheable_deployment_ids(
     return tuple(sorted(deployment_id for deployment_id, minimum in minimums if reached[minimum]))
 
 
-def _deployment_models(healthy_deployments: Sequence[Mapping[str, object]]) -> Iterator[str]:
+def _deployment_models(
+    healthy_deployments: Sequence[Mapping[str, object]],
+) -> tuple[tuple[str, Mapping[str, object] | None], ...]:
     models: Final = (
-        (as_str_mapping(deployment.get("litellm_params")) or {}).get("model") for deployment in healthy_deployments
+        ((as_str_mapping(deployment.get("litellm_params")) or {}).get("model"), deployment.get("model_info"))
+        for deployment in healthy_deployments
     )
-    return (model for model in models if isinstance(model, str) and model)
+    return tuple(
+        (model, as_str_mapping(model_info)) for model, model_info in models if isinstance(model, str) and model
+    )
 
 
 def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[str, object]]) -> int:
@@ -224,7 +229,7 @@ def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[s
     losing a cache hit it had earned. The lowest can only cost a lookup that finds nothing.
     """
     return min(
-        (get_prompt_cache_min_tokens(model=model) for model in _deployment_models(healthy_deployments)),
+        (get_prompt_cache_min_tokens(model=model) for model, _ in _deployment_models(healthy_deployments)),
         default=DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT,
     )
 
@@ -263,9 +268,9 @@ class PromptCachingDeploymentCheck(CustomLogger):
         model: str,
         healthy_deployments: list,
         messages: list[AllMessageValues] | None,
-        request_kwargs: dict | None = None,
+        request_kwargs: Mapping[str, object] | None = None,
         parent_otel_span: Span | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, object]]:
         preferred_id: Final = await self.async_preferred_deployment_id(
             model, healthy_deployments, messages, request_kwargs
         )
@@ -348,9 +353,11 @@ class PromptCachingDeploymentCheck(CustomLogger):
             ## AUTO PROMPT CACHING - the breakpoints this request will carry are injected inside
             ## `litellm.acompletion`, after a deployment has been picked, so the affinity key has to
             ## be derived from the messages as they will be sent, not as they arrive here.
+            candidate_models: Final = _deployment_models(healthy_deployments)
             affinity_messages: Final = AnthropicCacheControlHook.messages_with_default_injections(
                 messages=prompt_messages,
-                models=_deployment_models(healthy_deployments),
+                models=[model for model, _ in candidate_models],
+                model_infos=[model_info for _, model_info in candidate_models],
                 tools=request_tools,
                 enable_prompt_caching=(
                     request_data.get("enable_prompt_caching") is True if request_data is not None else None

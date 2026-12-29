@@ -11,7 +11,10 @@ from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR as _HIDDEN_PARAMS_ATTR,
 )
 from litellm.litellm_core_utils.hidden_params import (
+    RouterWrappedStream,
+    get_hidden_params_storage,
     set_hidden_params,
+    stored_attribute,
 )
 
 
@@ -44,6 +47,10 @@ def _routing_header_mapping(value: object) -> Mapping[str, object]:
         return mapping
     except ValidationError:
         return _EMPTY_OBJECT_MAPPING
+
+
+def _dict_or_none(value: object) -> Mapping[object, object] | None:
+    return value if isinstance(value, dict) else None
 
 
 def _header_string(value: object) -> str | None:
@@ -106,7 +113,8 @@ class HiddenParamsAsyncIteratorWrapper:
 
     def __init__(self, inner: object) -> None:
         self.inner = inner
-        self._hidden_params: dict[str, object] = {}
+        shared: Final = get_hidden_params_storage(inner) if isinstance(inner, RouterWrappedStream) else None
+        self._hidden_params: dict[str, object] = shared if isinstance(shared, dict) else {}
 
     @property
     def _inner(self) -> object:
@@ -115,6 +123,11 @@ class HiddenParamsAsyncIteratorWrapper:
     @_inner.setter
     def _inner(self, value: object) -> None:
         self.inner = value
+
+    @property
+    def custom_llm_provider(self) -> str | None:
+        provider: Final = stored_attribute(self.inner, "custom_llm_provider")
+        return provider if isinstance(provider, str) else None
 
     def __aiter__(self) -> "HiddenParamsAsyncIteratorWrapper":
         return self
@@ -133,7 +146,9 @@ class HiddenParamsAsyncIteratorWrapper:
 def prepare_response_for_header_attachment(response: object) -> object | None:
     if response is None:
         return None
-    if isinstance(response, dict) or hasattr(response, "_hidden_params"):
+    if isinstance(response, RouterWrappedStream):
+        return HiddenParamsAsyncIteratorWrapper(response)
+    if _dict_or_none(response) is not None or hasattr(response, "_hidden_params"):
         return response
     if hasattr(response, "__anext__"):
         return HiddenParamsAsyncIteratorWrapper(response)
@@ -173,9 +188,10 @@ def apply_quality_router_decision_headers(
     additional_headers: dict[str, object],
     request_kwargs: object,
 ) -> None:
-    metadata: Final = (request_kwargs.get("metadata") or {}) if isinstance(request_kwargs, dict) else {}
-    decision: Final = metadata.get("quality_router_decision") if isinstance(metadata, dict) else None
-    if not isinstance(decision, dict):
+    kwargs_dict: Final = _dict_or_none(request_kwargs)
+    metadata: Final = _dict_or_none((kwargs_dict.get("metadata") or {}) if kwargs_dict is not None else {})
+    decision: Final = _dict_or_none(metadata.get("quality_router_decision") if metadata is not None else None)
+    if decision is None:
         return
     quality_header_fields: Final = (
         ("routed_model", "x-litellm-quality-router-model"),
@@ -190,7 +206,8 @@ def apply_quality_router_decision_headers(
 
 
 def response_total_token_count(response: object) -> int:
-    usage: Final = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    response_dict: Final = _dict_or_none(response)
+    usage: Final = response_dict.get("usage") if response_dict is not None else getattr(response, "usage", None)
     if usage is None:
         return 0
     if isinstance(usage, dict):
@@ -235,7 +252,7 @@ def get_hidden_params_dict(
 
 
 def _write_hidden_params(response: object, hidden_params: dict[str, object]) -> None:
-    if isinstance(response, dict) or hasattr(response, _HIDDEN_PARAMS_ATTR):
+    if _dict_or_none(response) is not None or hasattr(response, _HIDDEN_PARAMS_ATTR):
         set_hidden_params(response, hidden_params)
 
 
@@ -294,7 +311,7 @@ def _add_headers_to_response(response: object, headers: dict[str, object]) -> ob
 
     if (
         not isinstance(response, BaseModel)
-        and not isinstance(response, dict)
+        and _dict_or_none(response) is None
         and not hasattr(response, "_hidden_params")
     ):
         return response
