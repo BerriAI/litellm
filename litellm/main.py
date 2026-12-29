@@ -5715,7 +5715,7 @@ def completion(
             functions_unsupported_model: Final[list[object]] = TypeAdapter(list[object]).validate_python(
                 optional_params.pop("functions_unsupported_model")
             )
-            messages = function_call_prompt(
+            prompted_messages: Final = function_call_prompt(
                 messages=cast(list[dict[str, object]], messages),  # cast-ok: message TypedDicts are plain dicts
                 functions=functions_unsupported_model,
                 model=model,
@@ -5723,6 +5723,9 @@ def completion(
                 drop_params=drop_unsupported_reasoning,
                 json_answers=bool(optional_params.get("json_mode")),
             )
+            if prompted_messages is messages:
+                optional_params.pop("json_mode", None)
+            messages = prompted_messages
 
         readable_messages: Final = _messages_readable_by_model(
             messages=cast(list[AllMessageValues], messages),  # cast-ok: completion types messages as a bare List

@@ -80,6 +80,7 @@ _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     {
         "continuation_token",
+        "format",
         "return_prompt_text",
         "return_token_ids",
         "responseFormat",

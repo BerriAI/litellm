@@ -6292,6 +6292,8 @@ def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
         and custom_llm_provider != "sagemaker"
         or name.startswith("vertex_")
         and not _provider_supports_vertex_params(custom_llm_provider)
+        or name == "json_mode"
+        and custom_llm_provider == "ollama"
     )
 
 

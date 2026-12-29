@@ -116,7 +116,7 @@ _OLLAMA_GENERATE_RESPONSE: Final = TypeAdapter(_OllamaGenerateResponse)
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_CODE_FENCE: Final = re.compile(r"^```(?:json)?\s*(.*?)\s*(?:```)?$", re.DOTALL)
 _PROMPTED_ANSWER: Final = re.compile(
-    r"""\s*\{\s*"answer"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u])*)(?:"\s*\}?\s*|\\(?:u[0-9a-fA-F]{0,3})?)?"""
+    r"""\s*\{\s*"answer"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u])*)(?:"\s*(?:\}\s*)?|\\(?:u[0-9a-fA-F]{0,3})?)?"""
 )
 _JSON_OBJECT_START: Final = re.compile(r"(?:```(?:json)?\s*)?\{")
 _JSON_OBJECT_PARTIAL_START: Final = re.compile(r"`{0,3}|```(?:j|js|jso|json)?\s*")

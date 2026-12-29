@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from typing import Final, NamedTuple
 from unittest.mock import MagicMock, patch
@@ -15,11 +16,13 @@ import respx
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.caching.caching import Cache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.ollama.completion.transformation import (
     OllamaConfig,
     OllamaTextCompletionResponseIterator,
 )
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.utils import Choices, Message, ModelResponse, ModelResponseStream, StreamingChoices
 
 
@@ -1208,8 +1211,22 @@ async def test_ollama_json_answer_to_a_prompted_tool_request_reaches_the_caller_
         },
         {"tools": [_WEATHER_TOOL], "format": "json"},
         {"tools": [_WEATHER_TOOL], "extra_body": {"format": _ANSWER_SCHEMA}},
+        {"json_mode": True},
+        {"tools": [_WEATHER_TOOL], "tool_choice": "required", "json_mode": True},
+        {"functions": [_DEEPWIKI_MCP_TOOL], "drop_params": True},
     ],
-    ids=["no_tools", "required", "named_tool", "json_object", "json_schema", "format", "extra_body_format"],
+    ids=[
+        "no_tools",
+        "required",
+        "named_tool",
+        "json_object",
+        "json_schema",
+        "format",
+        "extra_body_format",
+        "json_mode_field",
+        "json_mode_field_and_required",
+        "only_a_dropped_hosted_tool",
+    ],
 )
 async def test_ollama_keeps_an_answer_object_the_caller_asked_for_themselves(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, params: Mapping[str, object]
@@ -1266,6 +1283,51 @@ async def test_ollama_unwraps_only_a_whole_or_cut_off_json_answer(
     _, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, reply, tools=[_WEATHER_TOOL])
 
     assert outcome == _Outcome(content=content, reasoning="", calls=(), finish_reason="stop")
+
+
+@pytest.mark.parametrize(
+    "tail", [" " * 100_000 + ",", " " * 100_000 + "}" + " " * 100_000 + ","], ids=["before_brace", "after_brace"]
+)
+async def test_ollama_reads_a_reply_padded_with_whitespace_in_reasonable_time(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tail: str
+) -> None:
+    reply: Final = '{"answer": "sunny"' + tail
+    started: Final = time.perf_counter()
+
+    _, outcome = await _ask_ollama(respx_mock, monkeypatch, "sync", reply, tools=[_WEATHER_TOOL])
+
+    assert outcome.content == reply
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("order", [("plain", "json"), ("json", "plain")], ids=["plain_first", "json_first"])
+def test_ollama_cached_reply_keeps_the_form_each_request_asked_for(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, order: Sequence[str]
+) -> None:
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    route: Final = respx_mock.post("http://ollama.test:11434/api/generate").mock(
+        side_effect=lambda request: _generate_reply_to(request, '{"answer": "sunny"}')
+    )
+    extra: Final[Mapping[str, Mapping[str, object]]] = {"plain": {}, "json": {"format": "json"}}
+
+    contents: Final = [
+        litellm.completion(
+            model="ollama/llama3.2",
+            messages=[_USER_TURN],
+            tools=[_WEATHER_TOOL],
+            api_base="http://ollama.test:11434",
+            caching=True,
+            **extra[form],
+        )
+        .choices[0]
+        .message.content
+        for form in (*order, *order)
+    ]
+
+    expected: Final = {"plain": "sunny", "json": '{"answer": "sunny"}'}
+    assert contents == [expected[form] for form in (*order, *order)]
+    assert route.call_count == 2
 
 
 @pytest.mark.parametrize(
