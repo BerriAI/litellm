@@ -12116,6 +12116,32 @@ def test_a_failed_tool_result_with_search_results_reaches_bedrock_claude_like_a_
     )
 
 
+@pytest.mark.parametrize("image_first", [True, False])
+def test_two_failed_results_for_one_call_one_with_an_image_reach_bedrock_claude_marked_without_status(
+    image_first: bool,
+) -> None:
+    text_failure: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1", is_error=True
+    )
+    image_failure: Final = ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id="call_deploy",
+        content=[{"type": "image_url", "image_url": {"url": _ONE_PIXEL_PNG}}],
+        is_error=True,
+    )
+    results: Final = (image_failure, text_failure) if image_first else (text_failure, image_failure)
+
+    turns: Final = _bedrock_converse_messages_pt(
+        [{"role": "user", "content": "deploy to prod"}, _DEPLOY_CALL, *results],
+        "converse/us.anthropic.claude-haiku-5-5",
+        "bedrock",
+    )
+    tool_result: Final = cast(Mapping[str, object], turns[-1]["content"][0].get("toolResult"))
+
+    assert "status" not in tool_result
+    assert cast(list[object], tool_result["content"])[0] == {"text": "[tool error]"}
+
+
 @pytest.mark.parametrize(
     "model",
     [

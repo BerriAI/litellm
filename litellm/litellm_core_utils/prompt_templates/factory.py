@@ -5948,10 +5948,24 @@ def _fold_repeated_bedrock_tool_results(
             tool_result["toolUseId"],
         )
         answer.outputs.append(tool_result["content"])
-        target["content"] = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        content = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        failed = "error" in (target.get("status"), tool_result.get("status"))
+        if failed and not all("text" in part for part in content):
+            target.pop("status", None)
+            target["content"] = _led_by_tool_error_marker(content)
+            continue
+        target["content"] = content
         if "status" in tool_result:
             target["status"] = tool_result["status"]
     return kept
+
+
+def _led_by_tool_error_marker(
+    content: Sequence[BedrockToolResultContentBlock],
+) -> list[BedrockToolResultContentBlock]:
+    if content and content[0] == BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER):
+        return list(content)
+    return [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *content]
 
 
 def _has_bedrock_tool_result(blocks: Sequence[BedrockContentBlock]) -> bool:
