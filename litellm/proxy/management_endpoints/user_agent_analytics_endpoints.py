@@ -144,11 +144,13 @@ _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
 # A tag row has no user of its own when an older release wrote it or when several users shared its key.
-# A batch of a key without a user is billed to "key:<hash of the key>", which is nobody either.
-_SENDER: Final = (
-    "CASE WHEN dts.user_id LIKE 'key:%' AND dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$' THEN NULL"
-    " ELSE NULLIF(dts.user_id, '') END"
+# A batch of a key without a user is billed to "key:<hash of the key>", which is nobody either. A key that custom auth
+# returned without hashing it is spelled out there, and the row carries its hash.
+_IS_A_KEY: Final = (
+    "dts.user_id LIKE 'key:%' AND (dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$'"
+    " OR dts.api_key = encode(sha256(convert_to(substr(dts.user_id, 5), 'UTF8')), 'hex'))"
 )
+_SENDER: Final = f"CASE WHEN {_IS_A_KEY} THEN NULL ELSE NULLIF(dts.user_id, '') END"
 _USER_ID: Final = f"COALESCE({_SENDER}, NULLIF(vt.user_id, ''))"
 _KEY_OWNER_JOIN: Final = 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = dts.api_key'
 

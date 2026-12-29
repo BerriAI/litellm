@@ -321,13 +321,17 @@ def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: 
         pytest.param("key:{key}", id="key"),
         pytest.param("key:{rotated_key}", id="rotated_key"),
         pytest.param("key:hashed-jwt-{key}", id="jwt_without_a_user"),
+        pytest.param("key:{unhashed_key}", id="key_custom_auth_did_not_hash"),
     ],
 )
 def test_a_batch_billed_to_a_key_without_a_user_is_not_listed_as_a_person(
     gateway: Gateway, scenario: Scenario, billed_to: str
 ) -> None:
-    api_key: Final = sha256(scenario.key().encode()).hexdigest()
-    user: Final = billed_to.format(key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest())
+    unhashed_key: Final = scenario.key()
+    api_key: Final = sha256(unhashed_key.encode()).hexdigest()
+    user: Final = billed_to.format(
+        key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest(), unhashed_key=unhashed_key
+    )
     with _usage_of_key(api_key) as usage:
         usage.tagged(user, 2)
         usage.of_user(user, 2)
