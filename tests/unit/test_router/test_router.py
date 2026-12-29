@@ -15018,6 +15018,42 @@ async def test_a_ptu_share_holders_prioritized_request_is_admitted_while_its_sha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_kind, mock_testing_param",
+    [
+        ("fallbacks", "mock_testing_fallbacks"),
+        ("context_window_fallbacks", "mock_testing_context_fallbacks"),
+        ("content_policy_fallbacks", "mock_testing_content_policy_fallbacks"),
+    ],
+)
+async def test_bare_model_group_uses_provider_prefixed_request_fallback(
+    fallback_kind: str, mock_testing_param: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>", "mock_response": "primary"},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>", "mock_response": "backup"},
+            },
+        ],
+        num_retries=0,
+    )
+    try:
+        response: Final = await router.acompletion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            **{fallback_kind: [{"openai/gpt-4o": ["backup"]}], mock_testing_param: True},
+        )
+        assert response.choices[0].message.content == "backup"
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
 async def test_bare_model_group_served_by_wildcard_deployment_uses_provider_prefixed_fallback_key() -> None:
     """Claude Code sends the bare "claude-sonnet-4-6" to /v1/messages; routing serves it through the
     "anthropic/*" wildcard, so a fallback keyed the way that wildcard is written ("anthropic/claude-sonnet-4-6",

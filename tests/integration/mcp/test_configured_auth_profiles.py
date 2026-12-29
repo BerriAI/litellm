@@ -46,7 +46,7 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
         }
         archive: Final = {
             **_archive(peer, issuer),
-            "additional_auth": [{**machine, "id": "Reader", "client_id": "reader"}],
+            "auth_profiles": [{**machine, "id": "Reader", "client_id": "reader"}],
         }
         servers: Final = {
             "tickets": {
@@ -59,9 +59,7 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
                 "client_secret": "os.environ/TEST_INTERACTIVE_SECRET",
                 "authorization_url": issuer.issuer + "/authorize",
                 "token_url": issuer.issuer + "/token",
-                "additional_auth": [
-                    {**machine, "client_id": name.lower(), "id": name} for name in ("Reader", "Writer")
-                ],
+                "auth_profiles": [{**machine, "client_id": name.lower(), "id": name} for name in ("Reader", "Writer")],
             },
             "archive": archive,
             "shared": {**archive, "server_id": _SHARED, "alias": "shared", "allow_all_keys": True},
@@ -516,7 +514,7 @@ def test_every_default_auth(tmp_path: Path) -> None:
                 **default,
                 "server_id": f"{name}-stable",
                 "alias": name,
-                "additional_auth": [machine, static],
+                "auth_profiles": [machine, static],
             }
             for name, default in _OTHER_DEFAULTS.items()
         }
