@@ -876,7 +876,7 @@ def test_relayed_upstream_challenge_wins_over_a_callback_www_authenticate(hooks_
             identity,
             f"{alias}-guarded",
             {},
-            headers={f"x-mcp-{alias}-authorization": "Bearer expired-upstream-token", **HOSTILE},
+            headers=HOSTILE,
         )
         assert len(tool_calls(peer.drain())) == 1
     assert response.status_code == 401, response.text

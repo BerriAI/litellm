@@ -3535,12 +3535,12 @@ class TestCallToolRestAPI:
         [
             pytest.param({}, {}, id="no_callback_headers"),
             pytest.param(
-                {"www-authenticate": "Bearer from-callback", "x-callback-trace": "trace-1"},
+                {"www-authenticate": 'Bearer realm="callback"', "x-callback-trace": "trace-1"},
                 {"x-callback-trace": "trace-1"},
                 id="callback_cannot_replace_the_upstream_challenge",
             ),
             pytest.param(
-                {"WWW-Authenticate": "Bearer from-callback", "x-callback-trace": "trace-1"},
+                {"WWW-Authenticate": 'Bearer realm="callback"', "x-callback-trace": "trace-1"},
                 {"x-callback-trace": "trace-1"},
                 id="callback_cannot_add_a_differently_cased_challenge",
             ),
