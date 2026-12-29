@@ -126,15 +126,15 @@ def is_apply_guardrail_only_route(route: str | None) -> bool:
 _DECISION_INPUT_CALL_TYPES: Final[frozenset[str]] = frozenset((CallTypes.decisions.value, CallTypes.adecisions.value))
 
 
-def _own_hooks_read_no_text(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
+def own_hooks_read_request_text(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
     if call_type in _DECISION_INPUT_CALL_TYPES:
-        return not guardrail.own_hooks_read_decision_input
-    return call_type in APPLY_GUARDRAIL_ONLY_CALL_TYPES
+        return guardrail.own_hooks_read_decision_input
+    return call_type not in APPLY_GUARDRAIL_ONLY_CALL_TYPES
 
 
 def runs_through_apply_guardrail(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
     return subclass_overrides_hook(type(guardrail), "apply_guardrail", CustomGuardrail) and (
-        not guardrail.use_native_lifecycle_hooks or _own_hooks_read_no_text(guardrail, call_type)
+        not guardrail.use_native_lifecycle_hooks or not own_hooks_read_request_text(guardrail, call_type)
     )
 
 

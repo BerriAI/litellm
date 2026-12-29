@@ -2287,6 +2287,30 @@ async def test_proxy_pre_call_hook_redacts_a_decision_input_json_password_under_
 
 
 @pytest.mark.asyncio
+async def test_proxy_pre_call_hook_lists_a_requested_hide_secrets_on_a_decision_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    requested: Final = _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook="pre_call")
+    monkeypatch.setattr(litellm, "callbacks", [requested])
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        data={
+            "model": "judge",
+            "input": f"my key is {AWS_KEY}",
+            "questions": [{"type": "predicate", "instructions": "Does the input hold a credential?"}],
+            "metadata": {"guardrails": ["hide-secrets"]},
+        },
+        call_type="adecisions",
+    )
+
+    assert (result["input"], result["metadata"]["applied_guardrails"]) == ("my key is [REDACTED]", ["hide-secrets"])
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_without_texts_records_nothing():
     """No inputs means nothing was inspected, so no "allow" row is recorded.
     Empty strings count as no input: there is no content to inspect."""
