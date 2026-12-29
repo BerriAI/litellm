@@ -19,7 +19,13 @@ VALID_HOSTS: Final = ("[::1]", "[::1]:4000", "localhost:4000", "litellm.example.
 
 
 def _builds_a_url_for(host: str) -> bool:
-    scope: Final = {"type": "http", "scheme": "http", "server": ("127.0.0.1", 4000), "path": "/", "headers": [(b"host", host.encode())]}
+    scope: Final = {
+        "type": "http",
+        "scheme": "http",
+        "server": ("127.0.0.1", 4000),
+        "path": "/",
+        "headers": [(b"host", host.encode())],
+    }
     try:
         urlsplit(str(URL(scope=scope)))
     except ValueError:

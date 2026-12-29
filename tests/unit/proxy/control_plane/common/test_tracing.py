@@ -158,7 +158,10 @@ def test_server_span_without_an_instrumented_url_leaves_full_url_unset() -> None
 
 @pytest.mark.parametrize(
     "instrumented_url",
-    ("http://[1:2]/api/v1/dataplanes/eu?cursor=private-value", "http://qa-user@[1:2]/api/v1/dataplanes/eu?cursor=private-value"),
+    (
+        "http://[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+        "http://qa-user@[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+    ),
 )
 def test_server_span_redacts_the_url_when_the_host_cannot_be_parsed(instrumented_url: str) -> None:
     span, exporter = _recording_server_span(
