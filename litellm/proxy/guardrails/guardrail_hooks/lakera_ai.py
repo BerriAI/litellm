@@ -248,7 +248,11 @@ class lakeraAI_Moderation(CustomGuardrail):
                 }
             )
         elif "input" in data and isinstance(data["input"], list):
-            text = "\n".join(iter_message_text({"input": data["input"]}))
+            text = "\n".join(
+                iter_message_text({"input": data["input"]})
+                if any(isinstance(item, dict) for item in data["input"])
+                else data["input"]
+            )
             _json_data = json.dumps(
                 {
                     "input": text,

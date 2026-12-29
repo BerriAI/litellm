@@ -340,3 +340,38 @@ async def test_prompt_check_reads_a_responses_item_list_and_the_code_steps_claud
     assert json.loads(route.calls.last.request.content)["input"] == (
         "Read /tmp/note.txt with code.\ncat /tmp/note.txt\nZEBRA-4471\n\nWhat did it say?"
     )
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_of_a_token_array_input_never_sends_lakera_empty_text(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    with pytest.raises(TypeError):
+        await moderation._check(
+            data={"input": [[9906, 1917], [1234]]}, user_api_key_dict=UserAPIKeyAuth(), call_type="aembedding"
+        )
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_of_a_string_list_input_sends_every_string(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    await moderation._check(
+        data={"input": ["first text", "second text"]}, user_api_key_dict=UserAPIKeyAuth(), call_type="aembedding"
+    )
+
+    assert json.loads(route.calls.last.request.content)["input"] == "first text\nsecond text"
