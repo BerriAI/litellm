@@ -1,29 +1,18 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/components/networking";
 import type { passThroughItem } from "@/components/PassThroughSettings/PassThroughSettings";
+import type { components } from "@/lib/http/schema";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
 export const passThroughKeys = createQueryKeys("passThroughEndpoints");
 
-export interface PassThroughGuardrailSettings {
-  request_fields?: string[];
-  response_fields?: string[];
-}
+type PassThroughGenericEndpoint = components["schemas"]["PassThroughGenericEndpoint"];
 
-export interface CreatePassThroughEndpointRequest {
-  path: string;
-  target: string;
-  methods?: string[];
-  include_subpath: boolean;
-  headers: Record<string, string>;
-  default_query_params?: Record<string, string>;
-  auth: boolean;
-  timeout?: string | number;
-  cost_per_request?: string | number;
-  display_name?: string;
-  show_in_model_hub?: boolean;
-  guardrails?: Record<string, PassThroughGuardrailSettings | null>;
-}
+export type CreatePassThroughEndpointRequest = Pick<PassThroughGenericEndpoint, "path" | "target"> &
+  Partial<Omit<PassThroughGenericEndpoint, "path" | "target" | "is_from_config" | "timeout" | "cost_per_request">> & {
+    timeout?: PassThroughGenericEndpoint["timeout"] | string;
+    cost_per_request?: PassThroughGenericEndpoint["cost_per_request"] | string;
+  };
 
 export interface CreatePassThroughEndpointResponse {
   endpoints: passThroughItem[];

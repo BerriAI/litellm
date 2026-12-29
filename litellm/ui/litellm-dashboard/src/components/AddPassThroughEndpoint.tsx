@@ -98,7 +98,7 @@ const PASS_THROUGH_SERVER_FIELD_MAP: Readonly<Record<string, FieldPath<PassThrou
   show_in_model_hub: "show_in_model_hub",
 };
 
-const emptyFormValues = {
+const emptyFormValues: PassThroughFormValues = {
   path: "",
   target: "",
   methods: undefined,
@@ -110,7 +110,7 @@ const emptyFormValues = {
   cost_per_request: undefined,
   display_name: undefined,
   show_in_model_hub: false,
-} as unknown as PassThroughFormValues;
+};
 
 const labelWithHint = (label: React.ReactNode, hint: string): React.ReactNode => (
   <>
