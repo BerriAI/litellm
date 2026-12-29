@@ -8,6 +8,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.types.llms.anthropic import AnthropicMessagesTextParam
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.vertex_ai import ContentType
@@ -32,7 +33,6 @@ class VertexGeminiCountContextError:
 
 _SYSTEM_BLOCKS: Final = TypeAdapter(tuple[AnthropicMessagesTextParam, ...])
 _TOOLS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
-_CALL_PARAMS: Final = TypeAdapter(Mapping[str, JsonValue])
 _VERTEX_TOOL_KEYS: Final = MappingProxyType(
     {
         "function_declarations": "functionDeclarations",
@@ -132,24 +132,46 @@ def _map_function_tools(
     )
 
 
-def _anthropic_call_params(count_options: Mapping[str, JsonValue], output_format: JsonValue) -> Mapping[str, JsonValue]:
-    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+_ANTHROPIC_TOOL_CHOICES: Final = MappingProxyType({"any": "required", "auto": "auto", "none": "none"})
 
-    adapter: Final = LiteLLMAnthropicMessagesAdapter()
-    tool_choice: Final = count_options.get("tool_choice")
+
+def _anthropic_tool_choice(tool_choice: JsonValue) -> JsonValue:
+    match tool_choice:
+        case {"type": "tool", "name": str() as name}:
+            return {"type": "function", "function": {"name": truncate_tool_name(name)}}
+        case {"type": str() as choice} if choice in _ANTHROPIC_TOOL_CHOICES:
+            return _ANTHROPIC_TOOL_CHOICES[choice]
+        case _:
+            return None
+
+
+def _anthropic_structured_output_schema(output_format: JsonValue) -> JsonValue:
+    match output_format:
+        case {"type": "json_schema", "schema": dict() as schema} if schema:
+            return schema
+        case _:
+            return None
+
+
+def _anthropic_call_params(count_options: Mapping[str, JsonValue], output_format: JsonValue) -> Mapping[str, JsonValue]:
     output_config: Final = count_options.get("output_config")
-    structured_format: Final = output_format or (
-        output_config.get("format") if isinstance(output_config, dict) else None
+    schema: Final = _anthropic_structured_output_schema(
+        output_format or (output_config.get("format") if isinstance(output_config, dict) else None)
     )
-    response_format: Final = adapter.translate_anthropic_output_format_to_openai(structured_format)
-    return _CALL_PARAMS.validate_python(
+    tool_choice: Final = _anthropic_tool_choice(count_options.get("tool_choice"))
+    return MappingProxyType(
         {
+            **({} if tool_choice is None else {"tool_choice": tool_choice}),
             **(
-                {"tool_choice": adapter.translate_anthropic_tool_choice_to_openai(tool_choice)}  # pyright: ignore[reportArgumentType]  # an Anthropic tool_choice the count request already validated
-                if isinstance(tool_choice, dict) and isinstance(tool_choice.get("type"), str)
-                else {}
+                {}
+                if schema is None
+                else {
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "structured_output", "schema": schema},
+                    }
+                }
             ),
-            **({} if response_format is None else {"response_format": response_format}),
         }
     )
 

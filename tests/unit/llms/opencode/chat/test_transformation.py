@@ -1065,3 +1065,56 @@ def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_pr
         )
 
     assert json.loads(route.calls.last.request.content)["system"] == sent_system
+
+
+_PAST_THE_ENUM_BUDGET: Final = {
+    "type": "object",
+    "properties": {"record_id": {"type": "integer", "enum": list(range(10**12, 10**12 + 200))}},
+    "required": ["record_id"],
+}
+_LEVEL_PARAMETERS: Final = {"type": "object", "properties": {"level": {"type": "integer", "enum": [1, 2, 5]}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_body", "kept"),
+    [
+        ({}, True),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}, False),
+        ({"generationConfig": {"responseSchema": {"type": "object", "properties": {"a": {"type": "string"}}}}}, False),
+    ],
+    ids=["no-extra-body", "extra-body-forces-a-call", "extra-body-response-schema"],
+)
+async def test_gemini_drops_integer_enums_an_extra_body_mode_cannot_take(
+    go_catalog: None, monkeypatch: pytest.MonkeyPatch, extra_body: dict[str, object], kept: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode_go/fixture-gemini",
+        {**litellm.model_cost["opencode_go/fixture-gemini"], "gemini_supports_integer_enums": True},
+    )
+    sent: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the request respx saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=upstream_reply("gemini", "fixture-gemini"))
+
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(side_effect=respond)
+        await litellm.acompletion(
+            model="opencode_go/fixture-gemini",
+            api_key="fake-go-key",
+            messages=[{"role": "user", "content": "Set the level"}],
+            tools=[
+                {"type": "function", "function": {"name": "open_record", "parameters": _PAST_THE_ENUM_BUDGET}},
+                {"type": "function", "function": {"name": "set_level", "parameters": _LEVEL_PARAMETERS}},
+            ],
+            extra_body=extra_body,
+        )
+
+    declarations: Final = cast(list[dict[str, dict[str, dict[str, object]]]], sent[0]["tools"])[0][
+        "function_declarations"
+    ]
+    assert cast(Mapping[str, Mapping[str, object]], declarations[1]["parameters"]["properties"])["level"] == (
+        {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
+    )

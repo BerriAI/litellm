@@ -200,6 +200,13 @@ def test_anthropic_tools_count_the_same_declarations_inference_sends(tool: dict[
 _ANSWER_FORMAT: Final[JsonValue] = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
 
 
+def _nested_schema(depth: int) -> JsonValue:
+    return {"type": "object"} if depth == 0 else {"type": "object", "properties": {"inner": _nested_schema(depth - 1)}}
+
+
+_DEEP_SCHEMA: Final = _nested_schema(400)
+
+
 @pytest.mark.parametrize(
     ("count_options", "output_format", "budget_counts_the_tool"),
     (
@@ -209,8 +216,21 @@ _ANSWER_FORMAT: Final[JsonValue] = {"type": "json_schema", "schema": {"type": "o
         ({"tool_choice": {"type": "tool", "name": "open_record"}}, None, True),
         ({}, _ANSWER_FORMAT, True),
         ({"output_config": {"format": _ANSWER_FORMAT}}, None, True),
+        ({"tool_choice": {"type": "bogus"}}, None, False),
+        ({"tool_choice": {"type": "tool", "name": 7}}, None, False),
+        ({}, {"type": "json_schema", "schema": _DEEP_SCHEMA}, True),
     ),
-    ids=("no-tool-choice", "auto", "any", "named-tool", "output-format", "output-config-format"),
+    ids=(
+        "no-tool-choice",
+        "auto",
+        "any",
+        "named-tool",
+        "output-format",
+        "output-config-format",
+        "malformed-tool-choice",
+        "malformed-tool-name",
+        "deeply-nested-output-format",
+    ),
 )
 def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
     count_options: dict[str, JsonValue], output_format: JsonValue, budget_counts_the_tool: bool

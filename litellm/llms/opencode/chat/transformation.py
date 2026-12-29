@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -28,6 +28,8 @@ from litellm.llms.opencode.common_utils import (
 )
 from litellm.llms.vertex_ai.gemini.transformation import (
     _get_equivalent_key,  # pyright: ignore[reportPrivateUsage]  # shared Gemini key matcher
+    sends_response_schema,
+    tools_fit_for_the_sent_request,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -85,6 +87,7 @@ class _OpenCodeReportedCostMixin:
 
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _BLOCK_SIGNATURE: Final = "mistral"
 _ASSISTANT_MESSAGE: Final[TypeAdapter[AllMessageValues]] = TypeAdapter(dict[str, object])  # pyright: ignore[reportAssignmentType]  # the replayed turn keeps the caller's keys
 
@@ -555,14 +558,28 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
             **_OBJECT.validate_python(extra_body.get("generationConfig") or {}),
             **generation_params,
         }
+        merged: Final = {
+            key: value
+            for key, value in extra_body.items()
+            if key not in generation_params and key not in ("generationConfig", "reasoning_summary", "reasoningSummary")
+        }
+        tools: Final = request.get("tools")
+        recounted_tools: Final = (
+            None
+            if not isinstance(tools, list)
+            else tools_fit_for_the_sent_request(
+                _JSON.validate_python(tools),
+                _JSON.validate_python(request.get("toolConfig")),
+                _JSON.validate_python(merged.get("toolConfig", merged.get("tool_config"))),
+                sends_response_schema(nested),
+                model,
+                self._route,
+            )
+        )
         return {
-            **{
-                key: value
-                for key, value in extra_body.items()
-                if key not in generation_params
-                and key not in ("generationConfig", "reasoning_summary", "reasoningSummary")
-            },
+            **merged,
             **({"generationConfig": nested} if nested else {}),
+            **({} if recounted_tools is None or recounted_tools == tools else {"tools": recounted_tools}),
         }
 
 

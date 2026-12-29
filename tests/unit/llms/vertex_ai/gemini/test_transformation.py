@@ -8,13 +8,14 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.utils import get_prompt_cache_min_tokens
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
@@ -1577,6 +1578,62 @@ def test_a_response_schema_the_map_step_did_not_see_counts_every_tool_toward_the
         {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
     )
     assert ("enum" in declarations[0]["parameters"]["properties"]["record_id"]) is kept
+
+
+@pytest.mark.parametrize(
+    ("sent_params", "kept"),
+    [
+        ({}, True),
+        ({"extra_body": {"generationConfig": {"responseSchema": _ANSWER_SCHEMA}}}, False),
+        ({"response_schema": _ANSWER_SCHEMA, "response_mime_type": "application/json"}, False),
+    ],
+    ids=["no-schema", "extra-body-response-schema", "top-level-response-schema"],
+)
+def test_a_context_cache_stores_the_tools_the_sent_request_budget_allows(
+    sent_params: dict[str, object], kept: bool
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    record_tool: Final = {
+        "type": "function",
+        "function": {"name": "open_record", "parameters": _RECORD_SCHEMA_PAST_THE_ENUM_BUDGET},
+    }
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [record_tool, _LEVEL_TOOL]},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    prefix: Final = f"{uuid.uuid4()} cacheable prefix " * int(get_prompt_cache_min_tokens(model=f"vertex_ai/{model}"))
+    client: Final = MagicMock(spec=HTTPHandler)
+    client.get.return_value = MagicMock(json=lambda: {"cachedContents": []})
+    client.post.return_value = MagicMock(
+        json=lambda: {"name": "cachedContents/1", "expireTime": "2100-01-01T00:00:00.000000Z"}
+    )
+
+    transformation.sync_transform_request_body(
+        gemini_api_key=None,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "Open record 1000000000000"},
+        ],
+        api_base=None,
+        model=model,
+        client=client,
+        timeout=30.0,
+        extra_headers=None,
+        optional_params={**params, **sent_params},
+        logging_obj=MagicMock(model_call_details={}),
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        vertex_project="qa-project",
+        vertex_location="us-central1",
+        vertex_auth_header="token",
+    )
+
+    cached_declarations: Final = client.post.call_args.kwargs["json"]["tools"][0]["function_declarations"]
+    assert cached_declarations[1]["parameters"]["properties"]["level"] == (
+        {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
+    )
 
 
 _GEMINI_ANSWER: Final = {
