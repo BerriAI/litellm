@@ -169,3 +169,38 @@ def test_long_tool_output_made_of_blocks_is_cut_as_text_with_its_images_as_place
     whole: Final = "a" * 1500 + "\n[image]\n" + "b" * 1500
     assert tool_content(short) == [{"type": "text", "text": "a"}, {"type": "text", "text": "[image]"}]
     assert tool_content(long) == whole[:MAX_CHARS] + f"\n[cut {len(whole) - MAX_CHARS} chars]"
+
+
+@pytest.mark.parametrize(
+    ("kind", "placeholder"),
+    [
+        ("image", "[image]"),
+        ("image_url", "[image]"),
+        ("image_file", "[image]"),
+        ("input_image", "[image]"),
+        ("audio", "[audio]"),
+        ("audio_url", "[audio_url]"),
+        ("input_audio", "[input_audio]"),
+        ("video", "[video]"),
+        ("video_url", "[video_url]"),
+        ("input_video", "[input_video]"),
+        ("document", "[document]"),
+        ("document_url", "[document_url]"),
+        ("file", "[file]"),
+        ("input_file", "[input_file]"),
+    ],
+)
+@pytest.mark.parametrize("source", ["https://media.example.com/clip?signature=secret", "data:video/mp4;base64,QUJD"])
+def test_no_media_url_or_data_is_kept_in_a_message_or_in_tool_output(kind: str, placeholder: str, source: str) -> None:
+    """A media url can be signed or carry the file itself, so neither may reach the transcript."""
+    media: Final = {"type": kind, kind: {"url": source}}
+    messages: Final = [
+        {"role": "user", "content": [{"type": "text", "text": "what is this?"}, media]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [media]}]},
+    ]
+
+    asked, tool_turn = compacted_messages(messages, MAX_CHARS)
+
+    assert asked["content"] == [{"type": "text", "text": "what is this?"}, {"type": "text", "text": placeholder}]
+    assert tool_turn["content"][0]["content"] == [{"type": "text", "text": placeholder}]
+    assert source not in json.dumps([asked, tool_turn])

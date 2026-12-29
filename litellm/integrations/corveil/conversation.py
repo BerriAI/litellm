@@ -19,7 +19,22 @@ _FIELDS: Final = TypeAdapter(Mapping[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _TRANSCRIPT_ROLES: Final = frozenset(("user", "assistant"))
 _FILE_BLOCKS: Final = frozenset(
-    ("image", "image_url", "input_image", "input_audio", "audio", "document", "file", "input_file")
+    (
+        "image",
+        "image_url",
+        "image_file",
+        "input_image",
+        "audio",
+        "audio_url",
+        "input_audio",
+        "video",
+        "video_url",
+        "input_video",
+        "document",
+        "document_url",
+        "file",
+        "input_file",
+    )
 )
 
 
@@ -197,7 +212,7 @@ def _compacted_tool_output(block_fields: Mapping[str, object], max_chars: int) -
 
 
 def _compacted_block(block: object, max_chars: int) -> object:
-    """Cut long tool output and replace files and images with a placeholder, since neither belongs in a transcript."""
+    """Cut long tool output and replace files and media with a placeholder, since neither belongs in a transcript."""
     block_fields: Final = fields(block)
     kind: Final = block_fields.get("type")
     if kind in _FILE_BLOCKS:
