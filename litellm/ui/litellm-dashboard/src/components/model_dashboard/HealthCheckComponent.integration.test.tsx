@@ -390,6 +390,16 @@ describe("HealthCheckComponent", () => {
 
     const storedHealthy = { status: "healthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
 
+    it("shows the stored result after a run when background health checks have no cached reply", async () => {
+      mockIndividualModelHealthCheckCall.mockRejectedValue(new Error("503: no cached background result"));
+      await renderHealthCheck({ modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] });
+      mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": storedHealthy } });
+
+      await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+    });
+
     it("shows the stored result of a finished check when the table reloads", async () => {
       const queryClient = new QueryClient();
       const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
