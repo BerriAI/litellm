@@ -7,7 +7,7 @@ from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from litellm.constants import CALLER_FIELDS_KWARG, PROXY_CALLER_FIELDS_KEY
+from litellm.constants import CALLER_FIELDS_KWARG, OPENAI_CHAT_COMPLETION_PARAMS, PROXY_CALLER_FIELDS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KE
 from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.router_attempt import ROUTING_KEYS
-from litellm.types.decisions import MAX_DECISION_QUESTIONS, OpenAIDecisionQuestion
+from litellm.types.decisions import MAX_DECISION_QUESTIONS, OpenAIDecisionQuestion, OpenAIDecisionRequestBody
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import is_litellm_owned_kwarg
 
@@ -54,6 +54,9 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
 )
 _FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "extra_query"))
 _FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET: Final = frozenset(("stream", "tools"))
+_CHAT_FIELDS_DECISIONS_CANNOT_TAKE: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
+    OpenAIDecisionRequestBody.model_fields
+)
 _TEXT_PART_FIELDS: Final = frozenset(("type", "text"))
 
 _RECORDED_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
@@ -128,7 +131,8 @@ def json_value(value: object) -> object:
 
 def caller_body(kwargs: Mapping[str, object], named_fields: Mapping[str, object]) -> Mapping[str, object]:
     sent: Final = _sent_field_names(kwargs)
-    names: Final = frozenset(name for name in sent if not _is_litellm_only(name))
+    dropped: Final = _CHAT_FIELDS_DECISIONS_CANNOT_TAKE if drop_policy(kwargs).drop_params else frozenset[str]()
+    names: Final = frozenset(name for name in sent if not _is_litellm_only(name) and name not in dropped)
     extra_body: Final = _EXTRA_BODY_ADAPTER.validate_python(kwargs.get("extra_body")) or MappingProxyType({})
     unsettable: Final = (
         _FIELDS_EXTRA_BODY_CANNOT_SET
