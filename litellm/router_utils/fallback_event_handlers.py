@@ -139,11 +139,11 @@ def get_pre_routing_selection(kwargs: Mapping[str, object]) -> str | None:
 MID_STREAM_FALLBACK_CONTROLS_KEY: Final = "_mid_stream_fallback_controls"
 
 
-def carry_superseded_attempt_usage(kwargs: Mapping[str, object]) -> None:
+def carry_superseded_attempt_usage(kwargs: Mapping[str, object], *, content_policy_fallback: bool = False) -> None:
     """Carry the superseded stream's partial usage into billing if the request ultimately fails."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging):
-        logging_obj.carry_failed_attempt_usage()
+        logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
 
 
 def _failure_callbacks_blocked_logging_object(  # pyright: ignore[reportUnusedFunction]  # Rust health callers are excluded from type checking

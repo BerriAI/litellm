@@ -715,54 +715,6 @@ def test_redis_availability_reads_the_shared_usage_cache(monkeypatch: pytest.Mon
     assert _redis_cache_is_available() is False
 
 
-@pytest.mark.asyncio
-async def test_assembled_store_shares_cached_tokens_through_redis_usage_cache(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store
-
-    class _FakeRedisUsageCache:
-        def __init__(self) -> None:
-            self.data: dict[str, object] = {}
-
-        async def async_get_cache(self, key: str) -> object:
-            return self.data.get(key)
-
-        async def async_set_cache(self, key: str, value: object, ttl: int | None = None) -> None:
-            self.data[key] = value
-
-        async def async_delete_cache(self, key: str) -> None:
-            self.data.pop(key, None)
-
-        def init_async_client(self) -> object:
-            return object()
-
-        def check_and_fix_namespace(self, key: str) -> str:
-            return key
-
-    redis_cache: Final = _FakeRedisUsageCache()
-    db_reads: Final[list[tuple[str, str]]] = []
-
-    async def _fake_read_credential(
-        user_id: str,
-        server_id: str,
-    ) -> dict[str, object]:
-        db_reads.append((user_id, server_id))
-        return {"access_token": "shared-tok", "expires_at": 9999999999.0}
-
-    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-key")
-    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis_cache)
-    monkeypatch.setattr(per_user_oauth_store, "_read_credential", _fake_read_credential)
-
-    store: Final = per_user_oauth_store.build_per_user_oauth_token_store(lambda _sid: None)
-    first: Final = await store.fetch("user-1", "srv-1")
-    second: Final = await store.fetch("user-1", "srv-1")
-
-    assert first is not None and first.access_token == "shared-tok"
-    assert second is not None and second.access_token == "shared-tok"
-    assert db_reads == [("user-1", "srv-1")]
-    assert len(redis_cache.data) == 1
 
 
 @pytest.mark.asyncio

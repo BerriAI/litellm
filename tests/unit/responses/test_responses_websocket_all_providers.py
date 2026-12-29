@@ -10,7 +10,7 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -702,6 +702,76 @@ class TestManagedWebSocketHandlerIntegration:
 
         second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
         assert second_turn_input[1:] == [call, answer]
+
+    @pytest.mark.asyncio
+    async def test_every_turn_sends_the_provider_the_deployments_own_copy_of_a_managed_file(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import base64
+
+        import litellm
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        managed_file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned;target_model_names,a,b"
+                b";llm_output_file_id,file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        uploaded_for_a_only: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-too;target_model_names,a"
+                b";llm_output_file_id,other-file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering(()), _provider_turn_answering(())]
+        )
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            mapping: Final = {
+                managed_file_id: {"deployment-a": "file-on-a", "deployment-b": "file-on-b"},
+                uploaded_for_a_only: {"deployment-a": "other-file-on-a"},
+            }
+            return GuardedResponsesWsFrame(frame=frame, model_file_id_mapping=mapping if managed_file_id in frame else {})
+
+        file_turn: Final = {
+            "type": "response.create",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_id": managed_file_id},
+                        {"type": "input_file", "file_id": uploaded_for_a_only},
+                    ],
+                }
+            ],
+        }
+        await _relay_turns_to(
+            monkeypatch,
+            "openai/gpt-5-mini",
+            _rate_limit_check(_memory_usage()),
+            (
+                json.dumps(file_turn),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "and again"}),
+            ),
+            None,
+            {},
+            api_key="sk-fake",
+            frame_guard=guard,
+            model_info={"id": "deployment-b"},
+        )
+
+        sent_file_ids: Final = [tuple(_input_file_ids(call.request)) for call in provider.calls]
+        assert sent_file_ids == [("file-on-b", "other-file-on-a"), ("file-on-b", "other-file-on-a")]
 
     @pytest.mark.asyncio
     async def test_next_turn_leaves_out_items_no_later_turn_answers(
@@ -2499,9 +2569,7 @@ class TestWebSocketProjectQuotaEnforcement:
             {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
         )
 
-        uncapped: Final = await handler._enforce_or_reject_frame(
-            json.dumps({"type": "response.create", "input": "hi"})
-        )
+        uncapped: Final = await handler._enforce_or_reject_frame(json.dumps({"type": "response.create", "input": "hi"}))
         capped: Final = await handler._enforce_or_reject_frame(
             json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
         )
@@ -2979,6 +3047,12 @@ def _connection_logged_through(rate_limits: CustomLogger, opened_with: Mapping[s
 
 def _provider_turn_stream(_request: httpx.Request) -> httpx.Response:
     return _provider_turn_answering(())
+
+
+def _input_file_ids(request: httpx.Request) -> Iterator[str]:
+    for item in json.loads(request.read())["input"]:
+        content = item.get("content")
+        yield from (part["file_id"] for part in content if "file_id" in part) if isinstance(content, list) else ()
 
 
 def _provider_turn_answering(
@@ -4253,6 +4327,110 @@ class TestWebSocketTurnAdmission:
         )
 
         assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_after_the_error_for_an_earlier_frame_that_is_not_a_turn_gives_its_estimate_back(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "response.cancel"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    async def _settled_after_other_frames_each_answered_by_an_error(
+        self, other_frames: int
+    ) -> list[tuple[str, int, int]]:
+        return await self._settled_turns(
+            (
+                *((("client", "response.cancel"),) * other_frames),
+                *((("backend", self._SOCKET_ERROR),) * other_frames),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_gives_its_estimate_back_after_as_many_other_frames_as_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED - 1
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_keeps_its_estimate_after_more_other_frames_than_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED + 1
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_on_another_lane_leaves_a_frame_that_is_not_a_turn_still_unanswered(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "input_audio_buffer.append"),
+                ("backend", json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "a"})),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_turn_running_on_an_unechoed_stream_lane_never_settles_a_queued_turn(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running@a"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.completed", "resp_running", 5)),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 9)),
+            )
+        )
+
+        assert settled == [("turn:running@a", 5, 5), ("turn:queued", 9, 9)]
+
+    @pytest.mark.asyncio
+    async def test_turns_on_a_stream_lane_settle_to_their_usage_when_the_provider_never_echoes_the_stream_id(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first@a"),
+                ("backend", self._backend_event("response.created", "resp_first")),
+                ("backend", json.dumps({"type": "response.output_text.delta", "delta": "hi"})),
+                ("backend", self._backend_event("response.completed", "resp_first", 3)),
+                ("client", "turn:second@a"),
+                ("backend", self._backend_event("response.created", "resp_second")),
+                ("backend", self._backend_event("response.completed", "resp_second", 9)),
+            )
+        )
+
+        assert settled == [("turn:first@a", 3, 3), ("turn:second@a", 9, 9)]
 
     @pytest.mark.asyncio
     async def test_a_queued_turn_still_takes_its_own_response_after_an_error_arrived_while_another_turn_ran(
@@ -5596,7 +5774,13 @@ def _deployment_defaults():
 
 
 _ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
-_DATE_CALL: Final = {"type": "function_call", "id": "fc_date", "call_id": "call_date", "name": "shell", "arguments": "{}"}
+_DATE_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_date",
+    "call_id": "call_date",
+    "name": "shell",
+    "arguments": "{}",
+}
 _DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
 _OPENAI_DEADLINE: Final = {
     "type": "reasoning_deadline",
@@ -5961,7 +6145,11 @@ class TestNativeWebSocketDeploymentDefaults:
                 {"experimental": {"persistent": {"deadline": "24h"}}},
             ),
         ],
-        ids=["reasoning-dict-with-client-effort", "persistent-with-client-effort", "persistent-without-client-reasoning"],
+        ids=[
+            "reasoning-dict-with-client-effort",
+            "persistent-with-client-effort",
+            "persistent-without-client-reasoning",
+        ],
     )
     async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
         self,
@@ -6329,6 +6517,135 @@ class TestNativeWebSocketDeploymentDefaults:
         assert dict(call_kwargs["request_defaults"].fill_missing) == {"reasoning": {"effort": "high"}}
         assert "input" not in call_kwargs
         assert "previous_response_id" not in call_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    @pytest.mark.parametrize(
+        "lite_key",
+        (
+            "ws_request_header_x_openai_internal_codex_responses_lite",
+            "WS_REQUEST_HEADER_X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE",
+        ),
+    )
+    async def test_native_relay_drops_codex_s_responses_lite_marker_when_the_turn_goes_to_another_model(
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool, lite_key: str
+    ) -> None:
+        other_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", "gpt-6.1-terra"),
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**other_metadata, lite_key: "true"},
+            nested=nested,
+        )
+
+        assert sent == [other_metadata, other_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_for_the_model_the_frame_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.3-astra", "gpt-6.3-astra"),
+            deployment_model="openai/gpt-6.3-astra",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [client_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_on_a_turn_that_switches_models(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+        client_metadata: Final = {
+            **codex_metadata,
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", "gpt-6.3-astra"),
+            deployment_model="openai/gpt-5.5",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_drops_codex_s_responses_lite_marker_on_a_turn_that_names_no_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", None),
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**codex_metadata, "ws_request_header_x_openai_internal_codex_responses_lite": "true"},
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, codex_metadata]
+
+
+async def _native_relay_client_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    frame_models: tuple[str, str | None],
+    deployment_model: str,
+    client_metadata: Mapping[str, str],
+    nested: bool,
+) -> list[object]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket()
+
+    def frame(model: str | None, word: str) -> str:
+        request = {
+            **({} if model is None else {"model": model}),
+            "input": word,
+            "client_metadata": dict(client_metadata),
+        }
+        return json.dumps(
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-target",
+                "litellm_params": {"model": deployment_model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "ws-dep"},
+            }
+        ]
+    )
+    first_model, second_model = frame_models
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="codex-target",
+            websocket=_ClientSocket(frame(second_model, "two")),
+            first_message=frame(first_model, "one"),
+        )
+
+    sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
+    return [request["client_metadata"] for request in sent_requests]
 
 
 class TestNativeWebSocketGuardrails:

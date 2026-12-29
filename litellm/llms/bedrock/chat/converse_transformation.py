@@ -45,7 +45,10 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    invalid_type_message,
+    thinking_block_without_text_offset,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
@@ -78,6 +81,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
+    DROP_UNSUPPORTED_EFFORT_WARNING,
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
     REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
@@ -100,19 +104,17 @@ from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
-    bedrock_chat_opts_into_native_structured_output,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
+    bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
     bedrock_native_output_format,
-    bedrock_native_output_is_opt_in,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
     deployment_model_info,
-    requests_output_config_format,
     resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
@@ -212,7 +214,6 @@ ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     f"`model_info.base_model` on the deployment to {UNRESOLVED_ARN_BASE_MODEL_TARGET}. "
     f"{UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE} LiteLLM then sends adaptive thinking as requested."
 )
-DROP_UNSUPPORTED_EFFORT_WARNING: Final = "Dropping `output_config.effort` for model=%s under drop_params: %s"
 
 # Computer use tool prefixes supported by Bedrock
 BEDROCK_COMPUTER_USE_TOOLS: Final = [
@@ -1139,8 +1140,12 @@ class AmazonConverseConfig(BaseConfig):
         )
 
     @staticmethod
-    def _requires_min_max_tokens(model: str) -> bool:
-        return re.search(r"openai\.gpt-\d|xai\.grok-|moonshotai\.kimi-k3", model) is not None
+    def _min_max_tokens(model: str) -> int | None:
+        floor: Final = bedrock_converse_min_max_tokens(model)
+        if floor is not None:
+            return floor
+        floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
+        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if floor_family is not None else None
 
     def _is_nova_2_model(self, model: str) -> bool:
         """
@@ -1584,9 +1589,6 @@ class AmazonConverseConfig(BaseConfig):
     def get_supported_video_types(self) -> list[str]:
         return ["mp4", "mov", "mkv", "webm", "flv", "mpeg", "mpg", "wmv", "3gp"]
 
-    def get_all_supported_content_types(self) -> list[str]:
-        return self.get_supported_image_types() + self.get_supported_document_types() + self.get_supported_video_types()
-
     def is_computer_use_tool_used(self, tools: list[OpenAIChatCompletionToolParam] | None, model: str) -> bool:
         """Check if computer use tools are being used in the request."""
         if tools is None:
@@ -1719,23 +1721,11 @@ class AmazonConverseConfig(BaseConfig):
     def _supports_native_structured_outputs(
         model: str,
         custom_llm_provider: str | None,
-        will_think: bool,
-        thinking_requested: bool,
         model_info: Mapping[str, object] | None,
     ) -> bool:
-        """Check if the Bedrock model takes native structured outputs (outputConfig.textFormat) for this request.
-
-        ``supports_native_structured_output`` or ``supports_bedrock_native_structured_output_by_default`` in
-        ``litellm.model_cost`` turns it on for every request, and
-        ``supports_bedrock_native_structured_output`` (the deployment's ``model_info`` first) also when Claude
-        will think, which the json tool path would drop. When the request does not ask for thinking, a model
-        that cannot force the json tool gets it unless that key is false.
-        Ref: https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
-        """
+        """Check if the Bedrock model takes native structured outputs."""
         return bedrock_chat_uses_native_structured_output(
             model,
-            will_think=will_think,
-            thinking_requested=thinking_requested,
             custom_llm_provider=custom_llm_provider or "bedrock_converse",
             model_info=model_info,
         )
@@ -1780,14 +1770,9 @@ class AmazonConverseConfig(BaseConfig):
         self,
         model: str,
         json_schema: Mapping[str, object],
-        *,
-        will_think: bool,
-        thinking_requested: bool,
         model_info: Mapping[str, object] | None,
     ) -> Mapping[str, object] | None:
-        if not self._supports_native_structured_outputs(
-            model, self.custom_llm_provider, will_think, thinking_requested, model_info
-        ):
+        if not self._supports_native_structured_outputs(model, self.custom_llm_provider, model_info):
             return None
         if BedrockModelInfo.get_base_model(model).startswith("anthropic"):
             return bedrock_cleaned_output_schema(model, json_schema, self.custom_llm_provider or "bedrock_converse")
@@ -1897,8 +1882,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["maxTokens"] = (
-                    max(value, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
-                    if isinstance(value, int) and self._requires_min_max_tokens(model)
+                    max(value, floor)
+                    if isinstance(value, int) and (floor := self._min_max_tokens(model)) is not None
                     else value
                 )
             if param == "stream":
@@ -2170,13 +2155,10 @@ class AmazonConverseConfig(BaseConfig):
             return optional_params
 
         request_params: Final = REQUEST_PARAMS.validate_python(non_default_params)
-        thinking_requested: Final = self.is_thinking_requested(request_params)
         native_schema: Final = (
             self._native_output_schema(
                 model,
                 json_schema,
-                will_think=AnthropicModelInfo.will_think(model, "bedrock", request_params),
-                thinking_requested=thinking_requested,
                 model_info=model_info,
             )
             if json_schema is not None
@@ -2224,10 +2206,8 @@ class AmazonConverseConfig(BaseConfig):
         # returns {} instead of the requested JSON. The model already
         # returns JSON when the prompt asks for it.
 
-        # A request that goes native without asking for thinking keeps the json tool's faked stream, so it still
-        # needs only bedrock:InvokeModel, unless the model takes native output on every request.
-        streams_natively: Final = native_schema is not None and bedrock_chat_opts_into_native_structured_output(
-            model, thinking_requested, self.custom_llm_provider or "bedrock_converse", model_info
+        streams_natively: Final = native_schema is not None and bedrock_chat_uses_native_structured_output(
+            model, self.custom_llm_provider or "bedrock_converse", model_info
         )
         if json_schema is not None and not streams_natively and non_default_params.get("stream", False) is True:
             optional_params["fake_stream"] = True
@@ -2238,18 +2218,6 @@ class AmazonConverseConfig(BaseConfig):
     @staticmethod
     def sends_native_text_format(optional_params: Mapping[str, object]) -> bool:
         return _has_native_text_format(optional_params.get("outputConfig"))
-
-    def uses_opt_in_native_output(
-        self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-    ) -> bool:
-        native_output_requested: Final = (
-            optional_params.get("json_mode") is True and self.sends_native_text_format(optional_params)
-        ) or requests_output_config_format(optional_params)
-        return native_output_requested and bedrock_native_output_is_opt_in(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
-            self.custom_llm_provider or "bedrock_converse",
-            deployment_model_info(litellm_params),
-        )
 
     def uses_native_output(
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
@@ -3633,6 +3601,15 @@ class AmazonConverseConfig(BaseConfig):
         return {**block, "text_offset": text_offset}
 
     @staticmethod
+    def _without_text_offsets(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        return cast(  # cast-ok: the same blocks minus text_offset
+            "tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]",
+            tuple(thinking_block_without_text_offset(block) for block in thinking_blocks or ()),
+        )
+
+    @staticmethod
     def _written_after_text(
         thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
         content_blocks: Sequence[ContentBlock],
@@ -4033,6 +4010,10 @@ class AmazonConverseConfig(BaseConfig):
                 if "annotations" in chat_completion_message:
                     del chat_completion_message["annotations"]  # rebind-ok: response is built in place
                 chat_completion_message["content"] = json_mode_content_str
+                if "thinking_blocks" in chat_completion_message:
+                    chat_completion_message["thinking_blocks"] = list(  # rebind-ok: response is built in place
+                        AmazonConverseConfig._without_text_offsets(chat_completion_message["thinking_blocks"])
+                    )
             return None
 
         # Mixed: filter out json_tool_call, keep real tools.

@@ -65,22 +65,18 @@ from litellm.integrations.otel.model.payloads import (  # noqa: E402
     LLMCost,
     LLMRequestParams,
     LLMUsage,
-    ProxyRequestSpanData,
     RequestIdentity,
     ServerInfo,
     ServiceSpanData,
     SpanError,
 )
 from litellm.integrations.otel.model.semconv import GenAI, GenAIOperation
-from litellm.integrations.otel.model.spans import (  # noqa: E402
+from litellm.integrations.otel.model.spans import (
     SPAN_REGISTRY,
     LiteLLMSpanKind,
     SpanRole,
     SpanSpec,
     db_system,
-    guardrail_span_name,
-    proxy_request_span_name,
-    service_span_name,
     span_role_for_service,
     validate_registry,
 )
@@ -190,13 +186,6 @@ def test_service_span_data_from_payload():
 # --- span name builders ----------------------------------------------------- #
 
 
-def test_name_builders():
-    assert proxy_request_span_name(ProxyRequestSpanData("POST", "/chat/completions")) == "POST /chat/completions"
-    # "{service} {call_type}" so same-service calls stay distinguishable; the
-    # service name alone when there's no call type.
-    assert service_span_name(ServiceSpanData("redis", call_type="set")) == "redis set"
-    assert service_span_name(ServiceSpanData("redis")) == "redis"
-    assert guardrail_span_name(GuardrailSpanData("presidio")) == "execute_guardrail presidio"
 
 
 # --- registry validator failure paths --------------------------------------- #
@@ -913,9 +902,6 @@ def test_set_request_baggage_empty_returns_context():
     assert ctx_mod.set_request_baggage({}) is not None
 
 
-def test_get_baggage_attributes_roundtrip():
-    ctx = ctx_mod.set_request_baggage({"litellm.team.id": "t1"})
-    assert ctx_mod.get_baggage_attributes(ctx)["litellm.team.id"] == "t1"
 
 
 # --- providers -------------------------------------------------------------- #

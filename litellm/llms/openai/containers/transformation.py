@@ -1,8 +1,7 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.cost.shared.tool_call_cost_tracking import (
@@ -14,11 +13,9 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.containers.main import (
     ContainerCreateOptionalRequestParams,
     ContainerFileListResponse,
-    ContainerFileObject,
     ContainerListResponse,
     ContainerObject,
     DeleteContainerResult,
-    ExpiresAfter,
 )
 from litellm.types.router import GenericLiteLLMParams
 
@@ -36,46 +33,6 @@ if TYPE_CHECKING:
 else:
     LiteLLMLoggingObj = Any
     BaseLLMException = Any
-
-
-class OpenAIContainerPayload(TypedDict):
-    """The JSON body OpenAI returns for a single container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container"]]
-    created_at: ReadOnly[int]
-    status: ReadOnly[str]
-    expires_after: ReadOnly[ExpiresAfter | None]
-    last_active_at: ReadOnly[int | None]
-    name: ReadOnly[str | None]
-
-
-class OpenAIContainerListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of containers."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
-
-
-class OpenAIContainerDeletedPayload(TypedDict):
-    """The JSON body OpenAI returns for a deleted container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container.deleted"]]
-    deleted: ReadOnly[bool]
-
-
-class OpenAIContainerFileListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of container files."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerFileObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
 
 
 class OpenAIContainerConfig(BaseContainerConfig):

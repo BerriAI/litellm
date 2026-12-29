@@ -6,6 +6,7 @@ import { MCPActivityTab } from "./MCPActivityTab";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
+import type { McpPageAccess } from "./mcpAccess";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import MCPConnect from "./mcp_connect";
 
@@ -13,14 +14,16 @@ interface MCPManagementTabPanelsProps {
   accessToken: string;
   userRole: string;
   isViewOnly: boolean;
-  canViewActivity: boolean;
+  access: McpPageAccess;
+  userId: string | null;
 }
 
 export function MCPManagementTabPanels({
   accessToken,
   userRole,
   isViewOnly,
-  canViewActivity,
+  access,
+  userId,
 }: MCPManagementTabPanelsProps) {
   return (
     <>
@@ -41,17 +44,19 @@ export function MCPManagementTabPanels({
           <TabsContent value="network-settings" keepMounted>
             <MCPNetworkSettings accessToken={accessToken} />
           </TabsContent>
-          <TabsContent value="submitted" keepMounted>
-            <MCPSubmissionsTab accessToken={accessToken} />
-          </TabsContent>
         </>
+      )}
+      {access.canReadSubmissions && (
+        <TabsContent value="submitted" keepMounted>
+          <MCPSubmissionsTab accessToken={accessToken} access={access} userId={userId} />
+        </TabsContent>
       )}
       {isProxyAdminTierRole(userRole) && (
         <TabsContent value="connections">
           <MCPGatewaySessionsTab accessToken={accessToken} canTerminate={isProxyAdminRole(userRole) && !isViewOnly} />
         </TabsContent>
       )}
-      {canViewActivity && (
+      {access.canViewActivity && (
         <TabsContent value="activity">
           <MCPActivityTab />
         </TabsContent>

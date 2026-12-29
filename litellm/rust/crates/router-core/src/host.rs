@@ -139,6 +139,7 @@ pub struct RouterRequest {
     pub fallbacks: Option<Option<Fallbacks>>,
     pub context_window_fallbacks: Option<Option<Fallbacks>>,
     pub content_policy_fallbacks: Option<Option<Fallbacks>>,
+    pub provider_prefixed: BTreeMap<String, String>,
     /// A per-request `max_fallbacks`, which replaces the router's.
     pub max_fallbacks: Option<u32>,
     /// A per-request `cooldown_time`: the call's own params carry it, so it cools a failed
@@ -326,6 +327,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The deployments a weighted failover after this attempt never picks.
+    pub failover_excluded: Arc<[String]>,
     /// The targets the fallback chain tried on the way here, this attempt's own included.
     pub attempted_targets: Vec<FallbackTarget>,
 }
@@ -500,6 +503,12 @@ pub enum RouterEvent {
     },
     CooldownSet {
         deployment_id: String,
+        #[serde(serialize_with = "seconds")]
+        cooldown: Duration,
+    },
+    PodCooldownSet {
+        deployment_id: String,
+        pod: String,
         #[serde(serialize_with = "seconds")]
         cooldown: Duration,
     },
@@ -929,6 +938,14 @@ mod tests {
     #[case::cooldown_set(
         RouterEvent::CooldownSet { deployment_id: "openai".to_owned(), cooldown: Duration::from_secs(30) },
         json!({"event": "CooldownSet", "deployment_id": "openai", "cooldown": 30.0})
+    )]
+    #[case::pod_cooldown_set(
+        RouterEvent::PodCooldownSet {
+            deployment_id: "vllm".to_owned(),
+            pod: "kubernetes_pod:vllm:8000:10.0.0.3".to_owned(),
+            cooldown: Duration::from_secs(5),
+        },
+        json!({"event": "PodCooldownSet", "deployment_id": "vllm", "pod": "kubernetes_pod:vllm:8000:10.0.0.3", "cooldown": 5.0})
     )]
     #[case::retry(
         RouterEvent::Retry { model_group: "gpt-4o".to_owned(), retry: 1, delay: Duration::ZERO },

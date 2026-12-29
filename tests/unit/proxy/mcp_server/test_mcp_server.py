@@ -3431,6 +3431,21 @@ async def test_gateway_initialize_leaves_an_upstream_that_answered_500_alone_for
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [400, 422])
+async def test_gateway_initialize_serves_instructions_after_the_upstream_refused_another_callers_credential(
+    monkeypatch: pytest.MonkeyPatch, refusal: int
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted, refuses_with=refusal)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    to_a_refused_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("stranger"))
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(accepted)
+
+    assert (to_a_refused_caller, to_the_next_caller) == (None, "instructions for caller_credential")
+
+
+@pytest.mark.asyncio
 async def test_gateway_initialize_asks_again_after_an_upstream_rate_limited_one_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

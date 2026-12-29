@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
@@ -116,6 +117,46 @@ def test_inline_images_audio_and_video_become_typed_blocks() -> None:
             {"type": "video", "data": "ZA==", "mime_type": "video/mp4"},
         ),
         "questions": {"ok": {"type": "noul", "instructions": "OK?"}},
+    }
+
+
+_GOOGLE_REQUEST: Final[Mapping[str, object]] = {
+    "input": [
+        {"type": "text", "text": "Is this the receipt for the mug?"},
+        {"type": "image", "data": "YQ==", "mime_type": "image/png", "resolution": "high"},
+        {"type": "text", "text": "Or this one?"},
+        {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+    ],
+    "questions": {"receipt": {"type": "noul", "instructions": "Is one of them the receipt?"}},
+}
+
+
+def test_a_google_request_goes_to_gemini_as_sent_with_the_upstream_model(request_ir: DecisionsIRRequest) -> None:
+    request: Final = replace(request_ir, google_request=_GOOGLE_REQUEST)
+
+    assert GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini") == {
+        **_GOOGLE_REQUEST,
+        "model": "gemini-decision-2",
+    }
+
+
+def test_a_translated_google_request_without_text_sends_only_its_images() -> None:
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {
+                "state": "",
+                "images": ["data:image/png;base64,YQ=="],
+                "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
+            }
+        )
+    )
+
+    assert GeminiDecisionsConfig().transform_decisions_request(
+        "gemini-decision-2", replace(request, google_route=True), "gemini"
+    ) == {
+        "model": "gemini-decision-2",
+        "input": ({"type": "image", "data": "YQ==", "mime_type": "image/png"},),
+        "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
     }
 
 
@@ -237,6 +278,27 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     assert ir_to_systemone_response(response, request_ir).answers == {}
 
 
+_BLOCKED_PROMPT: Final[Mapping[str, object]] = {
+    "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+    "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+}
+
+
+@pytest.mark.parametrize("google_request", (_GOOGLE_REQUEST, None), ids=("sent_as_is", "translated"))
+def test_a_blocked_google_request_returns_its_prompt_feedback_and_bills_its_input(
+    request_ir: DecisionsIRRequest, google_request: Mapping[str, object] | None
+) -> None:
+    google_request_ir: Final = replace(request_ir, google_request=google_request, google_route=True)
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2", "gemini", httpx.Response(200, json=_BLOCKED_PROMPT), google_request_ir
+    )
+    systemone: Final = ir_to_systemone_response(response, google_request_ir).model_dump(exclude_none=True)
+    prompt_feedback: Final = _BLOCKED_PROMPT["prompt_feedback"]
+    assert (systemone["answers"], systemone["prompt_feedback"]) == ({}, prompt_feedback)
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (40, 0)
+
+
 def test_an_input_the_safety_filter_blocks_comes_back_with_no_answers_not_a_500(request_ir: DecisionsIRRequest) -> None:
     response: Final = GeminiDecisionsConfig().transform_decisions_response(
         "gemini-decision-2",
@@ -280,6 +342,7 @@ def test_answers_next_to_a_prompt_feedback_without_a_block_reason_still_come_bac
         {"prompt_feedback": {}, "usage": {"total_input_tokens": 12}},
         {"answers": {}, "usage": {"total_input_tokens": -1}},
         {"answers": {}, "usage": {}},
+        {"prompt_feedback": None, "usage": {"total_input_tokens": 40}},
         {"answers": {"damaged": {"type": "noul", "noul": "not a probability"}}},
         {"answers": {"action": {"type": "choice", "choice": "replace", "probabilities": {"replace": 1.0}}}},
     ],

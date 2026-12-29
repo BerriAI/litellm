@@ -56,6 +56,7 @@ from ...common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     is_billing_header,
+    is_claude_code_attribution_block,
     is_claude_model_target,
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
@@ -124,6 +125,10 @@ def _ensure_stop_sequence(response: AnthropicMessagesResponse) -> AnthropicMessa
 
 
 _MESSAGES_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _never_dropped(_text: str) -> bool:
+    return False
 
 
 class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
@@ -331,13 +336,18 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         Args:
             system_param: Can be a string or a list of system message content blocks
             only_malformed: Keep Claude Code's own billing header and drop other text with the prefix
-            only_leading: Drop only the blocks ahead of the first kept one, so text further down that
-                happens to start with the prefix still reaches the model
+            only_leading: Drop the blocks ahead of the first kept one, so text further down that
+                happens to start with the prefix still reaches the model. Unless only_malformed is set,
+                Claude Code's own billing header is still dropped further down, since its value differs
+                per conversation and would change the cached prompt prefix
 
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
         """
         is_dropped: Final = is_malformed_billing_header if only_malformed else is_billing_header
+        is_dropped_after_kept_block: Final = (
+            is_dropped if not only_leading else _never_dropped if only_malformed else is_claude_code_attribution_block
+        )
         if isinstance(system_param, str):
             # If it's a string and starts with billing header, filter it out
             if is_dropped(system_param):
@@ -347,11 +357,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             # Filter list of system content blocks
             filtered_list: Final[list[object]] = []
             for content_block in system_param:
-                if isinstance(content_block, dict) and not (only_leading and filtered_list):
+                if isinstance(content_block, dict):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
-                    # Skip text blocks that start with billing header
-                    if content_type == "text" and isinstance(text, str) and is_dropped(text):
+                    drops = is_dropped_after_kept_block if filtered_list else is_dropped
+                    if content_type == "text" and isinstance(text, str) and drops(text):
                         continue
                     filtered_list.append(content_block)
                 else:
