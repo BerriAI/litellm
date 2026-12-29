@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Final, TypeAlias
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
 from litellm.proxy._types import (
     DBSpendUpdateTransactions,
@@ -74,11 +74,11 @@ class SpendUpdateQueue(BaseUpdateQueue):
         updates: Final = [update for update in drained if not (hold_timed_tag_spend and _has_timed_tag_spend(update))]
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
         if len(drained) > 0:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - flushed %d spend update items from in-memory queue",
                 len(drained),
             )
-        verbose_proxy_logger.debug("Aggregating updates by entity type: %s", updates)
+        verbose_db_logger.debug("Aggregating updates by entity type: %s", updates)
         return self.get_aggregated_db_spend_update_transactions(updates)
 
     async def flush_held_tag_spend(self, read_tag_creation_times: ReadTagCreationTimes) -> DBSpendUpdateTransactions:
@@ -98,7 +98,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
             self._held_tag_spend = (*held, *self._held_tag_spend)
             raise
         except Exception as e:  # noqa: BLE001  # a failed or slow read must not lose the held spend
-            verbose_proxy_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
+            verbose_db_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
             return self.get_aggregated_db_spend_update_transactions(list(held))
         return self.get_aggregated_db_spend_update_transactions(
             [counted for update in held if (counted := _since_tag_creation(update, created_at)) is not None]
@@ -106,12 +106,12 @@ class SpendUpdateQueue(BaseUpdateQueue):
 
     async def add_update(self, update: SpendUpdateQueueItem):
         """Enqueue an update to the spend update queue"""
-        verbose_proxy_logger.debug("Adding update to queue: %s", update)
+        verbose_db_logger.debug("Adding update to queue: %s", update)
         await self.update_queue.put(update)
 
         # if the queue is full, aggregate the updates
         if self.update_queue.qsize() >= self.MAX_SIZE_IN_MEMORY_QUEUE:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend update queue is full. Aggregating all entries in queue to concatenate entries."
             )
             await self.aggregate_queue_updates()
@@ -166,7 +166,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
 
         ```
         """
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "Aggregating spend updates, current queue size: %s",
             self.update_queue.qsize(),
         )
@@ -197,7 +197,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
                 {**update, "charges": tuple(tag_charges[_key])} if _key in tag_charges else update
             )
 
-        verbose_proxy_logger.debug("Aggregated spend updates: %s", aggregated_spend_updates)
+        verbose_db_logger.debug("Aggregated spend updates: %s", aggregated_spend_updates)
         return aggregated_spend_updates
 
     def get_aggregated_db_spend_update_transactions(
@@ -272,7 +272,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
             response_cost = update.get("response_cost") or 0
 
             if entity_type is None:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "Skipping update spend for update: %s, because entity_type is None",
                     update,
                 )
@@ -280,7 +280,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
 
             dict_key = entity_type_to_dict_key.get(entity_type)
             if dict_key is None:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "Skipping update spend for update: %s, because entity_type is not in entity_type_to_dict_key",
                     update,
                 )

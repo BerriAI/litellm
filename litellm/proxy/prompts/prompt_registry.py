@@ -84,8 +84,11 @@ def parse_prompt_version(raw_version: object) -> int | None:
         return None
     if isinstance(raw_version, int):
         return raw_version
-    if isinstance(raw_version, str) and raw_version.isdigit():
-        return int(raw_version)
+    if isinstance(raw_version, str) and raw_version.isdecimal():
+        try:
+            return int(raw_version)
+        except ValueError:
+            return None
     return None
 
 

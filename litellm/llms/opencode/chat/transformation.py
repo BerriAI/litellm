@@ -130,7 +130,6 @@ def _content_block_thinking(message: Mapping[str, object]) -> str:
 
 
 def _message_with_replayed_thinking(message: AllMessageValues) -> AllMessageValues:
-    """OpenCode models that answer in content blocks only take their thinking back in that shape."""
     fields: Final = _OBJECT.validate_python(message)
     thinking: Final = _content_block_thinking(fields)
     text: Final = fields.get("content")
@@ -253,7 +252,9 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
         raw: Final[object] = super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # legacy OpenAI transformer accepts untyped mappings
             model,
-            [_message_with_replayed_thinking(message) for message in messages],
+            [_message_with_replayed_thinking(message) for message in messages]
+            if opencode_model_info(model, self.llm_provider).get("opencode_supports_thinking_content_parts") is True
+            else list(messages),
             dict(optional_params),
             dict(litellm_params),
             headers if isinstance(headers, dict) else dict(headers),

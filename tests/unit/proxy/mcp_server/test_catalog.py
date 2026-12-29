@@ -1460,7 +1460,7 @@ async def test_the_challenge_names_the_url_the_client_addressed(
 def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
     parsed: Final = parse_auth_profiles("tickets", profiles)
     assert isinstance(parsed, tuple)
-    return MCPServer(server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=parsed)
+    return MCPServer(server_id="tickets", name="tickets", transport=MCPTransport.http, auth_profiles=parsed)
 
 
 def _profiled_server(*, token: str, second_token: str = "ops-token-1") -> MCPServer:
@@ -1527,19 +1527,19 @@ def test_configuration_identity_never_holds_a_profile_secret() -> None:
 
 
 def test_configuration_identity_of_a_server_without_profiles_is_that_of_a_bare_server() -> None:
-    identity: Final = catalog._configuration_identity(_bare_server(additional_auth=None))
+    identity: Final = catalog._configuration_identity(_bare_server(auth_profiles=None))
     assert identity == catalog._configuration_identity(_bare_server())
     assert (
         json.loads(identity)
         .keys()
-        .isdisjoint({"additional_auth", "additional_auth_secrets_digest", "auth_profiles_unreadable"})
+        .isdisjoint({"auth_profiles", "auth_profiles_secrets_digest", "auth_profiles_unreadable"})
     )
 
 
 def test_configuration_identity_keeps_that_every_account_was_removed() -> None:
-    removed: Final = catalog._configuration_identity(_bare_server(additional_auth=()))
+    removed: Final = catalog._configuration_identity(_bare_server(auth_profiles=()))
     assert removed != catalog._configuration_identity(_bare_server())
-    assert json.loads(removed)["additional_auth"] == []
+    assert json.loads(removed)["auth_profiles"] == []
 
 
 @pytest.mark.asyncio
@@ -1548,11 +1548,11 @@ async def test_configuration_identity_of_an_empty_yaml_account_list_is_that_of_n
 ) -> None:
     entry: Final = {"url": "https://upstream.invalid/mcp", "transport": "http", "server_id": "tickets"}
     listed, unlisted = config_only_mcp_manager_factory(), config_only_mcp_manager_factory()
-    await listed.load_servers_from_config({"tickets": {**entry, "additional_auth": []}})
+    await listed.load_servers_from_config({"tickets": {**entry, "auth_profiles": []}})
     await unlisted.load_servers_from_config({"tickets": entry})
     server: Final = listed.config_mcp_servers["tickets"]
 
-    assert server.additional_auth is None
+    assert server.auth_profiles is None
     assert catalog._configuration_identity(server) == catalog._configuration_identity(
         unlisted.config_mcp_servers["tickets"]
     )

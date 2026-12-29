@@ -18,6 +18,7 @@ import litellm
 from litellm import aembedding, completion, embedding, aresponses, responses, text_completion
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.caching.caching import Cache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.exceptions import MidStreamFallbackError
 from litellm.responses.streaming_iterator import CachedResponsesAPIStreamingIterator, drain_logging_tasks
 
@@ -46,6 +47,7 @@ from litellm.types.utils import (
 from litellm.types.llms.openai import ResponsesAPIResponse
 from collections import Counter, OrderedDict, UserDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from datetime import timedelta, datetime
 from typing import Final, cast
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -63,7 +65,7 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import PromptTokensDetailsWrapper
+from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -4576,6 +4578,87 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert from_cache == from_provider == "the code word is ZEBRA"
     assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    pass
+
+
+def _cached_reply_with_logprobs() -> dict[str, object]:
+    token: Final = {"token": "Yes", "logprob": -0.1, "bytes": None, "top_logprobs": []}
+    choice: Final = {
+        "index": 0,
+        "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "Yes"},
+        "logprobs": {"content": [token], "refusal": None},
+    }
+    return {"id": "chatcmpl-1", "created": 1, "model": "gpt-4o-mini", "object": "chat.completion", "choices": [choice]}
+
+
+def _replayed_logprob_tokens(cached_reply: dict[str, object]) -> list[str]:
+    handler: Final = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
+    logging_obj: Final = LiteLLMLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.now(),
+        litellm_call_id="1",
+        function_id="1",
+    )
+    stream: Final = handler._convert_cached_stream_response(
+        cached_result=cached_reply,
+        call_type="completion",
+        logging_obj=logging_obj,
+        model="gpt-4o-mini",
+        stored_model_prefix=None,
+    )
+    choices: Final = chain.from_iterable(chunk.choices for chunk in stream)
+    entries: Final = chain.from_iterable(
+        getattr(getattr(choice, "logprobs", None), "content", None) or () for choice in choices
+    )
+    return [entry.token for entry in entries]
+
+
+def _stream_rebuilt_reply() -> ModelResponse:
+    logprobs: Final = RebuiltStreamLogprobs(
+        content=[ChatCompletionTokenLogprob(token="Yes", logprob=-0.1, bytes=None, top_logprobs=[])]
+    )
+    return ModelResponse(
+        id="chatcmpl-1",
+        model="gpt-4o-mini",
+        choices=[Choices(finish_reason="stop", index=0, message=Message(content="Yes"), logprobs=logprobs)],
+    )
+
+
+def test_stream_rebuilt_logprobs_are_cached_outside_the_response_an_older_proxy_replays() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    cache.add_cache(_stream_rebuilt_reply(), **request)
+
+    entry: Final = cache.cache.get_cache(cache.get_cache_key(**request))
+    assert json.loads(entry["response"])["choices"][0]["logprobs"] is None, (
+        "an older proxy sends every logprob in the response on its first chunk, ahead of its stream guardrail"
+    )
+    hit: Final = cache.get_cache(**request)
+    assert [token["token"] for token in hit["choices"][0]["logprobs"]["content"]] == ["Yes"]
+
+
+def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert _replayed_logprob_tokens(_cached_reply_with_logprobs()) == ["Yes"]
+
+
+def test_cached_reply_replayed_as_a_stream_has_no_logprobs_while_a_guardrail_is_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_MaskingGuardrail(guardrail_name="mask")])
+    cached_reply: Final = _cached_reply_with_logprobs()
+
+    assert _replayed_logprob_tokens(cached_reply) == []
+    assert cached_reply == _cached_reply_with_logprobs(), "the cached entry itself is left as it was read"
 
 
 class _VectorCountingTextRenders(list[float]):

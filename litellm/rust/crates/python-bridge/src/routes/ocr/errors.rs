@@ -208,7 +208,7 @@ mod tests {
 
     #[rstest]
     #[case::missing_document_url(Error::MissingDocumentUrl)]
-    #[case::invalid_features(Error::Features)]
+    #[case::invalid_features(Error::Features { param: "features".into() })]
     #[case::invalid_provider(Error::InvalidProvider("unknown".into()))]
     fn request_faults_are_value_errors_with_status_400(#[case] error: Error) {
         Python::initialize();
