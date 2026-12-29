@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 
 pub use meter::*;
 
-use crate::call::{CallContext, InferenceGeo, Speed};
+use crate::call::{CallContext, CompletionWindow, InferenceGeo, Speed};
 use crate::money::{Multiplier, UnitPrice};
 use crate::schedule::Schedule;
 
@@ -63,6 +63,7 @@ pub struct Prices {
     rates: BTreeMap<Price, UnitPrice>,
     off_peak: Option<OffPeak>,
     billing: Billing,
+    registered_text_output_from: Option<Band>,
 }
 
 /// Row attributes pricing reads, lowered by model-catalog from the row and its provider
@@ -136,7 +137,7 @@ pub struct OffPeak {
     rates: OffPeakRates,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OffPeakRates {
     pub input: Option<UnitPrice>,
     pub output: Option<UnitPrice>,
@@ -144,6 +145,7 @@ pub struct OffPeakRates {
     pub explicit_cache_read: Option<UnitPrice>,
     pub cache_write: Option<UnitPrice>,
     pub reasoning: Option<UnitPrice>,
+    pub reasoning_by_tier: BTreeMap<ServiceTier, UnitPrice>,
 }
 
 /// Multipliers applied on top of a priced call, never prices themselves
@@ -161,6 +163,8 @@ pub enum Uplift {
     FedrampEndpoint,
     /// Anthropic `speed: fast`, from `provider_specific_entry.fast`
     Speed(Speed),
+    /// OpenAI background completion window, from `background_completion_window_discount_multiplier_<window>`
+    CompletionWindow(CompletionWindow),
     /// Anthropic and Bedrock geo, from `provider_specific_entry.<geo>`, lowercased as in Python
     InferenceGeo(InferenceGeo),
 }
@@ -197,7 +201,20 @@ impl Prices {
             rates,
             off_peak,
             billing,
+            registered_text_output_from: None,
         }
+    }
+
+    /// The first scheduled prompt band whose text price was replaced by a registered rate.
+    pub fn with_registered_text_output_from(self, band: Option<Band>) -> Self {
+        Self {
+            registered_text_output_from: band,
+            ..self
+        }
+    }
+
+    pub(crate) fn registered_text_output_from(&self) -> Option<Band> {
+        self.registered_text_output_from
     }
 
     pub fn get(&self, price: &Price) -> Option<UnitPrice> {
@@ -240,7 +257,8 @@ impl Adjustments {
         self.0.get(uplift).copied()
     }
 
-    /// The multipliers `call` picks out of the ones the row carries, in the order Python applies them
+    /// The multipliers `call` picks out of the ones the row carries, in the order Python applies them. OpenAI only
+    /// discounts a completion window on Standard processing
     pub fn for_call(&self, call: &CallContext) -> impl Iterator<Item = Multiplier> + '_ {
         [
             call.residency.map(Uplift::Residency),
@@ -249,6 +267,9 @@ impl Adjustments {
                 .then_some(Uplift::NonGlobalEndpoint),
             call.speed.map(Uplift::Speed),
             call.inference_geo.clone().map(Uplift::InferenceGeo),
+            call.completion_window
+                .filter(|_| call.tier == ServiceTier::Standard)
+                .map(Uplift::CompletionWindow),
         ]
         .into_iter()
         .flatten()

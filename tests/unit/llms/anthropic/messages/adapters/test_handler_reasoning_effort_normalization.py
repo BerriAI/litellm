@@ -872,21 +872,6 @@ class TestDisabledOnAnOffMapOpenAIDeployment:
         assert sent["reasoning_effort"] == "none"
 
     @pytest.mark.asyncio
-    async def test_the_responses_bridge_sends_no_reasoning_its_transformation_would_refuse(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None
-    ) -> None:
-        sent: Final = await _body_sent_upstream(
-            respx_mock,
-            _OFF_MAP_OPENAI_DEPLOYMENT,
-            {},
-            r"https://compatible\.example\.test/v1/responses",
-            _RESPONSE,
-            thinking={"type": "disabled"},
-        )
-
-        assert "reasoning" not in sent
-
-    @pytest.mark.asyncio
     async def test_the_chat_route_sends_none_when_the_operator_sets_the_deployment_mode(
         self, respx_mock: respx.MockRouter, local_model_cost_map: None
     ) -> None:
@@ -908,12 +893,17 @@ class TestDisabledOnAnOffMapOpenAIDeployment:
         [{"thinking": {"type": "disabled"}}, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "none"}}],
         ids=["disabled", "adaptive-effort-none"],
     )
+    @pytest.mark.parametrize("model", ["openai/off-map-hybrid-reasoner", "openai/vendor/off-map-hybrid-reasoner"])
     async def test_the_responses_bridge_sends_none_where_its_transformation_accepts_it(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None, messages_params: Mapping[str, object]
+        self,
+        respx_mock: respx.MockRouter,
+        local_model_cost_map: None,
+        messages_params: Mapping[str, object],
+        model: str,
     ) -> None:
         sent: Final = await _body_sent_upstream(
             respx_mock,
-            {**_OFF_MAP_OPENAI_DEPLOYMENT, "model": "openai/vendor/off-map-hybrid-reasoner"},
+            {**_OFF_MAP_OPENAI_DEPLOYMENT, "model": model},
             {},
             r"https://compatible\.example\.test/v1/responses",
             _RESPONSE,

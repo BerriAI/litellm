@@ -134,12 +134,12 @@ def test_user_delete_revokes_keys_and_memberships(gateway: Gateway, peer: Gatewa
             assert denied.status_code == 401, denied.text
             assert denied.json() == _token_not_found_error(), denied.text
         for key in keys:
-            denied_peer: Final = eventually(
-                lambda k=key: _chat(peer, model, k, f"denied {uuid.uuid4().hex}"),
+            denied_peer_model_list: Final = eventually(
+                lambda k=key: peer.request("GET", "/v1/models", key=k),
                 lambda response: response.status_code == 401,
                 seconds=10,
             )
-            assert denied_peer.json() == _token_not_found_error(), denied_peer.text
+            assert denied_peer_model_list.json() == _token_not_found_error(), denied_peer_model_list.text
 
         denied_observations: Final = _observed(upstream)
         assert denied_observations == [], denied_observations
@@ -147,6 +147,7 @@ def test_user_delete_revokes_keys_and_memberships(gateway: Gateway, peer: Gatewa
             for key in keys:
                 denied_again: Final = _chat(proxy, model, key, f"denied {uuid.uuid4().hex}")
                 assert denied_again.status_code == 401, denied_again.text
+                assert denied_again.json() == _token_not_found_error(), denied_again.text
         assert _observed(upstream) == []
 
         assert _user_rows(user_id) == {

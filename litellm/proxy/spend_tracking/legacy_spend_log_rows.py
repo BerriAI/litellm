@@ -13,6 +13,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from functools import reduce
 from types import MappingProxyType
 from typing import (
@@ -51,7 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
@@ -81,6 +82,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _get_spend_logs_metadata,
     _is_configured_model_group,
     _is_non_secret_key_value,
+    _map_nested_error_strings,
     _masked_ip_text,
     _model_group_provider,
     _sanitize_request_body_for_spend_logs_payload,
@@ -139,6 +141,17 @@ def _sl_attribution_fallback(
     return _string_or_empty(standard_logging_payload.get(field))
 
 
+def _nested_payload_text(
+    standard_logging_payload: StandardLoggingPayload | None,
+    field: Literal["hidden_params", "model_map_information", "metadata"],
+    key: Literal["model_id", "model_map_key", "user_api_key_user_id"],
+) -> str:
+    container: Final = as_str_mapping(
+        standard_logging_payload.get(field) if standard_logging_payload is not None else None
+    )
+    return _string_or_empty(container.get(key)) if container is not None else ""
+
+
 def _looks_like_model_name(model: str) -> bool:
     candidate: Final = model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX)
     return len(candidate) <= MAX_SPEND_LOG_MODEL_NAME_LENGTH and not any(char.isspace() for char in candidate)
@@ -193,9 +206,16 @@ def _scrub_raw_model_from_error_information(
     return cast(
         StandardLoggingPayloadErrorInformation,
         {
-            key: _scrub_raw_model_from_error_text(value, spellings)
-            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
-            else value
+            key: (
+                _scrub_raw_model_from_error_text(value, spellings)
+                if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+                else _map_nested_error_strings(
+                    _OBJECT_MAPPING.validate_python(value),
+                    lambda text: _scrub_raw_model_from_error_text(text, spellings),
+                )
+                if key == "provider_specific_fields" and isinstance(value, Mapping)
+                else value
+            )
             for key, value in error_information.items()
         },
     )
@@ -367,7 +387,11 @@ def _redacted_when_message_logging_is_off(
     """Redaction runs on the body that is about to be stored, after any latest_turn selection."""
     if kwargs is None:
         return request_body
-    from litellm.litellm_core_utils.redact_messages import perform_redaction, should_redact_message_logging
+    from litellm.litellm_core_utils.redact_messages import (
+        keeps_mcp_tool_arguments,
+        perform_redaction,
+        should_redact_message_logging,
+    )
 
     model_call_details: Final = {
         "litellm_params": litellm_params,
@@ -376,7 +400,9 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None)
+    keeps_arguments: Final = keeps_mcp_tool_arguments(kwargs.get("standard_callback_dynamic_params"))
+    call_type: Final = None if keeps_arguments else kwargs.get("call_type")
+    perform_redaction(model_call_details=redacted, result=None, call_type=call_type)
     return redacted
 
 
@@ -418,6 +444,8 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             result: Final = obj.model_dump()
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
+        elif isinstance(obj, Enum):
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):
@@ -778,9 +806,9 @@ def logging_payload(
     # continued on a fallback or a success that bills a failed follow-up only has its own.
     # combined_usage_object holds the usage of every call the row bills, so it wins in each case.
     _combined_usage: Final = kwargs.get("combined_usage_object")
-    if (
-        not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
-    ) and isinstance(_combined_usage, litellm.Usage):
+    if (not usage or not COMBINED_USAGE_BILLING_KWARGS.isdisjoint(kwargs)) and isinstance(
+        _combined_usage, litellm.Usage
+    ):
         usage = _combined_usage.model_dump()
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
@@ -805,12 +833,16 @@ def logging_payload(
         standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
+    _user_id: Final = metadata.get("user_api_key_user_id")
     _key_already_redacted = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == api_key
     )
-    api_key = redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias) or ""
+    api_key = (
+        redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias, user_id=_user_id)
+        or ""
+    )
 
     if (
         standard_logging_payload is not None
@@ -821,6 +853,7 @@ def logging_payload(
                 standard_logging_metadata.get("user_api_key_hash"),
                 already_redacted=True,
                 key_alias=standard_logging_metadata.get("user_api_key_alias"),
+                user_id=_nested_payload_text(standard_logging_payload, "metadata", "user_api_key_user_id"),
             )
             or ""
         )
@@ -885,6 +918,14 @@ def logging_payload(
         ""
         if model_is_placeholdered and _model_group == raw_model and not _looks_like_model_name(raw_model)
         else _model_group
+    )
+    uses_catalog_attribution: Final = (
+        _get_status_for_spend_log(metadata=metadata) == "success" and not model_is_placeholdered
+    )
+    stored_model_group: Final = persisted_model_group or (
+        _nested_payload_text(standard_logging_payload, "model_map_information", "model_map_key")
+        if uses_catalog_attribution
+        else ""
     )
     route_call_type: Final = _adapter_route_call_type(
         call_type if isinstance(call_type, str) else None,
@@ -1087,8 +1128,13 @@ def logging_payload(
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,
-            model_group=persisted_model_group,
-            model_id=_model_id,
+            model_group=stored_model_group,
+            model_id=_model_id
+            or (
+                _nested_payload_text(standard_logging_payload, "hidden_params", "model_id")
+                if uses_catalog_attribution
+                else ""
+            ),
             mcp_namespaced_tool_name=mcp_namespaced_tool_name,
             agent_id=agent_id,
             billing_agent_id=clean_metadata.get("billing_agent_id"),

@@ -4,7 +4,8 @@ banned in suite code, and tests/e2e_harness, which tests that harness, is held t
 same ban. Importing requests' exception types for catching is fine anywhere; a small
 allowlist grandfathers the files that legitimately make raw calls (the transport
 itself, the root conftest liveness probe, the cli_harness npm version resolver's constant
-registry URL fetch, and the mcp OAuth client, whose httpx client is the object the
+registry URL fetch, the Antigravity CLI installer's download of its pinned tarball, which a
+runner image runs without the project's dependencies, and the mcp OAuth client, whose httpx client is the object the
 official mcp SDK's streamable_http_client requires and so cannot go through the sync
 requests transport). Referenced by tests/e2e/AGENTS.md."""
 
@@ -25,6 +26,7 @@ ALLOWED_RAW_CLIENT_FILES = {
     "e2e/e2e_http.py": ("requests",),
     "e2e/conftest.py": ("requests",),
     "e2e/cli_harness/npm_version_resolver.py": ("urllib.request",),
+    "e2e/antigravity/install_cli.py": ("urllib.request",),
 }
 
 EXCEPTION_ONLY_NAMES = frozenset({"RequestException", "ConnectionError", "Timeout", "HTTPError"})

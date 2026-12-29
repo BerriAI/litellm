@@ -1390,7 +1390,7 @@ def test_duplicate_additional_drop_params_keys_use_the_last_one(rig: _Rig, first
     assert "tools" not in _one_delivery(rig, marker, "/v1/chat/completions")
 
 
-def test_count_tokens_drops_the_bad_entry_a_deployment_list_names(rig: _Rig, field_groups: _FieldGroups) -> None:
+def test_count_tokens_drops_the_tools_a_deployment_list_names(rig: _Rig, field_groups: _FieldGroups) -> None:
     marker: Final = _marker()
     response: Final = rig.gateway.request(
         "POST",
@@ -1399,7 +1399,7 @@ def test_count_tokens_drops_the_bad_entry_a_deployment_list_names(rig: _Rig, fie
     )
     assert response.status_code == 200, response.text
     assert _JSON_OBJECT.validate_json(response.content) == {"input_tokens": _COUNT, **_PROVIDER_SOURCE}, response.text
-    assert _one_delivery(rig, marker, "/v1/messages/count_tokens")["tools"] == [MESSAGES.tool]
+    assert "tools" not in _one_delivery(rig, marker, "/v1/messages/count_tokens")
 
 
 def test_count_tokens_rejects_malformed_tools_when_a_request_list_replaces_the_deployment_list(
@@ -1658,7 +1658,7 @@ _CHECKED: Final[Mapping[str, _Checked]] = MappingProxyType(
             send=_count_tokens,
             target="/v1/messages/count_tokens",
             answered=_counted({"input_tokens": _COUNT, **_PROVIDER_SOURCE}),
-            kept_by_a_tools_list=("get_weather",),
+            kept_by_a_tools_list=(),
             bad_entry=_MESSAGES_BAD_ENTRY,
         ),
         "input_tokens": _Checked(

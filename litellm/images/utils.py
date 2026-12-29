@@ -138,10 +138,15 @@ class ImageEditRequestUtils:
 
         should_drop: Final = drops_unsupported_params(drop_params)
 
-        filtered_optional_params: Final = dict(image_edit_optional_params)
-        if additional_drop_params:
-            for param in additional_drop_params:
-                filtered_optional_params.pop(param, None)
+        native_response_format: Final = image_edit_provider_config.get_native_response_format(model)
+        satisfied_params: Final = (
+            ("response_format",) if image_edit_optional_params.get("response_format") == native_response_format else ()
+        )
+        filtered_optional_params: Final = {
+            param: value
+            for param, value in image_edit_optional_params.items()
+            if param not in satisfied_params and param not in (additional_drop_params or ())
+        }
 
         unsupported_params: Final = [param for param in filtered_optional_params if param not in supported_params]
 

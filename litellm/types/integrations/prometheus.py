@@ -142,6 +142,7 @@ EXCEPTION_CLASS: Final = "exception_class"
 RATE_LIMIT_CATEGORY: Final = "rate_limit_category"
 RATE_LIMIT_TYPE: Final = "rate_limit_type"
 ZERO_COST_REASON_LABEL: Final = "reason"
+PROVIDER_FILTER_REASON_LABEL: Final = "reason"
 STATUS_CODE: Final = "status_code"
 EXCEPTION_LABELS: Final = [EXCEPTION_STATUS, EXCEPTION_CLASS]
 LATENCY_BUCKETS: Final = (
@@ -290,16 +291,30 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_deployment_total_requests",
     "litellm_deployment_success_responses",
     "litellm_deployment_cooled_down",
+    "litellm_deployment_pod_cooled_down",
     "litellm_pod_lock_manager_size",
     "litellm_in_memory_daily_spend_update_queue_size",
     "litellm_redis_daily_spend_update_queue_size",
+    "litellm_redis_daily_end_user_spend_update_queue_size",
+    "litellm_redis_daily_org_spend_update_queue_size",
+    "litellm_redis_daily_team_spend_update_queue_size",
+    "litellm_redis_daily_agent_spend_update_queue_size",
+    "litellm_redis_daily_customer_member_spend_update_queue_size",
+    "litellm_redis_daily_tag_spend_update_queue_size",
     "litellm_in_memory_spend_update_queue_size",
     "litellm_redis_spend_update_queue_size",
+    "litellm_redis_window_spend_update_queue_size",
+    "litellm_redis_tool_discovery_queue_size",
+    "litellm_redis_spend_logs_queue_size",
+    "litellm_redis_gateway_requests_queue_size",
+    "litellm_redis_request_errors_queue_size",
     "litellm_request_queue_time_seconds",
     "litellm_guardrail_latency_seconds",
     "litellm_guardrail_errors_total",
     "litellm_guardrail_requests_total",
+    "litellm_guardrail_actions_total",
     "litellm_zero_cost_requests_total",
+    "litellm_provider_filtered_responses_total",
     "litellm_spend_capture_rate",
     # Cache metrics
     "litellm_cache_hits_metric",
@@ -331,6 +346,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_check_batch_cost_jobs_processed_total",
     "litellm_check_batch_cost_errors_total",
     "litellm_check_batch_cost_last_run_timestamp",
+    "litellm_event_loop_lag_seconds",
     # MCP tool call metrics
     "litellm_mcp_tool_calls_total",
     "litellm_mcp_tool_call_spend_metric",
@@ -492,11 +508,12 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.API_PROVIDER.value,
     ]
 
-    # Guardrail metrics - these use custom labels (guardrail_name, status, error_type, hook_type)
+    # Guardrail metrics - these use custom labels (guardrail_name, status, error_type, hook_type, action, pattern_name)
     # which are not part of UserAPIKeyLabelNames
     litellm_guardrail_latency_seconds: list[str] = []
     litellm_guardrail_errors_total: list[str] = []
     litellm_guardrail_requests_total: list[str] = []
+    litellm_guardrail_actions_total: ClassVar[tuple[str, ...]] = ()
 
     litellm_proxy_total_requests_metric = [
         UserAPIKeyLabelNames.END_USER.value,
@@ -535,6 +552,7 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.USER_AGENT.value,
         UserAPIKeyLabelNames.MODEL_ID.value,
         UserAPIKeyLabelNames.API_PROVIDER.value,
+        UserAPIKeyLabelNames.SERVICE_TIER.value,
     ]
 
     litellm_deployment_latency_per_output_token = [
@@ -630,6 +648,12 @@ class PrometheusMetricLabels:
         ZERO_COST_REASON_LABEL,
     )
 
+    litellm_provider_filtered_responses_total = (
+        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
+        UserAPIKeyLabelNames.API_PROVIDER.value,
+        PROVIDER_FILTER_REASON_LABEL,
+    )
+
     litellm_spend_capture_rate = (UserAPIKeyLabelNames.API_PROVIDER.value,)
 
     litellm_input_tokens_metric = [
@@ -712,6 +736,8 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.API_PROVIDER.value,
         UserAPIKeyLabelNames.EXCEPTION_STATUS.value,
     ]
+
+    litellm_deployment_pod_cooled_down = litellm_deployment_cooled_down
 
     litellm_deployment_successful_fallbacks = [
         UserAPIKeyLabelNames.REQUESTED_MODEL.value,
@@ -912,9 +938,31 @@ class PrometheusMetricLabels:
 
     litellm_redis_daily_spend_update_queue_size: list[str] = []
 
+    litellm_redis_daily_end_user_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_org_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_team_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_agent_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_customer_member_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_tag_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
     litellm_in_memory_spend_update_queue_size: list[str] = []
 
     litellm_redis_spend_update_queue_size: list[str] = []
+
+    litellm_redis_window_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_tool_discovery_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_spend_logs_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_gateway_requests_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_request_errors_queue_size: ClassVar[tuple[str, ...]] = ()
 
     # Cache metrics - track cache hits, misses, and tokens served from cache
     _cache_metric_labels = [
@@ -995,6 +1043,7 @@ class PrometheusMetricLabels:
     litellm_check_batch_cost_errors_total: list[str] = []  # label: error_type (custom)
 
     litellm_check_batch_cost_last_run_timestamp: list[str] = []
+    litellm_event_loop_lag_seconds: tuple[str, ...] = ()
 
     # MCP tool call metrics
     litellm_mcp_tool_calls_total: list[str] = [
