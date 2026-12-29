@@ -1,5 +1,6 @@
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from typing import Final, Literal, cast  # noqa: TID251  # filtering a TypedDict by key loses its type
@@ -11,6 +12,8 @@ from typing_extensions import override
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
@@ -21,7 +24,7 @@ from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     select_guardrails,
 )
 from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
-from litellm.proxy.guardrails.anthropic_inference_hooks.signature import is_signed
+from litellm.proxy.guardrails.anthropic_inference_hooks.signature import is_signed, recent_signature_headers
 from litellm.proxy.guardrails.anthropic_inference_hooks.transcript import (
     HookFrame,
     MalformedFrame,
@@ -38,7 +41,10 @@ from litellm.proxy.guardrails.anthropic_inference_hooks.verdict import (
 from litellm.proxy.guardrails.endpoint_logging import log_as_pass_through, log_failure, record_verdict_for_logging
 from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.types.proxy.guardrails.anthropic_inference_hooks import InferenceHookVerdict
+from litellm.types.proxy.guardrails.anthropic_inference_hooks import (
+    AnthropicInferenceHooksSettings,
+    InferenceHookVerdict,
+)
 from litellm.types.utils import AUDIT_GUARDRAIL_FIELDS, StandardLoggingGuardrailInformation
 
 INFERENCE_HOOKS_ROUTE: Final = "/guardrails/anthropic_inference_hooks"
@@ -73,13 +79,16 @@ def _hook_log(
     webhook_id: str | None,
     verdict: Literal["allow", "deny", "error"],
     findings: Findings,
+    runs: Sequence[GuardrailRun],
 ) -> Mapping[str, object]:
     actor: Final = as_str_mapping(frame.actor) or {}
     source: Final = as_str_mapping(frame.source) or {}
+    asked: Final = tuple(run.outcome.guardrail for run in runs if run.was_asked)
     return {
         "verdict": verdict,
         "frame_type": frame.type,
-        "scanned": isinstance(frame, TranscriptFrame),
+        "scanned": bool(asked),
+        "guardrails": list(asked),
         "blocked_by": [outcome.guardrail for outcome in findings.blocked],
         "redacted_by": [outcome.guardrail for outcome in findings.redacted],
         "failed": [outcome.guardrail for outcome in findings.failed],
@@ -100,6 +109,50 @@ def _text_free_guardrail_log(runs: Sequence[GuardrailRun]) -> dict[str, object]:
     return {"metadata": {"standard_logging_guardrail_information": list(map(_without_text, entries))}}
 
 
+@dataclass(frozen=True, slots=True)
+class _LoggedCall:
+    data: dict[str, object]  # mutable-ok: the loggers read what is written on the request dict
+    logging_obj: Logging
+
+
+async def _start_log(
+    request: Request, caller: UserAPIKeyAuth, hook_log: Mapping[str, object], runs: Sequence[GuardrailRun]
+) -> _LoggedCall | None:
+    """The log record of a decided verdict, or None when it could not be set up, which must not cost the verdict."""
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj, version
+
+    try:
+        processing: Final = ProxyBaseLLMRequestProcessing(
+            data={"metadata": {"spend_logs_metadata": {"anthropic_inference_hook": hook_log}}}
+        )
+        prepared: Final = await processing.common_processing_pre_call_logic(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # returns a bare dict
+            request=request,
+            general_settings={**general_settings_view(), "enforced_params": None},
+            user_api_key_dict=caller,
+            version=version,
+            proxy_logging_obj=proxy_logging_obj,
+            proxy_config=proxy_config,
+            route_type="apply_guardrail",
+            skip_guardrails=True,
+        )
+        call: Final = _LoggedCall(prepared[0], prepared[1])  # pyright: ignore[reportUnknownArgumentType]  # a bare dict
+        log_as_pass_through(call.logging_obj)
+        record_verdict_for_logging(_text_free_guardrail_log(runs), call.data, call.logging_obj)
+    except Exception:  # noqa: BLE001  # request checks and custom callbacks raise anything
+        verbose_proxy_logger.exception("Anthropic Inference hooks: this verdict is returned but will not be logged")
+        return None
+    return call
+
+
+async def _verified_body(settings: AnthropicInferenceHooksSettings | None, request: Request) -> bytes | None:
+    signed: Final = recent_signature_headers(request.headers, time.time())
+    if settings is None or signed is None:
+        return None
+    body: Final = await request.body()
+    return body if is_signed(settings.signing_secrets, signed, body) else None
+
+
 @router.post(
     INFERENCE_HOOKS_ROUTE,
     openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
@@ -108,19 +161,13 @@ def _text_free_guardrail_log(runs: Sequence[GuardrailRun]) -> dict[str, object]:
 )
 async def anthropic_inference_hooks(request: Request) -> InferenceHookVerdict:
     """Answer one signed Anthropic Inference hooks frame with the verdict of this proxy's guardrails."""
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-    from litellm.proxy.proxy_server import (
-        general_settings,  # pyright: ignore[reportUnknownVariableType]  # an untyped dict every endpoint passes along
-        proxy_config,
-        proxy_logging_obj,
-        version,
-    )
+    from litellm.proxy.proxy_server import proxy_logging_obj
     from litellm.proxy.utils import handle_exception_on_proxy
 
     start_time: Final = datetime.now(timezone.utc)
     settings: Final = INFERENCE_HOOKS_REGISTRY.get()
-    body: Final = await request.body()
-    if settings is None or not is_signed(settings.signing_secrets, request.headers, body, time.time()):
+    body: Final = await _verified_body(settings, request)
+    if settings is None or body is None:
         raise HTTPException(status_code=401, detail="The request is not signed with the configured signing secret")
     frame: Final = parse_frame(body)
     if isinstance(frame, MalformedFrame):
@@ -135,41 +182,30 @@ async def anthropic_inference_hooks(request: Request) -> InferenceHookVerdict:
     verdict: Final = decide(findings, block_on_redaction=settings.block_on_redaction)
 
     caller: Final = UserAPIKeyAuth(request_route=INFERENCE_HOOKS_ROUTE)
-    hook_log: Final = _hook_log(frame, request.headers.get("webhook-id"), verdict, findings)
-    processing: Final = ProxyBaseLLMRequestProcessing(
-        data={"metadata": {"spend_logs_metadata": {"anthropic_inference_hook": hook_log}}}
-    )
-    prepared: Final = await processing.common_processing_pre_call_logic(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # returns a bare dict
-        request=request,
-        general_settings=general_settings,
-        user_api_key_dict=caller,
-        version=version,
-        proxy_logging_obj=proxy_logging_obj,
-        proxy_config=proxy_config,
-        route_type="apply_guardrail",
-        skip_guardrails=True,
-    )
-    data: Final[dict[str, object]] = prepared[0]  # pyright: ignore[reportUnknownVariableType]  # mutable-ok: loggers read what is written on it
-    litellm_logging_obj: Final = prepared[1]
-    log_as_pass_through(litellm_logging_obj)
-    record_verdict_for_logging(_text_free_guardrail_log(runs), data, litellm_logging_obj)
+    hook_log: Final = _hook_log(frame, request.headers.get("webhook-id"), verdict, findings, runs)
+    call: Final = await _start_log(request, caller, hook_log, runs)
 
     if verdict == "error":
         names: Final = ", ".join(f"'{outcome.guardrail}'" for outcome in findings.failed)
         failure: Final = HTTPException(status_code=503, detail=f"Guardrail {names} could not check this request")
-        error: Final = await log_failure(failure, data, litellm_logging_obj, proxy_logging_obj, caller)
+        error: Final = (
+            failure
+            if call is None
+            else await log_failure(failure, call.data, call.logging_obj, proxy_logging_obj, caller)
+        )
         raise handle_exception_on_proxy(
             status_typed_proxy_exception(error) if isinstance(error, HTTPException) else error
         )
 
-    answer: Final = ALLOWED if verdict == "allow" else denial(findings, litellm_logging_obj.litellm_call_id)
-    try:
-        await litellm_logging_obj.async_success_handler(
+    if call is None:
+        return ALLOWED if verdict == "allow" else denial(findings, None)
+    answer: Final = ALLOWED if verdict == "allow" else denial(findings, call.logging_obj.litellm_call_id)
+    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+        async_coroutine=call.logging_obj.async_success_handler(
             result={"response": answer.model_dump(exclude_none=True)},
             start_time=start_time,
             end_time=datetime.now(timezone.utc),
             cache_hit=False,
         )
-    except Exception:  # noqa: BLE001  # the verdict stands even when a logger rejects it
-        verbose_proxy_logger.exception("Anthropic Inference hooks: logging the verdict failed")
+    )
     return answer

@@ -1,0 +1,188 @@
+import base64
+import hashlib
+import hmac
+import json
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Final, Literal
+
+import httpx
+import pytest
+from fastapi import FastAPI, HTTPException
+from pydantic import JsonValue
+from starlette.types import Message, Scope
+
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy import proxy_server
+from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import INFERENCE_HOOKS_ROUTE, router
+from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+_KEY: Final = b"synthetic-key-1"
+_SECRET: Final = "whsec_" + base64.b64encode(_KEY).decode()
+_CONFIG_TEST: Final = {"type": "prompt", "source": {"application": "config-test"}}
+
+
+class _WordGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any("bluebird" in text for text in inputs["texts"]):
+            raise HTTPException(status_code=400, detail="blocked")
+        return inputs
+
+
+class _VerdictLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.verdicts: Final[list[object]] = []
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.verdicts.append(payload["metadata"]["spend_logs_metadata"]["anthropic_inference_hook"])
+
+
+class _RejectsKeylessRequests(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> None:
+        raise HTTPException(status_code=401, detail="a key is required")
+
+
+def _word_guardrail() -> _WordGuardrail:
+    return _WordGuardrail(guardrail_name="words", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+
+@pytest.fixture(autouse=True)
+def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    settings: Final = AnthropicInferenceHooksSettings(signing_secret=_SECRET, max_request_size_mb=1)
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    yield
+
+
+def _app() -> FastAPI:
+    app: Final = FastAPI()
+    app.include_router(router)
+    return app
+
+
+def _frame(text: str) -> dict[str, JsonValue]:
+    return {**_CONFIG_TEST, "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]}
+
+
+def _signed_headers(body: bytes, age: int = 0) -> dict[str, str]:
+    sent_at: Final = int(time.time()) - age
+    digest: Final = hmac.new(_KEY, f"msg_1.{sent_at}.".encode() + body, hashlib.sha256).digest()
+    signature: Final = f"v1,{base64.b64encode(digest).decode()}"
+    return {"webhook-id": "msg_1", "webhook-timestamp": str(sent_at), "webhook-signature": signature}
+
+
+async def _send(text: str) -> httpx.Response:
+    body: Final = json.dumps(_frame(text)).encode()
+    transport: Final = httpx.ASGITransport(app=_app(), raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy.test") as client:
+        return await client.post(INFERENCE_HOOKS_ROUTE, content=body, headers=_signed_headers(body))
+
+
+async def _answer_to(headers: Mapping[str, str], chunks: Sequence[bytes]) -> tuple[int, int]:
+    """The status of a POST whose body arrives in ``chunks``, and how many of them the route read."""
+    unread: Final = list(chunks)
+    statuses: Final[list[int]] = []
+    scope: Final[Scope] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": INFERENCE_HOOKS_ROUTE,
+        "raw_path": INFERENCE_HOOKS_ROUTE.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
+        "client": ("127.0.0.1", 1),
+        "server": ("proxy.test", 80),
+    }
+
+    async def receive() -> Message:
+        chunk: Final = unread.pop(0)
+        return {"type": "http.request", "body": chunk, "more_body": bool(unread)}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    await _app()(scope, receive, send)
+    return statuses[0], len(chunks) - len(unread)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [600, -600, None], ids=["old", "from_the_future", "unsigned"])
+async def test_a_request_that_cannot_be_valid_is_rejected_without_reading_its_body(age: int | None) -> None:
+    headers: Final = {} if age is None else _signed_headers(b"{}", age)
+    assert await _answer_to(headers, (b"{", b"}")) == (401, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_body_over_the_limit_is_not_read_to_its_end() -> None:
+    chunks: Final = (b"a" * 400_000,) * 10
+    headers: Final = _signed_headers(b"".join(chunks))
+    assert await _answer_to(headers, chunks) == (413, 3)
+    assert await _answer_to({**headers, "content-length": "4000000"}, chunks) == (413, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "action"), [("about bluebird", "deny"), ("about sparrows", "allow")])
+async def test_a_request_check_meant_for_keys_does_not_replace_the_verdict_or_its_log(
+    monkeypatch: pytest.MonkeyPatch, text: str, action: str
+) -> None:
+    log: Final = _VerdictLog()
+    monkeypatch.setattr(proxy_server, "general_settings", {"enforced_params": ["user"]})
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), log])
+    response: Final = await _send(text)
+    assert (response.status_code, response.json()["action"]) == (200, action), response.text
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert [entry["verdict"] for entry in log.verdicts] == [action]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "action"), [("about bluebird", "deny"), ("about sparrows", "allow")])
+async def test_a_callback_that_rejects_the_request_does_not_replace_the_verdict(
+    monkeypatch: pytest.MonkeyPatch, text: str, action: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), _RejectsKeylessRequests()])
+    response: Final = await _send(text)
+    assert (response.status_code, response.json()["action"]) == (200, action), response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrails", "ran"),
+    [((_word_guardrail(),), ["words"]), ((), [])],
+    ids=["one_guardrail", "none"],
+)
+async def test_the_log_names_the_guardrails_that_checked_the_frame(
+    monkeypatch: pytest.MonkeyPatch, guardrails: tuple[CustomGuardrail, ...], ran: list[str]
+) -> None:
+    log: Final = _VerdictLog()
+    monkeypatch.setattr(litellm, "callbacks", [*guardrails, log])
+    assert (await _send("about sparrows")).json() == {"action": "allow"}
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert [(entry["guardrails"], entry["scanned"]) for entry in log.verdicts] == [(ran, bool(ran))]

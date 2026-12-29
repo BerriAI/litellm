@@ -1,3 +1,5 @@
+import base64
+import logging
 from typing import Final
 
 import pytest
@@ -42,6 +44,8 @@ def test_the_previous_secret_is_accepted_beside_the_current_one() -> None:
         {"signing_secret": ""},
         {"signing_secret": "whsec_"},
         {"signing_secret": "whsec_not-standard_base64"},
+        {"signing_secret": "whsec_YQ=="},
+        {"signing_secret": "whsec_" + base64.b64encode(b"13 bytes long").decode()},
         {"signing_secret": _SECRET, "previous_signing_secret": "whsec_"},
         {"signing_secret": _SECRET, "max_request_size_mb": 0},
         {"signing_secret": _SECRET, "guardrail": ["typo"]},
@@ -58,6 +62,24 @@ def test_a_rejected_secret_is_not_printed() -> None:
     assert "bad-synthetic_value" not in str(raised.value)
     settings: Final = parse_inference_hooks_settings({"signing_secret": _SECRET}, ())
     assert _SECRET not in repr(settings)
+
+
+def test_a_key_of_112_bits_is_long_enough() -> None:
+    secret: Final = "whsec_" + base64.b64encode(b"14 bytes long.").decode()
+    settings: Final = parse_inference_hooks_settings({"signing_secret": secret}, ())
+    assert settings is not None and settings.signing_secrets == (secret,)
+
+
+@pytest.mark.parametrize(("listed", "warned"), [([], True), (["loaded"], False)])
+def test_a_route_that_would_check_nothing_starts_with_a_warning(
+    caplog: pytest.LogCaptureFixture, listed: list[str], warned: bool
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        settings: Final = parse_inference_hooks_settings(
+            {"signing_secret": _SECRET, "guardrails": listed}, (_content_filter("loaded"),)
+        )
+    assert settings is not None
+    assert ("no guardrail" in caplog.text) is warned, caplog.text
 
 
 def test_a_listed_guardrail_that_is_loaded_starts() -> None:

@@ -2,16 +2,15 @@ import asyncio
 import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
-from typing import ClassVar, Final, Literal, TypeAlias
-
-from typing_extensions import override
+from itertools import chain, product
+from typing import Final, Literal, TypeAlias, cast  # noqa: TID251  # the translation is typed for CustomGuardrail only
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite, unappliable_request_rewrite
 from litellm.proxy.guardrails.anthropic_inference_hooks.transcript import TranscriptFrame, anthropic_request
 from litellm.proxy.guardrails.auto_router_compression import is_compression_guardrail
 from litellm.proxy.guardrails.exception_utils import is_content_block
@@ -20,8 +19,7 @@ from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicIn
 from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 _PROMPT_STAGES: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
-_CONTENT_FIELDS: Final = ("texts", "images", "tool_calls", "tools", "structured_messages")
-_SCOPE_FIELDS: Final = ("skip_tool_message_in_guardrail", "scan_only_tool_results", "scan_tool_calls_as_text")
+_REPLACEABLE_FIELDS: Final = ("texts", "tool_calls", "structured_messages")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +51,7 @@ Outcome: TypeAlias = Passed | Blocked | Redacted | Failed
 class GuardrailRun:
     outcome: Outcome
     log_entries: tuple[StandardLoggingGuardrailInformation, ...] = ()
+    was_asked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +74,9 @@ def active_guardrails() -> tuple[CustomGuardrail, ...]:
 
 
 def _runs_on_every_prompt(guardrail: CustomGuardrail) -> bool:
-    return (
-        guardrail.default_on is True
-        and guardrail.team_scope_allows({})
-        and guardrail.runs_on_mcp_events(_PROMPT_STAGES)
+    return guardrail.default_on is True and any(
+        guardrail.should_run_guardrail(data={"metadata": {}, "stream": stream}, event_type=stage) is True
+        for stage, stream in product(_PROMPT_STAGES, (True, False))
     )
 
 
@@ -109,29 +107,6 @@ def select_guardrails(
     )
 
 
-class _InputsReader(CustomGuardrail):
-    """Keeps the inputs the Anthropic Messages translation hands to ``guardrail``, without checking them."""
-
-    records_own_guardrail_information: ClassVar[bool] = True
-
-    def __init__(self, guardrail: CustomGuardrail) -> None:
-        super().__init__(guardrail_name=guardrail.guardrail_name)  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs
-        for field in _SCOPE_FIELDS:
-            setattr(self, field, getattr(guardrail, field, None))
-        self.inputs: GenericGuardrailAPIInputs | None = None
-
-    @override
-    async def apply_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],  # mutable-ok: CustomGuardrail.apply_guardrail contract
-        input_type: Literal["request", "response"],
-        logging_obj: Logging | None = None,
-    ) -> GenericGuardrailAPIInputs:
-        self.inputs = inputs
-        return inputs
-
-
 def _failing_closed(guardrail: CustomGuardrail) -> CustomGuardrail:
     """``guardrail``, raising when its service is down even where the gateway's own traffic is let through."""
     if getattr(guardrail, "unreachable_fallback", None) != "fail_open":
@@ -141,8 +116,39 @@ def _failing_closed(guardrail: CustomGuardrail) -> CustomGuardrail:
     return closed
 
 
-def _was_redacted(inputs: Mapping[str, object], returned: Mapping[str, object]) -> bool:
-    return any(returned.get(field) and returned.get(field) != inputs.get(field) for field in _CONTENT_FIELDS)
+class _AskedGuardrail:
+    """``guardrail`` as the Messages translation calls it, with two replies the translation misreads put right.
+
+    An emptied field reads as nothing to change there, so it is raised as the rewrite it asks for. An equal copy of the
+    structured messages reads as a rewrite, and writing it back reshapes the request, so it is swapped for the original.
+    """
+
+    def __init__(self, guardrail: CustomGuardrail) -> None:
+        self._guardrail: Final = guardrail
+        self.was_asked: bool = False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._guardrail, name)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: CustomGuardrail.apply_guardrail contract
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.was_asked = True
+        given: Final = tuple(field for field in _REPLACEABLE_FIELDS if inputs.get(field))
+        messages: Final = inputs.get("structured_messages")
+        messages_before: Final = copy.deepcopy(messages)
+        returned: Final = await _failing_closed(self._guardrail).apply_guardrail(
+            inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+        )
+        if any(returned.get(field) is not None and not returned.get(field) for field in given):
+            raise unappliable_request_rewrite(self._guardrail.guardrail_name)
+        if messages is not None and returned.get("structured_messages") == messages_before:
+            return {**returned, "structured_messages": messages}
+        return returned
 
 
 def _masked_kinds(entry: StandardLoggingGuardrailInformation) -> Iterable[str]:
@@ -154,24 +160,25 @@ def _redacted_kinds(entries: Sequence[StandardLoggingGuardrailInformation]) -> t
 
 
 async def _outcome(
-    guardrail: CustomGuardrail,
-    inputs: GenericGuardrailAPIInputs,
-    request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
+    guardrail: _AskedGuardrail,
+    name: str,
+    frame: TranscriptFrame,
+    request_data: dict[str, object],  # mutable-ok: the guardrail rewrites it and records its verdict on it
 ) -> Outcome:
-    name: Final = _name(guardrail)
     try:
-        returned: Final = await _failing_closed(guardrail).apply_guardrail(
-            inputs=copy.deepcopy(inputs), request_data=request_data, input_type="request"
+        await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes a bare dict
+            data=request_data,
+            guardrail_to_apply=cast("CustomGuardrail", guardrail),  # cast-ok: it forwards every attribute to one
         )
-    except Exception as error:  # noqa: BLE001  # guardrail code raises anything, and what it raised decides the outcome
-        if _failed_to_respond(request_data) or not is_content_block(error):
-            return Failed(name, type(error).__name__)
-        return Blocked(name)
-    if _failed_to_respond(request_data):
-        return Failed(name, "guardrail_failed_to_respond")
-    if _was_redacted(inputs, returned):
+        if _failed_to_respond(request_data):
+            return Failed(name, "guardrail_failed_to_respond")
+        if request_data["messages"] != anthropic_request(frame)["messages"]:
+            return Redacted(name, _redacted_kinds(guardrail_log_entries(request_data)))
+        return Passed(name)
+    except UnappliableRequestRewrite:
         return Redacted(name, _redacted_kinds(guardrail_log_entries(request_data)))
-    return Passed(name)
+    except Exception as error:  # noqa: BLE001  # guardrail code raises anything, and what it raised decides the outcome
+        return Blocked(name) if is_content_block(error) else Failed(name, type(error).__name__)
 
 
 def _failed_to_respond(request_data: Mapping[str, object]) -> bool:
@@ -181,6 +188,20 @@ def _failed_to_respond(request_data: Mapping[str, object]) -> bool:
     )
 
 
+def _gateway_request(frame: TranscriptFrame) -> dict[str, object]:  # mutable-ok: guardrails take the request as a dict
+    """The frame as guardrails find a ``/v1/messages`` request on the gateway, without the caller's headers."""
+    return {
+        **anthropic_request(frame),
+        "metadata": {},
+        "proxy_server_request": {
+            "url": "/v1/messages",
+            "method": "POST",
+            "headers": {},
+            "body": anthropic_request(frame),
+        },
+    }
+
+
 async def _run(guardrail: CustomGuardrail | GuardrailProblem, frame: TranscriptFrame) -> GuardrailRun:
     match guardrail:
         case UnknownGuardrail(name=name):
@@ -188,21 +209,16 @@ async def _run(guardrail: CustomGuardrail | GuardrailProblem, frame: TranscriptF
         case UncallableGuardrail(name=name):
             return GuardrailRun(Failed(name, "cannot be called directly"))
         case CustomGuardrail():
-            reader: Final = _InputsReader(guardrail)
-            await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes a bare dict
-                data=anthropic_request(frame), guardrail_to_apply=reader
-            )
-            if reader.inputs is None:
-                return GuardrailRun(Passed(_name(guardrail)))
-            request_data: Final = {**anthropic_request(frame), "metadata": dict[str, object]()}
-            outcome: Final = await _outcome(guardrail, reader.inputs, request_data)
+            asked: Final = _AskedGuardrail(guardrail)
+            request_data: Final = _gateway_request(frame)
+            outcome: Final = await _outcome(asked, _name(guardrail), frame, request_data)
             if isinstance(outcome, Failed):
                 verbose_proxy_logger.error(
                     "Anthropic Inference hooks: guardrail '%s' failed to check a frame: %s",
                     outcome.guardrail,
                     outcome.reason,
                 )
-            return GuardrailRun(outcome, guardrail_log_entries(request_data))
+            return GuardrailRun(outcome, guardrail_log_entries(request_data), was_asked=asked.was_asked)
 
 
 async def scan_frame(

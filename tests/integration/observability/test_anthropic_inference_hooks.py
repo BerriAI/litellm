@@ -24,6 +24,7 @@ _OTHER_SECRET: Final = "whsec_" + base64.b64encode(b"synthetic+unknown/signing-k
 _ACTOR: Final = {"type": "user", "id": "user_01Synthetic", "email_address": "alice@example.com", "groups": None}
 _CLEAN: Final = "Summarize the quarterly report."
 _ALLOW: Final = {"action": "allow"}
+_CARD: Final = "4111 1111 1111 1111"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 
@@ -154,6 +155,16 @@ def _scanner_reply(request: Request) -> Reply:
     return Reply(body=b'{"action": "NONE"}')
 
 
+def _presidio_reply(request: Request) -> Reply:
+    body: Final = _JSON_OBJECT.validate_json(request.body)
+    text: Final = str(body["text"])
+    if request.target.endswith("/anonymize"):
+        return Reply(body=json.dumps({"text": text, "items": []}).encode())
+    start: Final = text.find(_CARD)
+    card: Final = {"entity_type": "CREDIT_CARD", "start": start, "end": start + len(_CARD), "score": 1.0}
+    return Reply(body=json.dumps([card] if start >= 0 else []).encode())
+
+
 def _compressor_reply(_request: Request) -> Reply:
     return Reply(body=b'{"messages": [{"role": "user", "content": "shortened"}]}')
 
@@ -170,6 +181,7 @@ def strict(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Strict]:
     with (
         wire_server(_judge_reply) as judge,
         wire_server(_scanner_reply) as scanner,
+        wire_server(_presidio_reply) as presidio,
         wire_server(_compressor_reply) as compressor,
     ):
         config: Final = _write_config(
@@ -206,6 +218,17 @@ def strict(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Strict]:
                         "api_base": scanner.url,
                         "api_key": "synthetic-scanner-key",
                         "unreachable_fallback": "fail_open",
+                    },
+                },
+                {
+                    "guardrail_name": "presidio",
+                    "litellm_params": {
+                        "guardrail": "presidio",
+                        "mode": "pre_call",
+                        "default_on": True,
+                        "presidio_analyzer_api_base": f"{presidio.url}/",
+                        "presidio_anonymizer_api_base": f"{presidio.url}/",
+                        "pii_entities_config": {"CREDIT_CARD": "BLOCK"},
                     },
                 },
                 {
@@ -277,6 +300,15 @@ def test_a_blocking_guardrail_denies_with_its_name_and_without_the_text(
     assert verdict["action"] == "deny", response.text
     assert guardrail in str(verdict["deny_reason"]), response.text
     assert word not in response.text
+
+
+def test_a_guardrail_that_logs_its_own_block_as_a_failure_still_denies(strict: _Strict) -> None:
+    response: Final = _send(strict.proxy, _prompt(f"Charge {_CARD} please."))
+    assert response.status_code == 200, response.text
+    verdict: Final = _JSON_OBJECT.validate_json(response.content)
+    assert verdict["action"] == "deny", response.text
+    assert "presidio" in str(verdict["deny_reason"]), response.text
+    assert _CARD not in response.text
 
 
 @pytest.mark.parametrize("word", ["osprey", "falcon"])
@@ -380,6 +412,15 @@ def test_the_verdict_is_logged_with_who_asked_and_without_what_they_wrote(strict
         "verdict": "deny",
         "frame_type": "prompt",
         "scanned": True,
+        "guardrails": [
+            "listed-post-call",
+            "mask-badge",
+            "block-pre-call",
+            "block-during-call",
+            "judge",
+            "fail-open-scanner",
+            "presidio",
+        ],
         "blocked_by": ["block-pre-call"],
         "redacted_by": [],
         "failed": [],

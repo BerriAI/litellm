@@ -45,12 +45,12 @@ def decide(findings: Findings, *, block_on_redaction: bool) -> Literal["allow", 
     return "error" if findings.failed else "allow"
 
 
-def denial(findings: Findings, reference_id: str) -> InferenceHookVerdict:
+def denial(findings: Findings, reference_id: str | None) -> InferenceHookVerdict:
     reason: Final = _deny_reason(findings)
     return InferenceHookVerdict(
         action="deny",
         deny_reason=None if reason is None else reason[:MAX_DENY_REASON_CHARACTERS],
-        reference_id=reference_id if _REFERENCE_ID.fullmatch(reference_id) else None,
+        reference_id=reference_id if reference_id and _REFERENCE_ID.fullmatch(reference_id) else None,
     )
 
 

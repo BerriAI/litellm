@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from typing import Final
 
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     GuardrailProblem,
@@ -37,8 +38,9 @@ def _described(problem: GuardrailProblem) -> str:
 def parse_inference_hooks_settings(
     raw_settings: object, active: Sequence[CustomGuardrail] | None = None
 ) -> AnthropicInferenceHooksSettings | None:
-    """Parse ``general_settings.anthropic_inference_hooks``. Raises when a guardrail it runs cannot check a prompt, so
-    the proxy does not start with a check missing."""
+    """Parse ``general_settings.anthropic_inference_hooks``. Raises when a listed guardrail is not loaded, or when a
+    loaded guardrail the route runs has no ``apply_guardrail``. A ``default_on`` guardrail that failed to load is not
+    seen here."""
     if raw_settings is None:
         return None
     settings: Final = AnthropicInferenceHooksSettings.model_validate(raw_settings)
@@ -46,4 +48,9 @@ def parse_inference_hooks_settings(
     problems: Final = tuple(problem for problem in selected if not isinstance(problem, CustomGuardrail))
     if problems:
         raise ValueError(f"general_settings.anthropic_inference_hooks: {'; '.join(map(_described, problems))}")
+    if not selected:
+        verbose_proxy_logger.warning(
+            "general_settings.anthropic_inference_hooks is set but no guardrail is listed on it or runs by default on "
+            "prompts, so every prompt and tool call Anthropic sends is allowed unchecked"
+        )
     return settings

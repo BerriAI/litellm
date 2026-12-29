@@ -5680,6 +5680,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "alerting",
         "alerting_args",
         "alerting_threshold",
+        "anthropic_inference_hooks",
         "background_health_check_model_groups",
         "background_health_checks",
         "coordination_redis",

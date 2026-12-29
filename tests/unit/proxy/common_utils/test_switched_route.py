@@ -42,7 +42,7 @@ def _env_switch(variable: str) -> Callable[[pytest.MonkeyPatch, bool], None]:
 
 
 def _switch_inference_hooks(monkeypatch: pytest.MonkeyPatch, on: bool) -> None:
-    settings: Final = AnthropicInferenceHooksSettings(signing_secret="whsec_c3ludGhldGlj") if on else None
+    settings: Final = AnthropicInferenceHooksSettings(signing_secret="whsec_c3ludGhldGljLWtleS0x") if on else None
     monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
 
 

@@ -3740,6 +3740,28 @@ async def test_bucket_config_reload_keeps_a_startup_only_general_setting_in_use_
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_says_a_changed_inference_hooks_setting_needs_a_restart(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", None)
+    hooks: Final = {"signing_secret": "whsec_c3ludGhldGljLWtleS0x"}
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"anthropic_inference_hooks": hooks}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    started_with: Final = INFERENCE_HOOKS_REGISTRY.get()
+
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {"anthropic_inference_hooks": {**hooks, "block_on_redaction": False}},
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.anthropic_inference_hooks']" in needing_restart
+    assert INFERENCE_HOOKS_REGISTRY.get() is started_with
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_leaves_jwt_auth_off_until_a_restart_can_apply_its_restrictions(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -5843,13 +5865,13 @@ async def test_load_config_turns_the_inference_hooks_route_on_and_a_config_witho
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
-    monkeypatch.setenv("INFERENCE_HOOK_SECRET", "whsec_c3ludGhldGljLWtleQ==")
+    monkeypatch.setenv("INFERENCE_HOOK_SECRET", "whsec_c3ludGhldGljLWtleS0x")
 
     config_file.write_text(_INFERENCE_HOOKS_YAML + "    guardrails: [words]\n")
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
     settings: Final = INFERENCE_HOOKS_REGISTRY.get()
     assert settings is not None
-    assert (settings.signing_secrets, settings.guardrails) == (("whsec_c3ludGhldGljLWtleQ==",), ("words",))
+    assert (settings.signing_secrets, settings.guardrails) == (("whsec_c3ludGhldGljLWtleS0x",), ("words",))
 
     config_file.write_text("model_list: []\n")
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
@@ -5860,7 +5882,7 @@ async def test_load_config_turns_the_inference_hooks_route_on_and_a_config_witho
 @pytest.mark.parametrize(
     ("secret", "listed", "reason"),
     [
-        ("whsec_c3ludGhldGljLWtleQ==", "    guardrails: [words, wrods]\n", "'wrods' is not a guardrail loaded"),
+        ("whsec_c3ludGhldGljLWtleS0x", "    guardrails: [words, wrods]\n", "'wrods' is not a guardrail loaded"),
         (None, "", "signing_secret"),
     ],
     ids=["unknown_guardrail", "secret_missing_from_the_environment"],

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from collections.abc import Callable
 from typing import Final, Literal
@@ -8,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import JsonValue
 
-from litellm.exceptions import GuardrailRaisedException
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     Blocked,
@@ -23,7 +24,7 @@ from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
 )
 from litellm.proxy.guardrails.anthropic_inference_hooks.transcript import TranscriptFrame, parse_frame
 from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import HeadroomGuardrail
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -58,7 +59,7 @@ class _HooksOnlyGuardrail(CustomGuardrail):
 
 
 def _settings(*listed: str) -> AnthropicInferenceHooksSettings:
-    return AnthropicInferenceHooksSettings(signing_secret="whsec_c3ludGhldGlj", guardrails=listed)
+    return AnthropicInferenceHooksSettings(signing_secret="whsec_c3ludGhldGljLWtleS0x", guardrails=listed)
 
 
 def _frame(*blocks: JsonValue, frame_type: str = "prompt") -> TranscriptFrame:
@@ -112,6 +113,25 @@ def _failing_silently(
     return inputs
 
 
+def _raising_after_logging_a_failure(error: Exception) -> _Check:
+    def check(
+        guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        _failing_silently(guardrail, inputs, data)
+        raise error
+
+    return check
+
+
+def _returning(change: Callable[[GenericGuardrailAPIInputs], object]) -> _Check:
+    def check(
+        _guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, _data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        return change(inputs)  # pyright: ignore[reportReturnType]  # guardrail code can return anything
+
+    return check
+
+
 def _following_its_fallback(
     guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, _data: dict[str, object]
 ) -> GenericGuardrailAPIInputs:
@@ -148,6 +168,31 @@ def test_a_guardrail_of_one_team_does_not_run() -> None:
     of_a_team: Final = _Guardrail("team")
     of_a_team.team_id = "team-1"
     assert select_guardrails(_settings(), (of_a_team,)) == ()
+
+
+@pytest.mark.parametrize(
+    ("mode", "runs"),
+    [
+        (Mode(tags={"finance": "pre_call"}), False),
+        (Mode(tags={"finance": "pre_call"}, default="post_call"), False),
+        (Mode(tags={"finance": "post_call"}, default="pre_call"), True),
+        (Mode(tags={"finance": "post_call"}, default=["during_call", "post_call"]), True),
+    ],
+)
+def test_a_tag_scoped_guardrail_runs_only_when_its_default_mode_checks_prompts(
+    monkeypatch: pytest.MonkeyPatch, mode: Mode, runs: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _Guardrail("tagged")
+    guardrail.event_hook = mode
+    assert select_guardrails(_settings(), (guardrail,)) == ((guardrail,) if runs else ())
+
+
+@pytest.mark.parametrize("scope", ["streaming", "non_streaming"])
+def test_a_guardrail_for_one_kind_of_stream_runs(scope: str) -> None:
+    guardrail: Final = _Guardrail("scoped")
+    guardrail.apply_stream_scope(scope)
+    assert select_guardrails(_settings(), (guardrail,)) == (guardrail,)
 
 
 @pytest.mark.parametrize("listed", [(), ("squeeze",)])
@@ -212,13 +257,76 @@ def test_a_guardrail_set_to_fail_open_still_fails_here_and_keeps_its_own_setting
     assert guardrail.unreachable_fallback == "fail_open"
 
 
-def test_a_guardrail_that_returns_an_equal_copy_did_not_redact() -> None:
-    def copied(
-        _guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, _data: dict[str, object]
-    ) -> GenericGuardrailAPIInputs:
-        return GenericGuardrailAPIInputs(texts=list(inputs["texts"]), images=[])
+@pytest.mark.parametrize(
+    "error",
+    [
+        BlockedPiiEntityError(entity_type="CREDIT_CARD", guardrail_name="g"),
+        ModifyResponseException(message="refused", model="m", request_data={}, guardrail_name="g"),
+        HTTPException(status_code=400, detail="blocked"),
+    ],
+)
+def test_a_block_is_a_block_even_when_the_guardrail_logged_it_as_a_failure(error: Exception) -> None:
+    assert _outcomes(_Guardrail("g", _raising_after_logging_a_failure(error))) == (Blocked("g"),)
 
-    assert _outcomes(_Guardrail("g", copied)) == (Passed("g"),)
+
+_RICH_FRAME: Final = _frame(
+    {"type": "text", "text": "call Ana"},
+    {"type": "attachment", "file_name": "a.txt", "text": "about Bo"},
+    {"type": "tool_use", "id": "toolu_1", "tool_name": "mail", "input": {"to": ["Ana", 1, None], "draft": True}},
+    {"type": "tool_result", "content": "sent to Ana", "is_error": True, "tool_use_id": "toolu_1"},
+    {"type": "tool_result", "content": "", "is_error": False, "tool_use_id": None},
+)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda inputs: GenericGuardrailAPIInputs(texts=list(inputs["texts"]), images=[]),
+        lambda inputs: copy.deepcopy(inputs),
+        lambda inputs: {**inputs, "tools": [], "vendor_verdict": "clean", "stream_holdback_chars": 3},
+        lambda _inputs: {},
+    ],
+    ids=["rebuilt_texts", "equal_copy", "unrelated_fields", "nothing_to_replace"],
+)
+def test_a_guardrail_that_changed_no_content_did_not_redact(
+    change: Callable[[GenericGuardrailAPIInputs], object],
+) -> None:
+    assert _outcomes(_Guardrail("g", _returning(change)), frame=_RICH_FRAME) == (Passed("g"),)
+
+
+@pytest.mark.parametrize("field", ["texts", "tool_calls", "structured_messages"])
+def test_a_guardrail_that_empties_what_it_was_given_wanted_to_redact(field: str) -> None:
+    emptied: Final = _Guardrail("g", _returning(lambda inputs: {**inputs, field: []}))
+    assert _outcomes(emptied, frame=_RICH_FRAME) == (Redacted("g", ()),)
+
+
+def test_a_guardrail_that_replaces_every_text_with_one_message_wanted_to_redact() -> None:
+    replaced: Final = _Guardrail("g", _returning(lambda inputs: {**inputs, "texts": ["not allowed"]}))
+    assert _outcomes(replaced, frame=_RICH_FRAME) == (Redacted("g", ()),)
+
+
+@pytest.mark.parametrize("reply", [None, "allow", 7])
+def test_a_guardrail_with_an_unusable_reply_fails_alone(reply: object) -> None:
+    failed, blocked = _outcomes(
+        _Guardrail("g", _returning(lambda _inputs: reply)), _Guardrail("blocker", _blocking_on_ana), frame=_RICH_FRAME
+    )
+    assert isinstance(failed, Failed), failed
+    assert blocked == Blocked("blocker")
+
+
+def test_a_guardrail_sees_the_request_as_it_would_on_v1_messages() -> None:
+    seen: Final[list[object]] = []
+
+    def reading_the_request(
+        _guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        seen.append((data["messages"], data["proxy_server_request"]))
+        return inputs
+
+    _outcomes(_Guardrail("g", reading_the_request))
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "call Ana"}]}]
+    body: Final = {"model": "", "messages": messages}
+    assert seen == [(messages, {"url": "/v1/messages", "method": "POST", "headers": {}, "body": body})]
 
 
 def test_a_redaction_inside_tool_call_arguments_is_a_redaction() -> None:

@@ -4,6 +4,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 _SIGNING_SECRET_PREFIX: Final = "whsec_"
+_FIPS_MIN_HMAC_KEY_BYTES: Final = 14
 
 
 def signing_key(secret: str) -> bytes | None:
@@ -11,12 +12,12 @@ def signing_key(secret: str) -> bytes | None:
         key: Final = base64.b64decode(secret.removeprefix(_SIGNING_SECRET_PREFIX), validate=True)
     except ValueError:
         return None
-    return key or None
+    return key if len(key) >= _FIPS_MIN_HMAC_KEY_BYTES else None
 
 
 def _usable_signing_secret(secret: str) -> str:
     if signing_key(secret) is None:
-        raise ValueError("must be the whsec_ signing secret Anthropic shows, whose value is standard base64")
+        raise ValueError("must be the whsec_ signing secret Anthropic shows: standard base64 of at least 112 bits")
     return secret
 
 
