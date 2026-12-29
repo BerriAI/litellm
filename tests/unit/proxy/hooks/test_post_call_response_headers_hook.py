@@ -7,6 +7,7 @@ into success (streaming and non-streaming) and failure responses.
 
 import pytest
 from collections.abc import Callable, Mapping
+from enum import Enum
 from typing import Any, Dict, Final, Optional
 from unittest.mock import patch
 
@@ -140,6 +141,10 @@ class _V2Headers(CustomLoggerV2):
         return Patch().merge(Field.response_headers, self.headers)
 
 
+class _Tier(str, Enum):
+    PRIORITY = "priority"
+
+
 async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> Mapping[str, str]:
     monkeypatch.setattr(litellm, "callbacks", list(callbacks))
     return await ProxyLogging(user_api_key_cache=DualCache()).post_call_response_headers_hook(
@@ -163,7 +168,9 @@ async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> M
             {"Set-Cookie": "a=1", "set-cookie": "b=2"},
             id="two-cookies-kept",
         ),
-        pytest.param(iter([("x-pair", "1")]), {"x-pair": "1"}, id="iterator-of-pairs"),
+        pytest.param({"x-tier": _Tier.PRIORITY}, {"x-tier": "priority"}, id="string-enum"),
+        pytest.param({"x-quota-openai/gpt-4o": "5"}, {"x-quota-openai/gpt-4o": "5"}, id="model-name-in-header-name"),
+        pytest.param({"x-a\r\nset-cookie": "b=1", "x-ok": "1"}, {"x-ok": "1"}, id="line-break-in-name-dropped"),
         pytest.param({"X-Once": "1", "x-once": "2"}, {"x-once": "2"}, id="one-callback-two-spellings"),
     ],
 )
@@ -171,6 +178,12 @@ async def test_response_headers_hook_returns_only_headers_a_response_can_send(
     monkeypatch: pytest.MonkeyPatch, returned: dict[str, object], sent: dict[str, str]
 ) -> None:
     assert await _hook_result(monkeypatch, HeaderInjectorLogger(headers=returned)) == sent
+
+
+@pytest.mark.asyncio
+async def test_response_headers_hook_reads_an_iterator_of_pairs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairs: Final = iter([("x-pair", "1")])
+    assert await _hook_result(monkeypatch, HeaderInjectorLogger(headers=pairs)) == {"x-pair": "1"}
 
 
 @pytest.mark.asyncio

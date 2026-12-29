@@ -315,7 +315,16 @@ def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutabl
 def callback_response_headers(
     returned: Mapping[str, object],
 ) -> dict[str, str]:  # mutable-ok: routes merge these into their own headers
-    return sendable_headers({_merge_name(name): value for name, value in _string_named(returned).items()})
+    texts: Final = {_merge_name(name): _header_text(value) for name, value in _string_named(returned).items()}
+    return {
+        name: text
+        for name, text in texts.items()
+        if _HTTP_FIELD_VALUE.fullmatch(name) is not None and _HTTP_FIELD_VALUE.fullmatch(text) is not None
+    }
+
+
+def _header_text(value: object) -> str:
+    return str.__str__(value) if isinstance(value, str) else str(value)
 
 
 def _merge_name(name: str) -> str:
