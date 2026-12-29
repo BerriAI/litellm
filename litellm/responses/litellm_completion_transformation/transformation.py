@@ -1047,24 +1047,22 @@ def _reasoning_items_of_a_text_only_answer(input_items: Sequence[Mapping[str, ob
     def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
         return item.get("type") == "reasoning" or _is_assistant_text_item(item)
 
-    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
-        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
-
     def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
         return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
 
-    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
-        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
-    )[:0:-1]
+    turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
+    turns_with_a_tool_step: Final = frozenset(
+        turn
+        for turn, item in zip(turns, input_items, strict=True)
+        if not _starts_a_turn(item) and not _is_reasoning_or_text(item)
+    )
     text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
         accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
     )[:0:-1]
     return frozenset(
         index
-        for index, item in enumerate(input_items)
-        if item.get("type") == "reasoning"
-        and text_follows_in_answer[index]
-        and not answers_end_in_a_client_tool_call[index]
+        for index, (turn, item) in enumerate(zip(turns, input_items, strict=True))
+        if item.get("type") == "reasoning" and text_follows_in_answer[index] and turn not in turns_with_a_tool_step
     )
 
 
@@ -2543,7 +2541,8 @@ class LiteLLMCompletionResponsesConfig:
         between them and rejects a turn resent without any of them, so its own
         turns keep every block. A turn an older Claude model wrote is still read
         as one that may hold a remote MCP step, except for a reasoning item of
-        an answer that is only text. That item is replayed the same with or without a
+        an answer that is only text, with no tool step of any kind in its turn.
+        That item is replayed the same with or without a
         remote MCP tool, since this model also rejects a block it did not see on
         an earlier turn of the same chat.
 
