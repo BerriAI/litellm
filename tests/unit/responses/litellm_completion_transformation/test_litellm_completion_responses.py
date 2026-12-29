@@ -6633,7 +6633,10 @@ class TestHostedWebSearchReplay:
         assert error.value.status_code == 400
         assert str(error.value.param).startswith("input[1].note")
 
-    def test_rejects_a_partial_search_nested_just_past_what_the_serializer_writes(self) -> None:
+    @pytest.mark.parametrize("levels_past", (8, 100))
+    def test_rejects_a_partial_search_nested_past_what_the_serializer_writes_naming_its_field(
+        self, levels_past: int
+    ) -> None:
         def nested(depth: int) -> object:
             return reduce(lambda inner, _: {"next": inner}, range(depth), cast(object, {"leaf": "release notes"}))
 
@@ -6650,7 +6653,7 @@ class TestHostedWebSearchReplay:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[
                     {"role": "user", "content": "Search for the latest release"},
-                    {"type": "web_search_call", "status": "completed", "note": nested(deepest + 8)},
+                    {"type": "web_search_call", "status": "completed", "note": nested(deepest + levels_past)},
                 ],
                 responses_api_request={},
             )

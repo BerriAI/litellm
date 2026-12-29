@@ -737,6 +737,7 @@ class _UnserializableSearch:
 
 _MAX_REPLAY_DEPTH: Final = 64
 _SERIALIZATION_ERRORS: Final = (PydanticSerializationError, TypeError, ValueError, RecursionError)
+_SERIALIZER_DEPTH_ERROR: Final = "depth exceeded"
 
 
 def _written_json(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
@@ -783,11 +784,15 @@ def _json_safe(
     return MappingProxyType(dict(entries)), entries_bad
 
 
-def _serialized_fields(fields: Mapping[str, object]) -> Mapping[str, object] | None:
+def _deeper_than_the_serializer_writes(error: Exception) -> bool:
+    return isinstance(error, RecursionError) or _SERIALIZER_DEPTH_ERROR in str(error)
+
+
+def _serialized_fields(fields: Mapping[str, object]) -> Mapping[str, object] | _UnserializableSearch | None:
     try:
         return _INPUT_ITEM_FIELDS.validate_python(json.loads(to_json(fields, exclude_none=True)))
-    except _SERIALIZATION_ERRORS:
-        return None
+    except _SERIALIZATION_ERRORS as error:
+        return _too_deep_search(fields) if _deeper_than_the_serializer_writes(error) else None
 
 
 def _writes_json(value: object) -> bool:
