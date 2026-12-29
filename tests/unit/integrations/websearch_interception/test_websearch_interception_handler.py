@@ -2065,3 +2065,46 @@ async def test_prepend_blocks_to_anthropic_stream_shifts_coalesced_and_split_sse
 
 def test_websearch_logger_registers_server_fulfilled_tool_name() -> None:
     assert LITELLM_WEB_SEARCH_TOOL_NAME in WebSearchInterceptionLogger.server_fulfilled_tool_names
+
+
+@pytest.mark.asyncio
+async def test_prepend_blocks_to_anthropic_stream_closes_wrapped_stream_on_early_close() -> None:
+    import json
+    from collections.abc import AsyncIterator
+
+    from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+        prepend_blocks_to_anthropic_stream,
+    )
+
+    closed_count = 0
+
+    class _ClosableStream:
+        def __init__(self) -> None:
+            self._frames = iter(
+                [
+                    f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': 'msg_close'}})}\n\n".encode(),
+                    f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode(),
+                ]
+            )
+
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return self
+
+        async def __anext__(self) -> bytes:
+            try:
+                return next(self._frames)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    native_blocks: Final[list[dict[str, object]]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+    ]
+    wrapped = prepend_blocks_to_anthropic_stream(_ClosableStream(), native_blocks)
+    first_frame = await wrapped.__anext__()
+    assert b"message_start" in first_frame
+    await wrapped.aclose()
+    assert closed_count == 1
