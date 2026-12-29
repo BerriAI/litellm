@@ -54,6 +54,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
+from litellm.proxy.middleware.billable_request_metrics_middleware import (
+    BillableCategory,
+    BillableRequestMetricsMiddleware,
+)
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -9139,6 +9143,50 @@ NIM_INFER_BODY = {
 }
 
 
+class _GatewayRequestRoutes:
+    def __init__(self) -> None:
+        self.routes: list[str] = []
+
+    def record(self, *, category: BillableCategory, route: str, status_code: int) -> None:
+        self.routes.append(route)
+
+
+def _metered_app(path: str, handler: Callable[[Request], Awaitable[Response]], sink: _GatewayRequestRoutes) -> FastAPI:
+    app: Final = FastAPI()
+    app.add_api_route(path, handler, methods=["POST"])
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink)
+    return app
+
+
+def test_a_vllm_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    class GroupRouter:
+        def get_model_names(self) -> list[str]:
+            return ["v1/files"]
+
+        async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(  # test-quality-ok: vllm_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", route_entry_points_to_stubs(GroupRouter())
+    )
+
+    async def relay(request: Request) -> Response:
+        return await vllm_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/vllm/{endpoint:path}", relay, sink)).post(
+        "/vllm/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/vllm"]
+
+
 class TestNvidiaNimProxyRoute:
     def _request(self) -> MagicMock:
         request = MagicMock(spec=Request)
@@ -9197,6 +9245,29 @@ class TestNvidiaNimProxyRoute:
         assert result.status_code == 200
         assert json.loads(result.body) == {"data": [{"index": 0, "bounding_boxes": {}}]}
         assert result.headers["x-nim-request"] == "r1"
+
+    @pytest.mark.parametrize("model_group, counted_routes", [("v1/files", ["/nvidia_nim"]), ("nim-page", [])])
+    def test_a_relay_through_a_group_named_like_a_file_api_still_counts(
+        self, model_group: str, counted_routes: list[str]
+    ) -> None:
+        router: Final = self._recording_router([], {model_group: "nvidia_nim/nvidia/nemoretriever-page-elements-v2"})
+
+        async def relay(request: Request) -> Response:
+            return await relay_nvidia_nim_request(
+                llm_router=router,
+                endpoint=request.path_params["endpoint"],
+                request=request,
+                request_body=dict(NIM_INFER_BODY),
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+            )
+
+        sink: Final = _GatewayRequestRoutes()
+        client: Final = TestClient(
+            _metered_app("/nvidia_nim/{endpoint:path}", relay, sink), raise_server_exceptions=False
+        )
+        client.post("/nvidia_nim/v1/files/v1/infer", json=NIM_INFER_BODY)
+
+        assert sink.routes == counted_routes
 
     @pytest.mark.asyncio
     async def test_model_group_with_a_slash_is_matched_as_the_longest_leading_path(self):

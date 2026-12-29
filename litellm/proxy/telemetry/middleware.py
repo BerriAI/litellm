@@ -1,5 +1,5 @@
 import time
-from collections.abc import Callable, Collection, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
@@ -7,8 +7,12 @@ from pydantic import TypeAdapter, ValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.middleware.billable_request_metrics_middleware import classify_billable_request
+from litellm.proxy.middleware.billable_request_metrics_middleware import (
+    classify_billable_request,
+    relayed_classification,
+)
 from litellm.proxy.telemetry.request_context import AttemptObservation, RequestAccumulator, current_request
+from litellm.rust_bridge._rust import billable_route_management_call_prefix
 from litellm.telemetry.records import BlockCounts, RequestRecord, StatusClass, TokenCounts
 from litellm.telemetry.sink import TelemetrySink
 
@@ -131,10 +135,8 @@ class TelemetryMiddleware:
         *,
         settle_timeout_s: Callable[[], float] = lambda: 2.0,
         clock: Callable[[], float] = time.perf_counter,
-        model_groups: Callable[[], Collection[str]] = frozenset,
     ) -> None:
         self.app: Final = app
-        self._model_groups: Final = model_groups
         self._sink_provider: Final = sink_provider
         self._spawn: Final = spawn
         self._settle_timeout_s: Final = settle_timeout_s
@@ -142,14 +144,13 @@ class TelemetryMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         sink: Final = self._sink_provider() if scope["type"] == "http" else None
-        classification: Final = (
-            classify_billable_request(
-                _str_field(scope, "path", ""), _str_field(scope, "method", "POST"), self._model_groups
-            )
-            if sink is not None
-            else None
+        path: Final = _str_field(scope, "path", "")
+        method: Final = _str_field(scope, "method", "POST")
+        classification: Final = classify_billable_request(path, method) if sink is not None else None
+        relay_prefix: Final = (
+            billable_route_management_call_prefix(path, method) if sink is not None and classification is None else None
         )
-        if sink is None or classification is None:
+        if sink is None or (classification is None and relay_prefix is None):
             await self.app(scope, receive, send)
             return
 
@@ -165,8 +166,10 @@ class TelemetryMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             current_request.reset(token)
-            header_keys: Final = frozenset(name.decode("latin-1").lower() for name, _ in _headers(scope))
-            self._spawn(self._finish(classification[1], observer.timing(), header_keys, accumulator))
+            counted: Final = relayed_classification(classification, relay_prefix, scope)
+            if counted is not None:
+                header_keys: Final = frozenset(name.decode("latin-1").lower() for name, _ in _headers(scope))
+                self._spawn(self._finish(counted[1], observer.timing(), header_keys, accumulator))
 
     async def _finish(
         self,

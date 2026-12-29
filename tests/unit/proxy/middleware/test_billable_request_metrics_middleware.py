@@ -31,6 +31,7 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableRequestMetricsMiddleware,
     _extract_model_id,
     classify_billable_request,
+    mark_model_group_relay,
 )
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -66,7 +67,6 @@ def _make_app(recorder: Optional[FakeRecorder], status_code: int = 200, model_id
         "/v1/a2a/discover",
         "/health",
         "/ui",
-        "/azure/openai/files",
     ]
     app = Starlette(routes=[Route(p, handler, methods=["GET", "POST"]) for p in paths])
     app.add_middleware(BillableRequestMetricsMiddleware, recorder=recorder)
@@ -318,35 +318,6 @@ def test_classify_non_billable_returns_none(path: str):
 )
 def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> None:
     assert classify_billable_request(path) is None
-
-
-@pytest.mark.parametrize(
-    "path, model_group, route",
-    [
-        ("/azure/openai/files", "files", "/azure"),
-        ("/nvidia_nim/v1/files/v1/infer", "v1/files", "/nvidia_nim"),
-        ("/vllm/v1/files/v1/infer", "v1/files", "/vllm"),
-        ("/gigachat/v1/files/v1/infer", "v1/files", "/gigachat"),
-    ],
-)
-def test_a_management_path_that_names_a_model_group_counts_as_the_relay_it_is(
-    path: str, model_group: str, route: str
-) -> None:
-    assert classify_billable_request(path, "POST", lambda: frozenset({model_group})) == (BillableCategory.LLM, route)
-    assert classify_billable_request(path, "POST", lambda: frozenset({"other-group"})) is None
-
-
-@pytest.mark.parametrize(
-    "path, model_group",
-    [
-        ("/azure/openai/fine_tuning/jobs", "gpt-4.1-mini"),
-        ("/azure/v1/files", "files"),
-        ("/azure/v1/files", "v1/files"),
-        ("/azure/openai/files", "openai/files/extra"),
-    ],
-)
-def test_a_management_path_that_names_no_relayed_model_group_still_does_not_count(path: str, model_group: str) -> None:
-    assert classify_billable_request(path, "POST", lambda: frozenset({model_group})) is None
 
 
 @pytest.mark.usefixtures("configured_eu_jev_route")
@@ -789,15 +760,31 @@ def test_billing_recorder_still_2xx_only_when_sink_present():
     assert len(sink.calls) == 1
 
 
-@pytest.mark.parametrize("model_groups, recorded_routes", [(frozenset({"files"}), ["/azure"]), (frozenset(), [])])
-def test_sink_counts_a_management_path_only_when_it_names_a_model_group(
-    model_groups: frozenset[str], recorded_routes: list[str]
+def _relay_app(sink: FakeSink, path: str, *, rewrites_the_path: bool) -> Starlette:
+    async def relay(request: Request) -> Response:
+        if rewrites_the_path:
+            mark_model_group_relay(request)
+        return JSONResponse({}, status_code=200)
+
+    app: Final = Starlette(routes=[Route(path, relay, methods=["POST"])])
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink)
+    return app
+
+
+@pytest.mark.parametrize(
+    "path, rewrites_the_path, recorded_routes",
+    [
+        ("/azure/openai/files", True, ["/azure"]),
+        ("/azure/openai/files", False, []),
+        ("/key/generate", True, []),
+        ("/v1/files", True, []),
+    ],
+)
+def test_a_management_path_counts_only_when_a_model_group_relay_rewrote_it(
+    path: str, rewrites_the_path: bool, recorded_routes: list[str]
 ) -> None:
     sink: Final = FakeSink()
-    app: Final = _make_app(None, status_code=200)
-    app.user_middleware.clear()
-    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink, model_groups=lambda: model_groups)
-    TestClient(app).post("/azure/openai/files")
+    TestClient(_relay_app(sink, path, rewrites_the_path=rewrites_the_path)).post(path)
     assert [call["route"] for call in sink.calls] == recorded_routes
 
 
