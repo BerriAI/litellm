@@ -24,7 +24,7 @@ use litellm_llms_types::formats::decisions::{
 };
 
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest,
+    BaseDecisionsConfig, DecisionsResponseError, HostCredential, UnsupportedDecisionsRequest,
 };
 
 const OPENAI_API_BASE: &str = "https://api.openai.com";
@@ -53,6 +53,10 @@ impl BaseDecisionsConfig for OpenAiDecisionsConfig {
         true
     }
 
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        Some(128)
+    }
+
     fn supports_prompt_cache(&self) -> bool {
         true
     }
@@ -71,6 +75,10 @@ impl BaseDecisionsConfig for OpenAiDecisionsConfig {
 
     fn get_default_api_base(&self, _secrets: &dyn Lookup) -> Option<String> {
         Some(OPENAI_API_BASE.to_owned())
+    }
+
+    fn host_credential(&self) -> Option<HostCredential> {
+        Some(HostCredential::ApiKey)
     }
 
     fn supports_audio_input(&self, _deployment_flag: Option<bool>, _in_catalog: bool) -> bool {

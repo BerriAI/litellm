@@ -9,7 +9,7 @@ use crate::base_llm::decisions::{
     message_assets::{
         IMAGE_MEDIA_TYPES, with_message_images_as_assets, with_state_images_as_assets,
     },
-    transformation::{BaseDecisionsConfig, UnsupportedDecisionsRequest, ir_to_systemone_request},
+    transformation::{BaseDecisionsConfig, UnsupportedDecisionsRequest, systemone_body},
 };
 
 const DEFAULT_API_BASE: &str = "https://eevo.io/api";
@@ -57,9 +57,6 @@ impl BaseDecisionsConfig for EevoDecisionsConfig {
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
         let request = with_state_images_as_assets(with_message_images_as_assets(request.clone()));
-        Ok(
-            serde_json::to_value(ir_to_systemone_request(model, &request))
-                .expect("System One requests serialize"),
-        )
+        Ok(systemone_body(model, &request))
     }
 }

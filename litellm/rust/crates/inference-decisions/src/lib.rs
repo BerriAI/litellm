@@ -93,7 +93,8 @@ impl DecisionsRoute {
     ) -> Result<DecisionsReply, Error> {
         let run: BoxFuture<'_, Result<DecisionsReply, Error>> = Box::pin(async {
             let (provider, upstream_model) = prepare::provider(&request)?;
-            let secrets = self.secrets.resolve(&provider.secret_names()).await?;
+            let names = provider.config(&upstream_model).secret_names();
+            let secrets = self.secrets.resolve(&names).await?;
             let call = prepare::prepare(request, provider, upstream_model, &*secrets)?;
             litellm_inference::diagnostic::record_provider(&call.model, call.provider_name());
             let call = images::checked(call, &self.media).await?;
@@ -124,19 +125,11 @@ pub fn serves(
 }
 
 /// Whether Python may sign a call to `model` with no `api_key` of its own by a credential it
-/// mints and the route does not: OpenAI's through workload identity federation, Azure's through
+/// makes and the route does not: OpenAI's through workload identity federation, Azure's through
 /// Entra ID, Databricks' through OAuth and a Strands Decider runtime's through SigV4
 pub fn mints_credential(model: &str, custom_llm_provider: Option<&str>) -> bool {
-    prepare::ported(model, custom_llm_provider).is_ok_and(|(provider, _)| {
-        matches!(
-            provider,
-            DecisionsProvider::OpenAi
-                | DecisionsProvider::Azure
-                | DecisionsProvider::AzureAi
-                | DecisionsProvider::Databricks
-                | DecisionsProvider::StrandsDecider
-        )
-    })
+    prepare::ported(model, custom_llm_provider)
+        .is_ok_and(|(provider, _)| provider.host_credential().is_some())
 }
 
 /// A request refused before anything is sent

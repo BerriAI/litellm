@@ -6,9 +6,7 @@ use std::sync::LazyLock;
 use fancy_regex::Regex;
 use url::Url;
 
-use litellm_env::Lookup;
-
-use crate::base_llm::decisions::transformation::BaseDecisionsConfig;
+use crate::base_llm::decisions::transformation::{BaseDecisionsConfig, HostCredential};
 
 const MISSING_API_BASE: &str = "Missing AZURE_AI_API_BASE - set AZURE_AI_API_BASE or pass api_base, e.g. https://<resource>.services.ai.azure.com";
 
@@ -42,8 +40,8 @@ impl BaseDecisionsConfig for AzureAiDecisionsConfig {
         MISSING_API_BASE.to_owned()
     }
 
-    fn mints_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
-        true
+    fn host_credential(&self) -> Option<HostCredential> {
+        Some(HostCredential::AuthHeaders)
     }
 
     fn get_complete_url(&self, api_base: &str, _model: &str) -> String {

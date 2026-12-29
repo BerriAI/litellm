@@ -28,6 +28,7 @@ pub(crate) fn request(model: &str, body: DecisionsBody) -> DecisionsRequest {
         extra_headers: Vec::new(),
         provider_specific_header: None,
         timeout: None,
+        connect_timeout: None,
         caller_drop_params: false,
         drop_params: false,
         deployment: DeploymentCapabilities::default(),

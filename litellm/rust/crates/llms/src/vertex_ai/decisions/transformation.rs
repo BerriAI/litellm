@@ -25,7 +25,7 @@ use crate::{
     vertex_ai::common_utils::{validate_vertex_location, vertex_region},
 };
 
-pub const GOOGLE_CLOUD_PROJECT_ENV: &str = "GOOGLE_CLOUD_PROJECT";
+const GOOGLE_CLOUD_PROJECT_ENV: &str = "GOOGLE_CLOUD_PROJECT";
 const USER_PROJECT_HEADER: &str = "x-goog-user-project";
 const GOOGLE_AUTH_HEADERS: [&str; 2] = ["x-goog-api-key", USER_PROJECT_HEADER];
 const API_VERSIONS: [&str; 2] = ["v1", "v1beta1"];
@@ -53,6 +53,14 @@ impl BaseDecisionsConfig for VertexAiDecisionsConfig {
         false
     }
 
+    fn secret_names(&self) -> Vec<&'static str> {
+        [
+            &[GOOGLE_CLOUD_PROJECT_ENV],
+            litellm_auth_gcp::secret_names(),
+        ]
+        .concat()
+    }
+
     fn supports_images(&self) -> bool {
         self.wire.supports_images()
     }
@@ -63,6 +71,10 @@ impl BaseDecisionsConfig for VertexAiDecisionsConfig {
 
     fn max_total_image_bytes(&self) -> Option<usize> {
         self.wire.max_total_image_bytes()
+    }
+
+    fn fetches_within_total_image_bytes(&self) -> bool {
+        self.wire.fetches_within_total_image_bytes()
     }
 
     fn systemone_config(&self) -> Option<&'static dyn BaseDecisionsConfig> {

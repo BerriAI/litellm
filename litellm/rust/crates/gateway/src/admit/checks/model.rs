@@ -162,8 +162,8 @@ fn unserved_by_messages(admit: &Admit, group: &str) -> Option<Box<str>> {
 
 /// What of a Decisions call to the group `reached` only Python serves: the pre-call checks it runs
 /// over the call's `input`, `documents` Python refuses, a deployment whose provider the Rust route
-/// declines, or audio, videos, documents, or JSON or file input in a group of several deployments, where Python's router skips the ones that
-/// refuse them.
+/// declines or whose price only Python finds, or audio, videos, documents, or JSON or file input in
+/// a group of several deployments, where Python's router skips the ones that refuse them.
 fn unserved_by_decisions(
     admit: &Admit,
     fields: &Map<String, Value>,
@@ -194,6 +194,18 @@ fn unserved_by_decisions(
         .iter()
         .find(|deployment| !decisions::serves(catalog, deployment))
         .map(|declined| of_provider(declined.provider()))
+        .or_else(|| {
+            let priced = deployments
+                .iter()
+                .find(|deployment| decisions::priced_by_python(deployment))?;
+            Some(
+                format!(
+                    "price of model_list.litellm_params.model {}",
+                    priced.params.model
+                )
+                .into(),
+            )
+        })
 }
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds

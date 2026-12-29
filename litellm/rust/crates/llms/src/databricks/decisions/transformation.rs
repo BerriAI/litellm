@@ -7,7 +7,7 @@ use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::DecisionsIRRequest;
 
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, UnsupportedDecisionsRequest, ir_to_systemone_request,
+    BaseDecisionsConfig, HostCredential, UnsupportedDecisionsRequest, systemone_body,
 };
 use crate::url_utils::join_api_base;
 
@@ -34,7 +34,15 @@ impl BaseDecisionsConfig for DatabricksDecisionsConfig {
         )
     }
 
-    fn mints_credential(&self, _api_base: &str, secrets: &dyn Lookup) -> bool {
+    fn host_credential(&self) -> Option<HostCredential> {
+        Some(HostCredential::ApiKey)
+    }
+
+    fn secret_names(&self) -> Vec<&'static str> {
+        [self.api_key_env(), self.api_base_env(), &OAUTH_SECRET_NAMES].concat()
+    }
+
+    fn needs_host_credential(&self, _api_base: &str, secrets: &dyn Lookup) -> bool {
         OAUTH_SECRET_NAMES
             .iter()
             .all(|name| secrets.get(name).is_some_and(|value| !value.is_empty()))
@@ -63,8 +71,7 @@ impl BaseDecisionsConfig for DatabricksDecisionsConfig {
         model: &str,
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
-        let mut body = serde_json::to_value(ir_to_systemone_request(model, request))
-            .expect("System One requests serialize");
+        let mut body = systemone_body(model, request);
         if model == AI_DECIDE_MODEL
             && let Some(fields) = body.as_object_mut()
         {

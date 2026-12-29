@@ -1,6 +1,7 @@
 //! Decisions calls through the route, against a scripted upstream
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use litellm_auth::{AuthServices, VertexParams};
 use litellm_auth_gcp::{google::OnGce, vertex::VertexLoginService};
@@ -87,6 +88,7 @@ fn call() -> DecisionsRequest {
         extra_headers: Vec::new(),
         provider_specific_header: None,
         timeout: None,
+        connect_timeout: None,
         caller_drop_params: false,
         drop_params: false,
         deployment: DeploymentCapabilities::default(),
@@ -422,6 +424,23 @@ async fn an_upstream_failure_keeps_its_status(mut call: DecisionsRequest) {
     let error = decide(call).await.unwrap_err();
 
     assert_eq!(error.upstream_response(), Some((429, "slow down")));
+}
+
+/// The listener takes the connection and never answers the TLS handshake, so only the limit on connecting ends the call
+#[rstest]
+#[tokio::test]
+async fn a_connection_that_does_not_open_ends_at_the_calls_own_limit(mut call: DecisionsRequest) {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    call.api_base = Some(format!("https://{}", silent.local_addr().unwrap()));
+    call.connect_timeout = Some(Duration::from_millis(50));
+    call.timeout = Some(Duration::from_secs(3));
+
+    let error = decide(call).await.unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Http(error) if error.is_connect_timeout()),
+        "got {error:?}"
+    );
 }
 
 #[rstest]
@@ -1144,6 +1163,9 @@ fn without_nulls(value: Value) -> Value {
 #[case::typesafe_images_by_extra_header("typesafe_danger_zone_extra_headers")]
 #[case::typesafe_images_by_forwarded_header("typesafe_danger_zone_forwarded")]
 #[case::typesafe_gif_dropped("typesafe_gif_dropped")]
+#[case::vercel_byok_charge_and_cached_tokens("vercel_openai")]
+#[case::cloudflare_wrapped_result("cloudflare_systemone")]
+#[case::fireworks_cached_tokens("fireworks_openai")]
 #[case::nace_openai_image("nace_openai_image")]
 #[case::nace_text_only_model_drops_images("nace_systemone_text_only_drop")]
 #[case::nace_client_header_is_its_own("nace_extra_header_client")]
@@ -1191,6 +1213,16 @@ fn without_nulls(value: Value) -> Value {
 #[case::bivia_documents_of_its_own_shape("bivia_own_documents")]
 #[case::pdfs_through_an_openai_hop("proxy_openai_pdfs")]
 #[case::pdfs_through_a_system_one_hop("proxy_systemone_pdfs")]
+#[case::eevo_names_the_state_holds("eevo_names_the_state_holds")]
+#[case::eevo_a_name_in_a_key_of_the_state("eevo_a_name_in_a_key_of_the_state")]
+#[case::eevo_only_a_dropped_images_name_is_held("eevo_only_a_dropped_images_name_is_held")]
+#[case::typesafe_names_the_text_holds("typesafe_names_the_text_holds")]
+#[case::openai_longest_safety_identifier("openai_longest_safety_identifier")]
+#[case::openai_dropped_safety_identifier("openai_dropped_safety_identifier")]
+#[case::openai_long_safety_identifier_without_drop_params(
+    "openai_long_safety_identifier_without_drop_params"
+)]
+#[case::proxy_openai_dropped_safety_identifier("proxy_openai_dropped_safety_identifier")]
 #[tokio::test]
 async fn a_provider_call_is_sent_and_answered_as_python_does(#[case] name: &str) {
     let python = python_call(name);

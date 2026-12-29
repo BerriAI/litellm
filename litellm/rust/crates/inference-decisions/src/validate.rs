@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use litellm_llms::base_llm::decisions::error::RequestFault;
+use litellm_llms::base_llm::decisions::{error::RequestFault, transformation::InputImage};
 use litellm_llms_types::formats::decisions::{
     DecisionsAsset, DecisionsBase64Media, DecisionsMedia, OpenAIDecisionContent,
     OpenAIDecisionContentPart, OpenAIDecisionInput, OpenAIDecisionInputFile,
@@ -84,10 +84,10 @@ pub(crate) fn documents(documents: &Value) -> Result<Vec<DecisionsMedia>, Reques
 }
 
 /// A data URL of an image, an `http(s)` URL, or a media type with base64 bytes
-pub(crate) fn is_well_formed_image(image: &DecisionsMedia) -> bool {
+pub(crate) fn is_well_formed_image(image: InputImage<'_>) -> bool {
     match image {
-        DecisionsMedia::Url(url) => is_image_data_url(url) || is_http_url(url),
-        DecisionsMedia::Base64(media) => is_base64_media(media, "image"),
+        InputImage::Url(url) => is_image_data_url(url) || is_http_url(url),
+        InputImage::Base64(media) => is_base64_media(media, "image"),
     }
 }
 
@@ -388,10 +388,7 @@ mod tests {
     #[case::no_data("data:image/png;base64,", false)]
     #[case::space_in_url("https://example.com/a b.png", false)]
     fn an_image_url_is_a_data_url_or_http(#[case] url: &str, #[case] well_formed: bool) {
-        assert_eq!(
-            is_well_formed_image(&DecisionsMedia::Url(url.to_owned())),
-            well_formed
-        );
+        assert_eq!(is_well_formed_image(InputImage::Url(url)), well_formed);
     }
 
     #[rstest]

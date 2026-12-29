@@ -22,6 +22,8 @@ use litellm_host::lifecycle::{CallEvent, ExecutionEvent};
 use litellm_host::observation::ObservationSender;
 
 use litellm_cost::candidates::TokenPricing;
+use litellm_http::Phases;
+use litellm_inference::outbound::send_in_phases;
 use litellm_secret_value::SecretValue;
 use serde_json::Number;
 
@@ -78,7 +80,12 @@ pub(crate) async fn send(
         sent_body.clone(),
         call.timeout,
     )?;
-    let response = litellm_inference::outbound::send(request, http).await?;
+    let response = match call.connect_timeout.zip(call.timeout) {
+        Some((connect, read)) => {
+            send_in_phases(request, http, Phases { connect, read }, false).await?
+        }
+        None => litellm_inference::outbound::send(request, http).await?,
+    };
     let status = response.status();
     let response_headers = response.headers().clone();
     let bytes = response.bytes().await.map_err(litellm_http::Error::from)?;

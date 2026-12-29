@@ -8,6 +8,7 @@ use axum::{
     http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
 };
+use litellm_cost::candidates::names_another_path;
 use litellm_inference::Error as InferenceError;
 use litellm_inference_decisions::types::{
     CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
@@ -200,6 +201,13 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
         };
         let drop_params = call.drop_params.as_ref();
         let cost_map = self.gateway.cost_map();
+        let timeout = routing::timeout(
+            deployment,
+            attempt.timeout,
+            false,
+            self.gateway.messages_settings.request_timeout(),
+        )
+        .or(Some(DEFAULT_REQUEST_TIMEOUT));
         Ok(DecisionsRequest {
             body: call.decisions.clone(),
             model: params.model.clone(),
@@ -212,13 +220,8 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                     .or_else(|| params.extra.get("extra_headers")),
             ),
             provider_specific_header: self.provider_specific_header.clone(),
-            timeout: routing::timeout(
-                deployment,
-                attempt.timeout,
-                false,
-                self.gateway.messages_settings.request_timeout(),
-            )
-            .or(Some(DEFAULT_REQUEST_TIMEOUT)),
+            timeout,
+            connect_timeout: timeout,
             caller_drop_params: routing::caller_drops_params(drop_params, deployment),
             drop_params: routing::drops_params(
                 self.gateway.messages_settings.global_drop_params,
@@ -300,6 +303,17 @@ pub fn serves(catalog: Option<&Catalog>, deployment: &Deployment) -> bool {
         provider,
         catalog.and_then(|catalog| catalog_facts(catalog, &params.model, provider).decisions_mode),
     )
+}
+
+/// Whether Python finds a price for `deployment` that the route does not: a Fireworks short name or
+/// router, which Python looks up under `accounts/fireworks/` and bills whichever model the router
+/// picked, or a name the route's pricing leaves to Python
+pub fn priced_by_python(deployment: &Deployment) -> bool {
+    let model = &deployment.params.model;
+    let name = model.strip_prefix("fireworks_ai/").unwrap_or(model);
+    let fireworks_resolves = deployment.provider() == "fireworks_ai"
+        && (!name.starts_with("accounts/") || name.contains("/routers/"));
+    fireworks_resolves || names_another_path(model)
 }
 
 /// Whether the route reads the call's `documents`, the deployment's own when the body has none, as

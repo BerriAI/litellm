@@ -8,7 +8,7 @@ use litellm_llms_types::formats::decisions::{DecisionsIRInput, DecisionsIRReques
 
 use crate::base_llm::decisions::{
     message_assets::{IMAGE_MEDIA_TYPES, with_message_images_as_assets},
-    transformation::{BaseDecisionsConfig, UnsupportedDecisionsRequest, ir_to_systemone_request},
+    transformation::{BaseDecisionsConfig, UnsupportedDecisionsRequest, systemone_body},
 };
 
 const IMAGES_HEADER: &str = "typesafe-danger-zone-images";
@@ -62,10 +62,9 @@ impl BaseDecisionsConfig for TypeSafeDecisionsConfig {
         model: &str,
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
-        Ok(serde_json::to_value(ir_to_systemone_request(
+        Ok(systemone_body(
             model,
             &with_message_images_as_assets(request.clone()),
         ))
-        .expect("System One requests serialize"))
     }
 }

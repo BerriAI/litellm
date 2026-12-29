@@ -69,6 +69,10 @@ impl BaseDecisionsConfig for GeminiDecisionsConfig {
         Some(20 * 1024 * 1024)
     }
 
+    fn fetches_within_total_image_bytes(&self) -> bool {
+        true
+    }
+
     fn systemone_config(&self) -> Option<&'static dyn BaseDecisionsConfig> {
         Some(&GEMINI_SYSTEMONE_CONFIG)
     }

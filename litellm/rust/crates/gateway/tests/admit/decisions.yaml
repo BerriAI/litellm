@@ -59,6 +59,44 @@ config:
       litellm_params:
         model: hosted_vllm/judge-1
         api_base: http://vllm:8000
+    - model_name: opencode-judge
+      litellm_params:
+        model: opencode/jev-1.16
+        api_key: provider-key
+    - model_name: plugin-judge
+      litellm_params:
+        model: acme_plugin/judge-1
+        api_key: provider-key
+    - model_name: judge-beside-chat
+      litellm_params:
+        model: hosted_vllm/judge-1
+        api_base: http://vllm:8000
+    - model_name: judge-beside-chat
+      litellm_params:
+        model: anthropic/claude-haiku-4-5
+        api_key: provider-key
+    - model_name: fireworks-judge
+      litellm_params:
+        model: fireworks_ai/accounts/fireworks/models/rune
+        api_key: provider-key
+    - model_name: fireworks-short-name
+      litellm_params:
+        model: fireworks_ai/rune
+        api_key: provider-key
+    - model_name: fireworks-router
+      litellm_params:
+        model: fireworks_ai/accounts/fireworks/routers/rune
+        api_key: provider-key
+    - model_name: together-through-openrouter
+      litellm_params:
+        model: openrouter/togethercomputer/tev1-4b-experimental
+        api_key: provider-key
+    - model_name: agentcore-judge
+      litellm_params:
+        model: strands_decider/decider
+        api_base: https://bedrock-agentcore.us-west-2.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-west-2%3A123456789012%3Aruntime%2Ffake_decider-Ab12Cd34Ef/invocations
+        api_key: provider-key
+        agentcore_runtime_session_id: session-of-more-than-thirty-three-characters
   router_settings:
     fallbacks:
       - judge-backed: [ollama-judge]
@@ -323,3 +361,81 @@ requests:
     expect: python
     reason: route
     over: unserved_route
+
+  - name: opencode, which only python serves
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: opencode-judge, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider opencode
+
+  - name: a provider a plugin adds, which only python serves
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: plugin-judge, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider acme_plugin
+
+  - name: a group with a deployment whose provider serves no decisions, which python skips
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: judge-beside-chat, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider anthropic
+
+  - name: a fireworks model by its full name
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: fireworks-judge, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: rust
+
+  - name: a fireworks short name, which python prices under its full one
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: fireworks-short-name, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: "price of model_list.litellm_params.model fireworks_ai/rune"
+
+  - name: a fireworks router, which python bills whichever model it picked
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: fireworks-router, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: "price of model_list.litellm_params.model fireworks_ai/accounts/fireworks/routers/rune"
+
+  - name: a together ai name through openrouter, which the route does not price
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: together-through-openrouter, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: "price of model_list.litellm_params.model openrouter/togethercomputer/tev1-4b-experimental"
+
+  - name: the google decisions route
+    path: /v1beta/decisions
+    key: gateway-key
+    body: {model: fireworks-judge, input: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: route
+    over: unserved_route
+
+  - name: the google request python carries beside a translated one
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: judge, state: s, questions: {q: {type: noul, instructions: "?"}}, litellm_google_decisions_request: {}}
+    expect: python
+    reason: body
+    over: unread_key
+
+  - name: a deployment that names its agentcore session, which only python reads
+    path: /v1/systemone
+    key: gateway-key
+    body: {model: agentcore-judge, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.agentcore_runtime_session_id

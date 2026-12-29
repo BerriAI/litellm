@@ -14,6 +14,10 @@ impl BaseDecisionsConfig for LayaDecisionsConfig {
         false
     }
 
+    fn secret_names(&self) -> Vec<&'static str> {
+        OssDecisionProvider::Laya.secret_names()
+    }
+
     fn resolve_connection(
         &self,
         api_base: Option<&str>,

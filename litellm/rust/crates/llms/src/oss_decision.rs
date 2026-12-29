@@ -22,8 +22,22 @@ impl OssDecisionProvider {
         }
     }
 
-    fn env_name(self, suffix: &str) -> String {
-        format!("{}_{suffix}", <&str>::from(self).to_ascii_uppercase())
+    fn api_base_env(self) -> &'static str {
+        match self {
+            Self::Laya => "LAYA_API_BASE",
+            Self::Bespoke => "BESPOKE_API_BASE",
+        }
+    }
+
+    fn api_key_env(self) -> &'static str {
+        match self {
+            Self::Laya => "LAYA_API_KEY",
+            Self::Bespoke => "BESPOKE_API_KEY",
+        }
+    }
+
+    pub fn secret_names(self) -> Vec<&'static str> {
+        vec![self.api_base_env(), self.api_key_env()]
     }
 }
 
@@ -49,9 +63,9 @@ pub fn oss_connection(
     api_key: Option<&str>,
     secrets: &dyn Lookup,
 ) -> Result<(Option<String>, Option<String>), UnsupportedDecisionsRequest> {
-    let base_env = provider.env_name("API_BASE");
+    let base_env = provider.api_base_env();
     let env_server = secrets
-        .get(&base_env)
+        .get(base_env)
         .filter(|base| !base.is_empty())
         .map(|base| server_root(provider, &base));
     let missing = || {
@@ -66,7 +80,7 @@ pub fn oss_connection(
         Some(base) => server_root(provider, base)?,
     };
     let env_key = matches!(&env_server, Some(Ok(env_server)) if *env_server == server)
-        .then(|| secrets.get(&provider.env_name("API_KEY")))
+        .then(|| secrets.get(provider.api_key_env()))
         .flatten();
     let key = api_key
         .filter(|key| !key.is_empty())
