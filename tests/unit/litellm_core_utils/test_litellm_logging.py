@@ -11696,7 +11696,6 @@ def _messages_call_after_a_discarded_reply(
     refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
-    logging_obj.model_call_details.pop("response_cost", None)
     return logging_obj
 
 
@@ -11729,6 +11728,21 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.5]
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
+
+
+def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
+    logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
+    answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
+    price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
+
+    logging_obj._success_handler_helper_fn(result=answer)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    own_cost: Final = 12 * price["input_cost_per_token"] + 7 * price["output_cost_per_token"]
+    assert own_cost > 0
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
+    assert payload["response_cost"] == pytest.approx(0.5 + own_cost)
 
 
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:

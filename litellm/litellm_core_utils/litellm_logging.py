@@ -4406,6 +4406,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
+            self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
         if served is None:
             return True

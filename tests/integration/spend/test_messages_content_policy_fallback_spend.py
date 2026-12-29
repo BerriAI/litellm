@@ -128,6 +128,55 @@ def test_a_rescue_with_a_gateway_mcp_tool_still_bills_the_blocked_attempt_at_the
         assert float(str(row["spend"])) == pytest.approx(9 * 0.001 + float(str(own["spend"])))
 
 
+def _refuses_or_answers(request: Request) -> Reply:
+    if "/refusing/" not in request.target:
+        return _respond(request)
+    refused: Final[dict[str, JsonValue]] = {
+        "id": f"msg_{uuid.uuid4().hex}",
+        "content": [],
+        "stop_reason": "refusal",
+        "stop_details": {"type": "refusal", "category": None, "explanation": "declined"},
+        "usage": {"input_tokens": 11, "output_tokens": 2},
+    }
+    return Reply(body=json.dumps({**_ANSWERED, **refused}).encode())
+
+
+@pytest.mark.parametrize("refusals", (1, 2))
+def test_a_refusal_rescued_by_deepseek_bills_each_refusal_once_plus_the_answer(gateway: Gateway, refusals: int) -> None:
+    with wire_server(_refuses_or_answers) as wire, gateway.scenario() as scenario:
+        refused_directly, *refusing = (
+            scenario.model(
+                model="anthropic/claude-haiku-5-5", api_base=f"{wire.url}/refusing", api_key="synthetic-anthropic-key"
+            )
+            for _ in range(refusals + 1)
+        )
+        rescuer, answered_directly = (
+            scenario.model(model="deepseek/deepseek-chat", api_base=wire.url, api_key="synthetic-deepseek-key")
+            for _ in range(2)
+        )
+        body: Final[dict[str, JsonValue]] = {
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "describe a lighthouse"}],
+        }
+        fallbacks: Final[JsonValue] = [{refusing[0]: [*refusing[1:], rescuer]}]
+        rescued: Final = gateway.request(
+            "POST", "/v1/messages", {**body, "model": refusing[0], "content_policy_fallbacks": fallbacks}
+        )
+        direct: Final = tuple(
+            gateway.request("POST", "/v1/messages", {**body, "model": model})
+            for model in (refused_directly, answered_directly)
+        )
+        assert [reply.status_code for reply in (rescued, *direct)] == [200, 200, 200], rescued.text
+        assert "Waves fold light." in rescued.text
+
+        row: Final = _row_of(rescuer)
+        refusal, answer = (float(str(_row_of(model)["spend"])) for model in (refused_directly, answered_directly))
+        assert refusal > 0
+        assert answer > 0
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (11 * refusals + 12, 2 * refusals + 7)
+        assert float(str(row["spend"])) == pytest.approx(refusal * refusals + answer)
+
+
 def _calls_the_tool_then_fails_once(turns: Iterator[int]) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         turn: Final = next(turns) if "/failing/" in request.target else 2
