@@ -233,9 +233,7 @@ function ArtifactFrameView({
           allowSharingWithEveryone={artifact.allow_sharing_with_everyone ?? false}
           isSaving={shareMutation.isPending}
           onClose={() => setShareOpen(false)}
-          onSave={(visibility, shareWith) => {
-            shareMutation.mutate({ visibility, shareWith });
-          }}
+          onSave={(visibility, shareWith) => shareMutation.mutateAsync({ visibility, shareWith })}
         />
       )}
     </>

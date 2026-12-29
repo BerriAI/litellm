@@ -14,6 +14,7 @@ from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_OUTPUT,
     LANGFUSE_RELEASE,
     LANGFUSE_TRACE_NAME,
+    LANGFUSE_TRACE_TAGS,
     LANGFUSE_VERSION,
     LangfuseMapper,
 )
@@ -57,7 +58,11 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
         if root is not None and root.is_recording():
             stamped: Final = LangfuseMapper.trace_attributes(
                 caller_trace_controls(
-                    kwargs, langfuse_defaults="request" if internal_call_origin(None, kwargs) is None else None
+                    kwargs,
+                    langfuse_defaults="request" if internal_call_origin(None, kwargs) is None else None,
+                    carried_tags=(root.attributes or {}).get(LANGFUSE_TRACE_TAGS)
+                    if isinstance(root, ReadableSpan)
+                    else None,
                 ),
                 as_str(kwargs.get("call_type")) if self._derives_trace_name(root, kwargs) else None,
             )

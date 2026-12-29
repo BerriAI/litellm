@@ -26,6 +26,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from httpx import Response
 from starlette.datastructures import URL
+from starlette.testclient import WebSocketTestSession
 
 import litellm
 from litellm.caching.base_cache import BaseCache
@@ -880,11 +881,12 @@ def _nested(depth: int) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "stored"),
+    ("requested", "echoed", "stored"),
     [
-        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, {"completion_window": "8h"}, id="8h"),
         pytest.param(
             {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            None,
             {"completion_window": "2h"},
             id="extra_body",
         ),
@@ -893,31 +895,71 @@ def _nested(depth: int) -> object:
                 "background_options": {"completion_window": "8h"},
                 "extra_body": {"background_options": {"completion_window": "2h"}},
             },
+            None,
             {"completion_window": "2h"},
             id="extra_body_wins_over_top_level",
         ),
-        pytest.param({}, None, id="no_options"),
+        pytest.param({}, None, None, id="no_options"),
         pytest.param(
             {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            None,
             {"completion_window": "2h"},
-            id="only_the_window_is_kept",
+            id="nested_value_is_dropped",
         ),
-        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, {}, id="nested_window"),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            None,
+            {"continuation_id": "cont_1"},
+            id="continuation_id_without_a_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": None}}, None, {"completion_window": None}, id="null_window"
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": 8}}, None, {"completion_window": 8}, id="numeric_window"
+        ),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            {"completion_window": "2h"},
+            {"continuation_id": "cont_1"},
+            id="request_without_a_window_replaces_an_echoed_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}},
+            {"completion_window": "2h"},
+            {"completion_window": "8h"},
+            id="requested_window_replaces_an_echoed_window",
+        ),
+        pytest.param({}, {"completion_window": "2h"}, {"completion_window": "2h"}, id="echoed_window_without_request"),
+        pytest.param(
+            {"background_options": {"completion_window": "soonest", "completion_window\x00": "8h", "other": "x"}},
+            None,
+            {"completion_window": "soonest"},
+            id="only_the_defined_options_are_kept",
+        ),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
-    requested: Mapping[str, object], stored: Mapping[str, object] | None
+    requested: Mapping[str, object], echoed: Mapping[str, object] | None, stored: Mapping[str, object] | None
 ):
     """OpenAI bills a background response by the `completion_window` of its create request and reports
     `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
-    options while the client still gets the provider's response untouched."""
+    options while the client still gets the provider's response untouched. A request that sent options replaces
+    whatever the provider echoed, so an echoed window never discounts a request that asked for none."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
     queued: Final = ResponsesAPIResponse(
-        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+        id="resp_background",
+        object="response",
+        status="queued",
+        created_at=1,
+        output=[],
+        usage=None,
+        background_options=echoed,
     )
     queued._hidden_params = {"model_id": "deployment-1"}
     body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
@@ -953,7 +995,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
         )
 
     assert result is queued
-    assert result.model_dump().get("background_options") is None
+    assert result.model_dump().get("background_options") == echoed
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
     assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
@@ -1369,14 +1411,14 @@ async def test_a_finished_read_never_bills_a_response_already_billed_or_billed_b
     assert table.rows == stored
 
 
-def _configured_deployment_router(fetched: ResponsesAPIResponse) -> MagicMock:
+def _configured_deployment_router(fetched: ResponsesAPIResponse, model: str = "openai/gpt-5.6") -> MagicMock:
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
     router: Final = MagicMock()
     router.get_deployment = MagicMock(
         return_value=Deployment(
             model_name="gpt-5.6",
-            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            litellm_params=LiteLLM_Params(model=model),
             model_info=ModelInfo(id="deployment-read"),
         )
     )
@@ -1463,20 +1505,28 @@ def _request_for(method: str, path: str, body: bytes):
     [("get_response", "completed"), ("cancel_response", "cancelled")],
 )
 @pytest.mark.parametrize(
-    "read_body, billed_input_tokens, deployment_fetches",
-    [(b"", 1000, 0), (b'{"api_base": "https://caller.example/v1"}', 100, 1)],
+    "read_body, deployment_model, billed_input_tokens, deployment_fetches",
+    [
+        (b"", "openai/gpt-5.6", 1000, 0),
+        (b'{"litellm_credential_name": "team-b-key"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"extra_body": {"litellm_credential_name": "team-b-key"}}', "openai/gpt-5.6", 1000, 0),
+        (b'{"api_base": "https://caller.example/v1"}', "openai/gpt-5.6", 100, 1),
+        (b'{"aws_region_name": "eu-west-1"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"aws_region_name": "eu-west-1"}', "bedrock/us.anthropic.claude-haiku-5-5", 100, 1),
+    ],
 )
 async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deployment_reported(
     monkeypatch: pytest.MonkeyPatch,
     endpoint_name: str,
     finished_status: str,
     read_body: bytes,
+    deployment_model: str,
     billed_input_tokens: int,
     deployment_fetches: int,
 ):
     """A read or cancel the caller sends to its own endpoint returns whatever usage that endpoint
     claims, so it bills from a fetch through the configured deployment instead, and either way the
-    response reports the cost it billed."""
+    response reports the cost it billed. AWS fields redirect only a deployment that reads them."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.integrations.custom_logger import CustomLogger
@@ -1489,7 +1539,9 @@ async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deploym
     spend_events: Final = _CapturingLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [spend_events])
     stored: Final = _one_pending_background_response()
-    router: Final = _configured_deployment_router(_background_response(stored.response_id, finished_status, 100))
+    router: Final = _configured_deployment_router(
+        _background_response(stored.response_id, finished_status, 100), deployment_model
+    )
     processor: Final = MagicMock()
     processor.base_process_llm_request = AsyncMock(
         return_value=_background_response(stored.response_id, finished_status, 1000)
@@ -1819,6 +1871,78 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
     assert billed["request_tags"] == ["nightly"]
     assert [row.file_object.get("background_options") for row in table.rows] == [{"completion_window": "2h"}]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_background_create_cut_off_unfinished_is_tracked_and_billed_once_when_it_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A streamed background create a guardrail refuses before it finishes is stored as a pending job
+    under its creator, so the cost poll or a read bills the finished response once even when the
+    caller never reads it back. A job a read already stored or billed counts as tracked, and with the
+    cost poll off the job is not stored, so the refusal keeps its partial bill."""
+    from fastapi import Response as FastAPIResponse
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
+    from litellm.proxy.response_api_endpoints.endpoints import (
+        _bill_finished_background_response,
+        _streamed_background_data_generator,
+    )
+
+    spend_events: Final = _capture_spend_events(monkeypatch)
+    table: Final = _UniqueManagedObjectTable()
+    prisma_client, proxy_logging = _managed_files_over(table)
+    response_id: Final = _proxy_issued_id("resp_refused")
+    unfinished: Final = _background_response(response_id, "incomplete", 4)
+    finished: Final = _background_response(response_id, "completed", 100)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4.1-mini",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="refused-background-create",
+        function_id="refused-background-create",
+    )
+
+    async def provider_events(**_: object):
+        yield "event: response.created\n\n"
+
+    with _proxy_over(prisma_client, proxy_logging, _configured_deployment_router(finished)):
+        async for _ in _streamed_background_data_generator(
+            provider_events,
+            proxy_logging,
+            MagicMock(completed_response=None),
+            UserAPIKeyAuth(api_key="sk-creator"),
+            {"litellm_logging_obj": logging_obj, "litellm_metadata": {"tags": ["nightly"]}},
+        ):
+            pass
+        settle: Final = logging_obj.settle_unfinished_background_response
+        assert settle is not None
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", False)
+        assert await settle(unfinished) is False
+        assert table.rows == ()
+        monkeypatch.setattr("litellm.proxy.response_api_endpoints.endpoints.PROXY_BATCH_POLLING_ENABLED", True)
+        assert await settle(unfinished) is True
+        assert [row.status for row in table.rows] == ["queued"]
+        assert spend_events.payloads == ()
+        for _ in range(2):
+            await _bill_finished_background_response(
+                response=finished,
+                response_id=finished.id,
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-reader"),
+                fastapi_response=FastAPIResponse(),
+                read_settles_billing=True,
+            )
+        await _drain_spend_events()
+
+        assert await settle(unfinished) is True
+
+    (billed,) = spend_events.payloads
+    assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
+    assert billed["request_tags"] == ["nightly"]
+    assert billed["total_tokens"] == 150
 
 
 @pytest.mark.asyncio
@@ -3063,6 +3187,106 @@ def _key() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="hashed")
 
 
+_ANTHROPIC_TURN_EVENTS: Final = (
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_turn",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    },
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+    {"type": "message_stop"},
+)
+
+
+def _anthropic_turn(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in _ANTHROPIC_TURN_EVENTS),
+    )
+
+
+_TURN_ENDINGS: Final = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
+
+
+def _turn_ending(websocket: WebSocketTestSession, model: str, word: str) -> object:
+    websocket.send_json({"type": "response.create", "model": model, "input": word})
+    return next(kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS)
+
+
+_PRIMARY_BASE: Final = "http://primary.example"
+_BACKUP_BASE: Final = "http://backup.example"
+
+
+def _serve_managed_fallback(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, primary: tuple[str, str], backup: tuple[str, str]
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": group, "litellm_params": {"model": model, "api_key": "fixture-key", "api_base": base}}
+                for (group, model), base in ((primary, _PRIMARY_BASE), (backup, _BACKUP_BASE))
+            ],
+            fallbacks=[{primary[0]: [backup[0]]}],
+            model_group_alias={"router-alias": primary[0]},
+            allowed_fails=0,
+            cooldown_time=3600,
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(ps, "master_key", None)
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
+
+
+def _assert_managed_socket_answers_turns(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, turn_models: tuple[str, str], primary_down: bool
+) -> None:
+    _serve_managed_fallback(
+        monkeypatch,
+        caller,
+        ("managed-group", "anthropic/claude-sonnet-5-6"),
+        ("managed-backup", "anthropic/claude-sonnet-5-6"),
+    )
+
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post(_PRIMARY_BASE + "/v1/messages").mock(
+            side_effect=httpx.ConnectError("primary is down") if primary_down else _anthropic_turn
+        )
+        transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+        if primary_down:
+            prime: Final = TestClient(app).post(
+                "/v1/responses", json={"model": turn_models[0], "input": "prime", "stream": True}
+            )
+            assert prime.headers["x-litellm-model-group"] == "managed-backup"
+        with TestClient(app).websocket_connect("/v1/responses") as websocket:
+            turn_endings: Final = tuple(
+                _turn_ending(websocket, turn_model, word) for turn_model, word in zip(turn_models, ("one", "two"))
+            )
+        sent_models: Final = {json.loads(call.request.content)["model"] for call in transport.calls}
+
+    assert turn_endings == ("response.completed", "response.completed")
+    assert sent_models == {"claude-sonnet-5-6"}
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -3169,6 +3393,455 @@ class TestResponsesWSFirstFrameModelAuth:
             response: Final = ResponseCompletedEvent.model_validate_json(websocket.receive_text())
 
         assert ResponsesAPIRequestUtils.get_model_id_from_response_id(response.response.id) == deployment_id
+
+    @pytest.mark.parametrize(
+        ("caller", "turn_models", "primary_down"),
+        [
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "managed-group"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("router-alias", "router-alias"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("router-alias", "managed-group"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "router-alias"), True),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "my-alias"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "my-alias"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", team_id="alias-team", team_model_aliases={"my-alias": "managed-group"}
+                ),
+                ("my-alias", "my-alias"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"claude-haiku-5-5": "managed-group"}),
+                ("claude-haiku-5-5", "claude-haiku-5-5"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"demo": "managed-group"}),
+                ("managed-group", "demo"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"demo": "managed-group"}),
+                ("managed-group", "demo"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", team_id="alias-team", team_model_aliases={"demo": "managed-group"}
+                ),
+                ("managed-group", "demo"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "managed-group"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", router_settings={"model_group_alias": {"demo": "managed-group"}}
+                ),
+                ("managed-group", "demo"),
+                False,
+            ),
+        ],
+        ids=[
+            "requested-group-after-fallback",
+            "router-alias-after-fallback",
+            "later-turn-router-alias-target-after-fallback",
+            "later-turn-router-alias-of-the-group-after-fallback",
+            "key-alias-after-fallback",
+            "key-alias",
+            "team-alias",
+            "key-alias-named-like-a-model",
+            "later-turn-key-alias-of-the-group",
+            "later-turn-key-alias-of-the-group-after-fallback",
+            "later-turn-team-alias-of-the-group",
+            "later-turn-alias-target-after-fallback",
+            "later-turn-key-router-settings-alias-of-the-group",
+        ],
+    )
+    def test_managed_websocket_turns_naming_the_sockets_own_model_are_answered(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: UserAPIKeyAuth,
+        turn_models: tuple[str, str],
+        primary_down: bool,
+    ) -> None:
+        _assert_managed_socket_answers_turns(monkeypatch, caller, turn_models, primary_down)
+
+    @pytest.mark.parametrize("primary_down", [False, True], ids=["primary-up", "after-fallback"])
+    def test_managed_websocket_later_turn_naming_a_model_alias_map_name_of_the_group_is_answered(
+        self, monkeypatch: pytest.MonkeyPatch, primary_down: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_alias_map", {"mapped": "managed-group"})
+
+        _assert_managed_socket_answers_turns(
+            monkeypatch, UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "mapped"), primary_down
+        )
+
+    def test_managed_websocket_turns_naming_a_fallen_back_group_named_like_a_model_get_the_backup_model_like_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("claude-sonnet-5-6", "anthropic/claude-sonnet-5-6"),
+            ("haiku-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=httpx.ConnectError("primary is down"))
+            backup: Final = transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            prime: Final = TestClient(app).post(
+                "/v1/responses", json={"model": "claude-sonnet-5-6", "input": "prime", "stream": True}
+            )
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(
+                    _turn_ending(websocket, "claude-sonnet-5-6", word) for word in ("one", "two")
+                )
+
+        assert prime.headers["x-litellm-model-group"] == "haiku-backup"
+        assert turn_endings == ("response.completed", "response.completed")
+        assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
+
+    @pytest.mark.parametrize(
+        ("caller", "other_model"),
+        [
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "anthropic/claude-haiku-5-5"),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"other": "managed-backup"}), "other"),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key",
+                    aliases={"fast": "managed-group"},
+                    router_settings={"model_group_alias": {"fast": "managed-backup"}},
+                ),
+                "fast",
+            ),
+        ],
+        ids=["raw-model", "key-alias-of-another-group", "key-alias-its-router-settings-send-to-another-group"],
+    )
+    def test_managed_websocket_turn_naming_another_model_is_not_answered_by_the_sockets_model(
+        self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, other_model: str
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first_turn: Final = _turn_ending(websocket, "managed-group", "one")
+                _turn_ending(websocket, other_model, "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert first_turn == "response.completed"
+        assert sent_models.count("claude-sonnet-5-6") == 1
+
+    def test_managed_websocket_keeps_serving_after_a_turn_names_a_model_alias_map_entry_with_a_non_string_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_alias_map", {"bad-target": ["managed-group"]})
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first: Final = _turn_ending(websocket, "managed-group", "one")
+                websocket.send_json({"type": "response.create", "model": "bad-target", "input": "two"})
+                broken_name_frame: Final = next(
+                    frame for frame in iter(websocket.receive_json, None) if frame["type"] in _TURN_ENDINGS
+                )
+                assert (broken_name_frame["type"], broken_name_frame["status"]) == ("error", 400)
+                last: Final = _turn_ending(websocket, "managed-group", "three")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert (first, last) == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
+
+    @pytest.mark.parametrize(
+        ("caller", "path", "turn_models", "socket_model"),
+        [
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key",
+                    router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
+                ),
+                "/v1/responses?model=managed-backup",
+                ("managed-backup", "managed-group"),
+                "claude-haiku-5-5",
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", models=["router-alias"]),
+                "/v1/responses",
+                ("router-alias", "managed-group"),
+                "claude-sonnet-5-6",
+            ),
+        ],
+        ids=["group-the-opening-routes-away-from", "group-the-key-cannot-call"],
+    )
+    def test_managed_websocket_later_turn_naming_a_group_http_would_not_serve_from_the_socket_is_not_answered(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: UserAPIKeyAuth,
+        path: str,
+        turn_models: tuple[str, str],
+        socket_model: str,
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                first_turn: Final = _turn_ending(websocket, turn_models[0], "one")
+                _turn_ending(websocket, turn_models[1], "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert first_turn == "response.completed"
+        assert sent_models == [socket_model]
+
+    def test_managed_websocket_later_turn_naming_a_restricted_keys_router_settings_alias_of_the_group_is_answered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                models=["managed-group"],
+                router_settings={"model_group_alias": {"fast": "managed-group"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-group", "one"),
+                    _turn_ending(websocket, "fast", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
+
+    def test_managed_websocket_later_turn_naming_the_opening_name_http_routes_elsewhere_is_not_answered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                aliases={"fast": "managed-group"},
+                router_settings={"model_group_alias": {"fast": "managed-backup"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-group", "one"),
+                    _turn_ending(websocket, "fast", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "error")
+        assert sent_models == ["claude-sonnet-5-6"]
+
+    def test_managed_websocket_alias_turns_hold_no_budget_beyond_the_sockets_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        caller: Final = UserAPIKeyAuth(api_key="hashed-fixture-key", max_budget=5.0, aliases={"fast": "managed-group"})
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        holds: Final = [{"reserved_cost": 0.05, "entries": [], "hold": hold} for hold in range(10)]
+
+        with (
+            respx.mock(assert_all_called=False) as transport,
+            patch(  # test-quality-ok: a budget hold is a Redis write, and how many the socket places is under test
+                "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
+                new_callable=AsyncMock,
+                side_effect=holds,
+            ) as reserve,
+        ):
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(
+                    _turn_ending(websocket, model, word)
+                    for model, word in (("managed-group", "one"), ("fast", "two"), ("router-alias", "three"))
+                )
+                socket_hold: Final = caller.budget_reservation
+
+        assert turn_endings == ("response.completed", "response.completed", "response.completed")
+        assert reserve.await_count == 1
+        assert socket_hold == holds[0]
+
+    def test_managed_websocket_alias_turn_after_the_key_runs_out_of_budget_gets_the_budget_refusal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        caller: Final = UserAPIKeyAuth(
+            api_key="ws-alias-turn-over-budget-key", max_budget=1.0, aliases={"fast": "managed-group"}
+        )
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first_turn: Final = _turn_ending(websocket, "managed-group", "one")
+                asyncio.run(
+                    ps.increment_spend_counters(token=caller.token, team_id=None, user_id=None, response_cost=2.0)
+                )
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "two"})
+                refusal: Final = websocket.receive_json()
+            upstream_calls: Final = len(transport.calls)
+
+        assert first_turn == "response.completed"
+        assert refusal["type"] == "error"
+        assert refusal["status"] == litellm.budget_exceeded_status_code
+        assert "Budget has been exceeded" in refusal["error"]["message"]
+        assert upstream_calls == 1
+
+    def test_managed_websocket_alias_turns_under_enforce_user_param_follow_the_turns_own_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="ws-alias-turn-user-param-key", aliases={"fast": "managed-group"}),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        monkeypatch.setattr(ps, "general_settings", {"enforce_user_param": True})
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=managed-group") as websocket:
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "one", "user": "end-user-1"})
+                with_user: Final = next(
+                    kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS
+                )
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "two"})
+                without_user: Final = websocket.receive_json()
+            upstream_calls: Final = len(transport.calls)
+
+        assert with_user == "response.completed"
+        assert without_user["type"] == "error"
+        assert without_user["status"] == 401
+        assert "'user' param not passed in" in without_user["error"]["message"]
+        assert upstream_calls == 1
+
+    def test_managed_websocket_turns_naming_the_opening_alias_run_the_checks_http_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="ws-opening-alias-user-param-key", aliases={"fast": "managed-group"}),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        monkeypatch.setattr(ps, "general_settings", {"enforce_user_param": True})
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "one"})
+                without_user: Final = websocket.receive_json()
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "two", "user": "end-user-1"})
+                with_user: Final = next(
+                    kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS
+                )
+            upstream_calls: Final = len(transport.calls)
+
+        assert without_user["type"] == "error"
+        assert without_user["status"] == 401
+        assert with_user == "response.completed"
+        assert upstream_calls == 1
+
+    def test_managed_websocket_router_alias_moved_to_another_group_mid_socket_stops_counting_as_the_sockets_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.router_api import ChangeSet
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=managed-group") as websocket:
+                before_edit: Final = _turn_ending(websocket, "router-alias", "one")
+                ps.llm_router.apply(ChangeSet(settings={"model_group_alias": {"router-alias": "managed-backup"}}))
+                after_edit: Final = _turn_ending(websocket, "router-alias", "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert before_edit == "response.completed"
+        assert after_edit == "error"
+        assert sent_models == ["claude-sonnet-5-6"]
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
@@ -3866,6 +4539,63 @@ class TestResponsesWSFirstFrameModelAuth:
 
         assert refused.value.status_code == 403
         assert json.loads(owned.frame) == json.loads(frame)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_refuses_another_users_managed_file_and_maps_the_owners(self, nested: bool):
+        import base64
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.models.managed_files import LiteLLM_ManagedFileTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-by-user-a;target_model_names,gemini-a,gemini-b"
+                b";llm_output_file_id,gs://bucket/on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        stored: Final = LiteLLM_ManagedFileTable(
+            unified_file_id=file_id,
+            model_mappings={"deployment-a": "gs://bucket/on-a", "deployment-b": "gs://bucket/on-b"},
+            flat_model_file_ids=["gs://bucket/on-a", "gs://bucket/on-b"],
+            created_by="user-a",
+        )
+        hook: Final = PROXY_LiteLLMManagedFiles(
+            DualCache(),
+            prisma_client=SimpleNamespace(
+                db=SimpleNamespace(litellm_managedfiletable=SimpleNamespace(find_first=AsyncMock(return_value=stored)))
+            ),
+        )
+        body: Final = {
+            "input": [{"role": "user", "content": [{"type": "input_file", "file_id": file_id}]}],
+        }
+        frame: Final = json.dumps(
+            {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+        )
+
+        def guard_for(user_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gemini-b", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id=user_id),
+                proxy_logging_obj,
+                MagicMock(),
+                managed_files=lambda: hook,
+            )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard_for("user-b")(frame)
+        owned = await guard_for("user-a")(frame)
+
+        assert refused.value.status_code == 403
+        assert owned.model_file_id_mapping == {file_id: stored.model_mappings}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])
@@ -5790,6 +6520,7 @@ class TestResponsesWSFirstFrameModelAuth:
             request=request,
             request_data={"model": "gpt-4o-mini"},
             route="/v1/responses",
+            sub_call=False,
         )
 
     @pytest.mark.asyncio
@@ -6267,6 +6998,122 @@ def test_cursor_chat_completions_input_body_answers_with_the_upstream_usage_cost
     assert response.status_code == 200, response.text
     assert response.json()["usage"].get("cost") == upstream_cost, response.text
     assert billed.usage.cost == 0.25
+
+
+_CURSOR_UPSTREAM: Final = "https://openrouter.example/api/v1"
+
+
+class _ProviderStreamThatGeneratesUntilClosed(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        created: Final = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "gen-cursor-cut",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "deepseek/deepseek-r1-0528",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+        delta: Final = {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_cursor_cut",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Once upon a time",
+        }
+        for event in (created, delta):
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        await self.closed.wait()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+async def _hang_up_after_the_first_chunk(path: str, body: Mapping[str, object]) -> None:
+    hung_up: Final = asyncio.Event()
+    request_messages: Final = iter([{"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}])
+
+    async def receive() -> Mapping[str, object]:
+        next_message: Final = next(request_messages, None)
+        if next_message is not None:
+            return next_message
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, object]) -> None:
+        if message["type"] == "http.response.body" and b"data:" in cast(bytes, message.get("body", b"")):
+            hung_up.set()
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"authorization", b"Bearer <API_KEY>")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        },
+        receive,
+        send,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_stream_the_client_hangs_up_on_closes_the_provider_stream_at_the_hang_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "r1-0528-openrouter",
+                    "litellm_params": {
+                        "model": "openrouter/deepseek/deepseek-r1-0528",
+                        "api_base": _CURSOR_UPSTREAM,
+                        "api_key": "fixture-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    provider_stream: Final = _ProviderStreamThatGeneratesUntilClosed()
+    with respx.mock(assert_all_called=True) as transport:
+        transport.post(_CURSOR_UPSTREAM + "/responses").mock(
+            return_value=httpx.Response(200, stream=provider_stream, headers={"content-type": "text/event-stream"})
+        )
+        await _hang_up_after_the_first_chunk(
+            "/cursor/chat/completions",
+            {"model": "r1-0528-openrouter", "input": [{"role": "user", "content": "tell me a story"}], "stream": True},
+        )
+
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(provider_stream.closed.wait(), timeout=5)
+
+    assert provider_stream.closed.is_set(), "the provider keeps generating while its stream stays open"
 
 
 def test_cursor_models_route_delegates_to_model_list():
