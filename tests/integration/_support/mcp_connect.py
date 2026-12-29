@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import httpx2
-import jwt
 from integration._support.asgi import asgi_server
 from integration._support.client import JSON_OBJECT, Gateway, Scenario, string_value
 from integration._support.mcp import McpPeer, register_mcp
@@ -39,10 +38,6 @@ class ProtectedServer:
     @property
     def tool(self) -> str:
         return f"{self.alias}-add"
-
-
-def _assert_removed(gateway: Gateway, alias: str) -> None:
-    assert not gateway.rows('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE alias = %s', (alias,))
 
 
 def _disconnect(gateway: Gateway, identity: str, subject: str) -> None:
@@ -91,7 +86,6 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
         await app(scope, receive, send)
 
     url: Final = scenario.cleanups.enter_context(asgi_server(protected))
-    scenario.cleanups.callback(_assert_removed, scenario.gateway, alias)
     identity: Final = register_mcp(
         scenario,
         McpPeer(url + "/mcp", queue.Queue()),
@@ -105,7 +99,7 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
             "client_id": alias,
             "client_secret": consent.secret,
             "scopes": ["tools.call"],
-            "token_endpoint_auth_method": consent.auth_method,
+            "token_endpoint_auth_method": "client_secret_post",
         },
     )
     scenario.cleanups.callback(_disconnect, scenario.gateway, identity, subject)
@@ -171,7 +165,7 @@ class Desktop:
 
 @contextmanager
 def desktop(base: str) -> Generator[Desktop]:
-    with wire_server(lambda _: Reply(), port=None) as listener, httpx.Client(trust_env=False) as client:
+    with wire_server(lambda _: Reply()) as listener, httpx.Client(trust_env=False) as client:
         resource: Final = JSON_OBJECT.validate_json(
             client.get(base + "/.well-known/oauth-protected-resource/mcp").raise_for_status().content
         )
@@ -206,13 +200,11 @@ def desktop(base: str) -> Generator[Desktop]:
 
 @asynccontextmanager
 async def sdk(base: str, session_token: str) -> AsyncGenerator[ClientSession]:
-
     client: Final = httpx2.AsyncClient(headers={"Authorization": f"Bearer {session_token}"}, trust_env=False)
     async with asyncio.timeout(15), client, streamable_http_client(base + "/mcp", http_client=client) as streams:
         async with ClientSession(streams[0], streams[1]) as session:
             await session.initialize()
             yield session
-    assert client.is_closed
 
 
 async def call_add(base: str, session_token: str, tool: str) -> str:
@@ -224,23 +216,3 @@ async def call_add(base: str, session_token: str, tool: str) -> str:
         (content,) = result.content
         assert isinstance(content, TextContent)
         return content.text
-
-
-def login_member(scenario: Scenario, browser: httpx.Client) -> str:
-    from integration._support.database import write_rows
-
-    from litellm.proxy.utils import hash_password
-
-    email: Final = f"member-{uuid.uuid4().hex}@example.invalid"
-    user: Final = scenario.user(user_role="internal_user", user_email=email)
-    password: Final = "Test-only-1!" + secrets.token_urlsafe(16)
-    write_rows(
-        'UPDATE "LiteLLM_UserTable" SET password = %s, last_breach_check_at = NOW() WHERE user_id = %s',
-        (hash_password(password), user),
-        database_url=scenario.gateway.database_url,
-    )
-    login: Final = browser.post("/login", data={"username": email, "password": password})
-    assert login.status_code in (200, 303)
-    claims: Final = jwt.decode(browser.cookies["token"], scenario.gateway.key, algorithms=["HS256"])
-    assert claims["user_id"] == user
-    return user

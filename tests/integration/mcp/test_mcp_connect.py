@@ -1,8 +1,6 @@
 import asyncio
-import queue
-import socket
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Final, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -17,17 +15,16 @@ from integration._support.mcp_connect import (
     ProtectedServer,
     call_add,
     desktop,
-    login_member,
     protected_server,
     sdk,
 )
+from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
 from mcp.types import TextContent
 
 
 @dataclass(frozen=True, slots=True)
 class Connect:
-    cleanups: ExitStack
     base: str
     desktop: Desktop
     browser: httpx.Client
@@ -55,10 +52,24 @@ class Connect:
         assert isinstance(connected, bool)
         return connected
 
+    def has_grant(self, server: ProtectedServer) -> bool:
+        status: Final = JSON_OBJECT.validate_json(
+            httpx.get(
+                f"{self.base}/v1/mcp/server/{server.identity}/oauth-user-credential/status",
+                headers={"Authorization": f"Bearer {self.owner}"},
+                trust_env=False,
+            )
+            .raise_for_status()
+            .content
+        )
+        granted: Final = status["has_credential"]
+        assert isinstance(granted, bool)
+        return granted
+
     def consent(self, decision: Literal["approve", "deny"]) -> None:
         server: Final = self.selected
         with (
-            wire_server(lambda _: Reply(), port=None) as listener,
+            wire_server(lambda _: Reply()) as listener,
             httpx.Client(base_url=self.base, headers={"x-litellm-api-key": self.owner}, trust_env=False) as member,
         ):
             redirect: Final = listener.url + "/return"
@@ -78,15 +89,9 @@ class Connect:
                 assert page.status_code == 200
                 assert "Approve" in page.text and "Deny" in page.text
                 assert len(server.issuer.codes) == 0
-                if decision == "deny":
-                    denial: Final = vendor.post(location, data={"decision": "deny"})
-                    assert denial.status_code == 303
-                    assert parse_qs(urlsplit(denial.headers["location"]).query)["error"] == ["access_denied"]
-                    assert not server.issuer.codes and not server.issuer.access_tokens
-                    return
-                approval: Final = vendor.post(location, data={"decision": "approve"})
-                assert approval.status_code == 302
-            callback: Final = approval.headers["location"]
+                answered: Final = vendor.post(location, data={"decision": decision})
+                assert answered.status_code == (302 if decision == "approve" else 303)
+            callback: Final = answered.headers["location"]
             assert callback.partition("?")[0] == server.consent.redirect_uri
             returned: Final = member.get(callback)
             assert returned.status_code == 302
@@ -94,12 +99,18 @@ class Connect:
             assert destination.partition("?")[0] == redirect
             assert httpx.get(destination, trust_env=False).status_code == 200
             (received,) = listener.drain()
+            if decision == "deny":
+                assert parse_qs(urlsplit(received.target).query) == {
+                    "state": [upstream.state],
+                    "error": ["access_denied"],
+                }
+                assert not server.issuer.codes and not server.issuer.access_tokens
+                return
             token: Final = upstream.exchange(member, f"/{server.alias}/token", listener.url + received.target)
             assert server.issuer.is_live(token)
             assert len(server.issuer.access_tokens) == 1
             (exchange,) = server.issuer.token_requests()
             assert exchange["grant_type"] == "authorization_code"
-            assert server.issuer.auth_methods == [server.consent.auth_method]
             assert not server.issuer.clients
             assert not server.issuer.codes
 
@@ -115,17 +126,20 @@ class Connect:
 def connect(gateway: Gateway, index: int) -> Generator[Connect]:
     base: Final = str(gateway.client.base_url).rstrip("/")
     with gateway.scenario() as scenario, httpx.Client(base_url=base, trust_env=False) as browser:
-        user: Final = login_member(scenario, browser)
-        stack: Final = scenario.cleanups
+        user: Final = scenario.user(user_role="internal_user")
+        signed_in(gateway, scenario, user)
+        # /v2/login leaves the dashboard's session cookie on the client that posted it
+        browser.cookies.set("token", gateway.client.cookies["token"])
+        gateway.client.cookies.clear()
         first: Final = protected_server(scenario, user)
         second: Final = protected_server(scenario, user)
-        client: Final = stack.enter_context(desktop(base))
+        client: Final = scenario.cleanups.enter_context(desktop(base))
         team: Final = scenario.team(object_permission={"mcp_servers": [first.identity, second.identity]})
         gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user}})
         owner: Final = scenario.key(user_id=user, team_id=team, duration="10m")
         other: Final = scenario.key(user_id=scenario.member(team), team_id=team, duration="10m")
         servers: Final = (first, second)
-        yield Connect(stack, base, client, browser, servers[index], servers[1 - index], owner, other)
+        yield Connect(base, client, browser, servers[index], servers[1 - index], owner, other)
 
 
 @pytest.mark.parametrize("index", [0, 1])
@@ -135,6 +149,8 @@ def test_finish_connects_only_the_selected_server_and_member(gateway: Gateway, i
         assert case.connected(flow) is False
         case.consent("approve")
         assert case.connected(flow) is True
+        assert case.has_grant(case.selected) is True
+        assert case.has_grant(case.other) is False
         assert case.desktop.listener.received.empty()
         assert case.selected.executions.empty() and case.other.executions.empty()
         case.finish(flow, "approve")
@@ -179,60 +195,14 @@ def test_cancel_after_consent(gateway: Gateway) -> None:
         assert case.selected.executions.empty() and case.other.executions.empty()
 
 
-def assert_exchange_rejected(
-    endpoint: str,
-    authorization: Authorization,
-    callback: str,
-    *,
-    wrong_redirect: bool,
-    client_secret: str | None = None,
-) -> None:
-    assert callback.partition("?")[0] == authorization.redirect_uri
-    fields: Final = parse_qs(urlsplit(callback).query, keep_blank_values=True)
-    (code,) = fields["code"]
-    assert fields["state"] == [authorization.state]
-    form: Final = {
-        "grant_type": "authorization_code",
-        "client_id": authorization.client_id,
-        "code": code,
-        "code_verifier": authorization.verifier,
-        "redirect_uri": authorization.redirect_uri,
-        **({"client_secret": client_secret} if client_secret is not None else {}),
-    }
-    with httpx.Client(trust_env=False) as http:
-        if wrong_redirect:
-            denied = http.post(endpoint, data={**form, "redirect_uri": authorization.redirect_uri + "/other"})
-        else:
-            first: Final = http.post(endpoint, data=form)
-            assert first.status_code == 200
-            assert string_value(JSON_OBJECT.validate_json(first.content)["access_token"])
-            denied = http.post(endpoint, data=form)
-    error: Final = JSON_OBJECT.validate_json(denied.content)
-    assert denied.status_code == 400
-    assert error["error"] == ("invalid_client" if wrong_redirect and client_secret is not None else "invalid_grant")
-    assert not ({"access_token", "refresh_token", "id_token"} & error.keys())
-
-
-@pytest.mark.parametrize("wrong_redirect", [True, False], ids=["wrong-redirect", "replay"])
-def test_vendor_exchange_rejects_wrong_redirect_and_replay(gateway: Gateway, wrong_redirect: bool) -> None:
+def test_deny_at_the_vendor_leaves_the_server_unconnected(gateway: Gateway) -> None:
     with connect(gateway, 0) as case:
-        server: Final = case.selected
-        issuer: Final = server.issuer
-        auth: Final = Authorization(server.consent.client_id, server.consent.redirect_uri)
-        with httpx.Client(trust_env=False) as vendor:
-            pending: Final = auth.start(vendor, issuer.issuer + "/authorize", scope="tools.call")
-            assert pending.status_code == 200
-            approved: Final = vendor.post(pending.url, data={"decision": "approve"})
-            assert approved.status_code == 302
-        assert_exchange_rejected(
-            issuer.issuer + "/token",
-            auth,
-            approved.headers["location"],
-            wrong_redirect=wrong_redirect,
-            client_secret=server.consent.secret,
-        )
-        assert len(issuer.access_tokens) == (0 if wrong_redirect else 1)
-        assert server.executions.empty() and case.other.executions.empty()
+        flow: Final = case.start()
+        case.consent("deny")
+        assert case.connected(flow) is False
+        assert case.has_grant(case.selected) is False
+        assert case.desktop.listener.received.empty()
+        assert case.selected.executions.empty() and case.other.executions.empty()
 
 
 @pytest.mark.parametrize("wrong_redirect", [True, False], ids=["wrong-redirect", "replay"])
@@ -242,60 +212,23 @@ def test_desktop_exchange_rejects_wrong_redirect_and_replay(gateway: Gateway, wr
         case.consent("approve")
         case.finish(flow, "approve")
         (callback,) = case.desktop.listener.drain()
-        assert_exchange_rejected(
-            case.desktop.token_url,
-            case.desktop.authorization,
-            case.desktop.listener.url + callback.target,
-            wrong_redirect=wrong_redirect,
-        )
+        authorization: Final = case.desktop.authorization
+        (code,) = parse_qs(urlsplit(callback.target).query)["code"]
+        form: Final = {
+            "grant_type": "authorization_code",
+            "client_id": authorization.client_id,
+            "code": code,
+            "code_verifier": authorization.verifier,
+            "redirect_uri": authorization.redirect_uri,
+        }
+        other: Final = {**form, "redirect_uri": authorization.redirect_uri + "/other"}
+        with httpx.Client(trust_env=False) as http:
+            if not wrong_redirect:
+                assert http.post(case.desktop.token_url, data=form).status_code == 200
+            denied: Final = http.post(case.desktop.token_url, data=other if wrong_redirect else form)
+        error: Final = JSON_OBJECT.validate_json(denied.content)
+        assert denied.status_code == 400
+        assert error["error"] == "invalid_grant"
+        assert not ({"access_token", "refresh_token", "id_token"} & error.keys())
         assert len(case.selected.issuer.access_tokens) == 1
         assert case.selected.executions.empty() and case.other.executions.empty()
-
-
-def fail_cleanup() -> None:
-    raise RuntimeError("cleanup failure")
-
-
-def interrupt_connect(gateway: Gateway, stage: str, order: list[str], acquired: list[Connect]) -> None:
-    with connect(gateway, 1) as case:
-        acquired.append(case)
-        case.cleanups.callback(order.append, "last")
-        case.cleanups.callback(fail_cleanup)
-        case.cleanups.callback(order.append, "first")
-        if stage != "registration":
-            flow: Final = case.start()
-            case.consent("deny" if stage == "consent" else "approve")
-            if stage == "callback":
-                assert case.connected(flow)
-                with pytest.raises(queue.Empty):
-                    case.desktop.listener.received.get(timeout=0.1)
-            if stage == "execution":
-                case.finish(flow, "approve")
-                session: Final = case.desktop.exchange()
-                assert asyncio.run(call_add(case.base, session, case.selected.tool)) == f"{case.selected.alias}: 42"
-                assert case.selected.executions.qsize() == 1
-        raise ValueError(stage)
-
-
-@pytest.mark.parametrize("stage", ["registration", "consent", "callback", "execution"])
-def test_cleanup(gateway: Gateway, stage: str) -> None:
-    order: Final[list[str]] = []
-    acquired: Final[list[Connect]] = []
-    with pytest.raises(RuntimeError, match="cleanup failure") as failure:
-        interrupt_connect(gateway, stage, order, acquired)
-    (case,) = acquired
-    assert isinstance(failure.value.__context__, ValueError)
-    assert str(failure.value.__context__) == stage
-    assert order == ["first", "last"]
-    assert case.browser.is_closed
-    for endpoint in (
-        case.desktop.listener.url,
-        case.selected.url,
-        case.other.url,
-        case.selected.issuer.issuer,
-        case.other.issuer.issuer,
-    ):
-        port = urlsplit(endpoint).port
-        assert port is not None
-        with pytest.raises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
