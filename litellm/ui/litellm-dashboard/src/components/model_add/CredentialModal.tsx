@@ -28,6 +28,7 @@ import {
   type CredentialSubmission,
 } from "./credential_form_helpers";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import ClaudeSubscriptionCommand from "./ClaudeSubscriptionCommand";
 import FederationFields from "./FederationFields";
 import InternalIssuerJwks from "./InternalIssuerJwks";
 import { DEFAULT_IDENTITY_SOURCE, inferIdentitySource, type IdentitySourceId } from "./anthropic_federation";
@@ -284,6 +285,10 @@ export default function CredentialModal({
                     </SelectContent>
                   </Select>
                 </div>
+              )}
+
+              {selection.authMethod === "claude_subscription" && (
+                <ClaudeSubscriptionCommand existingCredential={existingCredential} />
               )}
 
               {selection.authMethod === "claude_subscription_per_user" ? (
