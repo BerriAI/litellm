@@ -2,6 +2,8 @@
 
 - Reuse Anthropic Messages shaping, reasoning translation, and history cleanup
 - Use Tencent credentials and endpoints, and strip billing system blocks
+- Read the key from the call, then `TENCENT_API_KEY`, then `litellm.api_key`, and never from Anthropic's variables
+- Send no `anthropic-beta`, since Python's beta config has no Tencent column
 - Accept a root, versioned base, chat endpoint, or complete Messages endpoint
 
 # references

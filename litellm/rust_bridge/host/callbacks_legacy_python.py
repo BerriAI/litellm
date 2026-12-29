@@ -342,6 +342,17 @@ def record_response(
     details["response_headers"] = dict(response.headers)
 
 
+def _states_its_cost(logger: Logging) -> bool:
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
+
+    response: Final[object] = logger.model_call_details.get("httpx_response")
+    if not isinstance(response, httpx.Response):
+        return False
+    stated: Final = {RESPONSE_COST_HEADER: response.headers.get("x-litellm-response-cost")}
+    return get_response_cost_from_hidden_params({"additional_headers": stated}) is not None
+
+
 def record_route_cost(
     logger: Logging,
     receipt: RustReceipt | None,
@@ -350,9 +361,12 @@ def record_route_cost(
     vertex_location: str | None,
 ) -> None:
     """Stores the price the Rust route settled, with its breakdown, so the call's logging bills it unrepriced. No
-    receipt yet means a stream the route prices once its usage is final."""
+    receipt yet means a stream the route prices once its usage is final. A message body whose provider stated its cost
+    in a response header is left to `completion_cost`, which bills that figure. Python bills a stream on its usage."""
     if receipt is None:
         logger.record_route_metering()
+        return
+    if not logger.route_prices_call and _states_its_cost(logger):
         return
     from litellm.cost.shared.rust_pricing import store_receipt_breakdown
 
