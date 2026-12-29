@@ -33,6 +33,13 @@ from tests.integration._support import process as process_support
 from tests.integration._support.async_server import LoopbackServer
 from tests.integration._support.budget import case_timeout_seconds
 from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.database import (
+    PUSH_SCHEMA,
+    SCHEMA_TEMPLATE_VARIABLE,
+    read_rows,
+    scratch_database,
+    schema_template,
+)
 from tests.integration._support.database_relay import (
     DatabaseRelay,
     DroppedConnectionRelay,
@@ -897,12 +904,36 @@ def test_a_failure_is_readable_on_disk_while_the_run_is_still_going_and_survives
                 )
                 assert run.poll() is None, "the probe run ended before it could be killed"
             finally:
-                os.killpg(run.pid, signal.SIGKILL)
+                process_support.kill_run(run)
             printed, _ = run.communicate(timeout=30)
         assert not (tmp_path / "junit.xml").exists()
         assert f"=== FAILED {probe.relative_to(root)}::test_fails_first (call) ===" in failures, failures
         assert "probe failure detail" in failures, failures
         assert "probe failure detail" in printed, printed
+
+
+def test_a_database_copied_from_the_schema_template_already_has_the_pushed_schema_and_its_triggers() -> None:
+    root: Final = Path(__file__).resolve().parents[3]
+    tables: Final = "SELECT count(*) AS total FROM information_schema.tables WHERE table_schema='public' AND 'x'=%s"
+    triggers: Final = "SELECT count(*) AS total FROM pg_trigger WHERE NOT tgisinternal AND 'x'=%s"
+    with scratch_database("pushed") as pushed, schema_template(root, os.environ) as template:
+        subprocess.run(
+            (sys.executable, "-P", "-c", PUSH_SCHEMA),
+            cwd=root,
+            env={**os.environ, "DATABASE_URL": pushed},
+            check=True,
+            timeout=NESTED_RUN_SECONDS,
+        )
+        with scratch_database("copied", template=template) as copied:
+            expected: Final = [read_rows(query, ("x",), database_url=pushed) for query in (tables, triggers)]
+            assert [read_rows(query, ("x",), database_url=copied) for query in (tables, triggers)] == expected
+            assert all(int(str(rows[0]["total"])) > 0 for rows in expected), expected
+    assert process_support.pushed_schema_template(
+        process_support.DB_PUSH, {SCHEMA_TEMPLATE_VARIABLE: template}
+    ) == template
+    assert process_support.pushed_schema_template(
+        process_support.MIGRATE_DEPLOY, {SCHEMA_TEMPLATE_VARIABLE: template}
+    ) is None
 
 
 def test_a_run_past_its_deadline_stops_between_cases_and_still_writes_junit_and_the_unfinished_cases(
