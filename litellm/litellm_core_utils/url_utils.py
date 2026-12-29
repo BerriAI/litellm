@@ -411,16 +411,19 @@ def validate_url(url: str) -> tuple[str, str]:
         SSRFError: If the URL scheme is invalid or the hostname resolves
             to a private/internal IP address.
     """
-    parsed: Final = urlparse(url)
+    try:
+        parsed: Final = urlparse(url)
+        hostname: Final = parsed.hostname
+        port: Final = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid URL: {exc}") from exc
 
     if parsed.scheme not in _ALLOWED_SCHEMES:
         raise SSRFError(f"URL scheme '{parsed.scheme}' is not allowed")
 
-    hostname: Final = parsed.hostname
     if not hostname:
         raise SSRFError("URL has no hostname")
 
-    port: Final = parsed.port
     default_port: Final = _default_port_for_scheme(parsed.scheme)
     effective_port: Final = port if port is not None else default_port
     try:
@@ -538,8 +541,13 @@ def assert_same_origin(candidate_url: str, expected_url: str) -> None:
     and reflecting host info would be a secondary leak of operator
     infrastructure details.
     """
-    candidate: Final = urlparse(candidate_url)
-    expected: Final = urlparse(expected_url)
+    try:
+        candidate: Final = urlparse(candidate_url)
+        expected: Final = urlparse(expected_url)
+        candidate_port_value: Final = candidate.port
+        expected_port_value: Final = expected.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid URL: {exc}") from exc
 
     if candidate.scheme not in _ALLOWED_SCHEMES:
         raise SSRFError("URL scheme is not allowed")
@@ -553,8 +561,8 @@ def assert_same_origin(candidate_url: str, expected_url: str) -> None:
         raise SSRFError("Origin mismatch on host")
 
     default_port: Final = 443 if candidate.scheme == "https" else 80
-    candidate_port: Final = candidate.port if candidate.port is not None else default_port
-    expected_port: Final = expected.port if expected.port is not None else default_port
+    candidate_port: Final = candidate_port_value if candidate_port_value is not None else default_port
+    expected_port: Final = expected_port_value if expected_port_value is not None else default_port
     if candidate_port != expected_port:
         raise SSRFError("Origin mismatch on port")
 
