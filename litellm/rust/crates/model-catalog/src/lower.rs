@@ -193,8 +193,11 @@ fn token_tier_bands(wire: &EntryWire) -> Vec<TierBand> {
         .collect()
 }
 
-/// A flat text token price, copied into each tier band that reads it. A banded flat price stays
-/// out of a tiered row, which takes its bands from the tiers
+/// A flat text token price, put in each tier band that reads it unless the band below already
+/// supplies it, since a band without a price for a meter reads the highest band below that has one,
+/// and quote treats a first-band price differently (a zero output there borrows the image rate). A
+/// tier price in between makes the band below supply that tier's price instead. A banded flat price
+/// stays out of a tiered row, which takes its bands from the tiers
 fn flat_price_in_bands(flat: &FlatPrice, bands: &[TierBand]) -> Vec<FlatPrice> {
     let Some(side) = text_side(&flat.flat) else {
         return vec![flat.clone()];
@@ -204,10 +207,16 @@ fn flat_price_in_bands(flat: &FlatPrice, bands: &[TierBand]) -> Vec<FlatPrice> {
     }
     bands
         .iter()
-        .filter(|tier| tier.reads_flat(&flat.flat, side))
-        .map(|tier| FlatPrice {
+        .scan(false, |supplied_below, tier| {
+            let reads = tier.reads_flat(&flat.flat, side);
+            let copied = reads && !*supplied_below;
+            *supplied_below = reads || (*supplied_below && !tier.billed.contains(&flat.flat.meter));
+            Some(copied.then_some(tier.band))
+        })
+        .flatten()
+        .map(|band| FlatPrice {
             flat: FlatKey {
-                band: tier.band,
+                band,
                 ..flat.flat.clone()
             },
             ..flat.clone()
@@ -873,6 +882,7 @@ fn schedule(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<Schedule>
 
 #[cfg(test)]
 mod tests {
+    use litellm_cost::call::CallContext;
     use litellm_cost::price::{Channel, ServiceTier};
     use litellm_cost::schedule::{UtcWindow, Weekday};
     use rstest::rstest;
@@ -1266,31 +1276,84 @@ mod tests {
         );
     }
 
+    fn quoted(billed: &BilledPrices, prompt_tokens: u64, meters: &[Meter]) -> Vec<Option<f64>> {
+        let call = CallContext {
+            tier: ServiceTier::Standard,
+            channel: Channel::Online,
+            residency: None,
+            fedramp_endpoint: false,
+            non_global_endpoint: false,
+            speed: None,
+            inference_geo: None,
+            completion_window: None,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            overlay: None,
+        };
+        let quote = billed.for_prompt(prompt_tokens).quote(&call, prompt_tokens);
+        meters
+            .iter()
+            .map(|meter| quote.rate(meter).map(|rate| rate.unit_price.get()))
+            .collect()
+    }
+
     #[rstest]
-    fn a_cache_price_in_one_tier_leaves_the_flat_cache_price_in_the_others() {
-        use ServiceTier::Standard;
-        let second = Band::over_prompt_tokens(200_000);
+    #[case::first_band(1_000, [8e-7, 3.2e-6, 2e-7, 8e-7, 3.2e-6])]
+    #[case::second_band(300_000, [8e-7, 3.2e-6, 1e-7, 8e-7, 3.2e-6])]
+    fn a_cache_price_in_one_tier_leaves_the_flat_cache_price_in_the_others(
+        #[case] prompt_tokens: u64,
+        #[case] expected: [f64; 5],
+    ) {
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 8e-7,
+            "output_cost_per_token": 3.2e-6,
+            "cache_read_input_token_cost": 2e-7,
+            "tiered_pricing": [
+                {"range": [0, 200000], "input_cost_per_token_priority": 1e-6},
+                {"range": [200000, 1000000], "input_cost_per_token_priority": 2e-6, "cache_read_input_token_cost": 1e-7}
+            ]
+        }));
 
         assert_eq!(
-            billed(json!({
-                "input_cost_per_token": 8e-7,
-                "output_cost_per_token": 3.2e-6,
-                "cache_read_input_token_cost": 2e-7,
-                "tiered_pricing": [
-                    {"range": [0, 200000], "input_cost_per_token_priority": 1e-6},
-                    {"range": [200000, 1000000], "input_cost_per_token_priority": 2e-6, "cache_read_input_token_cost": 1e-7}
-                ]
-            })),
-            [
-                (TEXT_INPUT, Standard, Band::Base, 8e-7),
-                (TEXT_INPUT, Standard, second, 8e-7),
-                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
-                (TEXT_OUTPUT, Standard, second, 3.2e-6),
-                (REASONING, Standard, second, 3.2e-6),
-                (CACHE_READ, Standard, Band::Base, 2e-7),
-                (CACHE_READ, Standard, second, 1e-7),
-                (CACHE_WRITE, Standard, second, 8e-7),
+            quoted(
+                &billed,
+                prompt_tokens,
+                &[TEXT_INPUT, TEXT_OUTPUT, CACHE_READ, CACHE_WRITE, REASONING]
+            ),
+            expected.map(Some)
+        );
+    }
+
+    #[rstest]
+    #[case::tier_band(1_000, [1e-6, 1e-6, 2e-6])]
+    #[case::flat_band(300_000, [8e-7, 3e-7, 3.2e-6])]
+    fn a_band_above_a_tier_band_reads_every_flat_price_the_tier_leaves_unpriced(
+        #[case] prompt_tokens: u64,
+        #[case] expected: [f64; 3],
+    ) {
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 8e-7,
+            "output_cost_per_token": 3.2e-6,
+            "explicit_cache_read_input_token_cost": 3e-7,
+            "tiered_pricing": [
+                {"range": [0, 200000], "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                {"range": [200000, 1000000], "input_cost_per_token_priority": 3e-6}
             ]
+        }));
+
+        assert_eq!(
+            quoted(
+                &billed,
+                prompt_tokens,
+                &[
+                    TEXT_INPUT,
+                    Meter::CacheRead {
+                        kind: TokenKind::Text,
+                        mode: CacheReadMode::Explicit
+                    },
+                    REASONING
+                ]
+            ),
+            expected.map(Some)
         );
     }
 
