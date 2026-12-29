@@ -197,12 +197,13 @@ def test_a_bridged_stream_whose_completed_event_has_no_output_is_logged(rig: _Ri
             "model": "answers-without-output",
             "max_tokens": 64,
             "stream": True,
-            "messages": [{"role": "user", "content": "made-up prompt"}],
+            "messages": [{"role": "user", "content": f"made-up-prompt-{uuid.uuid4().hex}"}],
         },
         headers=headers,
     )
     assert response.status_code == 200, response.text
     assert "answered without output" in response.text
+    assert tuple(request.target for request in rig.provider.drain()) == ("/v1/responses",)
 
     assert len(eventually(rig.logged, bool, seconds=30)) == 1
     _ = spend_row(response.headers["x-litellm-call-id"])
