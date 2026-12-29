@@ -54,11 +54,27 @@ const RESPONSE_STREAM_EXCEPTION_STATUSES: [(&str, u16); 6] = [
     ("serviceUnavailableException", 503),
 ];
 
-/// An error Python's Bedrock stream decoder hits: botocore's `EventStreamBuffer` parser errors,
-/// which end the stream as a 502 naming the class, plus `json.loads` failing on an event payload
-/// and the chunk parser's `pop` on a payload that is not a JSON object, which it raises as they are.
+/// What Python's Bedrock stream decoder raises as it is for an event payload it cannot read:
+/// `json.loads` failing on it, and the chunk parser's `pop` on one that is not a JSON object.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum BedrockStreamRaise {
+pub enum BedrockChunkRaise {
+    /// `fault` is absent for a document `json.loads` reads and Rust cannot hold.
+    #[error("Bedrock event payload is not JSON: {text}")]
+    InvalidJson {
+        text: String,
+        fault: Option<python_json::DecodeFault>,
+    },
+    #[error("Bedrock chunk is not a JSON object: {json}")]
+    NotAnObject { json: String },
+}
+
+pub(crate) fn chunk_error(raise: BedrockChunkRaise) -> Error {
+    Error::InvalidResponse(ErrorDetail::failed("Bedrock event stream", raise))
+}
+
+/// A parser error of botocore's `EventStreamBuffer`, which ends the stream as a 502 naming the class.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+enum BedrockStreamRaise {
     #[error("Checksum mismatch: expected 0x{expected:08x}, calculated 0x{calculated:08x}")]
     ChecksumMismatch { expected: u32, calculated: u32 },
     #[error("Header length of {0} exceeded the maximum of {MAX_HEADERS_BYTES}")]
@@ -67,10 +83,6 @@ pub enum BedrockStreamRaise {
     InvalidPayloadLength(i64),
     #[error("Duplicate header present: \"{0}\"")]
     DuplicateHeader(String),
-    #[error("Bedrock event payload is not JSON: {0}")]
-    InvalidJson(String),
-    #[error("Bedrock chunk is not a JSON object: {0}")]
-    NotAnObject(String),
 }
 
 impl BedrockStreamRaise {
@@ -80,14 +92,8 @@ impl BedrockStreamRaise {
             Self::InvalidHeadersLength(_) => "InvalidHeadersLength",
             Self::InvalidPayloadLength(_) => "InvalidPayloadLength",
             Self::DuplicateHeader(_) => "DuplicateHeader",
-            Self::InvalidJson(_) => "InvalidJson",
-            Self::NotAnObject(_) => "NotAnObject",
         }
     }
-}
-
-pub(crate) fn stream_error(raise: BedrockStreamRaise) -> Error {
-    Error::InvalidResponse(ErrorDetail::failed("Bedrock event stream", raise))
 }
 
 /// Port of Python's `EventStreamTally`.
@@ -396,8 +402,15 @@ fn parse_message_from_response(
     text.filter(|text| !text.is_empty())
         .map(|text| {
             let text = String::from_utf8_lossy(&text);
-            python_json::loads(&text)
-                .map_err(|_| stream_error(BedrockStreamRaise::InvalidJson(text.into_owned())))
+            python_json::loads(&text).map_err(|error| {
+                chunk_error(BedrockChunkRaise::InvalidJson {
+                    fault: match error {
+                        litellm_python_compat::Error::InvalidJson(fault) => Some(fault),
+                        _ => None,
+                    },
+                    text: text.into_owned(),
+                })
+            })
         })
         .transpose()
 }

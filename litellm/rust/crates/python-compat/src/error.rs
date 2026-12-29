@@ -1,4 +1,4 @@
-use crate::MAX_DEPTH;
+use crate::{MAX_DEPTH, json::DecodeFault};
 
 /// A failure to read or write a Python format. Messages quote CPython's own wording where
 /// the Python side raises (`TypeError`, `ValueError`), so callers can log them as is.
@@ -6,8 +6,10 @@ use crate::MAX_DEPTH;
 pub enum Error {
     #[error("malformed Python literal at byte {0}")]
     InvalidLiteral(usize),
-    #[error("malformed JSON at byte {0}")]
-    InvalidJson(usize),
+    #[error("malformed JSON: {0}")]
+    InvalidJson(DecodeFault),
+    #[error("lone surrogate in a JSON string")]
+    LoneSurrogate,
     #[error("unhashable type: '{0}'")]
     Unhashable(&'static str),
     #[error("value nests deeper than {MAX_DEPTH} levels")]
