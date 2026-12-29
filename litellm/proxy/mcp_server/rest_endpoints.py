@@ -382,7 +382,7 @@ if MCP_AVAILABLE:
             handle_mcp_tool_call,
             handle_mcp_tool_search,
             handle_skill_search,
-            reject_non_object_tool_arguments,
+            non_object_tool_arguments_error,
         )
         from litellm.proxy.proxy_server import general_settings, proxy_config, proxy_logging_obj
 
@@ -391,7 +391,9 @@ if MCP_AVAILABLE:
                 status_code=403,
                 detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
             )
-        reject_non_object_tool_arguments(data.get("arguments"))
+        arguments_error: Final = non_object_tool_arguments_error(data.get("arguments"))
+        if arguments_error is not None:
+            raise arguments_error
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
         if tool_name == AGENT_SEARCH_TOOL_NAME:
             return await handle_agent_search(
@@ -1381,7 +1383,7 @@ if MCP_AVAILABLE:
         logging_obj: "LiteLLMLoggingObj | None",
         guardrail_auth: UserAPIKeyAuth,
     ) -> "tuple[CallToolResult | InputRequiredResult, datetime]":
-        from litellm.proxy.mcp_server.tool_search import reject_non_object_tool_arguments
+        from litellm.proxy.mcp_server.tool_search import non_object_tool_arguments_error
 
         (
             mcp_auth_header,
@@ -1412,7 +1414,9 @@ if MCP_AVAILABLE:
             if target_server is not None and target_server.auth_type in _CLIENT_FORWARDED_TOKEN_AUTH_TYPES
             else None
         )
-        reject_non_object_tool_arguments(tool_arguments)
+        arguments_error: Final = non_object_tool_arguments_error(tool_arguments)
+        if arguments_error is not None:
+            raise arguments_error
         tool_start_time: Final = datetime.now()
         executed: Final = await execute_mcp_tool(
             name=tool_name,
