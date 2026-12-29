@@ -9414,7 +9414,23 @@ async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_resu
     assert logged.errors == ()
 
 
-def test_sync_cache_hit_span_reports_the_same_request_model_as_the_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+def _llm_span_models(span_exporter: InMemorySpanExporter) -> list[tuple[object, object, object]]:
+    return sorted(
+        (
+            (
+                span.attributes.get("litellm.cache_hit"),
+                span.attributes.get("gen_ai.response.cached"),
+                span.attributes.get("gen_ai.request.model"),
+            )
+            for span in span_exporter.get_finished_spans()
+            if "litellm.cache_hit" in (span.attributes or {})
+        ),
+        key=str,
+    )
+
+
+@pytest.fixture
+def cached_otel_spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
     from litellm.caching.caching import Cache
 
     span_exporter: Final = InMemorySpanExporter()
@@ -9425,26 +9441,34 @@ def test_sync_cache_hit_span_reports_the_same_request_model_as_the_miss(monkeypa
     monkeypatch.setattr(litellm, "input_callback", [])
     monkeypatch.setattr(litellm, "callbacks", [OpenTelemetry(tracer_provider=provider)])
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    return span_exporter
 
-    def llm_spans() -> list[tuple[object, object, object]]:
-        return sorted(
-            (
-                (
-                    span.attributes.get("litellm.cache_hit"),
-                    span.attributes.get("gen_ai.response.cached"),
-                    span.attributes.get("gen_ai.request.model"),
-                )
-                for span in span_exporter.get_finished_spans()
-                if "litellm.cache_hit" in (span.attributes or {})
-            ),
-            key=str,
-        )
 
+def test_sync_cache_hit_span_reports_the_same_request_model_as_the_miss(
+    cached_otel_spans: InMemorySpanExporter,
+) -> None:
     for _ in range(2):
         litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="x")
 
     deadline: Final = time.monotonic() + 10
-    while len(llm_spans()) < 2 and time.monotonic() < deadline:
+    while len(_llm_span_models(cached_otel_spans)) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
 
-    assert llm_spans() == [(False, None, "gpt-4o-mini"), (True, True, "gpt-4o-mini")]
+    assert _llm_span_models(cached_otel_spans) == [(False, None, "gpt-4o-mini"), (True, True, "gpt-4o-mini")]
+
+
+@pytest.mark.asyncio
+async def test_async_cache_hit_span_keeps_a_model_name_that_starts_with_its_provider(
+    cached_otel_spans: InMemorySpanExporter,
+) -> None:
+    for _ in range(2):
+        await litellm.acompletion(
+            model="openrouter/openrouter/auto", messages=[{"role": "user", "content": "hi"}], mock_response="x"
+        )
+        await asyncio.sleep(0.5)
+
+    deadline: Final = time.monotonic() + 10
+    while len(_llm_span_models(cached_otel_spans)) < 2 and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+    assert _llm_span_models(cached_otel_spans) == [(False, None, "openrouter/auto"), (True, True, "openrouter/auto")]

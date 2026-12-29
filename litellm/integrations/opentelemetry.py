@@ -387,13 +387,16 @@ _resolve_metric_attribute_filter = resolve_metric_attribute_filter
 
 
 def _request_model(kwargs: Mapping[str, object]) -> str | None:
-    """A sync cache hit is logged as ``<provider>/<model>`` while the miss and the
-    async hit are logged as ``<model>``, so the hit drops that prefix."""
+    """The sync cache-hit path logs ``<provider>/<model>`` while the miss and the
+    async hit log ``<model>``, so a sync hit drops that prefix."""
     request_model: Final = as_str(kwargs.get("model"))
     if not request_model or (as_str_mapping(kwargs.get("standard_logging_object")) or {}).get("cache_hit") is not True:
         return request_model
-    provider: Final = as_str((as_str_mapping(kwargs.get("litellm_params")) or {}).get("custom_llm_provider"))
-    return request_model.removeprefix(f"{provider}/") if provider else request_model
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    provider: Final = as_str(litellm_params.get("custom_llm_provider"))
+    if litellm_params.get("acompletion") is not False or not provider:
+        return request_model
+    return request_model.removeprefix(f"{provider}/")
 
 
 def _provider_label(custom_llm_provider: object) -> str | None:
