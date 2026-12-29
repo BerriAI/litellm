@@ -104,8 +104,11 @@ class RespRedis:
         self._store(key, float(value))
         return b"+OK\r\n"
 
-    def _set_max(self, key: str, spend: str) -> bytes:
+    def _set_max(self, keys: Sequence[str], spend: str) -> bytes:
+        key: Final = keys[0]
         current: Final = self.values.get(key)
+        if any(fence in self.values for fence in keys[1:]):
+            return _bulk(current)
         if current is None or current < float(spend):
             self._store(key, float(spend))
             return _bulk(float(spend))
@@ -158,7 +161,8 @@ class RespRedis:
             case "SET":
                 return self._set(args[0], args[1], args[2:])
             case "EVAL" if SET_MAX_SCRIPT_MARKER in args[0]:
-                return self._set_max(args[2], args[3])
+                key_count: Final = int(args[1])
+                return self._set_max(args[2 : 2 + key_count], args[2 + key_count])
             case "EVAL":
                 return b"-ERR script not emulated by the test\r\n"
             case _:

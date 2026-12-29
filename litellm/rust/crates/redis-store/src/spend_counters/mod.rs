@@ -399,11 +399,18 @@ impl SpendCounters {
                 })
             })?);
         };
-        let fenced = match client.sibling_key(&key, RESET_FENCE) {
-            Some(fence) => client
-                .send(commands::get::<Vec<u8>>(&fence))
-                .await?
-                .is_some(),
+        let pipeline = RedisBatch::pipelined(client.clone());
+        let written = pipeline.add(commands::set_nx(
+            &key,
+            spend.to_json(),
+            self.ttl(*default_ttl),
+        ));
+        let fence = client
+            .sibling_key(&key, RESET_FENCE)
+            .map(|fence| pipeline.add(commands::get::<Vec<u8>>(&fence)));
+        let won = written.resolve().await?;
+        let fenced = match fence {
+            Some(fence) => fence.resolve().await?.is_some(),
             None => false,
         };
         let ttl = if fenced {
@@ -411,10 +418,10 @@ impl SpendCounters {
         } else {
             self.ttl(*default_ttl)
         };
-        let current = if client
-            .send(commands::set_nx(&key, spend.to_json(), ttl))
-            .await?
-        {
+        if won && fenced {
+            client.send(commands::expire(&key, ttl)).await?;
+        }
+        let current = if won {
             spend
         } else {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
