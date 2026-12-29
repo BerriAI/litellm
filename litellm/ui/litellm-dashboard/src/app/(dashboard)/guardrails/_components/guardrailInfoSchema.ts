@@ -3,6 +3,7 @@ import { z } from "zod";
 import { guardrail_provider_map } from "./guardrail_info_helpers";
 import {
   isBlankGuardrailValue,
+  validateLlmJudgeFields,
   validateOptionalParams,
   validateProviderFields,
   type GuardrailProviderParamsMap,
@@ -22,6 +23,11 @@ export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t
         path: ["guardrail_name"],
         message: t("guardrails.info.settings.nameRequired"),
       });
+    }
+
+    if (guardrailProvider === "llm_as_a_judge") {
+      validateLlmJudgeFields(values, t, ctx);
+      return;
     }
 
     if (!guardrailProvider || guardrailProvider === "tool_permission" || !providerParams) {

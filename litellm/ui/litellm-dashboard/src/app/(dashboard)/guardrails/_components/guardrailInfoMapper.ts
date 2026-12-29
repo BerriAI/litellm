@@ -1,4 +1,4 @@
-import { asText, readRecord, type GuardrailFormValues } from "./GuardrailFormField";
+import { asText, readRecord, type GuardrailCriterion, type GuardrailFormValues } from "./GuardrailFormField";
 import {
   getLoggingOnlyScopeUpdate,
   guardrail_provider_map,
@@ -14,7 +14,7 @@ import {
 } from "./guardrail_info_helpers";
 import { formatContentFilterDataForAPI } from "./content_filter/ContentFilterManager";
 import type { ToolPermissionConfig } from "./tool_permission/ToolPermissionRulesEditor";
-import type { GuardrailProviderParamsMap } from "./guardrailFormValidation";
+import { toStoredCriteria, type GuardrailProviderParamsMap } from "./guardrailFormValidation";
 
 interface ContentFilterSnapshot {
   patterns: any[];
@@ -74,6 +74,35 @@ const runningParams = (storedParams: Record<string, unknown>): Record<string, un
   return { ...storedParams, ...Object.fromEntries(nestedParams) };
 };
 
+const isLlmJudge = (storedParams: Record<string, unknown> | undefined): boolean =>
+  storedParams?.guardrail === "llm_as_a_judge";
+
+const llmJudgeFormValues = (storedParams: Record<string, unknown> | undefined): GuardrailFormValues =>
+  isLlmJudge(storedParams)
+    ? {
+        judge_model: storedParams?.judge_model,
+        overall_threshold: storedParams?.overall_threshold,
+        on_failure: storedParams?.on_failure,
+        criteria: (storedParams?.criteria as GuardrailCriterion[] | null | undefined) ?? [],
+      }
+    : {};
+
+export const llmJudgeUpdate = (
+  values: GuardrailFormValues,
+  storedParams: Record<string, unknown> | undefined,
+): Record<string, unknown> => {
+  if (!isLlmJudge(storedParams)) return {};
+  const edited = {
+    judge_model: values.judge_model,
+    overall_threshold: values.overall_threshold,
+    on_failure: values.on_failure,
+    criteria: toStoredCriteria(values.criteria ?? []),
+  };
+  return Object.fromEntries(
+    Object.entries(edited).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(storedParams?.[name])),
+  );
+};
+
 const blankToNull = (value: unknown): unknown => (value === undefined || value === "" ? null : value);
 
 export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValues => {
@@ -87,6 +116,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     skip_tool_message_choice: skipToolMessageToChoice(storedParams?.skip_tool_message_in_guardrail),
     stream_scope_by_mode: streamScopeByModeFromConfig(storedParams?.stream_scope, toModeArray(storedParams?.mode)),
     guardrail_info: guardrailData.guardrail_info ? JSON.stringify(guardrailData.guardrail_info, null, 2) : "",
+    ...llmJudgeFormValues(storedParams),
   };
   if (!storedParams?.optional_params) {
     return values;
@@ -237,6 +267,8 @@ export const buildGuardrailUpdatePayload = ({
       updateData.litellm_params.violation_message_template = currentMessage || null;
     }
   }
+
+  Object.assign(updateData.litellm_params, llmJudgeUpdate(values, guardrailData.litellm_params));
 
   const currentProvider = Object.keys(guardrail_provider_map).find(
     (key) => guardrail_provider_map[key] === guardrailData.litellm_params?.guardrail,

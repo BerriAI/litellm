@@ -9,6 +9,7 @@ vi.mock("@/components/networking", () => ({
   getGuardrailInfo: vi.fn(),
   getGuardrailUISettings: vi.fn(),
   getGuardrailProviderSpecificParams: vi.fn(),
+  modelAvailableCall: vi.fn(),
   updateGuardrailCall: vi.fn(),
 }));
 
@@ -109,4 +110,39 @@ it("keeps a value typed before the page's own field list arrives", async () => {
   fireEvent.change(input, { target: { value: "9" } });
   await act(async () => pageList.resolve(providerParams));
   expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
+});
+
+it("opens a saved LLM-as-a-Judge guardrail with its settings and saves only what the admin changed", async () => {
+  const providerParams = { llm_as_a_judge: { ui_friendly_name: "LiteLLM LLM as a Judge" } };
+  populateGuardrailProviderMap(providerParams);
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue(providerParams);
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-new" }] });
+  const criterion = { name: "Politeness", weight: 100, description: "The response is polite." };
+  const judgeParams = {
+    guardrail: "llm_as_a_judge",
+    mode: "post_call",
+    judge_model: "judge-stored",
+    overall_threshold: 80,
+    on_failure: "block",
+    criteria: [criterion],
+  };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue({ ...stored({}), litellm_params: judgeParams });
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+
+  expect(await screen.findByLabelText(/Judge Model/)).toHaveValue("judge-stored");
+  expect(screen.getByDisplayValue("Politeness")).toBeInTheDocument();
+  expect(screen.getByDisplayValue("The response is polite.")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText(/Minimum Score/), { target: { value: "70" } });
+  fireEvent.change(screen.getByDisplayValue("The response is polite."), { target: { value: "No insults." } });
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { overall_threshold: 70, criteria: [{ ...criterion, description: "No insults." }] },
+  });
 });
