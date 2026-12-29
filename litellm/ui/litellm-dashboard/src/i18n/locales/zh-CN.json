@@ -5551,7 +5551,7 @@
       },
       "globalScope": "全局（*）",
       "defaultBadge": "默认",
-      "defaultHint": "仅在没有非默认关联匹配时应用",
+      "defaultHint": "仅在同一钩子上没有非默认关联匹配时应用",
       "configHint": "配置关联定义在配置文件中，无法在控制台中删除。",
       "actions": {
         "open": "打开关联操作菜单",
@@ -5701,7 +5701,7 @@
         "priorityDescription": "可选。留空保留默认顺序：全局、团队、密钥、标签、模型。",
         "priorityPlaceholder": "例如 10",
         "default": "默认（兜底）",
-        "defaultHint": "仅在没有其他非默认关联匹配请求时，才应用默认关联。",
+        "defaultHint": "仅在同一钩子上没有其他非默认关联匹配请求时，才应用默认关联。若策略的所有护栏都是其流水线的步骤且只在流水线的模式上运行，则该策略只在该模式上运行。其他策略视为在所有钩子上运行，因此匹配时会跳过所有钩子上的默认关联。",
         "defaultDescription": "用于所有人默认使用的护栏，除非其选择其他关联。"
       },
       "scopeTypes": {
@@ -5744,7 +5744,7 @@
       "keyCount_other": "{{count}} 个密钥",
       "teamCount_one": "{{count}} 个团队",
       "teamCount_other": "{{count}} 个团队",
-      "defaultNote": "默认关联仅用于未匹配任何非默认关联的请求，因此实际影响的请求可能更少。",
+      "defaultNote": "默认关联仅用于在同一钩子上未匹配任何非默认关联的请求，因此实际影响的请求可能更少。",
       "sampleKeys": "密钥",
       "sampleTeams": "团队",
       "more": "以及另外 {{remaining}} 个…"
@@ -18091,6 +18091,8 @@
         "memberRemoveFailed": "移除团队成员失败，请重试",
         "settingsUpdated": "团队设置已更新",
         "invalidSecretManagerJson": "密钥管理器设置不是有效的 JSON，请检查格式",
+        "reenterMaskedSecret": "此修改会发送已遮蔽的密钥管理器凭据。请重新输入该凭据后再保存",
+        "nullMetadataValue": "无法为此团队保存元数据中新增的 null。请移除该字段或填写一个值",
         "invalidPerModelEstimatesJson": "各模型预计输出 Token 配置不是有效的 JSON，请检查格式",
         "adminEditingDisabledTitle": "此代理不允许团队管理员编辑团队设置",
         "adminEditingDisabledDescription": "请联系代理管理员，在“设置 > UI > 团队管理员可编辑字段”中启用可编辑项。"

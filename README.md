@@ -6,16 +6,16 @@
         </p>
         <p align="center">Open Source AI Gateway for 100+ LLMs. Self-hosted. Enterprise-ready. Call any LLM in OpenAI format.</p>
         <p align="center">
-        <a href="https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=run-locally" target="_blank"><img src="./.github/run-locally.png" alt="Run Locally" height="40"></a>
-        <a href="https://docs.litellm.ai/docs/proxy/deploy/terraform?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=deploy-aws#aws" target="_blank"><img src="./.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
-        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="./.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=run-locally" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/run-locally.png" alt="Run Locally" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/deploy/terraform?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=deploy-aws#aws" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
+        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
         </p>
         <p align="center">
         <a href="https://railway.com/deploy/RhvhdC?referralCode=7mRv9K&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="30"></a>
         <a href="https://render.com/deploy?repo=https://github.com/BerriAI/litellm&amp;blueprintPath=litellm/deploy/render/render.yaml" target="_blank" rel="nofollow"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="30"></a>
         </p>
     </p>
-<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=proxy-docs" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/enterprise?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=hosted-proxy#hosted-litellm-proxy" target="_blank"> Hosted Proxy</a> | <a href="https://www.litellm.ai/enterprise?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=enterprise-tier" target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=website" target="_blank">Website</a></h4>
+<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=proxy-docs" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/python_sdk?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=python-sdk" target="_blank">Python SDK</a> | <a href="https://www.litellm.ai/enterprise?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=enterprise-tier" target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=website" target="_blank">Website</a></h4>
 <p align="center"><b>English</b> | <a href="./.github/README_zh.md">简体中文</a> | <a href="./.github/README_ja.md">日本語</a></p>
 <h4 align="center">
     <a href="https://pypi.org/project/litellm/" target="_blank">
@@ -105,17 +105,38 @@ points, or bundled dashboard. Install one SDK distribution per environment becau
 `litellm` and `litellm-core` own overlapping Python files. Use `litellm` for the
 proxy, CLI, and optional extras
 
-Build and install core from this checkout while its release integration is pending:
+To build core from this checkout, use Git, `uv`, and a Rust toolchain.
+Install both wheels in a fresh environment.
 
 ```shell
-python litellm/scripts/build_core_distribution.py --out-dir dist/core
-python -m pip install dist/core/litellm_core-*.whl
+uv build --package litellm-runtime --out-dir dist/runtime
+uv build litellm/packaging/litellm-core --out-dir dist/core
+python -m pip install dist/runtime/litellm_runtime-*.whl dist/core/litellm_core-*.whl
 ```
 
-The builder requires Git, `uv` and the Rust build toolchain. It reads the release version
-from the root `pyproject.toml`, leaves source files unchanged, and produces a wheel
-and a self-contained sdist in `dist/core`. Run installation in a fresh environment
-without `litellm`
+Both SDKs pin the same version of `litellm-runtime` as their own release.
+The runtime wheel contains the native extension. The SDK wheels are pure Python.
+For development, `uv sync --frozen` rebuilds the local runtime when Rust or the
+model catalog changes. Python edits take effect without reinstalling.
+For pip development, install both projects from the repository root and rerun
+the command after changing Rust or the catalog.
+
+```shell
+python -m pip install -e . -e ./litellm/packaging/litellm-runtime
+```
+
+Both editable and release builds keep the same runtime pin. With only
+`pip install -e .`, pip looks for that version in the environment or on the
+index and can miss local Rust changes.
+
+For a prerelease, use pip or uv 0.13.10 or newer. Older uv versions can skip
+the matching runtime when a stable release is available. If that happens,
+request both packages explicitly with the same version. For core, replace
+`litellm` with `litellm-core`.
+
+```shell
+uv pip install "litellm==$VERSION" "litellm-runtime==$VERSION"
+```
 
 ```python
 from litellm import completion
