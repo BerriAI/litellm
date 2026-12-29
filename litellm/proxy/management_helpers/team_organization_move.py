@@ -24,16 +24,16 @@ WITH moved AS (
         settings_updated_at = (NOW() AT TIME ZONE 'UTC')
     WHERE team_id = $1 AND organization_id = $2::text
     RETURNING token
+), affected AS (
+    SELECT token FROM moved
+    UNION ALL
+    SELECT token FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND organization_id IS NULL
 )
-SELECT token FROM moved
+SELECT token FROM affected
 UNION ALL
-SELECT token FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND organization_id IS NULL
-"""
-
-_ROTATED_TOKENS_SQL: Final = """
-SELECT rotated.token FROM "LiteLLM_DeprecatedVerificationToken" AS rotated
-JOIN "LiteLLM_VerificationToken" AS current ON current.token = rotated.active_token_id
-WHERE current.team_id = $1
+SELECT token FROM "LiteLLM_DeprecatedVerificationToken"
+WHERE revoke_at > (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 hour'
+  AND active_token_id IN (SELECT token FROM affected)
 """
 
 
@@ -53,7 +53,7 @@ _TeamOrganizations: Final = TypeAdapter(tuple[_TeamOrganization, ...])
 _KeyTokens: Final = TypeAdapter(tuple[_KeyToken, ...])
 
 
-class _RawQueries(Protocol):
+class _MoveTx(Protocol):
     async def query_raw(self, query: str, *args: object) -> object: ...
 
 
@@ -77,10 +77,11 @@ class TeamOrganizationMoved:
 
 
 async def move_team_keys(
-    tx: _RawQueries, team_id: str, change: TeamOrganizationChange
+    tx: _MoveTx, team_id: str, change: TeamOrganizationChange
 ) -> tuple[str, ...] | TeamOrganizationMoved:
-    """Moves the keys that store the team's organization and returns every key whose effective organization changes,
-    which includes keys that store none, since auth caches the team's organization for them.
+    """Moves the keys that store the team's organization and returns every token auth may have cached with it, which
+    includes keys that store none, since auth caches the team's organization for them, and the previous tokens of
+    rotated keys that are in their grace period, or left it so recently that auth may still have them cached.
 
     Rows are locked organization first, then team, then keys, as the budget reset and the model rename lock them. The
     keys are locked by their own statement so that the update sees a key that was rotated while this waited for it.
@@ -96,10 +97,3 @@ async def move_team_keys(
     _ = await tx.query_raw(_LOCK_KEYS_SQL, team_id, current)
     rows: Final = await tx.query_raw(_MOVE_KEYS_SQL, team_id, current, change.organization_id)
     return tuple(row.token for row in _KeyTokens.validate_python(rows))
-
-
-async def rotated_key_tokens(database: _RawQueries, team_id: str) -> tuple[str, ...]:
-    """The previous tokens of the team's rotated keys, which auth caches separately while their grace period lasts."""
-    return tuple(
-        row.token for row in _KeyTokens.validate_python(await database.query_raw(_ROTATED_TOKENS_SQL, team_id))
-    )
