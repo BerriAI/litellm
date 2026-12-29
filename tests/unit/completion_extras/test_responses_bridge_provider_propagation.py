@@ -1,4 +1,5 @@
 import itertools
+import json
 from datetime import datetime
 from typing import Final
 from unittest.mock import patch
@@ -224,3 +225,58 @@ async def test_async_bridged_call_is_sent_through_the_callers_client(bridged_req
 
     assert [(request.url.host, request.url.path.endswith("/responses")) for request in sent] == [("127.0.0.1", True)]
     assert response.choices[0].message.content == "hi 1"
+
+
+_AZURE_RESPONSES_REPLY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1700000000,
+    "status": "completed",
+    "model": "gpt-5.4-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        pytest.param({"azure_ad_token": "entra-token"}, id="azure_ad_token"),
+        pytest.param({"azure_ad_token_provider": lambda: "entra-token"}, id="azure_ad_token_provider"),
+        pytest.param(
+            {"azure_ad_token": "entra-token", "extra_body": {"azure_ad_token": "entra-token", "custom_key": "kept"}},
+            id="azure_ad_token_beside_a_custom_extra_body_key",
+        ),
+    ],
+)
+@respx.mock
+def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(credentials: dict[str, object]) -> None:
+    route: Final = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+    )
+
+    litellm.completion(
+        model="azure/responses/gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://example.openai.azure.com",
+        api_version="2025-04-01-preview",
+        **credentials,
+    )
+
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    expected_extra: Final = {"custom_key": "kept"} if "extra_body" in credentials else {}
+    assert request.headers["authorization"] == "Bearer entra-token", dict(request.headers)
+    assert body == {
+        "model": "gpt-5.4-mini",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        **expected_extra,
+    }, body
