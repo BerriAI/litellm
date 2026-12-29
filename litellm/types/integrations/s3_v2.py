@@ -11,8 +11,8 @@ S3PartitionGranularity = Literal["day", "hour"]
 class OrgS3Destination(BaseModel):
     """The ``s3_callback_params`` an organization may set for its own request logs.
 
-    Object layout, encryption, endpoint, and base credentials always come from the proxy's own
-    ``s3_callback_params``. The bucket and region become part of the upload host.
+    Object layout, endpoint, and base credentials always come from the proxy's own ``s3_callback_params``, and so does
+    encryption, except for its KMS key. The bucket and region become part of the upload host.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
