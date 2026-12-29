@@ -18163,6 +18163,8 @@ async def test_authorization_servers_load_from_config_and_database_and_reach_the
         "https://",
         "https://login.example.com/as?tenant=a",
         "https://login.example.com/as#frag",
+        "https://auth.example.com:abc",
+        "https://auth.example.com:99999",
     ],
 )
 async def test_config_and_api_reject_an_invalid_authorization_server_url(invalid, config_only_mcp_manager_factory):

@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import LitellmUserRoles, NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsProxyAdmin, Permission
-from litellm.proxy.mcp_server.role_write_rules import add_needs, edit_needs
+from litellm.proxy.mcp_server.role_write_rules import add_needs, edit_needs, gateway_only
 from litellm.proxy.mcp_server.role_writes import prepare_role_edit
 
 LIMITS: Final = Permission.MCP_SERVER_LIMITS_UPDATE
@@ -200,3 +200,15 @@ def test_adding_a_plain_remote_server_takes_only_the_create_permission() -> None
     )
 
     assert add_needs(sent) == NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))
+
+
+def test_authorization_servers_keeps_role_connection_edits_on_stored_server() -> None:
+    stored: Final = LiteLLM_MCPServerTable(
+        server_id="s",
+        transport="http",
+        auth_type="none",
+        authorization_servers=("https://login.example.com/oauth2/front-end",),
+    )
+
+    assert not gateway_only(stored)
+    assert edit_needs(frozenset({"timeout"}), stored=stored, merged=stored) is None

@@ -173,7 +173,14 @@ MCPTokenEndpointAuthMethod = Literal["client_secret_basic", "client_secret_post"
 
 
 def _validate_authorization_server_url(value: str) -> str:
-    parts: Final = urlsplit(value)
+    try:
+        parts: Final = urlsplit(value)
+        _ = parts.port
+    except ValueError as err:
+        raise ValueError(
+            "authorization_servers entries must be absolute http(s) URLs with no query string or fragment "
+            f"(got {value!r})."
+        ) from err
     is_http_url: Final = parts.scheme in ("http", "https") and bool(parts.hostname)
     if not is_http_url or parts.query or parts.fragment:
         raise ValueError(
