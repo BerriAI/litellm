@@ -4974,23 +4974,26 @@ _ANTHROPIC_CALLER_KEY: Final = "caller-" + "credential"
 
 
 async def _call_anthropic(entry_point: str) -> None:
-    request: Final[dict[str, Any]] = {
-        "model": "anthropic/claude-sonnet-4-5",
-        "messages": [{"role": "user", "content": "Hello"}],
-        "api_key": _ANTHROPIC_CALLER_KEY,
-        "max_tokens": 16,
-        "num_retries": 0,
-    }
+    model: Final = "anthropic/claude-sonnet-4-5"
+    messages: Final = [{"role": "user", "content": "Hello"}]
     if entry_point == "completion":
-        litellm.completion(**request)
+        litellm.completion(model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0)
     elif entry_point == "completion_stream":
-        litellm.completion(**request, stream=True)
+        litellm.completion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0, stream=True
+        )
     elif entry_point == "acompletion":
-        await litellm.acompletion(**request)
+        await litellm.acompletion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0
+        )
     elif entry_point == "acompletion_stream":
-        await litellm.acompletion(**request, stream=True)
+        await litellm.acompletion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0, stream=True
+        )
     else:
-        await python_anthropic_messages.anthropic_messages(**request)
+        await python_anthropic_messages.anthropic_messages(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0
+        )
 
 
 @pytest.mark.parametrize(
