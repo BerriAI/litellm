@@ -1913,8 +1913,15 @@ async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_
             },
             b"/model/global.openai.gpt-6-sol/converse",
         ),
+        (
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "which day?"}, {"type": ["custom_note"], "note": "field-value"}],
+            },
+            b"/model/global.openai.gpt-6-sol/converse",
+        ),
     ],
-    ids=["text", "unknown", "video_url"],
+    ids=["text", "unknown", "video_url", "type_is_a_list"],
 )
 async def test_a_content_part_the_responses_bridge_has_no_shape_for_keeps_converse(
     local_cost_map, fake_aws_env, history, path

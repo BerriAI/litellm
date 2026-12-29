@@ -2030,7 +2030,8 @@ _CONTENT_PARTS: Final = TypeAdapter(tuple[object, ...])
 
 def _is_a_part_the_responses_bridge_carries(part: object) -> bool:
     fields: Final = as_str_mapping(part)
-    return fields is None or fields.get("type") in _CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES
+    part_type: Final = None if fields is None else fields.get("type")
+    return fields is None or (isinstance(part_type, str) and part_type in _CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES)
 
 
 def _holds_only_parts_the_responses_bridge_carries(message: object) -> bool:
