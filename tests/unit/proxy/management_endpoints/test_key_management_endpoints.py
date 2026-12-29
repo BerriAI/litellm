@@ -17249,7 +17249,8 @@ _LINKED_BUDGETS: Final = MappingProxyType(
         "daily": LiteLLM_BudgetTable(
             budget_id="daily", model_max_budget={"model-a": {"budget_limit": 10, "time_period": "1d"}}
         ),
-        "total": LiteLLM_BudgetTable(budget_id="total", max_budget=10, soft_budget=5, budget_duration="1d"),
+        "total": LiteLLM_BudgetTable(budget_id="total", max_budget=10, budget_duration="1d"),
+        "uncapped": LiteLLM_BudgetTable(budget_id="uncapped", soft_budget=5, rpm_limit=50),
     }
 )
 
@@ -17393,18 +17394,25 @@ _DAILY_BUDGET: Final = MappingProxyType({"budget_limits": [{"budget_duration": "
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stored", [_DAILY_BUDGET, MappingProxyType({"budget_id": "daily"})], ids=["own_budget", "linked_budget"]
+    "stored",
+    [
+        _DAILY_BUDGET,
+        MappingProxyType({"max_budget": 10}),
+        MappingProxyType({"budget_id": "daily"}),
+        MappingProxyType({"budget_id": "total"}),
+    ],
+    ids=["own_daily_budget", "own_total_budget", "linked_daily_budget", "linked_total_budget"],
 )
-async def test_member_cannot_restart_an_ownerless_keys_budget_by_rotating_it(stored: Mapping[str, object]) -> None:
+async def test_member_cannot_reset_an_ownerless_keys_budget_by_rotating_it(stored: Mapping[str, object]) -> None:
     with pytest.raises(ProxyException) as exc:
         await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
     assert exc.value.code == "403"
-    assert "starts over when the key is regenerated" in exc.value.message
+    assert "that regenerating could reset" in exc.value.message
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget_id", ["total", "deleted"])
-async def test_member_rotates_an_ownerless_key_whose_linked_budget_carries_over(budget_id: str) -> None:
+@pytest.mark.parametrize("budget_id", ["uncapped", "deleted"])
+async def test_member_rotates_an_ownerless_key_whose_linked_budget_caps_no_spend(budget_id: str) -> None:
     stored: Final = MappingProxyType({"budget_id": budget_id})
     written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
     assert written["token"] not in ("hashed-shared", None)
@@ -17412,9 +17420,7 @@ async def test_member_rotates_an_ownerless_key_whose_linked_budget_carries_over(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller, key_owner", [("team-admin", None), ("member", "member")])
-async def test_team_admins_and_owners_still_rotate_a_key_whose_budget_starts_over(
-    caller: str, key_owner: str | None
-) -> None:
+async def test_team_admins_and_owners_still_rotate_a_key_with_a_budget(caller: str, key_owner: str | None) -> None:
     written: Final = await _regenerate_team_key(caller, key_owner, ["/key/regenerate"], {}, _DAILY_BUDGET)
     assert written["token"] not in ("hashed-shared", None)
 

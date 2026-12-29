@@ -462,9 +462,7 @@ def test_regenerate_permission_lets_a_member_rotate_a_team_key_nobody_owns(gatew
     with gateway.scenario() as scenario:
         team: Final = scenario.team(team_member_permissions=["/key/regenerate"])
         member_key: Final = scenario.key(user_id=scenario.member(team))
-        shared: Final = _ownerless_team_key(
-            gateway, scenario, team, rpm_limit=50, max_budget=100, metadata={"owner": "team"}
-        )
+        shared: Final = _ownerless_team_key(gateway, scenario, team, rpm_limit=50, metadata={"owner": "team"})
         write_rows(
             'UPDATE "LiteLLM_VerificationToken" SET spend = 1.5 WHERE token = %s',
             (sha256(shared.encode()).hexdigest(),),
@@ -584,12 +582,21 @@ _DAILY_MODEL_BUDGET: Final[dict[str, JsonValue]] = {
     [
         ({"budget_limits": [{"budget_duration": "1d", "max_budget": 10}]}, None),
         ({"tpd_limit": 1000}, None),
+        ({"max_budget": 10}, None),
         ({}, _DAILY_MODEL_BUDGET),
         ({}, {"tpd_limit": 1000}),
+        ({}, {"max_budget": 10}),
     ],
-    ids=["daily_budget", "daily_tokens", "linked_per_model_budget", "linked_daily_tokens"],
+    ids=[
+        "daily_budget",
+        "daily_tokens",
+        "total_budget",
+        "linked_per_model_budget",
+        "linked_daily_tokens",
+        "linked_total_budget",
+    ],
 )
-def test_member_cannot_restart_an_ownerless_keys_limits_by_rotating_it(
+def test_member_cannot_reset_an_ownerless_keys_limits_by_rotating_it(
     gateway: Gateway, own: dict[str, JsonValue], linked: dict[str, JsonValue] | None
 ) -> None:
     with gateway.scenario() as scenario:
@@ -600,18 +607,18 @@ def test_member_cannot_restart_an_ownerless_keys_limits_by_rotating_it(
         shared: Final = _ownerless_team_key(gateway, scenario, team, **own, **budget)
         refused: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
         _refused(refused, 403)
-        assert "starts over when the key is regenerated" in refused.text
+        assert "that regenerating could reset" in refused.text
         assert _key_status(gateway, shared) == 200
         rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=team_admin_key)
         assert rotated.status_code == 200, rotated.text
         scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
 
 
-def test_member_rotates_an_ownerless_key_whose_linked_budget_carries_over(gateway: Gateway) -> None:
+def test_member_rotates_an_ownerless_key_whose_linked_budget_caps_no_spend(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         team: Final = scenario.team(team_member_permissions=["/key/regenerate"])
         member_key: Final = scenario.key(user_id=scenario.member(team))
-        budget: Final = scenario.budget(max_budget=10, budget_duration="1d")
+        budget: Final = scenario.budget(soft_budget=5, rpm_limit=50)
         shared: Final = _ownerless_team_key(gateway, scenario, team, budget_id=budget)
         rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
         assert rotated.status_code == 200, rotated.text

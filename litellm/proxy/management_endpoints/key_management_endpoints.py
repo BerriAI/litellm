@@ -757,8 +757,8 @@ async def _member_regenerate_denial(
     )
     if key_has_limits_that_restart_when_regenerated(key, linked_budget):
         return (
-            "This key has a budget or daily limit that starts over when the key is regenerated, so a team member "
-            "cannot regenerate it. Ask a team admin or proxy admin to regenerate it."
+            "This key has a budget or daily limit that regenerating could reset, so a team member cannot regenerate "
+            "it. Ask a team admin or proxy admin to regenerate it."
         )
     return None
 
