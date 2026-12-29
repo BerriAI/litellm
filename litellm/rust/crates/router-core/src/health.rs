@@ -613,7 +613,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         let deployment_cools = self
             .rule_cools(&deployment_rule, &deployment.id, fails)
             .await?
-            && !self.has_live_sibling(pod, &deployment.id).await?;
+            && !self.has_live_sibling(pod).await?;
         let pod_cools = match (pod, &pod_rule) {
             (Some(pod), Some(rule)) if !deployment_cools => {
                 self.rule_cools(rule, &pod.id, fails).await?
@@ -653,26 +653,22 @@ impl<'a, C: RouterCache> Health<'a, C> {
         })
     }
 
-    /// Another pod can still serve the deployment: one not cooling, unless this minute the
-    /// deployment answered nothing and that pod failed too.
-    async fn has_live_sibling(
-        &self,
-        pod: Option<&FailedPod>,
-        deployment_id: &str,
-    ) -> Result<bool, Error> {
+    /// Another pod can still serve the deployment: one not cooling that this minute either never
+    /// failed or answered more often than it failed. Like the deployment's own rule, this reads
+    /// the outcomes this worker saw, so a pod counts against the deployment only once this worker
+    /// has watched it fail; a pod it never saw fail keeps the deployment in rotation.
+    async fn has_live_sibling(&self, pod: Option<&FailedPod>) -> Result<bool, Error> {
         let Some(pod) = pod.filter(|pod| !pod.siblings.is_empty()) else {
             return Ok(false);
         };
         let cooling = self.active_cooldowns(&pod.siblings).await?;
-        let mut uncooled = pod
+        let uncooled = pod
             .siblings
             .iter()
             .filter(|sibling| !cooling.iter().any(|(id, _)| id == *sibling));
-        if self.outcomes_this_minute(deployment_id).await?.successes > 0 {
-            return Ok(uncooled.next().is_some());
-        }
         for sibling in uncooled {
-            if self.outcomes_this_minute(sibling).await?.fails == 0 {
+            let Outcomes { successes, fails } = self.outcomes_this_minute(sibling).await?;
+            if fails == 0 || successes > fails {
                 return Ok(true);
             }
         }
@@ -1593,6 +1589,8 @@ mod tests {
             Deployment::from_spec(deployment("a", serde_json::json!({"allowed_fails": 1})))
                 .unwrap();
         health.count_success("a").await.unwrap();
+        health.count_success(POD).await.unwrap();
+        health.count_success(POD).await.unwrap();
         let fail = |failure: AttemptError| {
             let (health, deployment) = (&health, &deployment);
             async move {
@@ -1621,23 +1619,27 @@ mod tests {
     const THIRD_POD: &str = "kubernetes_pod:vllm:8000:10.0.0.5";
 
     #[rstest]
-    #[case::another_pod_not_yet_tried(&[SIBLING], server_error(), 0, false)]
-    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], server_error(), 0, true)]
-    #[case::every_other_pod_failed_but_one_answered_earlier(&[SIBLING, THIRD_POD], server_error(), 1, false)]
-    #[case::every_other_pod_got_a_bad_request(&[SIBLING, THIRD_POD], failed(FailureKind::BadRequest, 400), 0, false)]
-    #[case::every_other_pod_hit_the_callers_own_rate_limit(&[SIBLING, THIRD_POD], failed(FailureKind::CallerCredentialRateLimit, 429), 0, false)]
+    #[case::another_pod_not_yet_tried(&[SIBLING], server_error(), 0, 0, false)]
+    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], server_error(), 0, 0, true)]
+    #[case::every_other_pod_failed_after_another_request_was_answered(&[SIBLING, THIRD_POD], server_error(), 1, 0, true)]
+    #[case::every_other_pod_failed_as_often_as_it_answered(&[SIBLING, THIRD_POD], server_error(), 2, 1, true)]
+    #[case::every_other_pod_answered_more_often_than_it_failed(&[SIBLING, THIRD_POD], server_error(), 4, 2, false)]
+    #[case::every_other_pod_got_a_bad_request(&[SIBLING, THIRD_POD], failed(FailureKind::BadRequest, 400), 0, 0, false)]
+    #[case::every_other_pod_hit_the_callers_own_rate_limit(&[SIBLING, THIRD_POD], failed(FailureKind::CallerCredentialRateLimit, 429), 0, 0, false)]
     #[case::every_other_pod_relayed_a_proxy_model_denial(
         &[SIBLING, THIRD_POD],
         AttemptError::from_provider(404, &proxy_denial("team_model_access_denied"), None),
         0,
+        0,
         false
     )]
-    #[case::every_other_pod_timed_out(&[SIBLING, THIRD_POD], failed(FailureKind::Timeout, 408), 0, true)]
+    #[case::every_other_pod_timed_out(&[SIBLING, THIRD_POD], failed(FailureKind::Timeout, 408), 0, 0, true)]
     #[tokio::test]
-    async fn a_pod_failure_cools_the_deployment_once_every_pod_failed_and_none_answered(
+    async fn a_pod_failure_cools_the_deployment_once_no_other_pod_is_answering(
         #[case] failed_siblings: &[&str],
         #[case] sibling_failure: AttemptError,
         #[case] deployment_successes: u32,
+        #[case] successes_per_sibling: u32,
         #[case] deployment_cooled: bool,
     ) {
         let cache = InMemoryRouterCache::default();
@@ -1647,6 +1649,9 @@ mod tests {
             health.count_success("a").await.unwrap();
         }
         for sibling in failed_siblings {
+            for _ in 0..successes_per_sibling {
+                health.count_success(sibling).await.unwrap();
+            }
             let mut failure = sibling_failure.clone();
             failure.pod = Some(Arc::new(FailedPod {
                 id: (*sibling).into(),

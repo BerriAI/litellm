@@ -402,9 +402,9 @@ def test_a_new_model_missing_from_the_launch_list_fails(
 ) -> None:
     unlisted: Final = _adding(key, _launch_list(), litellm_provider=provider, mode=mode)
     expected: Final = (
-        f"{key} is a new model that no launch test covers; add {name} to models in {guard.LAUNCH_MODELS_PATH} with "
-        "every provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave "
-        "neither empty"
+        f"{key} is a new model that this pull request does not launch test; add {name} to models in "
+        f"{guard.LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason "
+        "it cannot run there, and leave neither empty"
     )
     assert _failures(unlisted, base=LAUNCH_BASE, bot=bot) == (expected,)
     for empty in (json.dumps({"models": {name: []}}), json.dumps({"not_launched_here": {name: ""}})):
@@ -427,9 +427,19 @@ def test_repricing_a_model_that_predates_the_launch_list_needs_no_launch() -> No
     assert _failures(_snapshot(repriced, launch_models=_launch_list()), base=base) == ()
 
 
-def test_a_new_model_the_base_branch_already_lists_passes() -> None:
+def test_a_new_model_listed_by_an_earlier_pr_fails_because_its_row_was_never_tested() -> None:
+    listed: Final = _launch_list(models=("claude-new",))
+    base: Final = _snapshot(BASE_MAP, launch_models=listed)
+    head: Final = _adding("claude-new", listed, litellm_provider="anthropic")
+    assert len(_failures(head, base=base, merged=head)) == 1
+    branched_before: Final = _adding("claude-new", _launch_list(), litellm_provider="anthropic")
+    assert len(_failures(branched_before, base=LAUNCH_BASE, merged=head)) == 1
+
+
+def test_a_new_model_the_base_branch_already_excuses_passes() -> None:
     head: Final = _adding("claude-new", _launch_list(), litellm_provider="anthropic")
-    merged: Final = _adding("claude-new", _launch_list(models=("claude-new",)), litellm_provider="anthropic")
+    excused: Final = _launch_list(not_launched_here=("claude-new",))
+    merged: Final = _adding("claude-new", excused, litellm_provider="anthropic")
     assert _failures(head, base=LAUNCH_BASE, merged=merged) == ()
 
 
