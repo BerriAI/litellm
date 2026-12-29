@@ -74,7 +74,7 @@ from litellm.responses.bridge_check import (
     chat_completion_ends_in_responses_api,
     str_keyed_mapping,
 )
-from litellm.router_api import fallback_target_name
+from litellm.router_api import fallback_chain, fallback_target_name
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
@@ -337,17 +337,6 @@ _SEARCH_LIMIT_REACHED: Final = SearchFailed(
 _TOOL_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _THINKING: Final = TypeAdapter(AnthropicThinkingParam)
-_FALLBACK_TARGETS: Final = TypeAdapter(tuple[object, ...])
-
-
-def _router_fallback_targets(fallbacks: Sequence[object] | None, group: str) -> tuple[object, ...]:
-    """The targets listed for ``group``, else the catch-all ``*`` entry's, as the router resolves a fallback chain."""
-    entries: Final = tuple(
-        _STR_KEYED_MAPPING.validate_python(entry) for entry in fallbacks or () if isinstance(entry, Mapping)
-    )
-    named: Final = next((entry[group] for entry in entries if group in entry), None)
-    targets: Final = named if named is not None else next((entry["*"] for entry in entries if "*" in entry), None)
-    return _FALLBACK_TARGETS.validate_python(targets) if isinstance(targets, (list, tuple)) else ()
 
 
 def _agentic_loop_setting(kwargs: Mapping[str, object], key: str) -> object:
@@ -2203,7 +2192,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         if llm_router is None or failed_tool_name is None:
             return ()
         settings: Final = llm_router.settings()
-        targets: Final = _router_fallback_targets(settings.fallbacks, failed_tool_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # RouterSettings.fallbacks is annotated as a bare list
+        targets: Final = fallback_chain(settings.fallbacks or [], failed_tool_name)[0] or ()  # pyright: ignore[reportUnknownMemberType, reportArgumentType]  # RouterSettings.fallbacks is annotated as a bare list
         tools_by_name: Final = {
             name: tool
             for tool in reversed(tuple(settings.search_tools or ()))
