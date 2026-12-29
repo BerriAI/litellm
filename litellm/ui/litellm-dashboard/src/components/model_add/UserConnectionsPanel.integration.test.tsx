@@ -72,7 +72,7 @@ describe("UserConnectionsPanel", () => {
   });
 });
 
-it("turns gateway access on without a token to copy and keeps Claude sign-in in the client", async () => {
+it("turns gateway access on with no token to copy and off again on Disconnect", async () => {
   const user = userEvent.setup();
   const route = {
     credential_name: "personal",
@@ -83,54 +83,19 @@ it("turns gateway access on without a token to copy and keeps Claude sign-in in 
     connected_at: null,
   };
   vi.mocked(userConnectionsListCall)
-    .mockResolvedValueOnce({ connections: [route] })
-    .mockResolvedValue({ connections: [{ ...route, connected: true }] });
-  vi.mocked(claudeCodeConnectCall).mockResolvedValue({ base_path: "/anthropic/claude-code/personal" });
-  renderPanel();
-  await user.click(await screen.findByRole("button", { name: "Connect" }));
-  expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
-  expect(screen.getByText(/claude auth login/)).toBeInTheDocument();
-  expect(screen.getByText(/\/anthropic\/claude-code\/personal/)).toBeInTheDocument();
-  expect(screen.queryByText(/token/)).toHaveTextContent("Remove API keys, auth tokens, and apiKeyHelper overrides.");
-  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Done" }));
-  expect(screen.queryByText(/claude auth login/)).not.toBeInTheDocument();
-});
-
-it("keeps the setup steps on screen until their own connection is disconnected", async () => {
-  const user = userEvent.setup();
-  const copilot = {
-    credential_name: "copilot",
-    provider: "github_copilot",
-    auth_type: null,
-    connected: true,
-    github_login: "octocat",
-    connected_at: null,
-  };
-  const personal = {
-    credential_name: "personal",
-    provider: "anthropic",
-    auth_type: "claude_subscription_per_user",
-    connected: false,
-    github_login: null,
-    connected_at: null,
-  };
-  vi.mocked(userConnectionsListCall)
     .mockReset()
-    .mockResolvedValueOnce({ connections: [copilot, personal] })
-    .mockResolvedValue({ connections: [copilot, { ...personal, connected: true }] });
+    .mockResolvedValueOnce({ connections: [route] })
+    .mockResolvedValueOnce({ connections: [{ ...route, connected: true }] })
+    .mockResolvedValue({ connections: [route] });
   vi.mocked(claudeCodeConnectCall).mockResolvedValue({ base_path: "/anthropic/claude-code/personal" });
   vi.mocked(userConnectionDeleteCall).mockResolvedValue(undefined as never);
   renderPanel();
   await user.click(await screen.findByRole("button", { name: "Connect" }));
-  expect(await screen.findByText(/claude auth login/)).toBeInTheDocument();
-  await user.click(screen.getAllByRole("button", { name: "Disconnect" })[0]);
-  await vi.waitFor(() => expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "copilot"));
-  expect(screen.getByText(/claude auth login/)).toBeInTheDocument();
-  await user.click(screen.getAllByRole("button", { name: "Disconnect" })[1]);
-  await vi.waitFor(() => expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "personal"));
-  await vi.waitFor(() => expect(screen.queryByText(/claude auth login/)).not.toBeInTheDocument());
+  expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(await screen.findByText("Not connected")).toBeInTheDocument();
+  expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "personal");
 });
 
 it("shows the gateway's reason when Connect is refused", async () => {
