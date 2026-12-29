@@ -225,17 +225,12 @@ def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
 
 
 @VersionCached
-def _listed_without_reasoning(model: str, base_model: str | None) -> bool:
+def _known_to_reason(model: str, base_model: str | None) -> bool:
     if _declares_no_reasoning(_cohere_model_ids(model, None)):
-        return True
+        return False
     model_ids: Final = _cohere_model_ids(model, base_model)
     known_ids: Final = model_ids + _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
-    listed: Final = any(
-        litellm.utils.get_model_cost_key(model_id.rpartition("/")[2]) is not None for model_id in known_ids
-    )
-    return (listed or _declares_no_reasoning(known_ids)) and not _any_model_supports(
-        litellm.supports_reasoning, known_ids
-    )
+    return _any_model_supports(litellm.supports_reasoning, known_ids)
 
 
 def _carries_reasoning(message: object) -> bool:
@@ -857,9 +852,8 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         )
         history: Final = _HISTORY.validate_python(data["messages"])
         base_model: Final = litellm_params.get("base_model")
-        resends_thinking: Final = not (
-            any(map(_carries_reasoning, history))
-            and _listed_without_reasoning(model, base_model if isinstance(base_model, str) else None)
+        resends_thinking: Final = any(map(_carries_reasoning, history)) and _known_to_reason(
+            model, base_model if isinstance(base_model, str) else None
         )
         return {**data, "messages": [_cohere_history_message(message, resends_thinking) for message in history]}
 

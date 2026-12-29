@@ -2612,7 +2612,23 @@ def test_cohere_v2_drops_litellm_reply_fields_from_non_assistant_messages(respx_
     ("deployment", "resends_thinking"),
     [
         pytest.param({"litellm_params": {"model": f"cohere_chat/v2/{NON_REASONING_MODEL}"}}, False, id="listed"),
-        pytest.param({"litellm_params": {"model": "cohere_chat/v2/command-z-reasoning-unlisted"}}, True, id="unlisted"),
+        pytest.param({"litellm_params": {"model": "cohere_chat/v2/command-z-reasoning-unlisted"}}, False, id="unlisted"),
+        pytest.param(
+            {
+                "litellm_params": {"model": "cohere_chat/cohere-fine-tune-that-reasons"},
+                "model_info": {"supports_reasoning": True},
+            },
+            True,
+            id="unlisted-deployment-declares-reasoning",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": "cohere_chat/cohere-fine-tune-on-command-a-reasoning"},
+                "model_info": {"base_model": f"cohere_chat/{REASONING_MODEL}"},
+            },
+            True,
+            id="unlisted-with-reasoning-base-model",
+        ),
         pytest.param(
             {
                 "litellm_params": {"model": "cohere_chat/cohere-fine-tune-on-command-a"},
