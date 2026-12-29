@@ -1143,6 +1143,7 @@ class _PolicyOptOutGuardrail(CustomGuardrail):
     """
 
     use_native_lifecycle_hooks = True
+    own_hooks_skip_state = True
 
     def __init__(self):
         super().__init__(guardrail_name="policy-opt-out", default_on=True)

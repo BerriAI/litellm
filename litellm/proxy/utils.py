@@ -197,6 +197,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
     is_guardrail_intervention,
+    is_user_defined_guardrail,
     merged_guardrail_entries,
     own_hooks_read_request_text,
     runs_through_apply_guardrail,
@@ -496,7 +497,6 @@ _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 _REQUESTED_GUARDRAILS: Final = TypeAdapter(tuple[object, ...])
 _REQUEST_SCAN_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
-_SHIPPED_GUARDRAIL_MODULES: Final = ("litellm.", "litellm_enterprise.")
 
 _KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
@@ -1129,10 +1129,6 @@ def _warn_on_guardrails_that_cannot_scan(
         )
 
 
-def _is_user_defined(guardrail: CustomGuardrail) -> bool:
-    return not type(guardrail).__module__.startswith(_SHIPPED_GUARDRAIL_MODULES)
-
-
 def _listed_from_the_request(
     guardrail: CustomGuardrail,
     call_type: str,
@@ -1140,10 +1136,12 @@ def _listed_from_the_request(
 ) -> bool:
     if runs_through_apply_guardrail(guardrail, call_type):
         return guardrail.records_own_guardrail_information or (
-            (not guardrail.use_native_during_call_hook or _is_user_defined(guardrail))
+            (not guardrail.use_native_during_call_hook or is_user_defined_guardrail(guardrail))
             and guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
         )
-    return own_hooks_read_request_text(guardrail, call_type) or _is_user_defined(guardrail)
+    return is_user_defined_guardrail(guardrail) or (
+        guardrail.use_native_lifecycle_hooks and own_hooks_read_request_text(guardrail, call_type)
+    )
 
 
 def _requested_guardrails_listed_from_the_request(

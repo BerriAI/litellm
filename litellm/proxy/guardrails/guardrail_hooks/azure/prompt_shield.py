@@ -131,6 +131,8 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
     """
 
     use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
 
     def __init__(
         self,

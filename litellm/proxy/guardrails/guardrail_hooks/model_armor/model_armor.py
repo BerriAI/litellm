@@ -222,6 +222,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     """
 
     use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
     adds_itself_to_applied_guardrails: ClassVar[bool] = True
 
     @classmethod

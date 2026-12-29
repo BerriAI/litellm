@@ -2203,6 +2203,9 @@ def _applied_guardrails(data: Mapping[str, object]) -> tuple[str, ...]:
 
 
 class _MasksSecretWithNativeHooks(_KeepsNativeHooks):
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
+
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
         self.scanned: list[tuple[str, tuple[str, ...]]] = []

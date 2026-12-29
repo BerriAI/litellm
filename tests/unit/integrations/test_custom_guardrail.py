@@ -4696,7 +4696,7 @@ def test_default_on_guardrail() -> None:
     )
 
 
-class _NativeHooksWithApplyGuardrail(_UndecoratedGuardrail):
+class _NativeHooksDeclaringNoGaps(_UndecoratedGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
     async def apply_guardrail(
@@ -4709,8 +4709,23 @@ class _NativeHooksWithApplyGuardrail(_UndecoratedGuardrail):
         return inputs
 
 
+class _NativeHooksWithApplyGuardrail(_UndecoratedGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
 class _NativeHooksReadingDecisionInput(_NativeHooksWithApplyGuardrail):
-    own_hooks_read_decision_input: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = False
 
 
 @pytest.mark.parametrize(
@@ -4721,6 +4736,9 @@ class _NativeHooksReadingDecisionInput(_NativeHooksWithApplyGuardrail):
         (_NativeHooksReadingDecisionInput, "asystemone", True),
         (_NativeHooksReadingDecisionInput, "aextraction", True),
         (_NativeHooksReadingDecisionInput, "acompletion", False),
+        (_NativeHooksDeclaringNoGaps, "aextraction", False),
+        (_NativeHooksDeclaringNoGaps, "asystemone", False),
+        (_NativeHooksDeclaringNoGaps, "adecisions", False),
         (_UndecoratedGuardrail, "acompletion", True),
         (_UndecoratedGuardrail, "aextraction", True),
         (_NativeHooksWithApplyGuardrail, "acompletion", False),
@@ -4732,7 +4750,7 @@ class _NativeHooksReadingDecisionInput(_NativeHooksWithApplyGuardrail):
         (_NativeHooksWithApplyGuardrail, "adecisions", True),
         (_NativeHooksWithApplyGuardrail, "systemone", True),
         (_NativeHooksWithApplyGuardrail, "asystemone", True),
-        (_NativeApplyGuardrail, "aextraction", True),
+        (_NativeApplyGuardrail, "aextraction", False),
         (_InheritedApplyGuardrail, "aextraction", True),
     ),
 )

@@ -123,13 +123,26 @@ def is_apply_guardrail_only_route(route: str | None) -> bool:
     return bool(call_types) and call_types[0] in APPLY_GUARDRAIL_ONLY_CALL_TYPES
 
 
+_STATE_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    call_type.value
+    for call_type in (CallTypes.extraction, CallTypes.aextraction, CallTypes.systemone, CallTypes.asystemone)
+)
 _DECISION_INPUT_CALL_TYPES: Final[frozenset[str]] = frozenset((CallTypes.decisions.value, CallTypes.adecisions.value))
 
 
+_SHIPPED_GUARDRAIL_MODULES: Final = ("litellm.", "litellm_enterprise.")
+
+
+def is_user_defined_guardrail(guardrail: "CustomGuardrail") -> bool:
+    return not type(guardrail).__module__.startswith(_SHIPPED_GUARDRAIL_MODULES)
+
+
 def own_hooks_read_request_text(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
+    if call_type in _STATE_CALL_TYPES:
+        return not guardrail.own_hooks_skip_state
     if call_type in _DECISION_INPUT_CALL_TYPES:
-        return guardrail.own_hooks_read_decision_input
-    return call_type not in APPLY_GUARDRAIL_ONLY_CALL_TYPES
+        return not guardrail.own_hooks_skip_decision_input
+    return True
 
 
 def runs_through_apply_guardrail(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
@@ -728,7 +741,8 @@ class CustomGuardrail(CustomLogger):
 
     # If True, every proxy lifecycle event runs this guardrail's own hooks, not apply_guardrail.
     use_native_lifecycle_hooks: ClassVar[bool] = False
-    own_hooks_read_decision_input: ClassVar[bool] = False
+    own_hooks_skip_state: ClassVar[bool] = False
+    own_hooks_skip_decision_input: ClassVar[bool] = False
 
     records_own_guardrail_information: ClassVar[bool] = False
     adds_itself_to_applied_guardrails: ClassVar[bool] = False
