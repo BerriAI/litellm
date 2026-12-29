@@ -2,7 +2,7 @@ export type MigratedPage = Readonly<{
   segment: string;
   linkName: string | RegExp;
   group?: string;
-  content: Readonly<{ role: "heading" | "tab" | "button"; name: string }> | Readonly<{ text: string }>;
+  content: Readonly<{ role: "heading" | "tab" | "button"; name: string | RegExp }> | Readonly<{ text: string }>;
   unlicensedText?: string;
 }>;
 
@@ -40,7 +40,7 @@ export const MIGRATED_E2E_PAGES: Readonly<Record<string, MigratedPage>> = {
   "mcp-servers": {
     segment: "mcp-servers",
     linkName: "MCP Servers",
-    content: { role: "heading", name: "MCP Servers" },
+    content: { role: "heading", name: /^MCP Servers(?: \d+)?$/ },
   },
   "search-tools": {
     segment: "search-tools",

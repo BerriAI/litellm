@@ -477,6 +477,9 @@ class CheckResponsesCost:
             await self._rekey_by_provider_id(stored_by_issued_id)
         return stored_by_issued_id
 
+    async def is_tracked(self, response_id: str) -> bool:
+        return await self._tracked_job(response_id) is not None
+
     async def _superseded_by_a_provider_id_row(self, job: ManagedObjectRow) -> bool:
         if not _keyed_by_issued_id(job):
             return False

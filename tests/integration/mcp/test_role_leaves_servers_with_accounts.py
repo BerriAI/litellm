@@ -1,5 +1,6 @@
 """A server with accounts stays a proxy admin's: no role changes its connection, shares its tools, deletes or
-approves it."""
+approves it, and none
+adds a server with accounts."""
 
 import json
 import os
@@ -17,7 +18,6 @@ from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp_roles import (
     ADMIN_ONLY,
-    ROLES_ON,
     holder,
     person,
     saved_server,
@@ -25,16 +25,27 @@ from integration._support.mcp_roles import (
     two_role_proxies,
 )
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.roles import roles_on
 
+CREATE: Final = "mcp.server.create"
 CONNECTION: Final = "mcp.server.connection.update"
 LIMITS: Final = "mcp.server.limits.update"
 DELETE: Final = "mcp.server.delete"
-TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.write")
-REVIEW: Final = ("mcp.submission.read", "mcp.submission.decide")
+TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.create", "mcp.toolset.update", "mcp.toolset.delete")
+REVIEW: Final = ("mcp.submission.read", "mcp.submission.approve")
 CHANGED_MEANWHILE: Final = "This server changed while you were editing it. Reload it and try again."
 CHANGED_SUBMISSION: Final = "This submission was changed or decided already. Reload it and try again."
 STATIC: Final = {"id": "build", "auth_type": "bearer_token"}
 MACHINE: Final = {"id": "robot", "auth_type": "oauth2", "oauth2_flow": "client_credentials", "client_id": "stub"}
+ADMINS_SET_ACCOUNTS: Final = {"detail": {"error": "Only a proxy admin can set auth_profiles."}}
+ADMINS_CHANGE_ACCOUNTS: Final = {
+    "detail": {"error": "Only a proxy admin can change auth_profiles. No role includes it."}
+}
+SENT_SETS: Final = {
+    "static": [{**STATIC, "authentication_token": "stub"}],
+    "machine": [{**MACHINE, "client_secret": "stub", "token_url": "https://example.com/token"}],
+    "emptied": [],
+}
 WAITING_FOR_A_SERVER_ROW: Final = """
 SELECT pid FROM pg_stat_activity
 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%LiteLLM_MCPServerTable%%'
@@ -256,17 +267,69 @@ def test_a_role_adds_no_tool_of_a_config_server_with_accounts(
     }
     account: Final = {**MACHINE, "client_secret": "stub-secret", "token_url": "https://issuer.invalid/token"}
     servers: Final = {
-        "with_account": {**signs_in_people, "server_id": "with-account", "additional_auth": [account]},
+        "with_account": {**signs_in_people, "server_id": "with-account", "auth_profiles": [account]},
         "without_account": {**signs_in_people, "server_id": "without-account"},
     }
     defaults: Final = yaml.safe_load((Path(__file__).parents[1] / "proxy_config.yaml").read_text())
     config: Final = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump({**defaults, "mcp_servers": servers}))
 
-    with owned_proxy(session_gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(
+        session_gateway, tmp_path, {}, config=roles_on(tmp_path, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as proxy:
         key: Final = holder(scenario, *TOOLSETS)
         refused: Final = _add_to_toolset(proxy, scenario, key, "with-account")
         allowed: Final = _add_to_toolset(proxy, scenario, key, "without-account")
 
     assert refused == (403, _closed("with-account"))
     assert allowed == (201, None)
+
+
+def _new_server() -> dict[str, object]:
+    name: Final = f"adds_{uuid.uuid4().hex[:12]}"
+    return {"server_name": name, "alias": name, "url": "https://example.com/mcp", "transport": "http"}
+
+
+def _remove_named(proxy: Gateway, scenario: Scenario, name: object) -> list[str]:
+    rows: Final = read_rows('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_name = %s', (name,))
+    server_ids: Final = [str(row["server_id"]) for row in rows]
+    for server_id in server_ids:
+        scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/mcp/server/{server_id}")
+    return server_ids
+
+
+@pytest.mark.parametrize("sent", SENT_SETS)
+def test_a_role_adds_a_server_only_without_accounts(
+    sent: str, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, _ = two_proxies
+    key: Final = holder(scenario, CREATE, CONNECTION)
+    body: Final = _new_server()
+
+    refused: Final = first.request("POST", "/v1/mcp/server", {**body, "auth_profiles": SENT_SETS[sent]}, key=key)
+    saved: Final = _remove_named(first, scenario, body["server_name"])
+    added: Final = first.request("POST", "/v1/mcp/server", body, key=key)
+    (server_id,) = _remove_named(first, scenario, body["server_name"])
+    edited: Final = first.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "auth_profiles": SENT_SETS[sent]}, key=key
+    )
+
+    assert (refused.status_code, refused.json()) == (403, ADMINS_SET_ACCOUNTS), refused.text
+    assert saved == []
+    assert added.status_code == 201, added.text
+    assert (edited.status_code, edited.json()) == (403, ADMINS_CHANGE_ACCOUNTS), edited.text
+
+
+@pytest.mark.parametrize("path", ("/v1/mcp/server/import", "/mcp-rest/test/connection", "/mcp-rest/test/tools/list"))
+def test_a_role_sends_no_accounts_to_an_import_or_a_test(
+    path: str, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, _ = two_proxies
+    server: Final = {**_new_server(), "auth_profiles": SENT_SETS["static"]}
+    body: Final = {"mcpServers": {server["server_name"]: server}} if path.endswith("import") else server
+
+    refused: Final = first.request("POST", path, body, key=holder(scenario, CREATE))
+
+    assert refused.status_code == 400, refused.text
+    assert "POST or PUT /v1/mcp/server" in refused.text
+    assert _remove_named(first, scenario, server["server_name"]) == []
