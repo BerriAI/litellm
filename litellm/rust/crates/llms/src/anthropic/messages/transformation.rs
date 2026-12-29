@@ -81,8 +81,7 @@ impl MessagesEndpoint for AnthropicMessagesConfig {
         api_base: Option<&str>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        !url_host(&complete_anthropic_url(api_base, env_lookup))
-            .is_some_and(|host| replays_unsigned_thinking(&host))
+        !replays_unsigned_thinking_at(&complete_anthropic_url(api_base, env_lookup))
     }
 
     fn headers_for_url(&self, headers: Headers, url: &str) -> Headers {
@@ -282,6 +281,10 @@ fn replays_unsigned_thinking(host: &str) -> bool {
     UNSIGNED_THINKING_HOST_SUFFIXES
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+pub(crate) fn replays_unsigned_thinking_at(url: &str) -> bool {
+    url_host(url).is_some_and(|host| replays_unsigned_thinking(&host))
 }
 
 fn is_foundry_url(url: &str) -> bool {

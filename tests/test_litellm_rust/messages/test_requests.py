@@ -107,14 +107,18 @@ async def test_provider_specific_headers_scoped_to_anthropic_reach_the_wire(serv
 
 
 @pytest.mark.asyncio
-async def test_headers_scoped_to_a_native_messages_route_never_reach_edenai(server: RecordingServer) -> None:
+@pytest.mark.parametrize("model", ("edenai/openai/gpt-5", "aiand/any-model"))
+async def test_headers_scoped_to_a_native_messages_route_never_reach_other_routes(
+    server: RecordingServer, model: str
+) -> None:
+    provider: Final = model.partition("/")[0]
     await call(
         server,
-        model="edenai/openai/gpt-5",
+        model=model,
         provider_specific_header=[
-            {"custom_llm_provider": "edenai", "extra_headers": {"x-scoped": "yes"}},
+            {"custom_llm_provider": provider, "extra_headers": {"x-scoped": "yes"}},
             {
-                "custom_llm_provider": "edenai",
+                "custom_llm_provider": provider,
                 "extra_headers": {"authorization": "Bearer caller", "x-native": "no"},
                 "native_anthropic_messages_only": True,
             },
@@ -289,11 +293,27 @@ async def test_a_deployment_model_info_decides_whether_message_output_config_is_
 @pytest.mark.parametrize(
     ("model", "thinking", "effort", "kept"),
     [
-        pytest.param("claude-sonnet-4-5", {"type": "enabled", "budget_tokens": 1024}, {}, False, id="thinking-dropped"),
-        pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, {}, True, id="model-thinks-by-default"),
-        pytest.param("claude-sonnet-4-5", None, {}, True, id="no-thinking-sent"),
         pytest.param(
-            "claude-sonnet-4-5",
+            "anthropic/claude-sonnet-4-5", {"type": "enabled", "budget_tokens": 1024}, {}, False, id="thinking-dropped"
+        ),
+        pytest.param(
+            "hostinger_router/claude-sonnet-5",
+            {"type": "enabled", "budget_tokens": 2000},
+            {},
+            True,
+            id="registry-model-thinks-by-default",
+        ),
+        pytest.param(
+            "aiand/claude-sonnet-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            {},
+            False,
+            id="registry-thinking-dropped",
+        ),
+        pytest.param("anthropic/claude-sonnet-5-5", {"type": "adaptive"}, {}, True, id="model-thinks-by-default"),
+        pytest.param("anthropic/claude-sonnet-4-5", None, {}, True, id="no-thinking-sent"),
+        pytest.param(
+            "anthropic/claude-sonnet-4-5",
             {"type": "adaptive"},
             {"output_config": {"effort": "high"}},
             True,
@@ -313,7 +333,7 @@ async def test_a_dropped_thinking_takes_the_clear_thinking_edit_along(
 
     await call(
         server,
-        model=f"anthropic/{model}",
+        model=model,
         max_tokens=4096,
         thinking=thinking,
         context_management={"edits": [clear_thinking, clear_tool_uses]},
