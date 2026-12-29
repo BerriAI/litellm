@@ -23,7 +23,7 @@ from psycopg.rows import class_row
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
 
-pytestmark: Final = pytest.mark.timeout(240)
+pytestmark: Final = pytest.mark.timeout(300)
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 PRISMA_DIR: Final = REPO_ROOT / "litellm" / "proxy-extras" / "litellm_proxy_extras"

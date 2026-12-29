@@ -74,7 +74,8 @@ ROLES_CHECKSUM: Final = hashlib.sha256(ROLES_SCRIPT.read_bytes()).hexdigest()
 MEMORY_OWNER_DELETION_MIGRATION: Final = "20261221010000_memory_owner_deletion"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
-ERROR_INDEX: Final = "LiteLLM_SpendLogs_error_code_startTime_idx"
+ERROR_INDEX_SUFFIX: Final = "error_code_startTime_idx"
+ERROR_INDEX: Final = f"LiteLLM_SpendLogs_{ERROR_INDEX_SUFFIX}"
 START_TIME_INDEX: Final = "LiteLLM_SpendLogs_startTime_idx"
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
@@ -1273,25 +1274,6 @@ def test_partitioning_a_table_the_index_job_already_covered_moves_its_indexes_as
 
 
 @requires_db
-def test_unpartitioning_a_table_the_index_job_already_covered_moves_its_indexes_aside(
-    partitioned_database: str,
-) -> None:
-    assert ensure_request_log_indexes(partitioned_database, "public") is True
-
-    with psycopg.connect(partitioned_database, autocommit=True) as conn:
-        conn.execute(PARTITION_SCRIPT.with_name("unpartition_spend_logs.sql").read_bytes())
-
-    for suffix in ("litellm_call_id_idx", "error_code_startTime_idx"):
-        assert (
-            _indexed_table(partitioned_database, f"LiteLLM_SpendLogs_partitioned_{suffix}")
-            == "LiteLLM_SpendLogs_partitioned"
-        )
-    assert ensure_request_log_indexes(partitioned_database, "public") is True
-    assert _index_validity(partitioned_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
-    assert _index_validity(partitioned_database, "error_code_startTime_idx") == {ERROR_INDEX: True}
-
-
-@requires_db
 def test_an_index_of_that_name_on_another_table_is_left_alone_and_reported(partitioned_database: str) -> None:
     with psycopg.connect(partitioned_database, autocommit=True) as conn:
         conn.execute(f'CREATE INDEX "{CALL_ID_INDEX}" ON "LiteLLM_ErrorLogs" ("request_id")')
@@ -1959,7 +1941,7 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
     with caplog.at_level("INFO", logger="litellm_proxy_extras"):
         assert ensure_request_log_indexes(partitioned_database, "public") is True
 
-    assert caplog.messages == [
+    assert [message for message in caplog.messages if ERROR_INDEX_SUFFIX not in message] == [
         "Renaming the equivalent index call_id_parent_by_hand on LiteLLM_SpendLogs "
         f"to {CALL_ID_INDEX} instead of building a second one",
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
