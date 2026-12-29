@@ -1405,11 +1405,52 @@ async def test_log_held_for_a_retry_is_dropped_by_that_retry_once_a_newer_log_of
     now[0] += 1.0
     logger.log_queue.append(newer)
     await logger.flush_queue()
+    held_once_the_newer_log_landed: Final = list(_waiting(logger))
     now[0] += 600.0
     await _flush(logger)
 
+    assert held_once_the_newer_log_landed == []
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert len(data_lake.created) == failed_tries + 1
+
+
+@pytest.mark.asyncio
+async def test_log_held_untried_in_an_outage_is_not_written_over_the_newer_log_a_later_flush_stored(data_lake):
+    """With Entra ID a flush stops after a few failed uploads and holds the rest untried. Such a log is uploaded
+    with no condition, so it must not be sent once a newer log of its file is stored"""
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger._hold((older,))
+    logger.log_queue.append(newer)
+
+    await logger.flush_queue()
+    await logger.retry_held_logs()
+
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_log_stays_held_when_the_clock_is_set_back_during_its_retry(data_lake):
+    now: Final = [1_000.0]
+
+    async def set_the_clock_back() -> None:
+        now[0] = 900.0
+
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json"] * 2)
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1"))
+    await _flush(logger)
+
+    data_lake.slow["chatcmpl-1.json"] = set_the_clock_back
+    await _flush(logger)
+    held_after_the_clock_went_back: Final = [item.payload["id"] for item in _waiting(logger)]
+    now[0] = 2_000.0
+    await _flush(logger)
+
+    assert held_after_the_clock_went_back == ["chatcmpl-1"]
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
 
 
 @pytest.mark.asyncio

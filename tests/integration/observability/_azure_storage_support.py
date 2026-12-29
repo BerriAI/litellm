@@ -162,7 +162,6 @@ class RecordingDataLakeSink:
     def _file_stamp(self, path: str) -> dict[str, str]:
         return {
             "etag": self.etags.get(path, '"0x1"'),
-            "date": formatdate(usegmt=True),
             "last-modified": formatdate(self.written_at.get(path, time.time()), usegmt=True),
         }
 

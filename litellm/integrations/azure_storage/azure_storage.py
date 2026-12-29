@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import cache
+from itertools import chain
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
@@ -522,23 +523,26 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             for item in tuple(held for held in self._held if held.retry_at <= now):
                 if _storage_is_failing(results):
                     break
-                results.append(await self._upload_or_keep(item))
-                self._held[:] = (
-                    results[-1] if held is item else held
-                    for held in self._held
-                    if held is not item or (results[-1] is not None and results[-1].retry_at >= now)
-                )
+                results.append(await self._retried(item, now))
             given_up: Final = sum(result is not None and result.retry_at < now for result in results)
             if given_up:
                 verbose_logger.warning(
                     "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads", given_up
                 )
 
+    async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
+        kept: Final = await self._upload_or_keep(item, now)
+        still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
+        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
+        return kept
+
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
         with _writing_to(item.date_folder):
             return item.cold_storage_path or self._log_file_path(item.payload, item.file_name)
 
-    async def _upload_or_keep(self, log: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+    async def _upload_or_keep(
+        self, log: AzureStorageLogQueueItem, retried_at: float = 0.0
+    ) -> AzureStorageLogQueueItem | None:
         """None once the log is uploaded, or once a retry finds another log in its file. A log whose upload failed
         comes back holding the date folder it was sent to, so a retry on a later day writes the same file again,
         and the time of its next retry, which is in the past once the log has failed for an hour. A flush and a
@@ -549,11 +553,25 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             return replace(log, retry_at=self._clock())
         self._files_being_written.add(file_path)
         try:
-            return await self._uploaded_or_kept(attempt)
+            kept: Final = await self._uploaded_or_kept(attempt, retried_at)
         finally:
             self._files_being_written.discard(file_path)
+        if kept is None:
+            self._forget_older_logs_of(log, file_path)
+        return kept
 
-    async def _uploaded_or_kept(self, attempt: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+    def _forget_older_logs_of(self, uploaded: AzureStorageLogQueueItem, file_path: str) -> None:
+        """A held log that was queued before the uploaded one and names the same file would write over it"""
+        older: Final = self._held[: next((at for at, held in enumerate(self._held) if held is uploaded), None)]
+        outdated: Final = tuple(
+            held for held in older if held.file_name == uploaded.file_name and self._file_path_of(held) == file_path
+        )
+        if outdated:
+            self._held[:] = (held for held in self._held if not any(held is log for log in outdated))
+
+    async def _uploaded_or_kept(
+        self, attempt: AzureStorageLogQueueItem, retried_at: float
+    ) -> AzureStorageLogQueueItem | None:
         may_replace: Final = None if attempt.first_failed_at is None else attempt.created_etag or _ANY_FILE
         report: Final = _UploadReport()
         error: Final = await self._upload_error(attempt, may_replace, report)
@@ -563,7 +581,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         left_empty: Final = await self._etag_of_the_file_if_left_empty(attempt) if refused else ""
         if left_empty is None:
             return None
-        now: Final = self._clock()
+        now: Final = max(self._clock(), retried_at)  # a clock set back mid-retry must not read as an hour gone
         first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
         return replace(
             attempt,
