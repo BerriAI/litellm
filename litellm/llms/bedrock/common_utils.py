@@ -7,13 +7,12 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
-import os
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, repeat
-from types import MappingProxyType
+from types import MappingProxyType, NoneType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
 from typing_extensions import (
@@ -36,7 +35,11 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
-from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
+from litellm.constants import (
+    DEFAULT_CHAT_COMPLETION_PARAM_VALUES,
+    DROP_UNSUPPORTED_PARAMS_HINT,
+    OPENAI_CHAT_COMPLETION_PARAMS,
+)
 from litellm.cost.row_configs import with_row_configs
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
@@ -72,6 +75,8 @@ from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_ow
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
+from litellm.types.utils import is_litellm_owned_kwarg
 
 if TYPE_CHECKING:
     from litellm.caching.in_memory_cache import InMemoryCache
@@ -112,6 +117,7 @@ BedrockRoute = Literal[
     "openai",
     "mantle",
     "chat_completions",
+    "responses",
 ]
 
 
@@ -352,19 +358,34 @@ def _warn_deprecated_bedrock_native_output_model_info() -> None:
     )
 
 
+def _is_copied_native_output_row(model_info: Mapping[str, object]) -> bool:
+    """Dashboards before v1.110 saved the cost map row back into the deployment, which looks like this pair."""
+    return (
+        model_info.get("supports_native_structured_output") is False
+        and model_info.get("supports_bedrock_native_structured_output") is True
+    )
+
+
 def _bedrock_native_output_flag(
     model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
 ) -> bool | None:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    copied_row: Final = (
+        _is_copied_native_output_row(deployment_info)
+        and _bedrock_native_output_map_flag(model, custom_llm_provider) is True
+    )
+    if isinstance(deployment_flag, bool) and not copied_row:
         return deployment_flag
 
     deprecated_flag: Final = deployment_info.get("supports_bedrock_native_structured_output")
     if isinstance(deprecated_flag, bool):
         _warn_deprecated_bedrock_native_output_model_info()
         return deprecated_flag
+    return _bedrock_native_output_map_flag(model, custom_llm_provider)
 
+
+def _bedrock_native_output_map_flag(model: str, custom_llm_provider: str) -> bool | None:
     provider_model: Final = model if model.startswith(f"{custom_llm_provider}/") else f"{custom_llm_provider}/{model}"
     if custom_llm_provider == "bedrock_mantle":
         mantle_flag: Final = _map_native_output_flag((provider_model,))
@@ -429,7 +450,11 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
     return {
         **litellm_params,
         "model_info": {
-            **deployment_model_info(litellm_params),
+            **{
+                key: value
+                for key, value in deployment_model_info(litellm_params).items()
+                if key != "supports_bedrock_native_structured_output"
+            },
             "supports_native_structured_output": False,
         },
     }
@@ -634,13 +659,14 @@ BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:
     deployment_info: Final = model_info or {}
     deployment_flag: Final = deployment_info.get("supports_native_structured_output")
-    if isinstance(deployment_flag, bool):
+    map_flag: Final = (
+        _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
+        if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True
+        else _bedrock_map_flag(model, "supports_native_structured_output") is True
+    )
+    if isinstance(deployment_flag, bool) and not (map_flag and _is_copied_native_output_row(deployment_info)):
         return deployment_flag
-    if deployment_info.get("supports_bedrock_native_structured_output") is False:
-        return False
-    if _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is True:
-        return _bedrock_map_flag(model, "supports_bedrock_native_structured_output") is not False
-    return _bedrock_map_flag(model, "supports_native_structured_output") is True
+    return deployment_info.get("supports_bedrock_native_structured_output") is not False and map_flag
 
 
 def bedrock_batch_record_takes_native_output(
@@ -747,6 +773,7 @@ def apply_bedrock_invoke_structured_output(
 def strip_unsupported_bedrock_invoke_output_config_keys(
     model: str,
     request_body: dict[str, object],  # mutable-ok: edited in place like siblings
+    accepts_effort: Callable[[], bool] | None = None,
 ) -> None:
     """
     Drop ``output_config`` keys the Bedrock model does not accept.
@@ -767,6 +794,8 @@ def strip_unsupported_bedrock_invoke_output_config_keys(
     if _bedrock_model_supports(model, "supports_output_config") or AnthropicConfig.model_supports_effort_param(
         model, "bedrock"
     ):
+        return
+    if accepts_effort is not None and accepts_effort():
         return
 
     verbose_logger.warning(
@@ -1252,7 +1281,7 @@ _get_all_bedrock_regions = get_all_bedrock_regions
 
 def get_bedrock_cross_region_inference_regions() -> list[str]:
     """Abbreviations of regions AWS Bedrock supports for cross region inference."""
-    return ["global", "us", "eu", "apac", "jp", "au", "ca", "us-gov"]
+    return ["global", "us", "eu", "apac", "jp", "au", "ca", "in", "us-gov"]
 
 
 def extract_model_name_from_bedrock_arn(model: str) -> str:
@@ -1667,8 +1696,10 @@ def bedrock_request_needs_converse(
     ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` (a boolean in the deployment's
     ``model_info`` overrides the catalog's, though a deployment's ``true`` keeps an object ``reasoning_effort``,
     and one the loaded catalog's ``reasoning_effort_levels`` leave out when the deployment lists none of its own,
-    on Converse) are
-    rejected there unless ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
+    off it) are
+    rejected there unless ``reasoning_effort`` is exactly ``"none"`` (function-only ``tools`` on a model listing
+    ``/v1/responses`` are bridged to bedrock-runtime's native Responses API instead), and a ``response_format``
+    goes native only as
     ``{"type": "json_schema", "json_schema": ...}`` (a pydantic model is converted to that) on a model with
     ``supports_bedrock_runtime_chat_completions_response_format``: a schema on any other model is only
     honored by Converse, and every ``json_object`` form (``response_schema`` included) keeps Converse's
@@ -1677,6 +1708,14 @@ def bedrock_request_needs_converse(
     """
     if bedrock_request_metadata_is_owned() or _bedrock_body_needs_converse(model, request_params):
         return True
+    return _chat_completions_rejects_function_tools(model, request_params, model_info) and not _bridgeable_to_responses(
+        model, request_params
+    )
+
+
+def _chat_completions_rejects_function_tools(
+    model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
+) -> bool:
     if (
         not (request_params.get("tools") or request_params.get("functions"))
         or request_params.get("reasoning_effort") == "none"
@@ -1691,12 +1730,173 @@ def bedrock_request_needs_converse(
     return not catalog_serves
 
 
+class _NamedFunction(TypedDict):
+    name: ReadOnly[str]
+
+
+class _FunctionTool(TypedDict):
+    type: ReadOnly[Literal["function"]]
+    function: ReadOnly[_NamedFunction]
+
+
+_FUNCTION_TOOLS_ADAPTER: Final = TypeAdapter(tuple[_FunctionTool, ...])
+_OPENAI_FUNCTION_NAME: Final = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def _function_tools_only(tools: object) -> bool:
+    if not isinstance(tools, (list, tuple)):
+        return False
+    try:
+        validated: Final = _FUNCTION_TOOLS_ADAPTER.validate_python(tools)
+    except ValidationError:
+        return False
+    return all(_OPENAI_FUNCTION_NAME.fullmatch(tool["function"]["name"]) for tool in validated)
+
+
+_EXTRA_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
+_RESPONSES_INPUTS_CHAT_HOOKS_NEVER_CHECK: Final = frozenset({"previous_response_id", "instructions", "prompt"})
+_EXTRA_BODY_KEYS_THE_RESPONSES_BRIDGE_CARRIES: Final = frozenset(
+    {*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort", "reasoningSummary", "reasoning_summary"}
+    - {"tools", "max_output_tokens", *_RESPONSES_INPUTS_CHAT_HOOKS_NEVER_CHECK}
+)
+_CHAT_PARAMS_THE_RESPONSES_BRIDGE_DROPS: Final = MappingProxyType(
+    {
+        "n": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+        "logprobs": False,
+        "top_logprobs": None,
+        "logit_bias": None,
+        "seed": None,
+        "modalities": None,
+        "audio": None,
+        "prediction": None,
+        "web_search_options": None,
+        "function_call": None,
+        "include_server_side_tool_invocations": None,
+    }
+)
+_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
+_INCLUDE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+
+
+def _names_a_comparison_response(prompt_cache_options: object) -> bool:
+    options: Final = as_str_mapping(prompt_cache_options)
+    return options is not None and options.get("comparison_response_id") is not None
+
+
+def _extra_body_bridgeable(extra_body: object) -> bool:
+    if extra_body is None:
+        return True
+    if not isinstance(extra_body, dict):
+        return False
+    validated: Final = _EXTRA_BODY_ADAPTER.validate_python(extra_body)
+    return (
+        validated.keys() <= _EXTRA_BODY_KEYS_THE_RESPONSES_BRIDGE_CARRIES
+        and isinstance(validated.get("store", False), bool)
+        and isinstance(validated.get("include"), (list, tuple, NoneType))
+        and not _names_a_comparison_response(validated.get("prompt_cache_options"))
+    )
+
+
+def _sets_a_chat_param_the_responses_bridge_drops(request_params: Mapping[str, object]) -> bool:
+    return any(
+        request_params.get(param) not in (None, no_op_value)
+        for param, no_op_value in _CHAT_PARAMS_THE_RESPONSES_BRIDGE_DROPS.items()
+    )
+
+
+_CHAT_PARAM_NAMES: Final = frozenset(
+    {*DEFAULT_CHAT_COMPLETION_PARAM_VALUES, *OPENAI_CHAT_COMPLETION_PARAMS, "extra_body"}
+)
+
+
+def _provider_specific_param(name: str) -> bool:
+    return not (
+        name in _CHAT_PARAM_NAMES
+        or name in _EXTRA_BODY_KEYS_THE_RESPONSES_BRIDGE_CARRIES
+        or name.startswith("aws_")
+        or is_litellm_owned_kwarg(name)
+    )
+
+
+def _passes_a_provider_specific_param(request_params: Mapping[str, object]) -> bool:
+    return any(value is not None and _provider_specific_param(name) for name, value in request_params.items())
+
+
+def _bridgeable_to_responses(model: str, request_params: Mapping[str, object]) -> bool:
+    return (
+        not request_params.get("functions")
+        and request_params.get("aws_bedrock_client") is None
+        and _function_tools_only(request_params.get("tools"))
+        and _extra_body_bridgeable(request_params.get("extra_body"))
+        and not _passes_a_provider_specific_param(request_params)
+        and not _sets_a_chat_param_the_responses_bridge_drops(request_params)
+        and isinstance(request_params.get("reasoning_effort"), (str, NoneType))
+        and isinstance(request_params.get("store"), (bool, NoneType))
+        and isinstance(request_params.get("include"), (list, tuple, NoneType))
+        and not _names_a_comparison_response(request_params.get("prompt_cache_options"))
+        and _bedrock_serves_responses(model)
+    )
+
+
+def _bedrock_serves_responses(model: str) -> bool:
+    region, model_id = split_bedrock_region_path(model)
+    return region is None and any(
+        _price_map_entry_lists_endpoint(_model_cost_entry(key), "/v1/responses")
+        for key in (model_id, f"bedrock/{model_id}")
+    )
+
+
+def bedrock_responses_bridge_optional_params(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = optional_params.get("extra_body")
+    extra_body_params: Final = _EXTRA_BODY_ADAPTER.validate_python(extra_body) if isinstance(extra_body, dict) else {}
+    if extra_body_params.get("store", optional_params.get("store")) is True:
+        return optional_params
+    include: Final = extra_body_params.get("include", optional_params.get("include"))
+    requested: Final = _INCLUDE_ADAPTER.validate_python(include or ())
+    return {
+        **optional_params,
+        **(
+            {"extra_body": {key: value for key, value in extra_body_params.items() if key != "include"}}
+            if "include" in extra_body_params
+            else {}
+        ),
+        "store": False,
+        "include": [*requested, *(() if _ENCRYPTED_REASONING in requested else (_ENCRYPTED_REASONING,))],
+    }
+
+
+def bedrock_responses_bridge_api_base(api_base: str | None, aws_bedrock_runtime_endpoint: object) -> str | None:
+    return (
+        (aws_bedrock_runtime_endpoint if isinstance(aws_bedrock_runtime_endpoint, str) else None)
+        or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
+        or api_base
+    )
+
+
+def bedrock_responses_bridge_call_params(
+    optional_params: Mapping[str, object], litellm_params: Mapping[str, object], api_base: str | None
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    return (
+        bedrock_responses_bridge_optional_params(optional_params),
+        {
+            **litellm_params,
+            "api_base": bedrock_responses_bridge_api_base(api_base, litellm_params.get("aws_bedrock_runtime_endpoint")),
+        },
+    )
+
+
 def _chat_completions_unless_converse_needed(
     model: str, request_params: Mapping[str, object] | None, model_info: Mapping[str, object] | None
-) -> Literal["converse", "chat_completions"]:
-    if request_params is not None and bedrock_request_needs_converse(model, request_params, model_info):
+) -> Literal["converse", "chat_completions", "responses"]:
+    if request_params is None:
+        return "chat_completions"
+    if bedrock_request_needs_converse(model, request_params, model_info):
         return "converse"
-    return "chat_completions"
+    if not _chat_completions_rejects_function_tools(model, request_params, model_info):
+        return "chat_completions"
+    return "converse" if request_params.get("_litellm_responses_api_bridge_allowed") is False else "responses"
 
 
 def bedrock_route_for_request(
@@ -1731,6 +1931,18 @@ def bedrock_route_for_request(
         ),
         model_info,
     )
+
+
+def bedrock_request_bridges_to_responses(
+    custom_llm_provider: str | None,
+    model: str,
+    request_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None = None,
+) -> bool:
+    if custom_llm_provider != "bedrock":
+        return False
+    return bedrock_route_for_request(model, request_params, additional_drop_params, model_info) == "responses"
 
 
 def is_bedrock_mantle_route(model: str) -> bool:
@@ -1811,6 +2023,46 @@ def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
         return True
     nested: Final = as_str_mapping(body.get("error"))
     return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
+
+
+_CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES: Final = frozenset(
+    {"text", "image_url", "file", "tool_reference", "thinking", "redacted_thinking", "reasoning"}
+)
+_CONTENT_PARTS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _is_a_part_the_responses_bridge_carries(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    part_type: Final = None if fields is None else fields.get("type")
+    return fields is None or (isinstance(part_type, str) and part_type in _CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES)
+
+
+def _holds_only_parts_the_responses_bridge_carries(message: object) -> bool:
+    content: Final = (as_str_mapping(message) or {}).get("content")
+    return not isinstance(content, list) or all(
+        _is_a_part_the_responses_bridge_carries(part) for part in _CONTENT_PARTS.validate_python(content)
+    )
+
+
+def bedrock_responses_bridge_carries_every_content_part(messages: Sequence[object]) -> bool:
+    """The Responses bridge turns a content part it has no shape for into text of the part's fields, which
+    Converse carries, rejects or leaves out, so a request holding one stays on Converse."""
+    return all(_holds_only_parts_the_responses_bridge_carries(message) for message in messages)
+
+
+_RESPONSES_PROJECT_ACCESS_DENIAL: Final = re.compile(
+    r"is not authorized to perform: bedrock:InvokeModel\w* on resource: arn:[\w-]+:bedrock:\S*:project/"
+)
+
+
+def is_bedrock_responses_project_access_denial(error: Exception) -> bool:
+    """Bedrock's /openai/v1/responses also authorizes the account's project
+    resource, which Converse never checks, so a principal scoped to the model
+    and inference profile is denied there while Converse still serves it."""
+    return (
+        getattr(error, "status_code", None) in (401, 403)
+        and _RESPONSES_PROJECT_ACCESS_DENIAL.search(str(error)) is not None
+    )
 
 
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
@@ -2280,13 +2532,39 @@ def _bedrock_model_id_without_region(model: str) -> str:
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
-def bedrock_model_is_in_catalog(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+_CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
+
+
+def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
+    aws_region, routed_id = split_bedrock_region_path(model)
+    model_id: Final = strip_bedrock_routing_prefix(routed_id)
     base: Final = get_bedrock_base_model(model_id)
+    aws_region_rows: Final = () if aws_region is None else (f"bedrock/{aws_region}/{model_id}",)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
-    return any(
-        _cost_map_row_names_a_provider(key) for key in (*_bedrock_model_info_candidates(model_id), *regional_ids)
-    )
+    return tuple(dict.fromkeys((*aws_region_rows, *_bedrock_model_info_candidates(model_id), *regional_ids)))
+
+
+def bedrock_model_is_in_catalog(model: str) -> bool:
+    return any(_cost_map_row_names_a_provider(key) for key in _bedrock_catalog_keys(model))
+
+
+def _converse_min_max_tokens_value(value: object) -> int | None:
+    match value:
+        case bool():
+            return None
+        case int() if value >= 0:
+            return value
+        case float() if value >= 0 and value.is_integer():
+            return int(value)
+        case _:
+            return None
+
+
+def bedrock_converse_min_max_tokens(model: str) -> int | None:
+    entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
+    values: Final = (entry.get(_CONVERSE_MIN_MAX_TOKENS_FIELD) for entry in entries if entry is not None)
+    floors: Final = (_converse_min_max_tokens_value(value) for value in values)
+    return next((floor for floor in floors if floor is not None), None)
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
@@ -2296,6 +2574,14 @@ def bedrock_model_is_unknown(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
     return BaseAWSLLM.get_bedrock_invoke_provider(model_id) is None
+
+
+_GEO_PREFIXES_ROUTED_BY_OWN_ROW: Final = ("in.",)
+"""Geo profiles that reach Converse only through their own cost map row, never their base model's.
+
+Releases before ``in`` was a known geo prefix sent these ids to InvokeModel unless the id itself was
+listed as Converse, and existing deployments keep that route.
+"""
 
 
 def _names_no_invoke_provider(model: str) -> bool:
@@ -2477,11 +2763,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return BedrockTokenCounter()
 
     @staticmethod
-    def extract_model_name_from_arn(model: str) -> str:
-        """Wrapper for standalone function. See extract_model_name_from_bedrock_arn()."""
-        return extract_model_name_from_bedrock_arn(model)
-
-    @staticmethod
     def get_non_litellm_routing_model_name(model: str) -> str:
         """Wrapper for standalone function. See strip_bedrock_routing_prefix()."""
         return strip_bedrock_routing_prefix(model)
@@ -2490,11 +2771,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def get_base_model(model: str) -> str:
         """Wrapper for standalone function. See get_bedrock_base_model()."""
         return get_bedrock_base_model(model)
-
-    @staticmethod
-    def _supported_cross_region_inference_region() -> list[str]:
-        """Wrapper for standalone function. See get_bedrock_cross_region_inference_regions()."""
-        return get_bedrock_cross_region_inference_regions()
 
     @staticmethod
     def get_bedrock_route(
@@ -2508,9 +2784,11 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Grok and GPT 5.6 and newer go to bedrock-runtime's native OpenAI Chat Completions by
         default (``bedrock_runtime_chat_completions_is_default``) and ``chat_completions/`` opts any other model in;
         ``request_params`` (the caller's chat params) sends such a request to Converse when it needs a
-        feature only Converse serves, and ``converse/`` pins a model to Converse. Every other OpenAI-family
-        model stays on Converse without the prefix. A model the cost map does not list as Converse goes to
-        Invoke only when its id names an Invoke provider, and to Converse otherwise.
+        feature only Converse serves, to ``responses`` (the chat-to-Responses bridge onto bedrock-runtime's
+        native ``/openai/v1/responses``) when it carries function tools with reasoning on, and ``converse/``
+        pins a model to Converse. Every other OpenAI-family model stays on Converse without the prefix. A model
+        the cost map does not list as Converse goes to Invoke only when its id names an Invoke provider, and to
+        Converse otherwise.
         """
         named_route: Final = BedrockModelInfo.named_bedrock_route(model, request_params, model_info)
         if named_route is not None:
@@ -2573,9 +2851,16 @@ class BedrockModelInfo(BaseLLMModelInfo):
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         alt_model: Final = BedrockModelInfo.get_non_litellm_routing_model_name(model=model)
-        if base_model in litellm.bedrock_converse_models or alt_model in litellm.bedrock_converse_models:
+        if alt_model in litellm.bedrock_converse_models:
             return "converse"
+        profile_id: Final = strip_bedrock_throughput_suffix(
+            extract_model_name_from_bedrock_arn(split_bedrock_region_path(model)[1])
+        )
         if _OPENAI_FAMILY_MODEL_RE.search(base_model):
+            return "converse"
+        if profile_id.startswith(_GEO_PREFIXES_ROUTED_BY_OWN_ROW):
+            return "converse" if profile_id in litellm.bedrock_converse_models else None
+        if base_model in litellm.bedrock_converse_models:
             return "converse"
         return None
 
@@ -2615,27 +2900,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return optional_params
 
     @staticmethod
-    def _explicit_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "invoke/")
-
-    @staticmethod
-    def _explicit_agent_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agent route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agent/")
-
-    @staticmethod
-    def _explicit_agentcore_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agentcore route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agentcore/")
-
-    @staticmethod
     def _model_has_route_prefix(model: str, prefix: str) -> bool:
         """Whether a route prefix (e.g. ``mantle/``) appears as a leading path segment.
 
@@ -2657,28 +2921,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Check if the model is an explicit mantle route (bedrock-mantle endpoint).
         """
         return BedrockModelInfo._model_has_route_prefix(model, "mantle/")
-
-    @staticmethod
-    def _explicit_converse_like_route(model: str) -> bool:
-        """
-        Check if the model is an explicit converse like route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "converse_like/")
-
-    @staticmethod
-    def _explicit_async_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit async invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "async_invoke/")
-
-    @staticmethod
-    def _explicit_openai_route(model: str) -> bool:
-        """
-        Check if the model is an explicit openai route.
-        Used for Bedrock imported models that use OpenAI Chat Completions format.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "openai/")
 
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(
@@ -3146,20 +3388,6 @@ class CommonBatchFilesUtils:
     def __init__(self, aws: BaseAWSLLM) -> None:
         self._base_aws = aws
 
-    def get_bedrock_model_id_from_litellm_model(self, model: str) -> str:
-        """
-        Extract the actual Bedrock model ID from LiteLLM model name.
-
-        Args:
-            model: LiteLLM model name (e.g., "bedrock/anthropic.claude-3-sonnet-20240229-v1:0")
-
-        Returns:
-            Bedrock model ID (e.g., "anthropic.claude-3-sonnet-20240229-v1:0")
-        """
-        if model.startswith("bedrock/"):
-            return model[8:]  # Remove "bedrock/" prefix
-        return model
-
     def parse_s3_uri(self, s3_uri: str) -> tuple[str, str]:
         """
         Parse S3 URI into bucket and key components.
@@ -3261,43 +3489,6 @@ class CommonBatchFilesUtils:
         job_name: Final = f"{prefix}-batch-{unique_id}"
 
         return job_name
-
-    def get_s3_bucket_and_key_from_config(
-        self,
-        litellm_params: Mapping[str, object],
-        optional_params: Mapping[str, object],
-        bucket_env_var: str = "AWS_S3_BUCKET_NAME",
-        key_prefix: str = "litellm",
-    ) -> tuple[object, str]:
-        """
-        Get S3 bucket and generate a unique key from configuration.
-
-        Args:
-            litellm_params: LiteLLM parameters
-            optional_params: Optional parameters
-            bucket_env_var: Environment variable name for bucket
-            key_prefix: Prefix for the S3 key
-
-        Returns:
-            Tuple of (bucket_name, object_key)
-        """
-        import time
-
-        from litellm._uuid import uuid
-
-        # Get bucket name
-        bucket_name: Final = (
-            litellm_params.get("s3_bucket_name") or optional_params.get("s3_bucket_name") or os.getenv(bucket_env_var)
-        )
-        if not bucket_name:
-            raise ValueError(f"S3 bucket name is required. Set 's3_bucket_name' parameter or {bucket_env_var} env var")
-
-        # Generate unique object key
-        timestamp: Final = int(time.time())
-        unique_id: Final = str(uuid.uuid4())[:8]
-        object_key: Final = f"{key_prefix}-{timestamp}-{unique_id}"
-
-        return bucket_name, object_key
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """

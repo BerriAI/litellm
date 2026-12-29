@@ -21,6 +21,8 @@ from litellm.constants import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
+    TOOL_RESULT_MEDIA_BOUNDARY,
+    TOOL_RESULT_MEDIA_PLACEHOLDER,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -34,15 +36,11 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
-from litellm.llms.anthropic.messages.adapters.transformation import (
-    AnthropicAdapter,
-    LiteLLMAnthropicMessagesAdapter,
-    create_tool_name_mapping,
-    truncate_tool_name,
-)
+from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter, LiteLLMAnthropicMessagesAdapter, truncate_tool_name
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
+from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -3266,7 +3264,8 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
     except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
 
     The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
-    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse. The Responses bridge is off, as
+    on the sync path, because an unprefixed id that lists ``/v1/responses`` would otherwise bridge there."""
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.utils import get_optional_params
@@ -3298,7 +3297,12 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
             for key in ("reasoning_effort", "thinking", "output_config", "tools")
             if key in openai_request
         }
-        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        optional_params: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="bedrock",
+            _litellm_responses_api_bridge_allowed=False,
+            **request_kwargs,
+        )
         _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
         return additional_request_params
 
@@ -3996,29 +4000,8 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-def test_create_tool_name_mapping_no_long_names():
-    """Mapping should be empty when no names need truncation."""
-    tools = [
-        {"name": "get_weather"},
-        {"name": "search_web"},
-    ]
-    mapping = create_tool_name_mapping(tools)
-    assert mapping == {}
 
 
-def test_create_tool_name_mapping_with_long_names():
-    """Mapping should contain entries for truncated names."""
-    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    tools = [
-        {"name": "short_name"},
-        {"name": long_name},
-    ]
-    mapping = create_tool_name_mapping(tools)
-
-    assert len(mapping) == 1
-    truncated = truncate_tool_name(long_name)
-    assert truncated in mapping
-    assert mapping[truncated] == long_name
 
 
 def test_translate_anthropic_tools_with_long_names():
@@ -5503,23 +5486,54 @@ def _base64_pdf_block():
     }
 
 
-def test_tool_result_single_document_kept_as_pdf_data_url():
-    adapter = LiteLLMAnthropicMessagesAdapter()
-    translated = adapter.translate_anthropic_messages_to_openai(
-        messages=[
+def test_tool_result_pdf_document_reaches_openai_compatible_providers_as_file_part():
+    request_messages: Final = _run_chat_completions_pipeline(
+        [
             _anthropic_tool_use_turn("toolu_01"),
             _anthropic_tool_result_turn({"toolu_01": [_base64_pdf_block()]}),
         ]
     )
 
-    tool_messages = [m for m in translated if m.get("role") == "tool"]
-    assert len(tool_messages) == 1
-    assert tool_messages[0]["content"] == [
+    assert request_messages[1:] == [
+        {"role": "tool", "tool_call_id": "toolu_01", "content": TOOL_RESULT_MEDIA_PLACEHOLDER},
         {
-            "type": "image_url",
-            "image_url": {"url": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}"},
-        }
+            "role": "user",
+            "content": [
+                {"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY},
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "document.pdf",
+                        "file_data": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}",
+                    },
+                },
+            ],
+        },
     ]
+
+
+def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
+    text_b64: Final = base64.b64encode(b"PELICAN-42 lives in notes.txt").decode()
+    translated: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            _anthropic_tool_use_turn("toolu_01"),
+            _anthropic_tool_result_turn(
+                {
+                    "toolu_01": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                    ]
+                }
+            ),
+        ]
+    )
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="gpt-5.4-mini", messages=translated, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["assistant", "tool"]
+    assert text_b64 in json.dumps(request["messages"][1]["content"])
 
 
 def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():
