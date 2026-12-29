@@ -135,6 +135,23 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number", [15 * 10**307, -(15 * 10**307), 2**63], ids=["near-float-max", "near-float-min", "64-bit"])
+async def test_a_metadata_number_the_intake_reads_reaches_the_batch_body_unchanged(
+    logger: DataDogLLMObsLogger, number: int
+) -> None:
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    accepted: Final = httpx.Response(202, request=httpx.Request("POST", "https://intake.example"))
+    with patch.object(logger.async_client, "post", AsyncMock(return_value=accepted)) as post:
+        logger.log_queue.append(
+            logger.create_llm_obs_payload(build_payload(metadata={"order_ref": number}), start, start + timedelta(seconds=2))
+        )
+        await logger.async_send_batch()
+
+    span: Final = json.loads(post.await_args.kwargs["content"])["data"]["attributes"]["spans"][0]
+    assert span["meta"]["metadata"]["order_ref"] == number
+
+
 def _refuse_constant(constant: str) -> float:
     raise ValueError(f"the intake refuses {constant}")
 

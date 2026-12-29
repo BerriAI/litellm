@@ -11,6 +11,7 @@ import contextlib
 import json
 import math
 import os
+import sys
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -82,7 +83,7 @@ from litellm.types.utils import (
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
 # The intake reads JSON numbers as 64-bit floats and refuses a whole batch over one past that range (checked live 2026-12-29)
-_LARGEST_INTEGER_THE_INTAKE_READS: Final = 10**308
+_LARGEST_INTEGER_THE_INTAKE_READS: Final = int(sys.float_info.max)
 _EMPTY_MESSAGE: Final[Message] = {"role": "", "content": ""}
 _MAX_PARSED_TOOL_ARGUMENT_CHARS: Final = 256 * 1024
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
