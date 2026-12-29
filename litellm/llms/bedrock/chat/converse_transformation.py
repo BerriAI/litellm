@@ -81,6 +81,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
+    DROP_UNSUPPORTED_EFFORT_WARNING,
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
     REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
@@ -105,6 +106,7 @@ from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
+    bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
@@ -212,7 +214,6 @@ ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     f"`model_info.base_model` on the deployment to {UNRESOLVED_ARN_BASE_MODEL_TARGET}. "
     f"{UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE} LiteLLM then sends adaptive thinking as requested."
 )
-DROP_UNSUPPORTED_EFFORT_WARNING: Final = "Dropping `output_config.effort` for model=%s under drop_params: %s"
 
 # Computer use tool prefixes supported by Bedrock
 BEDROCK_COMPUTER_USE_TOOLS: Final = [
@@ -1139,8 +1140,12 @@ class AmazonConverseConfig(BaseConfig):
         )
 
     @staticmethod
-    def _requires_min_max_tokens(model: str) -> bool:
-        return re.search(r"openai\.gpt-\d|xai\.grok-|moonshotai\.kimi-k3", model) is not None
+    def _min_max_tokens(model: str) -> int | None:
+        floor: Final = bedrock_converse_min_max_tokens(model)
+        if floor is not None:
+            return floor
+        floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
+        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if floor_family is not None else None
 
     def _is_nova_2_model(self, model: str) -> bool:
         """
@@ -1584,9 +1589,6 @@ class AmazonConverseConfig(BaseConfig):
     def get_supported_video_types(self) -> list[str]:
         return ["mp4", "mov", "mkv", "webm", "flv", "mpeg", "mpg", "wmv", "3gp"]
 
-    def get_all_supported_content_types(self) -> list[str]:
-        return self.get_supported_image_types() + self.get_supported_document_types() + self.get_supported_video_types()
-
     def is_computer_use_tool_used(self, tools: list[OpenAIChatCompletionToolParam] | None, model: str) -> bool:
         """Check if computer use tools are being used in the request."""
         if tools is None:
@@ -1880,8 +1882,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["maxTokens"] = (
-                    max(value, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
-                    if isinstance(value, int) and self._requires_min_max_tokens(model)
+                    max(value, floor)
+                    if isinstance(value, int) and (floor := self._min_max_tokens(model)) is not None
                     else value
                 )
             if param == "stream":

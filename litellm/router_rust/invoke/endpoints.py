@@ -25,7 +25,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
+from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, X_LITELLM_DISABLE_CALLBACKS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
+    only,
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
@@ -58,6 +59,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_failed_deployment_id,
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
+    without_caller_aws_fields_the_target_does_not_opt_in,
 )
 from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
@@ -395,25 +397,25 @@ def invoked_handler_name(core: EndpointCore, plan: Plan) -> str | None:
     return name if isinstance(name, str) else None
 
 
-# The endpoints whose attempt helper runs inside `make_call`'s `endpoint_selection`, under the
-# name of its `original_function`.
+# The endpoints whose pick runs under the name of their attempt helper.
 _SELECTION_CALLS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "acompletion": "_acompletion",
         "completion": "_completion",
         "atext_completion": "_atext_completion",
         "text_completion": "text_completion",
+        "aadapter_completion": "_aadapter_completion",
     }
 )
 
 
 def selection_endpoint(core: EndpointCore, plan: Plan) -> str | None:
-    """The endpoint ``endpoint_selection`` names around the plan's pick. A sync generic call never
-    reaches ``make_call``, and a generic attempt reads the handler's name and module."""
+    """The endpoint ``endpoint_selection`` names around the plan's pick. A generic attempt, sync or
+    async, reads the handler's name and module."""
     call: Final = _SELECTION_CALLS.get(plan.endpoint)
     if call is not None:
         return endpoint_for_call(call)
-    if plan.kind != "generic":
+    if plan.kind not in ("generic", "generic_sync"):
         return None
     function: Final[object] = core.host.invoke(plan.host_op)  # pyright: ignore[reportUnknownMemberType]  # the core's host
     return endpoint_for_call(getattr(function, "__name__", None), getattr(function, "__module__", None))
@@ -1356,8 +1358,9 @@ def _search_attempt(
     search_provider: Final = params.get("search_provider")
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
-    request_params: Final = without(kwargs, *blank_request_credentials_over_configured(kwargs, params))
-    tool_params: Final = without(params, *aws_identity_fields_a_caller_key_pair_clears(kwargs))
+    caller: Final = without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)
+    request_params: Final = without(caller, *blank_request_credentials_over_configured(caller, params))
+    tool_params: Final = without(params, *aws_identity_fields_a_caller_key_pair_clears(caller))
     search_params: Final = {
         key: value
         for source in (tool_params, request_params)
@@ -1678,20 +1681,61 @@ def _opts_out_of_storage(
     return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
+def _mirror_safe_headers(headers: object) -> dict[str, str]:  # mutable-ok: a fresh dict of request headers
+    return {
+        name.lower(): value
+        for name, value in as_dict(headers).items()
+        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
+    }
+
+
+def _mirror_provider_specific_header(scoped: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_dict(scoped)
+    try:
+        entries: Final[tuple[object, ...]] = (single,) if single else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped)
+    except ValidationError:
+        return ()
+    return tuple(
+        {**as_dict(entry), "extra_headers": safe_headers}
+        for entry in entries
+        if (safe_headers := _mirror_safe_headers(as_dict(entry).get("extra_headers")))
+    )
+
+
+def _mirror_logged_request(proxy_server_request: object) -> Mapping[str, object]:
+    """The parts of the caller's request that spend logs and request tags read, without its credentials."""
+    import litellm
+
+    logged_headers: Final = _GENERIC_MIRROR_SAFE_HEADERS.union(
+        ("user-agent",), (name.lower() for name in litellm.extra_spend_tag_headers or ())
+    )
+    request: Final = as_dict(proxy_server_request)
+    headers: Final = {
+        name: value for name, value in as_dict(request.get("headers")).items() if name.lower() in logged_headers
+    }
+    return {**only(request, "url", "method", "body"), "headers": headers} if request else {}
+
+
 def _generic_silent_snapshot(
     kwargs: Mapping[str, object], extra_body: Mapping[str, JsonValue] | None
 ) -> Mapping[str, object]:
     # Custom header names can carry credentials for the primary provider.
-    supplied_headers: Final = {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
-    safe_headers: Final = {
-        name.lower(): value
-        for name, value in supplied_headers.items()
-        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
-    }
+    safe_headers: Final = _mirror_safe_headers(
+        {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
+    )
     request: Final = without(kwargs, *_GENERIC_MIRROR_PRIMARY_ONLY, *_GENERIC_MIRROR_UPSTREAM_OVERRIDES, "extra_body")
     body: Final = without(extra_body, "stream") if extra_body else {}
+    provider_specific_header: Final = _mirror_provider_specific_header(kwargs.get("provider_specific_header"))
+    logged_request: Final = _mirror_logged_request(kwargs.get("proxy_server_request"))
     copied: Final = as_dict(
-        independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+        independent_snapshot(  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+            {
+                **request,
+                **({"extra_body": body} if body else {}),
+                **({"provider_specific_header": provider_specific_header} if provider_specific_header else {}),
+                **({"proxy_server_request": logged_request} if logged_request else {}),
+            }
+        )
     )
     metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
@@ -1708,8 +1752,54 @@ def _generic_silent_snapshot(
             "silent_model",
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
+        **_redacted_no_log_marker(kwargs),
         "litellm_metadata": metadata,
         "stream": False,
+    }
+
+
+_OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _object_mapping(value: object) -> Mapping[str, object]:
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+_CALLBACK_NAMES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _callback_names(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(name for name in _CALLBACK_NAMES.validate_python(value) if isinstance(name, str))
+    except ValidationError:
+        return ()
+
+
+def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The client's ``no-log``, and the callbacks its ``x-litellm-disable-callbacks`` header turns off as
+    ``litellm_disabled_callbacks``, for the shadow of a request that ``no_log_mode: redact`` logs. The shadow's
+    ``proxy_server_request`` keeps the caller's url, method, and the headers spend logs and request tags read, with a
+    body that holds only ``no-log``."""
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
+
+    if not is_redacted_no_log_call(kwargs):
+        return {}
+    header: Final = _object_mapping(_object_mapping(kwargs.get("proxy_server_request")).get("headers")).get(
+        X_LITELLM_DISABLE_CALLBACKS
+    )
+    disabled: Final = (
+        tuple(name.strip().lower() for name in header.split(",") if name.strip()) if isinstance(header, str) else ()
+    )
+    names: Final = list(dict.fromkeys((*_callback_names(kwargs.get("litellm_disabled_callbacks")), *disabled)))
+    return {
+        "proxy_server_request": {
+            **_mirror_logged_request(kwargs.get("proxy_server_request")),
+            "body": {"no-log": True},
+        },
+        **({"litellm_disabled_callbacks": names} if disabled else {}),
     }
 
 

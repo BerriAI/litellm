@@ -456,6 +456,49 @@ async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_lab
     assert host.deployments_called() == ["ocr", "shared-ocr"]
 
 
+@pytest.mark.parametrize(
+    "fallbacks",
+    [
+        ({"document-ocr": ["ocr2"]},),
+        ({"document-ocr": ["any-chat-model"]}, {"any-chat-model": ["ocr2"]}),
+    ],
+    ids=["named-by-the-primary", "named-by-a-chat-groups-own-fallbacks"],
+)
+async def test_an_ocr_fallback_named_by_deployment_id_is_tried_beside_a_chat_catch_all(
+    make_core: MakeCore, host: EndpointHost, fallbacks: tuple[dict[str, list[str]], ...]
+):
+    _fails(host, "ocr")
+    _fails(host, "catch-all")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("*", "catch-all", model_info={"mode": "chat"})],
+        fallbacks=[*fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called()[-1] == "ocr2"
+
+
+async def test_an_ocr_fallback_skips_a_chat_group_whose_name_is_also_an_ocr_deployments_id(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-name", "shared-chat", model_info={"mode": "chat"}),
+            deployment("other-ocr", "shared-name", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-name", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
 async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -1524,6 +1567,41 @@ async def test_asearch_never_mixes_the_tools_session_token_into_a_callers_own_ke
     sent: Final = host.calls[0].kwargs
     assert (sent["aws_access_key_id"], sent["aws_secret_access_key"]) == ("caller-key", "caller-secret")
     assert sent.get("aws_session_token") == blank
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_asearch_keeps_the_tools_session_token_when_a_proxy_callers_key_pair_is_not_opted_in(
+    make_core: MakeCore, host: EndpointHost, monkeypatch: pytest.MonkeyPatch, blank: str | None
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    tools: Final = [
+        {
+            "search_tool_name": "s",
+            "litellm_params": {
+                "search_provider": "agentcore",
+                "aws_access_key_id": "tool-key",
+                "aws_secret_access_key": "tool-secret",
+                "aws_session_token": "tool-token",
+            },
+        }
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(
+        model="s",
+        query="q",
+        aws_access_key_id="caller-key",
+        aws_secret_access_key="caller-secret",
+        aws_session_token=blank,
+        metadata={"user_api_key_auth": UserAPIKeyAuth(api_key="<API_KEY>")},
+    )
+    sent: Final = host.calls[0].kwargs
+    assert (sent["aws_access_key_id"], sent["aws_secret_access_key"], sent["aws_session_token"]) == (
+        "tool-key",
+        "tool-secret",
+        "tool-token",
+    )
 
 
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):

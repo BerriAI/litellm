@@ -10,11 +10,10 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
-import litellm
 from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -654,11 +653,21 @@ def _has_pdf_part(message: Mapping[str, object], is_pdf: Callable[[object], bool
     return any(is_pdf(part) for part in content_parts(message))
 
 
+TOOL_RESULT_PDF_DROPPED_NOTE: Final = "[Tool returned a PDF - left out because this model does not accept PDF input]"
+
+
+def _dropped_pdf_replacement(message: Mapping[str, object]) -> tuple[ChatCompletionTextObject, ...]:
+    if message.get("role") != "tool":
+        return ()
+    return (ChatCompletionTextObject(type="text", text=TOOL_RESULT_PDF_DROPPED_NOTE),)
+
+
 def _message_without_pdf_parts(message: _Message, is_pdf: Callable[[object], bool]) -> _Message:
     if not _has_pdf_part(message, is_pdf):
         return message
-    kept: Final = [part for part in content_parts(message) if not is_pdf(part)]
-    return cast(_Message, {**message, "content": kept})  # cast-ok: same message with fewer content parts
+    replacement: Final = _dropped_pdf_replacement(message)
+    kept: Final = list(chain.from_iterable(replacement if is_pdf(part) else (part,) for part in content_parts(message)))
+    return cast(_Message, {**message, "content": kept})  # cast-ok: same message with PDF parts replaced
 
 
 def _is_pdf_only_user_turn(message: Mapping[str, object], is_pdf: Callable[[object], bool]) -> bool:
@@ -817,24 +826,6 @@ def audio_or_image_in_message_content(message: AllMessageValues) -> bool:
 _audio_or_image_in_message_content = audio_or_image_in_message_content
 
 
-def convert_openai_message_to_only_content_messages(
-    messages: list[AllMessageValues],
-) -> list[dict[str, str]]:
-    """
-    Converts OpenAI messages to only content messages
-
-    Used for calling guardrails integrations which expect string content
-    """
-    converted_messages: Final[list[dict[str, str]]] = []
-    user_roles: Final = ["user", "tool", "function"]
-    for message in messages:
-        if message.get("role") in user_roles:
-            converted_messages.append({"role": "user", "content": convert_content_list_to_str(message)})
-        elif message.get("role") == "assistant":
-            converted_messages.append({"role": "assistant", "content": convert_content_list_to_str(message)})
-    return converted_messages
-
-
 def get_content_from_model_response(response: ModelResponse | dict) -> str:
     """
     Gets content from model response
@@ -858,33 +849,6 @@ def get_content_from_model_response(response: ModelResponse | dict) -> str:
         elif isinstance(choice, StreamingChoices):
             content += getattr(choice, "delta", {}).get("content", "") or ""
     return content
-
-
-def detect_first_expected_role(
-    messages: list[AllMessageValues],
-) -> Literal["user", "assistant"] | None:
-    """
-    Detect the first expected role based on the message sequence.
-
-    Rules:
-    1. If messages list is empty, assume 'user' starts
-    2. If first message is from assistant, expect 'user' next
-    3. If first message is from user, expect 'assistant' next
-    4. If first message is system, look at the next non-system message
-
-    Returns:
-        str: Either 'user' or 'assistant'
-        None: If no 'user' or 'assistant' messages provided
-    """
-    if not messages:
-        return "user"
-
-    for message in messages:
-        if message["role"] == "system":
-            continue
-        return "user" if message["role"] == "assistant" else "assistant"
-
-    return None
 
 
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text"})
@@ -1721,40 +1685,6 @@ def filter_value_from_dict(dictionary: dict, key: str, depth: int = 0) -> Mappin
     return dictionary
 
 
-def migrate_file_to_image_url(
-    message: "ChatCompletionFileObject",
-) -> "ChatCompletionImageObject":
-    """
-    Migrate file to image_url
-    """
-    from litellm.types.llms.openai import (
-        ChatCompletionImageObject,
-        ChatCompletionImageUrlObject,
-    )
-
-    file_sub: Final = message.get("file")
-    if file_sub is None:
-        raise litellm.BadRequestError(
-            message="Content block has type='file' but is missing the required 'file' field",
-            model=None,
-            llm_provider=None,
-        )
-    file_id: Final = file_sub.get("file_id")
-    file_data: Final = file_sub.get("file_data")
-    format: Final = file_sub.get("format")
-    if not file_id and not file_data:
-        raise ValueError("file_id and file_data are both None")
-    image_url_object: Final = ChatCompletionImageObject(
-        type="image_url",
-        image_url=ChatCompletionImageUrlObject(
-            url=cast(str, file_id or file_data),
-        ),
-    )
-    if format and isinstance(image_url_object["image_url"], dict):
-        image_url_object["image_url"]["format"] = format
-    return image_url_object
-
-
 def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
     """
     Get the last consecutive block of messages from the user.
@@ -1853,42 +1783,6 @@ def add_system_prompt_to_messages(
     return [system_message, *messages]
 
 
-def convert_prefix_message_to_non_prefix_messages(
-    messages: list[AllMessageValues],
-) -> list[AllMessageValues]:
-    """
-    For models that don't support {prefix: true} in messages, we need to convert the prefix message to a non-prefix message.
-
-    Use prompt:
-
-    {"role": "assistant", "content": "value", "prefix": true} -> [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-        },
-        {
-            "role": "assistant",
-            "content": message["content"],
-        },
-    ]
-
-    do this in place
-    """
-    new_messages: Final[list[AllMessageValues]] = []
-    for message in messages:
-        if message.get("prefix"):
-            new_messages.append(
-                {
-                    "role": "system",
-                    "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-                }
-            )
-            new_messages.append({**{k: v for k, v in message.items() if k != "prefix"}})
-        else:
-            new_messages.append(message)
-    return new_messages
-
-
 def _extract_base64_data(image_url: str) -> str:
     """
     Extract pure base64 data from an image URL.
@@ -1943,27 +1837,27 @@ def _is_tool_media_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") in ("image_url", "file", "input_audio")
 
 
-def _tool_message_carries_media(message: AllMessageValues) -> bool:
+def _tool_message_carries_media(message: AllMessageValues, is_media_part: Callable[[object], bool]) -> bool:
     if message.get("role") != "tool":
         return False
     content: Final = message.get("content")
-    return isinstance(content, list) and any(_is_tool_media_part(part) for part in content)
+    return isinstance(content, list) and any(is_media_part(part) for part in content)
 
 
 def _split_media_from_tool_message(
-    message: AllMessageValues,
+    message: AllMessageValues, is_media_part: Callable[[object], bool]
 ) -> tuple[AllMessageValues, tuple[_ToolMediaPart, ...]]:
     content: Final = message.get("content")
     if not isinstance(content, list):
         return message, ()
     media_parts: Final = tuple(
-        cast(_ToolMediaPart, part)  # cast-ok: canonical media discriminator checked by _is_tool_media_part
+        cast(_ToolMediaPart, part)  # cast-ok: the media predicate only accepts image_url, file and input_audio parts
         for part in content
-        if _is_tool_media_part(part)
+        if is_media_part(part)
     )
     if not media_parts:
         return message, ()
-    remaining_parts: Final = [part for part in content if not _is_tool_media_part(part)]
+    remaining_parts: Final = [part for part in content if not is_media_part(part)]
     placeholder: Final = (
         TOOL_RESULT_IMAGE_PLACEHOLDER
         if all(part["type"] == "image_url" for part in media_parts)
@@ -1974,9 +1868,9 @@ def _split_media_from_tool_message(
 
 
 def _hoist_media_in_tool_message_run(
-    run: Iterable[AllMessageValues],
+    run: Iterable[AllMessageValues], is_media_part: Callable[[object], bool]
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
-    split_results: Final = tuple(_split_media_from_tool_message(message) for message in run)
+    split_results: Final = tuple(_split_media_from_tool_message(message, is_media_part) for message in run)
     hoisted_media: Final = tuple(chain.from_iterable(media for _, media in split_results))
     rewritten_messages: Final = tuple(message for message, _ in split_results)
     if not hoisted_media:
@@ -1992,6 +1886,7 @@ def _hoist_media_in_tool_message_run(
 
 def hoist_images_from_tool_messages(
     messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+    is_media_part: Callable[[object], bool] = _is_tool_media_part,
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
     """
     Move image, file and audio content out of role:"tool" messages into a user message inserted
@@ -2006,11 +1901,11 @@ def hoist_images_from_tool_messages(
     message leads with a text part marking the media as tool output so the
     model does not read them with user authority.
     """
-    if not any(_tool_message_carries_media(message) for message in messages):
+    if not any(_tool_message_carries_media(message, is_media_part) for message in messages):
         return messages
     return list(
         chain.from_iterable(
-            _hoist_media_in_tool_message_run(run) if is_tool_run else run
+            _hoist_media_in_tool_message_run(run, is_media_part) if is_tool_run else run
             for is_tool_run, run in groupby(messages, key=lambda message: message.get("role") == "tool")
         )
     )

@@ -2,7 +2,6 @@ import enum
 from typing import Final
 
 from pydantic import Field
-from typing_extensions import TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -53,14 +52,6 @@ class ServiceTypes(str, enum.Enum):
     REDIS_REQUEST_ERRORS_QUEUE = "redis_request_errors_queue"
 
 
-class ServiceConfig(TypedDict):
-    """
-    Configuration for services and their metrics
-    """
-
-    metrics: list[ServiceMetrics]  # What metrics this service should support
-
-
 """
 Metric types to use for each service
 
@@ -97,18 +88,6 @@ DEFAULT_SERVICE_CONFIGS: Final = {
     ServiceTypes.REDIS_GATEWAY_REQUESTS_QUEUE.value: {"metrics": [ServiceMetrics.GAUGE]},
     ServiceTypes.REDIS_REQUEST_ERRORS_QUEUE.value: {"metrics": [ServiceMetrics.GAUGE]},
 }
-
-
-class ServiceEventMetadata(TypedDict, total=False):
-    """
-    The metadata logged during service success/failure
-
-    Add any extra fields you expect to access in the service_success_hook/service_failure_hook
-    """
-
-    # Dynamically control gauge labels and values
-    gauge_labels: str | None
-    gauge_value: float | None
 
 
 class ServiceLoggerPayload(LiteLLMBaseModel):
