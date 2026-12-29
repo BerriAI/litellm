@@ -99,7 +99,7 @@ def _decisions_health_check_questions(model: str, custom_llm_provider: str) -> M
 
     provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
     config: Final = (
-        None
+        ProviderConfigManager.get_custom_provider_decisions_config(model, custom_llm_provider)
         if provider is None
         else ProviderConfigManager.get_provider_decisions_config(model=model, provider=provider)
     )

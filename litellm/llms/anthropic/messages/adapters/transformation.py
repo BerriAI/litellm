@@ -144,33 +144,11 @@ def is_anthropic_web_search_tool(tool: Mapping[str, object]) -> bool:
     )
 
 
-def create_tool_name_mapping(
-    tools: Sequence[Mapping[str, object]],
-) -> dict[str, str]:
-    """
-    Create a mapping of truncated tool names to original names.
-
-    Args:
-        tools: List of tool definitions with 'name' field
-
-    Returns:
-        Dict mapping truncated names to original names (only for truncated tools)
-    """
-    mapping: Final[dict[str, str]] = {}
-    for tool in tools:
-        original_name = tool.get("name", "")
-        if not isinstance(original_name, str):
-            continue
-        truncated_name = truncate_tool_name(original_name)
-        if truncated_name != original_name:
-            mapping[truncated_name] = original_name
-    return mapping
-
-
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     anthropic_inline_document,
+    is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -1143,7 +1121,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
@@ -1982,14 +1959,24 @@ class LiteLLMAnthropicMessagesAdapter:
             case "text":
                 text: Final = tool_result_text_part(block)
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
-            case "image" | "document":
+            case "image":
                 return self._source_image_url_part(block.get("source"))
+            case "document":
+                return self._tool_result_document_part(block)
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
                     type="tool_reference", tool_name=str(block.get("tool_name") or "")
                 )
             case _:
                 return None
+
+    def _tool_result_document_part(
+        self, document: Mapping[str, object]
+    ) -> ChatCompletionFileObject | ChatCompletionImageObject | None:
+        part: Final = self._translate_anthropic_document_to_openai(document)
+        if part is None or part["type"] == "image_url" or is_pdf_file_part(part):
+            return part
+        return self._source_image_url_part(document.get("source"))
 
     def _translate_anthropic_document_to_openai(
         self, document: Mapping[str, object]
