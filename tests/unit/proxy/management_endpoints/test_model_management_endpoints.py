@@ -9788,6 +9788,7 @@ class TestAccessGroupModelSync:
     _MOD = "litellm.proxy.management_endpoints.model_management_endpoints"
     _INVALIDATE = "litellm.proxy.management_helpers.access_group_model_sync.invalidate_access_group_caches"
     _EVICT = "litellm.proxy.management_helpers.model_allowlist_rename_sync.evict_and_broadcast"
+    _SETTINGS_EVICT = "litellm.proxy.management_helpers.model_settings_rename_sync.evict_and_broadcast"
     _ALLOWLIST_TABLES = (
         "LiteLLM_TeamTable",
         "LiteLLM_VerificationToken",
@@ -9859,6 +9860,14 @@ class TestAccessGroupModelSync:
             call
             for call in mock_prisma.db.query_raw.await_args_list
             if call.args[0].startswith("WITH ") and 'SET "models"' in call.args[0]
+        ]
+
+    @staticmethod
+    def _limit_updates(mock_prisma):
+        return [
+            call
+            for call in mock_prisma.db.query_raw.await_args_list
+            if call.args[0].startswith("WITH ") and 'SET "metadata"' in call.args[0]
         ]
 
     @contextlib.contextmanager
@@ -10088,6 +10097,47 @@ class TestAccessGroupModelSync:
 
         assert self._allowlist_updates(mock_prisma) == []
         evict.assert_not_awaited()
+
+    async def _rename_with_saved_fallbacks(self, deployment_count, evict):
+        from litellm.proxy.management_endpoints.model_management_endpoints import patch_model
+
+        mock_prisma = self._prisma_with_row("m-rename", "gpt-5.6", deployment_count=deployment_count)
+        mock_prisma.db.litellm_config.find_unique = AsyncMock(
+            return_value=MagicMock(param_value={"num_retries": 2, "fallbacks": [{"gpt-5.6": ["backup"]}]})
+        )
+        mock_prisma.db.litellm_config.upsert = AsyncMock()
+        mock_prisma.writer_db = mock_prisma.db
+        router = MagicMock()
+        router.registry.return_value.names.return_value = ["m-rename"]
+        with (
+            self._endpoint_env(mock_prisma, router),
+            patch(self._SETTINGS_EVICT, new=evict),  # test-quality-ok: [TQ008] cache eviction boundary
+        ):
+            await patch_model(
+                model_id="m-rename",
+                patch_data=updateDeployment(model_name="gpt-5.6-eu"),
+                user_api_key_dict=self._admin(),
+            )
+        return mock_prisma
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deployment_count", [0, 1])
+    async def test_rename_copies_limits_and_saved_fallbacks_and_evicts_their_caches(self, deployment_count):
+        evict = AsyncMock()
+        mock_prisma = await self._rename_with_saved_fallbacks(deployment_count, evict)
+
+        limits = self._limit_updates(mock_prisma)
+        assert [sum(f'UPDATE "{table}"' in call.args[0] for call in limits) for table in self._ALLOWLIST_TABLES] == [
+            1
+        ] * len(self._ALLOWLIST_TABLES)
+        assert {call.args[1:] for call in limits} == {("gpt-5.6", "gpt-5.6-eu")}
+        saved = json.loads(mock_prisma.db.litellm_config.upsert.await_args.kwargs["data"]["update"]["param_value"])
+        assert saved == {
+            "num_retries": 2,
+            "fallbacks": [{"gpt-5.6": ["backup"]}, {"gpt-5.6-eu": ["backup"]}],
+        }
+        evict.assert_awaited_once()
+        assert {"team_id:team-1", "team_alias:alias-1", "hashed-token-1", "user-1"} <= set(evict.await_args.args[0])
 
 
 class TestTeamMemberAutoRouterWrites:

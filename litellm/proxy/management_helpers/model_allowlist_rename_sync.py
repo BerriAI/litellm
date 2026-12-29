@@ -27,7 +27,7 @@ class _ListingTeam(LiteLLMBaseModel):
     team_id: str
 
 
-class _TouchedRow(LiteLLMBaseModel):
+class TouchedRow(LiteLLMBaseModel):
     kind: str
     object_id: str
     team_alias: str | None = None
@@ -38,7 +38,7 @@ class _AllowlistTable:
     kind: str
     table: str
     id_column: str
-    cache_keys: Callable[[_TouchedRow], tuple[str, ...]]
+    cache_keys: Callable[[TouchedRow], tuple[str, ...]]
     alias_column: str | None = None
 
     def update_cte(self, set_clause: str, where_clause: str) -> str:
@@ -49,23 +49,23 @@ class _AllowlistTable:
         )
 
 
-def _team_cache_keys(row: _TouchedRow) -> tuple[str, ...]:
+def _team_cache_keys(row: TouchedRow) -> tuple[str, ...]:
     return (f"team_id:{row.object_id}", *((f"team_alias:{row.team_alias}",) if row.team_alias else ()))
 
 
-def _key_cache_keys(row: _TouchedRow) -> tuple[str, ...]:
+def _key_cache_keys(row: TouchedRow) -> tuple[str, ...]:
     return (row.object_id,)
 
 
-def _org_cache_keys(row: _TouchedRow) -> tuple[str, ...]:
+def _org_cache_keys(row: TouchedRow) -> tuple[str, ...]:
     return (f"org_id:{row.object_id}", f"org_id:{row.object_id}:with_budget")
 
 
-def _project_cache_keys(row: _TouchedRow) -> tuple[str, ...]:
+def _project_cache_keys(row: TouchedRow) -> tuple[str, ...]:
     return (f"project_id:{row.object_id}",)
 
 
-def _user_cache_keys(row: _TouchedRow) -> tuple[str, ...]:
+def _user_cache_keys(row: TouchedRow) -> tuple[str, ...]:
     return (row.object_id,)
 
 
@@ -78,6 +78,10 @@ _ALLOWLIST_TABLES: Final = (
 )
 
 _CACHE_KEYS_BY_KIND: Final = MappingProxyType({table.kind: table.cache_keys for table in _ALLOWLIST_TABLES})
+
+
+def cache_keys_of(touched: Sequence[TouchedRow]) -> tuple[str, ...]:
+    return tuple(cache_key for row in touched for cache_key in _CACHE_KEYS_BY_KIND[row.kind](row))
 
 
 def _rewrite_sql(set_clause: str, where_clause: str) -> str:
@@ -155,8 +159,5 @@ async def sync_model_allowlists_for_renamed_model(
     touched_rows: Final = await _rewrite_allowlists(
         prisma_client, old_name, new_name, append=old_name_still_backed, attempts=3
     )
-    touched: Final = tuple(_TouchedRow.model_validate(row) for row in touched_rows)
-    await evict_and_broadcast(
-        tuple(cache_key for row in touched for cache_key in _CACHE_KEYS_BY_KIND[row.kind](row)),
-        user_api_key_cache,
-    )
+    touched: Final = tuple(TouchedRow.model_validate(row) for row in touched_rows)
+    await evict_and_broadcast(cache_keys_of(touched), user_api_key_cache)
