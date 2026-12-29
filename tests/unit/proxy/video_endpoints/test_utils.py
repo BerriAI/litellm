@@ -28,6 +28,7 @@ from litellm.proxy._types import (
     LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -1695,19 +1696,32 @@ async def test_video_list_target_lends_nothing_to_an_agent_key_without_model_gra
     assert str(refused.value.code) == "403"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("requested_model", [None, "sora-video"])
-async def test_video_list_target_lends_an_agent_acting_for_an_unknown_user_what_its_agent_may_call(
-    requested_model: str | None,
-) -> None:
-    agent_key: Final = _agent_key(["sora-video"]).model_copy(update={"agent_caller": AgentCaller(user_id="ghost-user")})
+def _agent_key_acting_for_a_deleted_user() -> UserAPIKeyAuth:
+    return _agent_key(["sora-video"]).model_copy(update={"agent_caller": AgentCaller(user_id="ghost-user")})
 
+
+@pytest.mark.asyncio
+async def test_video_list_target_lends_nothing_to_an_agent_acting_for_a_deleted_user() -> None:
     with patch(  # test-quality-ok: get_user_object reads proxy_server globals, no seam
         "litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(side_effect=UserNotFoundError("ghost-user"))
     ):
-        target: Final = await video_list_target(requested_model, "openai", _video_list_router(), agent_key)
+        target: Final = await video_list_target(None, "openai", _video_list_router(), _agent_key_acting_for_a_deleted_user())
 
-    assert _listed_with(target) == "dep-sora"
+    assert target == VideoListTarget()
+
+
+@pytest.mark.asyncio
+async def test_video_list_target_answers_an_agent_naming_a_model_for_a_deleted_user_the_way_chat_does() -> None:
+    with (
+        patch(  # test-quality-ok: get_user_object reads proxy_server globals, no seam
+            "litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(side_effect=UserNotFoundError("ghost-user"))
+        ),
+        pytest.raises(ProxyException) as refused,
+    ):
+        await video_list_target("sora-video", "openai", _video_list_router(), _agent_key_acting_for_a_deleted_user())
+
+    assert (refused.value.code, refused.value.type) == ("401", ProxyErrorTypes.auth_error)
+    assert "ghost-user" in refused.value.message
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,6 @@ from litellm.types.agents import (
     AGENT_CALLER_USER_ID_HEADER,
     AgentCaller,
 )
-from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -76,15 +75,14 @@ async def load_agent_caller_user(user_api_key_auth: UserAPIKeyAuth) -> LiteLLM_U
     caller: Final = user_api_key_auth.agent_caller
     if caller is None or caller.user_id is None:
         return None
-    try:
-        return await get_user_object(
-            user_id=caller.user_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            user_id_upsert=False,
-            parent_otel_span=user_api_key_auth.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-    except UserNotFoundError:
+    user_object: Final = await get_user_object(
+        user_id=caller.user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=False,
+        parent_otel_span=user_api_key_auth.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if user_object is None:
         verbose_proxy_logger.debug("agent caller user %r not found; no user ceiling applied", caller.user_id)
-        return None
+    return user_object

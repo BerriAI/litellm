@@ -7,7 +7,7 @@ import meteorjson
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import MODEL_ROUTING_HEADER_NAME, video_access_group
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
@@ -16,6 +16,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     video_deployment_in_group,
     video_deployment_the_caller_may_use,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.litellm_pre_call_utils import PinnedDeployment
 from litellm.types.videos.main import DecodedVideoId, VideoObject
 from litellm.types.videos.utils import (
@@ -203,7 +204,15 @@ async def video_list_target(
     provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
     request_kwargs: Final = {**per_request_router_settings(router_settings or MappingProxyType({})), **request_routing}
     if requested_model:
-        await authorize_model_for_caller(requested_model, llm_router, user_api_key_dict)
+        try:
+            await authorize_model_for_caller(requested_model, llm_router, user_api_key_dict)
+        except UserNotFoundError as missing_caller:
+            raise ProxyException(
+                message=f"Authentication Error, {missing_caller}",
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=401,
+            ) from missing_caller
         served: Final = await _pre_call_model(requested_model, user_api_key_dict, llm_router, router_settings)
         group: Final = None if llm_router is None else llm_router.registry().resolve(served, kind="alias")
         named: Final = await video_deployment_in_group(

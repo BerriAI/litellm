@@ -57,6 +57,7 @@ from litellm.router_strategy.tag_based_routing import (
     get_tag_metadata_variable_name_from_kwargs,
 )
 from litellm.types.llms.openai import OpenAIFilesPurpose
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
@@ -578,7 +579,7 @@ async def _agent_and_owner_may_use_model(
 
     try:
         await can_agent_and_owner_call_model(model, user_api_key_dict, llm_router)
-    except (ProxyException, HTTPException):
+    except (ProxyException, HTTPException, UserNotFoundError):
         return False
     return True
 
