@@ -173,6 +173,7 @@ from litellm.utils import (
 from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
+    TASK_BUDGET_BETAS,
     BedrockError,
     BedrockModelInfo,
     bedrock_cache_point_ttl_supported,
@@ -2876,9 +2877,11 @@ class AmazonConverseConfig(BaseConfig):
             {},
             additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
-        client_beta_list: Final = header_beta_list or [
+        outgoing_task_budget_betas: Final = task_budget_betas(additional_request_params.get("output_config"))  # pyright: ignore[reportUnknownMemberType]  # same bare dict
+        unused_task_budget_betas: Final = TASK_BUDGET_BETAS - outgoing_task_budget_betas
+        client_beta_list: Final = [beta for beta in header_beta_list if beta not in unused_task_budget_betas] or [
             *filter_and_transform_beta_headers(sorted(body_beta_values), provider="bedrock_converse"),
-            *sorted(body_beta_values & task_budget_betas(additional_request_params.get("output_config"))),  # pyright: ignore[reportUnknownMemberType]  # same bare dict
+            *sorted(body_beta_values & outgoing_task_budget_betas),
         ]
         eager_beta: Final = (
             (ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,)
