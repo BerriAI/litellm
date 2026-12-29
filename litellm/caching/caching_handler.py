@@ -787,7 +787,7 @@ class LLMCachingHandler:
                     )
                     self._update_litellm_logging_obj_environment(
                         logging_obj=logging_obj,
-                        model=provider_model,
+                        model=f"{custom_llm_provider}/{provider_model}",
                         kwargs=kwargs,
                         cached_result=stored_response,
                         original_response="",

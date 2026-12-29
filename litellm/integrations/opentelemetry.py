@@ -386,6 +386,16 @@ def resolve_metric_attribute_filter(
 _resolve_metric_attribute_filter = resolve_metric_attribute_filter
 
 
+def _request_model(kwargs: Mapping[str, object]) -> str | None:
+    """A sync cache hit is logged as ``<provider>/<model>`` while the miss and the
+    async hit are logged as ``<model>``, so the hit drops that prefix."""
+    request_model: Final = as_str(kwargs.get("model"))
+    if not request_model or (as_str_mapping(kwargs.get("standard_logging_object")) or {}).get("cache_hit") is not True:
+        return request_model
+    provider: Final = as_str((as_str_mapping(kwargs.get("litellm_params")) or {}).get("custom_llm_provider"))
+    return request_model.removeprefix(f"{provider}/") if provider else request_model
+
+
 def _provider_label(custom_llm_provider: object) -> str | None:
     """The provider label for one call's metrics and events, or None when the
     call carries no provider.
@@ -1941,7 +1951,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self._gen_ai_operation_name(kwargs) if self._gen_ai_semconv_latest_experimental else "chat"
             ),
             "gen_ai.system": provider,
-            "gen_ai.request.model": kwargs.get("model"),
+            "gen_ai.request.model": _request_model(_JSON_OBJECT.validate_python(kwargs)),
             "gen_ai.framework": "litellm",
         }
 
@@ -2834,7 +2844,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
 
             # The name of the LLM a request is being made to
-            request_model: Final = as_str(_OPAQUE_VALUE.validate_python(kwargs.get("model")))
+            request_model: Final = _request_model(_JSON_OBJECT.validate_python(kwargs))
             if request_model:
                 self.safe_set_attribute(
                     span=span,

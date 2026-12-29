@@ -9412,3 +9412,39 @@ async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_resu
         ),
     )
     assert logged.errors == ()
+
+
+def test_sync_cache_hit_span_reports_the_same_request_model_as_the_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import Cache
+
+    span_exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [OpenTelemetry(tracer_provider=provider)])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    def llm_spans() -> list[tuple[object, object, object]]:
+        return sorted(
+            (
+                (
+                    span.attributes.get("litellm.cache_hit"),
+                    span.attributes.get("gen_ai.response.cached"),
+                    span.attributes.get("gen_ai.request.model"),
+                )
+                for span in span_exporter.get_finished_spans()
+                if "litellm.cache_hit" in (span.attributes or {})
+            ),
+            key=str,
+        )
+
+    for _ in range(2):
+        litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="x")
+
+    deadline: Final = time.monotonic() + 10
+    while len(llm_spans()) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert llm_spans() == [(False, None, "gpt-4o-mini"), (True, True, "gpt-4o-mini")]
