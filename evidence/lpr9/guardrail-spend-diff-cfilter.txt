@@ -1,0 +1,8 @@
+c01 primary openai/gpt-4.1-mini failure 
+     metadata.guardrail_information: base=[{"detection_method": "keyword", "guardrail_id": "b52ea1e3-2088-5ed1-9fd0-451eea1a87ba", "guardrail_mode": "pre_call", "guardrail_name": "lp head=[{"detection_method": "keyword", "guardrail_cost_in_spend": false, "guardrail_id": "b52ea1e3-2088-5ed1-9fd0-451eea1a87ba", "guardrail_mode":
+     proxy_server_request: base=keys:.litellm_trace_id,.max_tokens,.messages,.messages[].content,.messages[].role,.metadata,.metadata.actor_agent_id,.metadata.agent_executi head={}
+c02 primary openai/gpt-4.1-mini failure IDENTICAL
+c03 primary openai/gpt-4.1-mini failure IDENTICAL
+c04 primary openai/gpt-4.1-mini success IDENTICAL
+c05 primary openai/gpt-4.1-mini success IDENTICAL
+c06 primary openai/gpt-4.1-mini success IDENTICAL
