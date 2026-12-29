@@ -119,6 +119,10 @@ from litellm.utils import (
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
+class _PresidioAnalyzeFailedError(Exception):
+    pass
+
+
 class _PresidioAnonymizeItem(TypedDict, total=False):
     entity_type: ReadOnly[str | None]
 
@@ -365,6 +369,7 @@ _WHITESPACE_ESCAPED_CHARS: Final = MappingProxyType({"n": "\n", "t": "\t", "r": 
 _DECODED_READING_REACH: Final = 512
 _NEIGHBORHOOD_SEPARATOR: Final = "\n\n"
 _NAMED_ENTITY_TYPES: Final = frozenset({"PERSON", "LOCATION", "NRP", "ORGANIZATION", "DATE_TIME"})
+_LEAST_SCORE_ADDED_ALONE: Final = 0.4
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -911,7 +916,10 @@ def _added_pieces(
     first_spans: Mapping[str, _SpanIndex],
 ) -> tuple[PresidioAnalyzeResponseItem, ...]:
     same_type_first: Final = first_spans.get(_detection_type(item))
-    if _detection_type(item) in _NAMED_ENTITY_TYPES and not (same_type_first and same_type_first.overlaps(item)):
+    stands_alone: Final = (
+        _detection_type(item) not in _NAMED_ENTITY_TYPES and _detection_score(item) >= _LEAST_SCORE_ADDED_ALONE
+    )
+    if not stands_alone and not (same_type_first and same_type_first.overlaps(item)):
         return ()
     return tuple(_split_at_escapes(item, _runs_inside(item, runs, run_starts)))
 
@@ -1221,12 +1229,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         after such a run of escapes, end right before one, or reach across one
         are added after the first reading's, split at the escapes they reach
         across, and never start or end on a backslash, so an escaped backslash
-        pair stays whole. A name, place, group, organization or date is added
-        only where the first reading flagged part of it, since Presidio's
-        language model reads line starts in code, such as ``O6:`` or
-        ``print("Header\\nReturns:")``, as dates or names once the escape is a
-        real line break.
-        Both readings are filtered by the score thresholds and deny list first,
+        pair stays whole. A name, place, group, organization or date, or a
+        value Presidio scores under 0.4 (its lowest score for a phone number),
+        is added only where the first reading flagged part of it, since
+        Presidio reads line starts in code, such as ``O6:`` or
+        ``print("Header\\nReturns:")``, as dates, names or weak ID matches once
+        the escape is a real line break.
+        If the second reading fails, the first one applies alone, as it did
+        before the second existed. Both readings are filtered by the score
+        thresholds and deny list first,
         so a detection they would drop never shortens or replaces one they keep.
         A first-reading detection that starts inside such a run starts after it
         instead, unless a backslash comes right before the run, and one that
@@ -1281,11 +1292,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
     ) -> tuple[PresidioAnalyzeResponseItem, ...]:
-        found: Final = await (
-            self._analyze_text_chunked(decoded.text, presidio_config, request_data)
-            if _json_escaped_len(decoded.text) > self.presidio_analyze_chunk_size_bytes
-            else self._analyze_text_once(decoded.text, presidio_config, request_data)
-        )
+        try:
+            found: Final = await (
+                self._analyze_text_chunked(decoded.text, presidio_config, request_data)
+                if _json_escaped_len(decoded.text) > self.presidio_analyze_chunk_size_bytes
+                else self._analyze_text_once(decoded.text, presidio_config, request_data)
+            )
+        except (_PresidioAnalyzeFailedError, GuardrailRaisedException) as error:
+            verbose_proxy_logger.warning(
+                "Presidio second scan around escaped line breaks failed, so only the first scan applies: %s", error
+            )
+            return ()
         return tuple(chain.from_iterable(map(decoded.at_original_offsets, found)))
 
     async def _analyze_text_once(
@@ -1404,7 +1421,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         except Exception as e:
             # Sanitize exception to avoid leaking the original text (which may
             # contain API keys or other secrets) in error responses.
-            raise Exception(f"Presidio PII analysis failed: {type(e).__name__}") from e
+            raise _PresidioAnalyzeFailedError(f"Presidio PII analysis failed: {type(e).__name__}") from e
 
     async def _analyze_text_chunked(
         self,

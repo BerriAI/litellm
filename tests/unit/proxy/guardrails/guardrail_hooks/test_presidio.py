@@ -2766,11 +2766,14 @@ def _regex_presidio_app(
     score: Callable[[re.Match[str]], float] = lambda _: 0.75,
     max_text_bytes: int | None = None,
     other_types: Mapping[str, PiiEntityType] = MappingProxyType({}),
+    fails_on: Callable[[str], bool] = lambda _: False,
 ) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
         if max_text_bytes is not None and len(json.dumps(text)) - 2 > max_text_bytes:
             return web.Response(status=413)
+        if fails_on(text):
+            return web.Response(status=500)
         matches: Final = chain.from_iterable(pattern.finditer(text) for pattern in patterns)
         return web.json_response(
             [
@@ -4500,6 +4503,46 @@ async def test_a_detection_under_the_score_threshold_never_unmasks_the_end_of_on
             await guardrail._close_http_session()
 
     assert masked == "City: <LOCATION> ok"
+
+
+@pytest.mark.asyncio
+async def test_a_weak_id_match_only_the_second_reading_finds_right_after_an_escape_is_not_added():
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.US_DRIVER_LICENSE, re.compile(r"(?<=\n)O6\b"), score=lambda _: 0.3)
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.US_DRIVER_LICENSE: PiiAction.BLOCK},
+        )
+        try:
+            checked: Final = await guardrail.check_pii(
+                text="Rules for the model.\\nO6: Self-Harm.", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert checked == "Rules for the model.\\nO6: Self-Harm."
+
+
+@pytest.mark.asyncio
+async def test_a_failed_second_reading_leaves_the_first_reading_to_decide():
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, fails_on=lambda text: "\n" in text)
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text=f"Office {_PHONE}, mobile:\\n{_PHONE}", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == f"Office <PHONE_NUMBER>, mobile:\\n{_PHONE}"
 
 
 @pytest.mark.asyncio
