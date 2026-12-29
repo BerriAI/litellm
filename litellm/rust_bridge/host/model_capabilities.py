@@ -12,6 +12,12 @@ from litellm.litellm_core_utils import fallback_generalizations
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIONS_KEY
 from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    deployment_reasoning_effort_levels,
+    deployment_reasoning_effort_rounding,
+    deployment_rounds_reasoning_effort,
+)
+from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -106,6 +112,18 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
         "supports_mid_conversation_system": supports("supports_mid_conversation_system"),
         "supports_per_turn_effort": supports("supports_per_turn_effort"),
         "effort_tiers": {level: tier(level) for level in ("minimal", "low", "medium", "high", "xhigh", "max")},
+    }
+
+
+def deployment_effort(model_info: object) -> Mapping[str, object] | None:
+    """The deployment's own effort levels and rounding, which decide an effort LiteLLM derives
+    for it the way ``resolve_deployment_reasoning_effort`` rounds a caller's."""
+    if not deployment_rounds_reasoning_effort(model_info):
+        return None
+    levels: Final = deployment_reasoning_effort_levels(model_info) or ()
+    return {
+        "levels": {level: level in levels for level in REASONING_EFFORT_STRENGTH_ORDER},
+        "rounding": deployment_reasoning_effort_rounding(model_info),
     }
 
 

@@ -747,6 +747,75 @@ async def test_bedrock_mantle_runs_the_invoke_helpers_on_the_bedrock_capabilitie
     assert body.get("thinking") == thinking
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "effort"),
+    [
+        pytest.param({"reasoning_effort_levels": ["low", "medium", "high"]}, "high", id="capped"),
+        pytest.param(
+            {"reasoning_effort_levels": ["medium", "max"], "reasoning_effort_rounding": "down"},
+            "medium",
+            id="rounded-down",
+        ),
+        pytest.param(
+            {"reasoning_effort_levels": ["minimal", "max"], "reasoning_effort_rounding": "down"},
+            "low",
+            id="minimal-sends-low",
+        ),
+        pytest.param({"reasoning_effort_levels": ["low", "xhigh"]}, "low", id="model-rejected-level-skipped"),
+        pytest.param({"reasoning_effort_levels": ["xhigh"]}, "max", id="no-level-the-model-takes"),
+    ],
+)
+async def test_bedrock_invoke_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(
+    server: RecordingServer, model_info: dict[str, object], effort: str
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(
+        server,
+        model="bedrock/us.anthropic.claude-sonnet-4-6",
+        model_info=model_info,
+        max_tokens=32000,
+        thinking={"type": "enabled", "budget_tokens": 31999},
+        context_management=_CLEAR_THINKING,
+    )
+
+    assert_served_natively(server)
+    body: Final = _OBJECT.validate_python(server.requests[0].body)
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": effort}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("bedrock_mantle/anthropic.claude-opus-4-7", id="bedrock-mantle"),
+        pytest.param("bedrock/mantle/anthropic.claude-opus-4-7", id="bedrock-mantle-route"),
+    ],
+)
+async def test_bedrock_mantle_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(
+    server: RecordingServer, model: str
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _RUST_ENTRY(
+        model=model,
+        messages=list(MESSAGES),
+        max_tokens=32000,
+        api_key="test-bearer",
+        api_base=server.base_url,
+        model_info={"reasoning_effort_levels": ["low", "medium", "high"]},
+        thinking={"type": "enabled", "budget_tokens": 31999},
+        context_management=_CLEAR_THINKING,
+    )
+
+    assert_served_natively(server)
+    body: Final = _OBJECT.validate_python(server.requests[0].body)
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": "high"}
+
+
 MANTLE_MODEL: Final = "bedrock_mantle/anthropic.claude-sonnet-5"
 _MANTLE_HEADERS: Final = (
     "authorization",

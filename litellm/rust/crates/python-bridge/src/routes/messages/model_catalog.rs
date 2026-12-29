@@ -1,9 +1,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
-use litellm_host_python::json_from_py;
+use litellm_host_python::{from_py, json_from_py};
 use litellm_llms::{
     anthropic::model_capabilities::{bedrock_model_capabilities, messages_route_capabilities},
-    base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
+    base_llm::messages::context::{
+        BedrockCapabilities, DeploymentEffort, MessagesModelCapabilities,
+    },
     vertex_ai::common_utils::supported_regions,
 };
 use litellm_model_catalog::Catalog;
@@ -71,26 +73,49 @@ pub(super) fn bedrock_capabilities(
     base_model: Option<&str>,
     model_info: Option<Bound<'_, PyAny>>,
 ) -> PyResult<BedrockCapabilities> {
-    Ok(bedrock_model_capabilities(
-        &*live_catalog(py)?,
-        model,
-        base_model,
-        &declared_flags(model_info),
-    ))
+    Ok(BedrockCapabilities {
+        deployment_effort: deployment_effort(py, model_info.as_ref())?,
+        ..bedrock_model_capabilities(
+            &*live_catalog(py)?,
+            model,
+            base_model,
+            &declared_flags(model_info),
+        )
+    })
 }
 
-/// The capabilities a route reads, all from the Rust catalog of the live model map.
+/// The capabilities a route reads from the Rust catalog of the live model map, plus the
+/// deployment's own effort levels.
 pub(super) fn route_capabilities(
     py: Python<'_>,
     model: &str,
     custom_llm_provider: Option<&str>,
     model_info: Option<Bound<'_, PyAny>>,
 ) -> PyResult<MessagesModelCapabilities> {
-    Ok(messages_route_capabilities(
+    let deployment_effort = deployment_effort(py, model_info.as_ref())?;
+    let capabilities = messages_route_capabilities(
         &*live_catalog(py)?,
         model,
         custom_llm_provider,
         None,
         &declared_flags(model_info),
-    ))
+    );
+    Ok(MessagesModelCapabilities {
+        bedrock: BedrockCapabilities {
+            deployment_effort,
+            ..capabilities.bedrock
+        },
+        ..capabilities
+    })
+}
+
+fn deployment_effort(
+    py: Python<'_>,
+    model_info: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<DeploymentEffort>> {
+    from_py(
+        &py.import(MODEL_CAPABILITIES_MODULE)?
+            .getattr("deployment_effort")?
+            .call1((model_info,))?,
+    )
 }
