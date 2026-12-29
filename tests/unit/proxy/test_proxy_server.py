@@ -4,6 +4,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
 
@@ -4887,6 +4888,104 @@ def test_bad_stored_background_mode_still_applies_the_other_litellm_settings(mon
     )
 
     assert litellm.public_model_groups == ["house-model"]
+
+
+@pytest.mark.parametrize(("stored", "applied"), [
+        (10, 10.0),
+        ("10", 10.0),
+        (0.5, 0.5),
+        (0, 0.0),
+        ("ten", 7.5),
+        ("nan", 7.5),
+        (float("inf"), 7.5),
+        (-1, 7.5),
+        (None, 7.5),
+    ])
+def test_stored_max_budget_is_applied_as_a_number(
+    monkeypatch: pytest.MonkeyPatch, stored: float | str | None, applied: float
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "max_budget", 7.5)
+
+    proxy_server.ProxyConfig()._apply_litellm_settings_db_values({"max_budget": stored})
+
+    assert litellm.max_budget == applied
+    assert isinstance(litellm.max_budget, float)
+
+
+@pytest.mark.parametrize(("stored", "applied"), [("30d", "30d"), ("1mo", "1mo"), ("soon", "7d"), ("0d", "7d")])
+def test_stored_budget_duration_is_applied_only_when_it_is_a_duration(
+    monkeypatch: pytest.MonkeyPatch, stored: str, applied: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "budget_duration", "7d")
+
+    proxy_server.ProxyConfig()._apply_litellm_settings_db_values({"budget_duration": stored})
+
+    assert litellm.budget_duration == applied
+
+
+def _prisma_with_stored_litellm_settings(settings: dict[str, object]) -> MagicMock:
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.update_many = AsyncMock(return_value=1)
+    prisma.stored = SimpleNamespace(param_name="litellm_settings", param_value=settings)
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_stored_proxy_budget_creates_the_row_that_enforcement_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "max_budget", 0.0)
+    monkeypatch.setattr(litellm, "budget_duration", None)
+    prisma: Final = _prisma_with_stored_litellm_settings({"max_budget": 0.0000001, "budget_duration": "30d"})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=prisma.stored))
+    upsert: Final = AsyncMock(return_value={})
+    monkeypatch.setattr(proxy_server, "generate_key_helper_fn", upsert)
+    config: Final = proxy_server.ProxyConfig()
+
+    await config._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma)
+    await config._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma)
+
+    assert (litellm.max_budget, litellm.budget_duration) == (0.0000001, "30d")
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["user_id"] == proxy_server.LITELLM_PROXY_BUDGET_NAME
+    assert upsert.await_args.kwargs["max_budget"] == 0.0000001
+    assert upsert.await_args.kwargs["budget_duration"] == "30d"
+    prisma.db.litellm_usertable.update_many.assert_awaited_once()
+
+    prisma.stored.param_value = {"max_budget": 5, "budget_duration": "30d"}
+    await config._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma)
+    assert upsert.await_count == 2
+    assert upsert.await_args.kwargs["max_budget"] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_stored_proxy_budget_without_a_duration_is_enforced_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "max_budget", 0.0)
+    monkeypatch.setattr(litellm, "budget_duration", None)
+    prisma: Final = _prisma_with_stored_litellm_settings({"max_budget": 5})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=prisma.stored))
+    upsert: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server, "generate_key_helper_fn", upsert)
+    warning: Final = MagicMock()
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "warning", warning)
+
+    await proxy_server.ProxyConfig()._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma)
+
+    assert litellm.max_budget == 5.0
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["max_budget"] == 5.0
+    assert upsert.await_args.kwargs["budget_duration"] is None
+    assert "budget_duration" in warning.call_args.args[0]
 
 
 @pytest.mark.asyncio

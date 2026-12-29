@@ -7,6 +7,7 @@ import inspect
 import io
 import itertools
 import logging
+import math
 import os
 import random
 import re
@@ -5970,6 +5971,30 @@ def _litellm_attribute(name: str) -> object:
     return copy.deepcopy(value)
 
 
+def _is_duration(value: object) -> bool:
+    try:
+        return duration_in_seconds(str(value)) > 0
+    except ValueError:
+        return False
+
+
+def _set_live_litellm_setting(key: str, value: object) -> None:
+    if key == "budget_duration" and value is not None and not _is_duration(value):
+        verbose_proxy_logger.warning("Ignoring litellm_settings.budget_duration=%r: not a duration", value)
+        return
+    if key != "max_budget":
+        setattr(litellm, key, value)
+        return
+    try:
+        budget = float(str(value))
+    except ValueError:
+        budget = math.nan
+    if not math.isfinite(budget) or budget < 0:
+        verbose_proxy_logger.warning("Ignoring litellm_settings.max_budget=%r: not a usable amount", value)
+        return
+    litellm.max_budget = budget
+
+
 def _remove_deployments_outside(router: Router, served_ids: frozenset[str]) -> frozenset[str]:
     for model_id in router.registry().names(kind="ids"):
         if model_id not in served_ids:
@@ -6628,6 +6653,7 @@ class ProxyConfig:
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
         )
+        self._synced_proxy_budget: tuple[float, str | None] | None = None
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
@@ -9661,7 +9687,7 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
-                setattr(litellm, key, value)
+                _set_live_litellm_setting(key, value)
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
@@ -10236,6 +10262,7 @@ class ProxyConfig:
         )
         if "litellm_settings" in changed:
             self._reload_litellm_settings(upload)
+            await self._sync_live_proxy_budget_row()
         if "router_settings" in changed:
             self._reload_router_settings(upload, llm_router)
         if "general_settings" in changed:
@@ -10279,7 +10306,7 @@ class ProxyConfig:
             }
         )
         for key, value in applied.items():
-            setattr(litellm, key, value)
+            _set_live_litellm_setting(key, value)
 
     def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
         previous, current = self._reload_bucket_section("router_settings", upload)
@@ -10562,6 +10589,20 @@ class ProxyConfig:
         raw_settings: Final = config_record.param_value
         db_values: Final = self._prepared_db_settings_values("litellm_settings", raw_settings)
         self._apply_litellm_settings_db_values(db_values)
+        if db_values.get("max_budget") is not None:
+            await self._sync_live_proxy_budget_row()
+
+    async def _sync_live_proxy_budget_row(self) -> None:
+        budget: Final = (litellm.max_budget, litellm.budget_duration)
+        if prisma_client is None or litellm.max_budget <= 0 or budget == self._synced_proxy_budget:
+            return
+        if litellm.budget_duration is None:
+            verbose_proxy_logger.warning(
+                "litellm_settings.max_budget was applied without budget_duration, "
+                "so the proxy-wide budget is enforced but never resets. Store budget_duration as well."
+            )
+        await ProxyStartupEvent._upsert_proxy_budget_with_reset_at_backfill()
+        self._synced_proxy_budget = budget
 
     async def init_semantic_filter_settings_in_db(self, prisma_client: PrismaClient) -> None:
         """
