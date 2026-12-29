@@ -2356,6 +2356,34 @@ async def test_pre_call_hook_lists_model_armor_only_when_it_answered(
     assert _applied_guardrails(result) == applied
 
 
+class _BlocksRefundRequests(_AppliesGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        if any("refund" in text for text in inputs.get("texts") or ()):
+            raise HTTPException(status_code=400, detail="refunds are blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_blocked_extraction_keeps_every_guardrail_that_ran_after_an_earlier_one_masked_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    masker: Final = _MasksSecretWithNativeHooks(event_hook=GuardrailEventHooks.pre_call, default_on=True)
+    blocker: Final = _BlocksRefundRequests(event_hook=GuardrailEventHooks.pre_call, default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [masker, blocker])
+    data: Final[dict[str, object]] = {
+        "model": "m",
+        "state": f"refund the order paid with {_SECRET}",
+        "fields": {"total": {"type": "number"}},
+    }
+
+    with pytest.raises(HTTPException):
+        await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), data=data, call_type="aextraction"
+        )
+
+    assert set(_applied_guardrails(data)) == {"keeps_native", "applies"}
+
+
 @pytest.mark.asyncio
 async def test_during_call_hook_scans_extraction_state_with_a_native_hook_guardrail(
     monkeypatch: pytest.MonkeyPatch,

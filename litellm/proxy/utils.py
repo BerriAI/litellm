@@ -1140,7 +1140,9 @@ def _listed_from_the_request(
             and guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
         )
     return is_user_defined_guardrail(guardrail) or (
-        guardrail.use_native_lifecycle_hooks and own_hooks_read_request_text(guardrail, call_type)
+        guardrail.use_native_lifecycle_hooks
+        and own_hooks_read_request_text(guardrail, call_type)
+        and _scans_requests(guardrail, data)
     )
 
 

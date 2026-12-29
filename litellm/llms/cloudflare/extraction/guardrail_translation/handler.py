@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, TypeVar
 
 from pydantic import Field, JsonValue, TypeAdapter
 
-from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.extraction import (
     EXTRACTION_STATE_REWRITTEN_METADATA_KEY,
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 _FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, Mapping[str, object]]]] = TypeAdapter(
     Mapping[str, Mapping[str, object]]
 )
-_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _IMAGES_ADAPTER: Final[TypeAdapter[tuple[ExtractionBase64Image | JsonValue, ...]]] = TypeAdapter(
     tuple[Annotated[ExtractionBase64Image | JsonValue, Field(union_mode="left_to_right")], ...]
 )
@@ -75,14 +74,6 @@ def _scans_by_name(scanned: Iterable[tuple[_NamedText, str]]) -> Mapping[str, tu
 
 def _guardrailed_spec(spec: Mapping[str, object], scanned: Sequence[tuple[_SpecText, str]]) -> Mapping[str, object]:
     return {**spec, **{text.key: guardrailed for text, guardrailed in scanned}}
-
-
-def _metadata_key(data: Mapping[str, object]) -> Literal["metadata", "litellm_metadata"]:
-    return get_metadata_variable_name_from_kwargs(data)
-
-
-def _metadata(data: Mapping[str, object]) -> Mapping[str, object]:
-    return _METADATA_ADAPTER.validate_python(data.get(_metadata_key(data)) or {})
 
 
 def _is_text_answer(answer: ExtractionAnswer, spec: Mapping[str, object] | None) -> bool:
@@ -218,15 +209,12 @@ class ExtractionHandler(BaseTranslation):
             images,
         )
         spec_scans: Final = _scans_by_name(zip(spec_texts, scanned[len(states) :]))
-        state_rewritten: Final = bool(states) and scanned[0] != states[0]
+        if states and scanned[0] != states[0]:
+            _, metadata = get_or_create_metadata_bucket(data)
+            metadata[EXTRACTION_STATE_REWRITTEN_METADATA_KEY] = True
         return {
             **data,
             **({"state": scanned[0]} if states else {}),
-            **(
-                {_metadata_key(data): {**_metadata(data), EXTRACTION_STATE_REWRITTEN_METADATA_KEY: True}}
-                if state_rewritten
-                else {}
-            ),
             "fields": {name: _guardrailed_spec(spec, spec_scans.get(name, ())) for name, spec in fields.items()},
         }
 

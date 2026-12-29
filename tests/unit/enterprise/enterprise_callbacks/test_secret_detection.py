@@ -2287,27 +2287,40 @@ async def test_proxy_pre_call_hook_redacts_a_decision_input_json_password_under_
 
 
 @pytest.mark.asyncio
-async def test_proxy_pre_call_hook_lists_a_requested_hide_secrets_on_a_decision_request(
+@pytest.mark.parametrize(
+    ("event_hook", "permissions", "expected_input", "listed"),
+    (
+        ("pre_call", {}, "my key is [REDACTED]", ["hide-secrets"]),
+        ("pre_call", {"hide_secrets": False}, f"my key is {AWS_KEY}", None),
+        ("post_call", {}, f"my key is {AWS_KEY}", None),
+    ),
+)
+async def test_proxy_pre_call_hook_lists_a_requested_hide_secrets_on_a_decision_request_only_when_it_ran(
     monkeypatch: pytest.MonkeyPatch,
+    event_hook: str,
+    permissions: dict[str, bool],
+    expected_input: str,
+    listed: list[str] | None,
 ) -> None:
     import litellm
     from litellm.proxy.utils import ProxyLogging
 
-    requested: Final = _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook="pre_call")
+    requested: Final = _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook=event_hook)
     monkeypatch.setattr(litellm, "callbacks", [requested])
+    key: Final = UserAPIKeyAuth(api_key="sk-9876", permissions=permissions)
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=key,
         data={
             "model": "judge",
             "input": f"my key is {AWS_KEY}",
             "questions": [{"type": "predicate", "instructions": "Does the input hold a credential?"}],
-            "metadata": {"guardrails": ["hide-secrets"]},
+            "metadata": {"guardrails": ["hide-secrets"], "user_api_key_auth": key},
         },
         call_type="adecisions",
     )
 
-    assert (result["input"], result["metadata"]["applied_guardrails"]) == ("my key is [REDACTED]", ["hide-secrets"])
+    assert (result["input"], result["metadata"].get("applied_guardrails")) == (expected_input, listed)
 
 
 @pytest.mark.asyncio
