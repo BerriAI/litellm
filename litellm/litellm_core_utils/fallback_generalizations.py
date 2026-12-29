@@ -49,7 +49,7 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeAlias
 
 verbose_logger: Final = logging.getLogger("LiteLLM")
 NAME_FIELD: Final = "name"
@@ -75,6 +75,7 @@ class _CapabilityRule:
 
 
 _CompiledRule = _RoutingRule | _CapabilityRule
+_MatchingRules: TypeAlias = tuple[_CapabilityRule, ...]
 
 
 def _parse_fill_missing_for_providers(rule: Mapping[object, object], pattern_label: object) -> frozenset[str] | None:
@@ -166,7 +167,7 @@ class _FallbackGeneralizations:
         self.routing_rules: tuple[_RoutingRule, ...] = ()
         self.capability_rules: tuple[_CapabilityRule, ...] = ()
         self.fill_missing_rules: tuple[_CapabilityRule, ...] = ()
-        self.capability_matches: dict[str, tuple[_CapabilityRule, ...]] = {}  # mutable-ok: a bounded per-name memo filled as names are looked up
+        self.capability_matches: dict[str, _MatchingRules] = {}  # mutable-ok: bounded memo filled per looked up name
 
     def set_rules(self, rules: Sequence[object] | None) -> None:
         installed: Final = rules if isinstance(rules, list) else []
