@@ -28,8 +28,11 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, UNSCANNED_REASONING_KWARG
 from litellm.integrations.custom_guardrail import (
+    count_replayed_reasoning_block,
     fold_replayed_reasoning_scans,
+    guardrail_entry_scope,
     guardrail_log_entries,
+    guardrail_log_entries_since,
     guardrail_scope,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -151,6 +154,8 @@ class ProbedReasoning:
     skipped_as_signed: tuple[ReplayedReasoningText, ...] = ()
     fallback_only: tuple[ReplayedReasoningText, ...] = ()
     serving_order: int | None = None
+    revealed: tuple[tuple[str, ReplayedReasoningText], ...] = ()
+    fallback_senders: tuple[tuple[str, ReplayedReasoningText], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,13 +664,29 @@ async def _body_or_error(target: _Target, skeleton_json: str, request: Mapping[s
         return error
 
 
-async def _built(target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body) -> object:
+async def _built(
+    target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body, *, fetches: bool = False
+) -> object:
     probing: Final = _probing.set(True)
     try:
+        if fetches:
+            return await _body_or_error(target, skeleton_json, request, body)
         built, refused = await without_network_fetches(lambda: _body_or_error(target, skeleton_json, request, body))
         return NetworkFetchRefused(target.model) if refused else built
     finally:
         _probing.reset(probing)
+
+
+async def _every_body_fetching(
+    target: _Target, skeletons: Sequence[str], request: Mapping[str, object], body: _Body
+) -> tuple[object, ...]:
+    return tuple([await _built(target, skeleton_json, request, body, fetches=True) for skeleton_json in skeletons])
+
+
+def _built_off_loop(
+    target: _Target, skeletons: Sequence[str], request: Mapping[str, object], body: _Body
+) -> tuple[object, ...]:
+    return asyncio.run(_every_body_fetching(target, skeletons, request, body))
 
 
 async def _probe(
@@ -673,9 +694,12 @@ async def _probe(
 ) -> frozenset[int]:
     if not target.resolved:
         return scannable
-    built: Final = [await _built(target, skeleton_json, request, body) for skeleton_json in skeletons]
-    if any(isinstance(error, NetworkFetchRefused) for error in built):
-        return scannable
+    on_loop: Final = tuple([await _built(target, skeleton_json, request, body) for skeleton_json in skeletons])
+    built: Final = (
+        await asyncio.to_thread(_built_off_loop, target, tuple(skeletons), request, body)
+        if any(isinstance(error, NetworkFetchRefused) for error in on_loop)
+        else on_loop
+    )
     failed: Final = next((error for error in built if isinstance(error, Exception)), None)
     if failed is not None:
         verbose_logger.warning(
@@ -738,6 +762,72 @@ def _distinct(targets: Sequence[_Target]) -> tuple[_Target, ...]:
     return tuple({target.probe_key: target for target in reversed(targets)}.values())
 
 
+@dataclass(frozen=True, slots=True)
+class _Probing:
+    target: _Target
+    scannable: frozenset[int]
+    strips: frozenset[int]
+
+
+_ProbeRound: TypeAlias = Sequence[tuple[_Target, frozenset[int], frozenset[int]]]
+_Probe: TypeAlias = Callable[[_ProbeRound], Awaitable[tuple[frozenset[int], ...]]]
+
+
+async def _without_reveals(
+    stripping: Sequence[_Probing],
+    unstripped: Sequence[frozenset[int]],
+    revealed: tuple[frozenset[int], ...],
+    probe: _Probe,
+) -> tuple[tuple[frozenset[int], frozenset[int]], ...]:
+    sent: Final = await probe(
+        tuple(
+            (item.target, item.scannable, item.strips | shown) for item, shown in zip(stripping, revealed, strict=True)
+        )
+    )
+    grown: Final = tuple(shown | (now - before) for shown, now, before in zip(revealed, sent, unstripped, strict=True))
+    if grown == revealed:
+        return tuple(zip(sent, grown, strict=True))
+    return await _without_reveals(stripping, unstripped, grown, probe)
+
+
+async def _settled_fallback_only(
+    fallbacks: Sequence[tuple[_Target, frozenset[int], frozenset[int]]],
+    sent_by_fallbacks: Sequence[frozenset[int]],
+    by_requested_group: frozenset[int],
+    recorded: frozenset[int],
+    probe: _Probe,
+) -> frozenset[int]:
+    grown: Final = frozenset[int]().union(*sent_by_fallbacks) - by_requested_group - recorded
+    if not grown:
+        return recorded
+    widened: Final = recorded | grown
+    sent: Final = await probe(tuple((target, scannable, removed | widened) for target, scannable, removed in fallbacks))
+    return await _settled_fallback_only(fallbacks, sent, by_requested_group, widened, probe)
+
+
+def _deployment_id(target: _Target) -> str | None:
+    return _optional_str(target.model_info.get("id"))
+
+
+def _deployment_rows(
+    target: _Target, indices: frozenset[int], texts: Sequence[ReplayedReasoningText]
+) -> tuple[tuple[str, ReplayedReasoningText], ...]:
+    deployment_id: Final = _deployment_id(target)
+    if deployment_id is None:
+        return ()
+    return tuple((deployment_id, texts[index]) for index in sorted(indices))
+
+
+def _by_deployment(
+    targets: Sequence[_Target], indices_by_key: Mapping[str, frozenset[int]], texts: Sequence[ReplayedReasoningText]
+) -> tuple[tuple[str, ReplayedReasoningText], ...]:
+    return tuple(
+        chain.from_iterable(
+            _deployment_rows(target, indices_by_key.get(target.probe_key, frozenset()), texts) for target in targets
+        )
+    )
+
+
 async def _sent_texts(
     entries: Sequence[object],
     texts: tuple[ReplayedReasoningText, ...],
@@ -754,18 +844,20 @@ async def _sent_texts(
     targets: Final = request_targets.targets
     primary_verifies: Final = any(target.verifies_signatures for target in targets if target.requested)
     skipped_as_signed: Final = tuple(item for item in texts if item.signed) if primary_verifies else ()
-    probed: Final = tuple(
-        (target, scannable)
+    signed_texts: Final = frozenset(skipped_as_signed)
+    signed_indices: Final = frozenset(index for index, item in enumerate(texts) if item in signed_texts)
+    probing: Final = tuple(
+        _Probing(target, scannable, frozenset[int]() if target.verifies_signatures else signed_indices)
         for target in _distinct(targets)
         if (scannable := _scannable(target, texts, primary_verifies))
     )
-    if not probed or (only_unscanned and all(target.primary for target, _ in probed)):
+    stripping: Final = tuple(item for item in probing if item.strips)
+    nothing_to_record: Final = only_unscanned and not stripping and all(item.target.primary for item in probing)
+    if not probing or nothing_to_record:
         return ProbedReasoning(skipped_as_signed=skipped_as_signed, serving_order=request_targets.serving_order)
     skeleton_json: Final = _skeleton_json(entries, texts)
     stripped_json: Final = _stripped_skeleton(skeleton_json)
     pinned_to_origin: Final = EncryptedContentAffinityCheck.encrypted_reasoning_origin(entries, entries) is not None
-    signed_texts: Final = frozenset(skipped_as_signed)
-    signed_indices: Final = frozenset(index for index, item in enumerate(texts) if item in signed_texts)
 
     def strips_encrypted_reasoning(target: _Target) -> bool:
         return (
@@ -777,62 +869,63 @@ async def _sent_texts(
             return (skeleton_json, stripped_json)
         return (skeleton_json,)
 
-    def skeletons(target: _Target, fallback_only: frozenset[int]) -> tuple[str, ...]:
-        removed: Final = (frozenset[int]() if target.verifies_signatures else signed_indices) | (
-            frozenset[int]() if target.primary else fallback_only
-        )
-        without: Final = _without_markers(texts, removed)
-        return tuple(map(without, variants(target)))
-
     off_loop: Final = len(entries) > _OFF_LOOP_ENTRIES
 
-    async def probe(
-        subset: Sequence[tuple[_Target, frozenset[int]]], fallback_only: frozenset[int]
-    ) -> tuple[frozenset[int], ...]:
+    async def probe(subset: _ProbeRound) -> tuple[frozenset[int], ...]:
         with_skeletons: Final = tuple(
-            (target, scannable, skeletons(target, fallback_only)) for target, scannable in subset
+            (target, scannable, tuple(map(_without_markers(texts, removed), variants(target))))
+            for target, scannable, removed in subset
         )
         if off_loop:
             return await asyncio.to_thread(_probed_in_thread, with_skeletons, request, body)
         return await _probed(with_skeletons, request, body)
 
-    first: Final = await probe(probed, frozenset())
-    by_requested_group: Final = frozenset[int]().union(
-        *(indices for (target, _), indices in zip(probed, first, strict=True) if target.primary)
+    first: Final = await probe(tuple((item.target, item.scannable, item.strips) for item in probing))
+    unstripped: Final = (
+        await probe(tuple((item.target, item.scannable, frozenset[int]()) for item in stripping)) if stripping else ()
     )
-    fallbacks: Final = tuple((target, scannable) for target, scannable in probed if not target.primary)
-    fallback_only: Final = await _settled_fallback_only(
-        fallbacks,
-        tuple(indices for (target, _), indices in zip(probed, first, strict=True) if not target.primary),
-        by_requested_group,
-        frozenset(),
-        probe,
+    first_by_key: Final = MappingProxyType(
+        {item.target.probe_key: sent for item, sent in zip(probing, first, strict=True)}
+    )
+    revealed_first: Final = tuple(
+        first_by_key[item.target.probe_key] - before for item, before in zip(stripping, unstripped, strict=True)
+    )
+    settled: Final = (
+        await _without_reveals(stripping, unstripped, revealed_first, probe)
+        if any(revealed_first)
+        else tuple((first_by_key[item.target.probe_key], frozenset[int]()) for item in stripping)
+    )
+    revealed_by_key: Final = MappingProxyType(
+        {item.target.probe_key: shown for item, (_, shown) in zip(stripping, settled, strict=True) if shown}
+    )
+    sent_by_key: Final = MappingProxyType(
+        {**first_by_key, **{item.target.probe_key: sent for item, (sent, _) in zip(stripping, settled, strict=True)}}
+    )
+    by_requested_group: Final = frozenset[int]().union(
+        *(sent_by_key[item.target.probe_key] for item in probing if item.target.primary)
+    )
+    fallbacks: Final = tuple(
+        (item.target, item.scannable, item.strips | revealed_by_key.get(item.target.probe_key, frozenset()))
+        for item in probing
+        if not item.target.primary
+    )
+    sent_by_fallbacks: Final = tuple(sent_by_key[target.probe_key] for target, _, _ in fallbacks)
+    fallback_only: Final = (
+        await _settled_fallback_only(fallbacks, sent_by_fallbacks, by_requested_group, frozenset(), probe)
+        if only_unscanned
+        else frozenset[int]().union(*sent_by_fallbacks) - by_requested_group
+    )
+    fallback_sent: Final = MappingProxyType(
+        {target.probe_key: sent_by_key[target.probe_key] & fallback_only for target, _, _ in fallbacks}
     )
     return ProbedReasoning(
         tuple(item for index, item in enumerate(texts) if index in by_requested_group),
         skipped_as_signed,
         tuple(item for index, item in enumerate(texts) if index in fallback_only),
         request_targets.serving_order,
+        _by_deployment(targets, revealed_by_key, texts),
+        _by_deployment(tuple(target for target in targets if not target.primary), fallback_sent, texts),
     )
-
-
-_Probe: TypeAlias = Callable[
-    [Sequence[tuple[_Target, frozenset[int]]], frozenset[int]], Awaitable[tuple[frozenset[int], ...]]
-]
-
-
-async def _settled_fallback_only(
-    fallbacks: Sequence[tuple[_Target, frozenset[int]]],
-    sent_by_fallbacks: Sequence[frozenset[int]],
-    by_requested_group: frozenset[int],
-    recorded: frozenset[int],
-    probe: _Probe,
-) -> frozenset[int]:
-    grown: Final = frozenset[int]().union(*sent_by_fallbacks) - by_requested_group - recorded
-    if not grown:
-        return recorded
-    widened: Final = recorded | grown
-    return await _settled_fallback_only(fallbacks, await probe(fallbacks, widened), by_requested_group, widened, probe)
 
 
 async def sent_chat_reasoning(
@@ -1125,6 +1218,8 @@ def _rewrites(
 class _ScanOutcome:
     rewrites: tuple[str, ...]
     blocked: tuple[ReplayedReasoningText, ...] = ()
+    block_error: Exception | None = None
+    unapplied: frozenset[int] = frozenset()
 
 
 async def _scanned_alone(
@@ -1133,12 +1228,24 @@ async def _scanned_alone(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
-) -> str | None:
+) -> str | Exception:
     try:
         (rewrite,) = await _guardrailed(guardrail, (item,), request_data, logging_obj, model)
-    except Exception:  # noqa: BLE001  # reasoning only a fallback reads is kept off the fallback instead of failing
-        return None
+    except Exception as error:  # noqa: BLE001  # reasoning only a fallback reads fails only the attempts that send it
+        return error
     return rewrite
+
+
+def _reasoning_entries_since(
+    request_data: Mapping[str, object],
+    logged_before: Sequence[StandardLoggingGuardrailInformation],
+    guardrail: "CustomGuardrail",
+) -> frozenset[int]:
+    return frozenset(
+        id(entry)
+        for entry in guardrail_log_entries_since(request_data, logged_before, guardrail.guardrail_name)
+        if guardrail_entry_scope(entry) == REPLAYED_REASONING_SCOPE
+    )
 
 
 async def _scanned(
@@ -1148,6 +1255,7 @@ async def _scanned(
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
 ) -> _ScanOutcome:
+    logged_before: Final = guardrail_log_entries(request_data)
     try:
         return _ScanOutcome(
             await _guardrailed(guardrail, (*reasoning.sent, *reasoning.fallback_only), request_data, logging_obj, model)
@@ -1155,18 +1263,25 @@ async def _scanned(
     except Exception:
         if not reasoning.fallback_only:
             raise
+    before_sent: Final = guardrail_log_entries(request_data)
     sent: Final = (
         await _guardrailed(guardrail, reasoning.sent, request_data, logging_obj, model) if reasoning.sent else ()
     )
+    applied: Final = _reasoning_entries_since(request_data, before_sent, guardrail)
     alone: Final = await asyncio.gather(
         *(_scanned_alone(guardrail, item, request_data, logging_obj, model) for item in reasoning.fallback_only)
     )
     return _ScanOutcome(
         (
             *sent,
-            *(item.text if text is None else text for item, text in zip(reasoning.fallback_only, alone, strict=True)),
+            *(
+                text if isinstance(text, str) else item.text
+                for item, text in zip(reasoning.fallback_only, alone, strict=True)
+            ),
         ),
-        tuple(item for item, text in zip(reasoning.fallback_only, alone, strict=True) if text is None),
+        tuple(item for item, text in zip(reasoning.fallback_only, alone, strict=True) if isinstance(text, Exception)),
+        next((text for text in alone if isinstance(text, Exception)), None),
+        _reasoning_entries_since(request_data, logged_before, guardrail) - applied,
     )
 
 
@@ -1182,7 +1297,7 @@ class ReasoningScan:
     request_data: dict[str, object]  # mutable-ok: the scan records what it keeps off fallbacks on the request
     logged_before: tuple[StandardLoggingGuardrailInformation, ...] = ()
     guardrail_name: str | None = None
-    serving_order: int | None = None
+    reasoning: ProbedReasoning = ProbedReasoning()
 
     async def alongside(self, main_call: Awaitable[_MainResult]) -> _MainResult:
         try:
@@ -1199,11 +1314,23 @@ class ReasoningScan:
             return
         try:
             outcome: Final = await self.task
-        finally:
+        except BaseException:
             fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name)
+            raise
+        fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name, outcome.unapplied)
         _write_back(messages, self.texts, outcome.rewrites, guardrail)
+        if outcome.block_error is None:
+            return
+        blocked: Final = frozenset(outcome.blocked)
         _record_unscanned(
-            self.request_data, ProbedReasoning(fallback_only=outcome.blocked, serving_order=self.serving_order)
+            self.request_data,
+            ProbedReasoning(serving_order=self.reasoning.serving_order),
+            _Refusal(
+                frozenset(deployment for deployment, item in self.reasoning.fallback_senders if item in blocked),
+                frozenset(map(_fingerprint, blocked)),
+                outcome.block_error,
+                self.guardrail_name,
+            ),
         )
 
 
@@ -1214,17 +1341,52 @@ class _Fingerprint:
     sha256: str
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _Refusal:
+    deployments: frozenset[str]
+    blocked: frozenset[_Fingerprint]
+    error: Exception
+    guardrail_name: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class UnscannedReasoning:
     signed: frozenset[_Fingerprint] = frozenset()
     fallback_only: frozenset[_Fingerprint] = frozenset()
     serving_orders: frozenset[int] = frozenset()
+    revealed: frozenset[tuple[str, _Fingerprint]] = frozenset()
+    refusals: tuple[_Refusal, ...] = ()
 
     def merged(self, other: "UnscannedReasoning") -> "UnscannedReasoning":
         return UnscannedReasoning(
             self.signed | other.signed,
             self.fallback_only | other.fallback_only,
             self.serving_orders | other.serving_orders,
+            self.revealed | other.revealed,
+            (*self.refusals, *other.refusals),
+        )
+
+    def revealed_on(self, deployment: Mapping[str, object]) -> frozenset[_Fingerprint]:
+        deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or _NO_FIELDS).get("id")
+        return frozenset(print_ for revealed_on, print_ in self.revealed if revealed_on == deployment_id)
+
+    def stripped_on(self, deployment: Mapping[str, object], *, to_fallback: bool) -> frozenset[_Fingerprint]:
+        return (
+            (self.fallback_only if to_fallback or self.serves_on_failure(deployment) else frozenset[_Fingerprint]())
+            | (self.signed if self.signed and not verifies_claude_signatures(deployment) else frozenset[_Fingerprint]())
+            | self.revealed_on(deployment)
+        )
+
+    def refusal_for(self, deployment: Mapping[str, object], *, to_fallback: bool) -> "_Refusal | None":
+        deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or _NO_FIELDS).get("id")
+        stripped: Final = self.stripped_on(deployment, to_fallback=to_fallback)
+        return next(
+            (
+                refusal
+                for refusal in self.refusals
+                if deployment_id in refusal.deployments and not refusal.blocked <= stripped
+            ),
+            None,
         )
 
     def serves_on_failure(self, deployment: Mapping[str, object]) -> bool:
@@ -1245,13 +1407,16 @@ def _fingerprint(item: ReplayedReasoningText) -> _Fingerprint:
 def _record_unscanned(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     reasoning: ProbedReasoning,
+    refusal: _Refusal | None = None,
 ) -> None:
-    if not (reasoning.skipped_as_signed or reasoning.fallback_only):
+    if not (reasoning.skipped_as_signed or reasoning.fallback_only or reasoning.revealed or refusal):
         return
     added: Final = UnscannedReasoning(
         frozenset(map(_fingerprint, reasoning.skipped_as_signed)),
         frozenset(map(_fingerprint, reasoning.fallback_only)),
         frozenset(() if reasoning.serving_order is None else (reasoning.serving_order,)),
+        frozenset((deployment, _fingerprint(item)) for deployment, item in reasoning.revealed),
+        () if refusal is None or not refusal.deployments else (refusal,),
     )
     recorded: Final = request_data.get(UNSCANNED_REASONING_KWARG)
     request_data[UNSCANNED_REASONING_KWARG] = (  # rebind-ok: the router reads what the guardrail left unscanned
@@ -1382,13 +1547,7 @@ def without_unscanned_reasoning(
 ) -> Mapping[str, object]:
     if not isinstance(unscanned, UnscannedReasoning):
         return kwargs
-    fingerprints: Final = (
-        unscanned.fallback_only if to_fallback or unscanned.serves_on_failure(deployment) else frozenset[_Fingerprint]()
-    ) | (
-        unscanned.signed
-        if unscanned.signed and not verifies_claude_signatures(deployment)
-        else frozenset[_Fingerprint]()
-    )
+    fingerprints: Final = unscanned.stripped_on(deployment, to_fallback=to_fallback)
     if not fingerprints:
         return kwargs
     skipped: Final = _skipped(fingerprints)
@@ -1398,6 +1557,19 @@ def without_unscanned_reasoning(
         if (entries := as_object_list(kwargs.get(key))) is not None
     }
     return {**kwargs, **rewritten}
+
+
+def refuse_attempt_sending_blocked_reasoning(
+    request: Mapping[str, object], deployment: Mapping[str, object], *, to_fallback: bool
+) -> Exception | None:
+    unscanned: Final = request.get(UNSCANNED_REASONING_KWARG)
+    if not isinstance(unscanned, UnscannedReasoning):
+        return None
+    refusal: Final = unscanned.refusal_for(deployment, to_fallback=to_fallback)
+    if refusal is None:
+        return None
+    count_replayed_reasoning_block(request, refusal.guardrail_name)
+    return refusal.error
 
 
 def start_reasoning_scan(
@@ -1410,7 +1582,11 @@ def start_reasoning_scan(
 ) -> ReasoningScan:
     _record_unscanned(
         request_data,
-        ProbedReasoning(skipped_as_signed=reasoning.skipped_as_signed, serving_order=reasoning.serving_order),
+        ProbedReasoning(
+            skipped_as_signed=reasoning.skipped_as_signed,
+            serving_order=reasoning.serving_order,
+            revealed=reasoning.revealed,
+        ),
     )
     texts: Final = (*reasoning.sent, *reasoning.fallback_only)
     if not texts:
@@ -1418,4 +1594,4 @@ def start_reasoning_scan(
     logged_before: Final = guardrail_log_entries(request_data)
     task: Final = asyncio.ensure_future(_scanned(guardrail, reasoning, request_data, logging_obj, model))
     task.add_done_callback(_retrieve_exception)
-    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning.serving_order)
+    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning)

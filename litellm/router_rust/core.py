@@ -4987,6 +4987,7 @@ class _Driver:
         # Failures a retry or a later hop raised past the request's first logged failure, which the
         # attempt itself recorded: the failed hop's fallback cooldown leaves them alone.
         self._recorded_blocked: Final[set[int]] = set()  # mutable-ok: filled as the call runs
+        self._reasoning_refusals: Final[set[int]] = set()  # mutable-ok: filled as the call runs
         self._served: tuple[str | None, Mapping[str, object]] = (None, MappingProxyType({}))
         # The latest attempt's deployment and call, which a blocked response is raised from.
         self._latest_call: tuple[Mapping[str, object], AttemptCall] | None = None
@@ -5556,6 +5557,7 @@ class _Driver:
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
         request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        self._refuse_blocked_reasoning(request, deployment, to_fallback=shape.fallback_model_group is not None)
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -5620,6 +5622,19 @@ class _Driver:
             (deployment,),
             unmarked_origin=self._walk.deployment_that_just_failed(step) or self._cut_deployment,
         )
+
+    def _refuse_blocked_reasoning(
+        self, request: Mapping[str, object], deployment: Mapping[str, object], *, to_fallback: bool
+    ) -> None:
+        from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+            refuse_attempt_sending_blocked_reasoning,
+        )
+
+        refusal: Final = refuse_attempt_sending_blocked_reasoning(request, deployment, to_fallback=to_fallback)
+        if refusal is None:
+            return
+        self._reasoning_refusals.add(id(refusal))
+        raise refusal
 
     @staticmethod
     def _without_unscanned_reasoning(
@@ -5749,7 +5764,8 @@ class _Driver:
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
-        outside_deployment: Final = request_scoped or _raised_before_provider(error)
+        refused_for_reasoning: Final = id(error) in self._reasoning_refusals
+        outside_deployment: Final = request_scoped or _raised_before_provider(error) or refused_for_reasoning
         if isinstance(fallback_level, int) and fallback_level in self._order_hops:
             self._order_attempt_failed = True
         return {
@@ -5761,7 +5777,8 @@ class _Driver:
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
-            or _raised_before_provider(error),
+            or _raised_before_provider(error)
+            or refused_for_reasoning,
             "billed_response_tokens": self._billed_response_tokens(call, error),
         }
 

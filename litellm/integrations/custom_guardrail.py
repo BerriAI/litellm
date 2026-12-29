@@ -2432,7 +2432,7 @@ def _earlier(first: float | None, second: float | None) -> float | None:
 def _summed_counts(first: Mapping[str, int] | None, second: Mapping[str, int] | None) -> Mapping[str, int] | None:
     if first is None and second is None:
         return None
-    return MappingProxyType(_summed_usage(first, second))
+    return _summed_usage(first, second)
 
 
 def _status(entry: StandardLoggingGuardrailInformation) -> GuardrailStatus | None:
@@ -2465,7 +2465,7 @@ def _masked_counts(entry: StandardLoggingGuardrailInformation) -> Mapping[str, i
     return entry["masked_entity_count"]
 
 
-def _scope(entry: StandardLoggingGuardrailInformation) -> str | None:
+def guardrail_entry_scope(entry: StandardLoggingGuardrailInformation) -> str | None:
     if "guardrail_scope" not in entry:
         return None
     return entry["guardrail_scope"]
@@ -2498,7 +2498,7 @@ def _merged_scan_result(
 
 
 def _with_reasoning_scan(
-    entry: StandardLoggingGuardrailInformation, scan: StandardLoggingGuardrailInformation
+    entry: StandardLoggingGuardrailInformation, scan: StandardLoggingGuardrailInformation, *, applied: bool
 ) -> StandardLoggingGuardrailInformation:
     billed: Final = (
         StandardLoggingGuardrailInformation(
@@ -2509,7 +2509,7 @@ def _with_reasoning_scan(
         if "guardrail_usage" in entry or "guardrail_usage" in scan
         else StandardLoggingGuardrailInformation()
     )
-    status: Final = _worse_status(_status(entry), _status(scan))
+    status: Final = _worse_status(_status(entry), _status(scan) if applied else None)
     return (
         entry
         | StandardLoggingGuardrailInformation(
@@ -2531,16 +2531,64 @@ def fold_replayed_reasoning_scans(
     request_data: Mapping[str, object],
     logged_before: Sequence[StandardLoggingGuardrailInformation],
     guardrail_name: str | None,
+    unapplied: frozenset[int] = frozenset(),
 ) -> None:
     """Folds the entries a guardrail's replayed reasoning scan logged into the entry of its main scan, so each
-    guardrail run still logs one entry. The reasoning scan's own span was emitted when it was logged."""
+    guardrail run still logs one entry. The reasoning scan's own span was emitted when it was logged. A scan in
+    ``unapplied`` blocked only reasoning that fallbacks read, so its verdict counts once an attempt is refused."""
     logged: Final = guardrail_log_entries_since(request_data, logged_before, guardrail_name)
-    scans: Final = tuple(entry for entry in logged if _scope(entry) == REPLAYED_REASONING_GUARDRAIL_SCOPE)
-    main: Final = next((entry for entry in logged if _scope(entry) != REPLAYED_REASONING_GUARDRAIL_SCOPE), None)
-    if main is None or not scans:
+    scans: Final = tuple(
+        entry for entry in logged if guardrail_entry_scope(entry) == REPLAYED_REASONING_GUARDRAIL_SCOPE
+    )
+    main: Final = next(
+        (entry for entry in logged if guardrail_entry_scope(entry) != REPLAYED_REASONING_GUARDRAIL_SCOPE), None
+    )
+    if not scans or _already_one_entry(main, scans, unapplied):
         return
-    folded: Final = reduce(_with_reasoning_scan, scans, main)
-    _rewrite_guardrail_logs(request_data, main, _kept_proxy_recorded(folded, (main, *scans)), scans)
+    base: Final = main if main is not None else _unapplied_view(scans[0], applied=id(scans[0]) not in unapplied)
+    folded: Final = reduce(
+        lambda entry, scan: _with_reasoning_scan(entry, scan, applied=id(scan) not in unapplied),
+        scans if main is not None else scans[1:],
+        base,
+    )
+    first: Final = main if main is not None else scans[0]
+    _rewrite_guardrail_logs(
+        request_data,
+        first,
+        _kept_proxy_recorded(folded, (first, *scans)),
+        tuple(scan for scan in scans if scan is not first),
+    )
+
+
+def _already_one_entry(
+    main: StandardLoggingGuardrailInformation | None,
+    scans: Sequence[StandardLoggingGuardrailInformation],
+    unapplied: frozenset[int],
+) -> bool:
+    return main is None and len(scans) == 1 and id(scans[0]) not in unapplied
+
+
+def _unapplied_view(scan: StandardLoggingGuardrailInformation, *, applied: bool) -> StandardLoggingGuardrailInformation:
+    if applied:
+        return scan
+    return scan | StandardLoggingGuardrailInformation(
+        guardrail_status="success", replayed_reasoning_scan=_scan_result(scan)
+    )
+
+
+def count_replayed_reasoning_block(request_data: Mapping[str, object], guardrail_name: str | None) -> None:
+    """Counts a block the guardrail's replayed reasoning scan held back for the attempts that would send it, once
+    one of them is refused."""
+    for entry in guardrail_log_entries(request_data):
+        if _name(entry) == guardrail_name and _folded_scan(entry) is not None:
+            _rewrite_guardrail_logs(
+                request_data,
+                entry,
+                _kept_proxy_recorded(
+                    entry | StandardLoggingGuardrailInformation(guardrail_status="guardrail_intervened"), (entry,)
+                ),
+                (),
+            )
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:
