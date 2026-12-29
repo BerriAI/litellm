@@ -108,6 +108,7 @@ from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -12624,6 +12625,94 @@ def test_passthrough_logging_metadata_carries_only_the_model_group_the_proxy_res
     )
     metadata: Final = kwargs["litellm_params"]["metadata"]
     assert (metadata.get("model_group"), metadata["customer_label"]) == (expected_model_group, "kept")
+
+
+VERTEX_PUBLISHER_PATH: Final = "/v1/projects/p/locations/us-central1/publishers/google/models/{model}:generateContent"
+VERTEX_UPSTREAM: Final = "https://us-central1-aiplatform.googleapis.com"
+
+
+@pytest.mark.parametrize("body_model", [None, "not-a-model"], ids=["no_body_model", "body_model"])
+@pytest.mark.parametrize(
+    "path, upstream_url, custom_llm_provider, deployment_model_name, expected_model_group",
+    [
+        (
+            "/gemini/v1beta/models/gemini-url-model:streamGenerateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-url-model:streamGenerateContent?alt=sse",
+            "gemini",
+            None,
+            "gemini-url-model",
+        ),
+        (
+            "/vertex_ai" + VERTEX_PUBLISHER_PATH.format(model="gemini-url-model"),
+            VERTEX_UPSTREAM + VERTEX_PUBLISHER_PATH.format(model="gemini-url-model"),
+            None,
+            None,
+            "gemini-url-model",
+        ),
+        (
+            "/vertex_ai" + VERTEX_PUBLISHER_PATH.format(model="vertex-router-group"),
+            VERTEX_UPSTREAM + VERTEX_PUBLISHER_PATH.format(model="gemini-deployment-model"),
+            None,
+            "vertex-router-group",
+            "vertex-router-group",
+        ),
+        (
+            "/vertex_ai" + VERTEX_PUBLISHER_PATH.format(model="vertex-group-alias"),
+            VERTEX_UPSTREAM + VERTEX_PUBLISHER_PATH.format(model="gemini-deployment-model"),
+            None,
+            "vertex-router-group",
+            "vertex-group-alias",
+        ),
+    ],
+    ids=["gemini_route", "vertex_publisher_model", "vertex_router_deployment", "vertex_router_deployment_alias"],
+)
+def test_google_passthrough_model_group_is_the_model_google_serves_not_the_body_model(
+    path: str,
+    upstream_url: str,
+    custom_llm_provider: str | None,
+    deployment_model_name: str | None,
+    expected_model_group: str,
+    body_model: str | None,
+) -> None:
+    state: Final = (
+        {}
+        if deployment_model_name is None
+        else {
+            LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY: deployment_model_name,
+            LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY: {"id": "vertex-deployment"},
+        }
+    )
+    body: Final[dict[str, object]] = {"contents": [], **({} if body_model is None else {"model": body_model})}
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=Request(
+            {"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b"", "state": state}
+        ),
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url=upstream_url, request_body=body, request_method="POST"
+        ),
+        logging_obj=MagicMock(),
+        _parsed_body=body,
+        custom_llm_provider=custom_llm_provider,
+    )
+    assert kwargs["litellm_params"]["metadata"]["model_group"] == expected_model_group
+
+
+def test_anthropic_passthrough_model_group_is_the_body_model() -> None:
+    body: Final[dict[str, object]] = {"model": "claude-body-model", "messages": [], "max_tokens": 16}
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=Request(
+            {"type": "http", "method": "POST", "path": "/anthropic/v1/messages", "headers": [], "query_string": b""}
+        ),
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.anthropic.com/v1/messages", request_body=body, request_method="POST"
+        ),
+        logging_obj=MagicMock(),
+        _parsed_body=body,
+        custom_llm_provider="anthropic",
+    )
+    assert kwargs["litellm_params"]["metadata"]["model_group"] == "claude-body-model"
 
 
 @pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])

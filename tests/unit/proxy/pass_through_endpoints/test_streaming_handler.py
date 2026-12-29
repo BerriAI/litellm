@@ -495,15 +495,20 @@ def _pass_through_request(path: str, configured: bool) -> Request:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path, custom_llm_provider, expected_model_group",
+    "path, custom_llm_provider, body_model, expected_model_group",
     [
-        (f"/gemini/v1beta/models/{MODEL}:streamGenerateContent", "gemini", MODEL),
-        ("/cut-generic", None, ""),
+        (f"/gemini/v1beta/models/{MODEL}:streamGenerateContent", "gemini", None, MODEL),
+        (f"/gemini/v1beta/models/{MODEL}:streamGenerateContent", "gemini", "not-a-model", MODEL),
+        ("/cut-generic", None, None, ""),
     ],
-    ids=["built_in_gemini_route", "configured_route"],
+    ids=["built_in_gemini_route", "built_in_gemini_route_with_a_body_model", "configured_route"],
 )
 async def test_a_cut_pass_through_stream_hands_the_failure_hook_the_server_attribution_without_the_logging_worker(
-    monkeypatch: pytest.MonkeyPatch, path: str, custom_llm_provider: str | None, expected_model_group: str
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    custom_llm_provider: str | None,
+    body_model: str | None,
+    expected_model_group: str,
 ) -> None:
     configured: Final = custom_llm_provider is None
     hook: Final = _FailureHookPayloads()
@@ -522,6 +527,7 @@ async def test_a_cut_pass_through_stream_hands_the_failure_hook_the_server_attri
     body: Final[dict[str, object]] = {
         "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
         "metadata": {"model_group": "client-picked-group"},
+        **({} if body_model is None else {"model": body_model}),
     }
     kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
         request=_pass_through_request(path, configured),
@@ -532,6 +538,7 @@ async def test_a_cut_pass_through_stream_hands_the_failure_hook_the_server_attri
         logging_obj=logging_obj,
         _parsed_body=body,
         litellm_call_id="cut-stream",
+        custom_llm_provider=custom_llm_provider,
     )
     if custom_llm_provider is not None:
         logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider

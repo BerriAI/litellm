@@ -846,6 +846,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: dict[str, object] | None = None,
         litellm_call_id: str | None = None,
         customer_usage: ResolvedCustomerUsage | None = None,
+        custom_llm_provider: str | None = None,
     ) -> dict:
         """
         Filter out litellm params from the request body
@@ -934,7 +935,12 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         # would attribute it to a budget the operator scoped to a LiteLLM model that
         # merely shares the name.
         if not request_dispatched_to_pass_through_endpoint(request):
-            _metadata["model_group"] = managed_model if isinstance(managed_model, str) else None
+            _metadata["model_group"] = _builtin_route_model_group(
+                managed_model,
+                get_request_route(request),
+                _json_object(passthrough_logging_payload).get("url"),
+                custom_llm_provider,
+            )
             _metadata["user_api_key_model_max_budget"] = user_api_key_dict.model_max_budget
             _metadata["user_api_key_team_model_max_budget"] = user_api_key_dict.team_model_max_budget
             _metadata["user_api_key_user_model_max_budget"] = user_api_key_dict.user_model_max_budget
@@ -1133,10 +1139,28 @@ def _without_operation_poll_suffix(model: str | None) -> str | None:
     return _OPERATION_POLL_SUFFIX.sub("", model) if model else model
 
 
+def _google_url_model(url_route: str) -> str | None:
+    return _without_operation_poll_suffix(get_vertex_model_id_from_url(urlparse(url_route).path))
+
+
+def _builtin_route_model_group(
+    managed_model: object, requested_route: str, upstream_url: object, custom_llm_provider: str | None
+) -> str | None:
+    """Google serves the model its URL names and ignores a body ``model``, so on a Google route the group is the
+    model the requested URL names."""
+    url_route: Final = upstream_url if isinstance(upstream_url, str) else ""
+    url_model: Final = (
+        _google_url_model(requested_route) if _passthrough_google_provider(url_route, custom_llm_provider) else None
+    )
+    if url_model is not None:
+        return url_model
+    return managed_model if isinstance(managed_model, str) else None
+
+
 def _passthrough_google_model(url_route: str, google_provider: str | None) -> str | None:
     match google_provider:
         case "gemini":
-            return _without_operation_poll_suffix(get_vertex_model_id_from_url(urlparse(url_route).path))
+            return _google_url_model(url_route)
         case "vertex_ai":
             return _without_operation_poll_suffix(VertexPassthroughLoggingHandler.model_from_url_route(url_route))
         case _:
@@ -2173,6 +2197,7 @@ async def pass_through_request(
             request=request,
             logging_obj=logging_obj,
             customer_usage=customer_request.usage,
+            custom_llm_provider=custom_llm_provider,
         )
 
         # Store custom_llm_provider in kwargs and logging object if provided
