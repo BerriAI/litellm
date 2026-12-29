@@ -258,11 +258,12 @@ def test_committed_counters_are_bound_while_redis_holds_the_counters_or_a_promet
 ):
     from litellm.proxy import proxy_server
 
-    spend: Final = FakeSpendCounters(redis={} if redis_counters else None)
-    monkeypatch.setattr(proxy_server, "spend_counter_store", spend.store())
+    monkeypatch.setattr(
+        proxy_server, "spend_counter_store", FakeSpendCounters(redis={} if redis_counters else None).store()
+    )
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)] if prometheus else [])
 
-    with spend_counter_batch_scope(spend.store()):
+    with spend_counter_batch_scope(FakeSpendCounters(redis={}).store()):
         bind_committed_admission_counters(UserAPIKeyAuth(token="hashed"), end_user_id=None)
         batch: Final = active_spend_counter_batch()
         assert batch is not None

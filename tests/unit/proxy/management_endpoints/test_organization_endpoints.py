@@ -1208,14 +1208,14 @@ async def _run_legacy_update_organization(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("body", "counter_after", "twin_after"),
+    ("body", "counter_after", "twin_after", "late_twin_seed_after"),
     [
-        ({"organization_id": "org-1", "spend": 0.0}, 0.0, None),
-        ({"organization_id": "org-1", "organization_alias": "renamed"}, 20.0, 7.0),
+        ({"organization_id": "org-1", "spend": 0.0}, 0.0, None, 0.0),
+        ({"organization_id": "org-1", "organization_alias": "renamed"}, 20.0, 7.0, 20.0),
     ],
 )
 async def test_legacy_update_resets_the_org_counter_and_drops_its_committed_spend_only_when_it_writes_the_stored_spend(
-    monkeypatch, body, counter_after, twin_after
+    monkeypatch, body, counter_after, twin_after, late_twin_seed_after
 ):
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
@@ -1227,9 +1227,12 @@ async def test_legacy_update_resets_the_org_counter_and_drops_its_committed_spen
 
     await _run_legacy_update_organization(monkeypatch, body=body, existing_budget_id="budget-1")
     late_repair: Final = await spend.store().set_max("spend:org:org-1", 20.0)
+    twin_before_seed: Final = spend.memory.get("spend:committed:org:org-1")
+    late_twin_seed: Final = await spend.store().seed("spend:committed:org:org-1", 20.0, increment_if_lost=False)
 
     assert late_repair == counter_after
-    assert spend.memory.get("spend:committed:org:org-1") == twin_after
+    assert twin_before_seed == twin_after
+    assert late_twin_seed == late_twin_seed_after
 
 
 @pytest.mark.asyncio

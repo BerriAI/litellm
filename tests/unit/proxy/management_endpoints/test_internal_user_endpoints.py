@@ -5398,10 +5398,11 @@ async def test_admin_user_update_spend_reaches_the_counter_that_a_late_repair_ca
     await _update_single_user_helper(user_request=user_request, user_api_key_dict=admin_caller)
     late_repair = await spend.store().set_max("spend:user:target-user", 50.0)
     charge_in_flight = await spend.store().increment("spend:user:target-user", 1.0)
+    late_twin_seed = await spend.store().seed("spend:committed:user:target-user", 50.0, increment_if_lost=False)
 
     assert late_repair == -25.0
     assert charge_in_flight == -24.0
-    assert "spend:committed:user:target-user" not in spend.redis
+    assert late_twin_seed == -25.0
 
 
 @pytest.mark.asyncio

@@ -9601,6 +9601,10 @@ async def test_update_key_spend_updates_counter(monkeypatch):
             f"SET spend:key:{hashed_key} 0.0 60",
             f"DEL spend:committed:key:{hashed_key}",
         ]
+        late_twin_seed = await spend.store().seed(
+            f"spend:committed:key:{hashed_key}", 100.0, increment_if_lost=False
+        )
+        assert late_twin_seed == 0.0
 
 
 @pytest.mark.asyncio
