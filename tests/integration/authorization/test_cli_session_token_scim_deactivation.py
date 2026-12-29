@@ -1,4 +1,3 @@
-import os
 import uuid
 from typing import Final
 
@@ -23,10 +22,7 @@ def _set_scim_active(gateway: Gateway, user_id: str, active: bool, *, key: str |
 
 
 @pytest.mark.parametrize("user_role", ["proxy_admin", "internal_user"])
-def test_a_scim_deactivated_users_cli_session_token_is_refused(
-    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, user_role: str
-) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+def test_a_scim_deactivated_users_cli_session_token_is_refused(gateway: Gateway, user_role: str) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         user_id: Final = scenario.user(user_role=user_role)

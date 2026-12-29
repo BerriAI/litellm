@@ -291,31 +291,33 @@ class GrantResolver:
             return ResolvedGrants(user_object, None, membership, effective_user_id)
         if user_object is not None and team_id not in user_object.teams:
             return NotAMember(user_id=user_object.user_id, team_id=team_id)
+        team_object: Final = await self._team(team_id)
+        if isinstance(team_object, TeamGone | LookupDegraded):
+            return team_object
+        return ResolvedGrants(user_object, team_object, membership, effective_user_id)
+
+    async def _team(self, team_id: str) -> LiteLLM_TeamTableCachedObj | TeamGone | LookupDegraded:
         try:
-            team_object: Final = await self._team(team_id)
+            return await self._load_team(
+                team_id=team_id,
+                prisma_client=self._prisma,
+                user_api_key_cache=self._cache,
+                parent_otel_span=self._parent_otel_span,
+                proxy_logging_obj=self._proxy_logging_obj,
+            )
         except TeamNotFoundError:
             return TeamGone(team_id=team_id)
         except Exception as error:
             return LookupDegraded(error=error)
-        return ResolvedGrants(user_object, team_object, membership, effective_user_id)
-
-    async def _team(self, team_id: str) -> LiteLLM_TeamTableCachedObj:
-        return await self._load_team(
-            team_id=team_id,
-            prisma_client=self._prisma,
-            user_api_key_cache=self._cache,
-            parent_otel_span=self._parent_otel_span,
-            proxy_logging_obj=self._proxy_logging_obj,
-        )
 
     async def _team_or_none(self, team_id: str | None) -> LiteLLM_TeamTableCachedObj | None:
         if team_id is None:
             return None
-        try:
-            return await self._team(team_id)
-        except Exception as error:
-            verbose_proxy_logger.debug("Team %s not read for a refused deactivated user: %s", team_id, error)
+        team_object: Final = await self._team(team_id)
+        if isinstance(team_object, TeamGone | LookupDegraded):
+            verbose_proxy_logger.debug("No team row for a refused deactivated user: %r", team_object)
             return None
+        return team_object
 
     async def _user(self, lookup: UserLookup) -> LiteLLM_UserTable | None:
         return await self._load_user(
