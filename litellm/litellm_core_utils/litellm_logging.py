@@ -1559,6 +1559,7 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
     replaced_global_callback_keys: frozenset[str] = frozenset()
+    org_s3_path: str | None = None
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
@@ -1895,11 +1896,6 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.first_chunk_overhead_ms is None:
             self.first_chunk_overhead_ms = seconds * 1000
 
-    @property
-    def org_s3_path(self) -> str | None:
-        """The prefix an organization's own S3 destination sets for this request's log."""
-        return next((value for name, value in self._trusted_callback_vars if name == "s3_path"), None)
-
     def add_dynamic_callback(self, callback: CustomLogger) -> None:
         self.dynamic_input_callbacks = self._with_dynamic_callback(self.dynamic_input_callbacks, callback)
         self.dynamic_success_callbacks = self._with_dynamic_callback(self.dynamic_success_callbacks, callback)
@@ -1942,6 +1938,8 @@ class Logging(LiteLLMLoggingBaseClass):
         """Send ``org_logger`` every event the proxy-wide ``s3_v2`` logger would have written for this request."""
         from litellm.integrations.s3_v2 import S3Logger
 
+        if isinstance(org_logger, S3Logger):
+            self.org_s3_path = org_logger.s3_path or ""
         manager: Final = litellm.logging_callback_manager
         if any(isinstance(callback, S3Logger) for callback in manager.get_success_callbacks()):
             self.dynamic_async_success_callbacks = self._with_dynamic_callback(
@@ -9892,7 +9890,8 @@ class StandardLoggingPayloadSetup:
             response_id: The response ID
             team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
             key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
-            org_s3_path: The prefix the organization's own S3 destination sets, used in place of the s3_v2 logger's
+            org_s3_path: The prefix of the organization's own s3_v2 logger, or an empty string when it has none. It is
+                used in place of the proxy-wide logger's, and None means the log is proxy-wide
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
