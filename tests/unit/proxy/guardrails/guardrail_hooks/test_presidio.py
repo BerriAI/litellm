@@ -4021,7 +4021,7 @@ async def test_a_run_of_escapes_before_a_phone_is_read_whole_so_its_context_word
 @pytest.mark.asyncio
 async def test_a_name_found_after_an_escape_stops_at_the_next_escape():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile(r"\bJohn Smith(?:[ \t]+\w+)?"), PiiAction.MASK
+        PiiEntityType.PERSON, re.compile(r"\bJohn Smith(?:[ \t]+\w+)?|\bSmith\b"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text="printf 'Name:\\nJohn Smith\\nCity:\\nBoston\\n'",
@@ -4036,7 +4036,7 @@ async def test_a_name_found_after_an_escape_stops_at_the_next_escape():
 @pytest.mark.asyncio
 async def test_a_name_after_an_escape_is_found_whole_when_another_escape_follows_it():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile(r"\bJohn(?: Smith(?=\s))?"), PiiAction.MASK
+        PiiEntityType.PERSON, re.compile(r"\bJohn(?: Smith(?=\s))?|\bSmith\b"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text="printf 'Signed:\\nJohn Smith\\n'", output_parse_pii=False, presidio_config=None, request_data={}
@@ -4095,7 +4095,7 @@ async def test_a_name_only_the_second_reading_finds_across_an_escape_in_code_is_
 @pytest.mark.asyncio
 async def test_a_name_right_before_an_escape_is_masked_whole():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile(r"Maria Garcia(?=\s)"), PiiAction.MASK
+        PiiEntityType.PERSON, re.compile(r"Maria Garcia(?=\s)|\bMaria\b"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text="printf 'Name: Maria Garcia\\nPhone: x'", output_parse_pii=False, presidio_config=None, request_data={}
@@ -4343,13 +4343,13 @@ async def test_the_second_reading_of_a_long_text_reads_only_around_its_escape():
 
 
 @pytest.mark.asyncio
-async def test_the_second_reading_reads_every_escape_of_a_text_in_one_stretch():
+async def test_the_second_reading_reads_the_text_around_every_escape_in_one_call():
     text: Final = f"Phone:\\n{_PHONE}" + " x" * 3_000 + f" Fax:\\n{_PHONE}"
     async with TestServer(
         _regex_presidio_app(
             PiiEntityType.PHONE_NUMBER,
             _WHOLE_WORD_PHONE_PATTERN,
-            score=lambda match: 0.75 if match.string.count(_PHONE) == 2 else 0.1,
+            score=lambda match: 0.75 if match.string.count(_PHONE) == 2 and len(match.string) < len(text) // 2 else 0.1,
         )
     ) as server:
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
@@ -4392,6 +4392,86 @@ async def test_a_link_before_an_escaped_line_break_keeps_its_own_placeholder_bes
             await guardrail._close_http_session()
 
     assert masked == "See <URL_1>\\n<PERSON_2> called"
+
+
+@pytest.mark.asyncio
+async def test_a_link_before_a_name_split_over_escaped_line_breaks_keeps_its_own_placeholder():
+    link: Final = re.compile(r"https://\S+")
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PERSON,
+            re.compile(r"(?<=\n)(?:John|Smith)\b|John\\nSmith"),
+            link,
+            other_types={link.pattern: PiiEntityType.URL},
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK, PiiEntityType.URL: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Profile https://example.com/u/42\\nJohn\\nSmith",
+                output_parse_pii=True,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "Profile <URL_1>\\n<PERSON_2>\\n<PERSON_3>"
+
+
+@pytest.mark.asyncio
+async def test_a_name_only_the_second_reading_finds_right_before_an_escape_is_not_added():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Profile https://\S+(?=\n)"), PiiAction.BLOCK
+    ) as guardrail:
+        checked: Final = await guardrail.check_pii(
+            text="Profile https://example.com/u/42\\nThanks", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert checked == "Profile https://example.com/u/42\\nThanks"
+
+
+@pytest.mark.asyncio
+async def test_a_date_only_the_second_reading_finds_right_after_an_escape_is_not_added():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.DATE_TIME, re.compile(r"(?<=\n)O6\b"), PiiAction.BLOCK
+    ) as guardrail:
+        checked: Final = await guardrail.check_pii(
+            text="Categories:\\nO1: Violence.\\nO6: Self-Harm.",
+            output_parse_pii=False,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert checked == "Categories:\\nO1: Violence.\\nO6: Self-Harm."
+
+
+@pytest.mark.asyncio
+async def test_a_name_right_before_an_escaped_backslash_pair_keeps_both_backslashes():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Maria Garcia\\?(?=\n)|\bMaria\b"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text="Signed, Maria Garcia\\\\nPhone", output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert masked == "Signed, <PERSON>\\\\nPhone"
+
+
+@pytest.mark.asyncio
+async def test_a_name_both_readings_find_from_one_start_is_listed_once():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r"Maria Garcia(?=\s)|\bMaria\b"), PiiAction.MASK
+    ) as guardrail:
+        found: Final = await guardrail.analyze_text(
+            text="Name: Maria Garcia\\nPhone", presidio_config=None, request_data={}
+        )
+
+    assert [(item.get("start"), item.get("end")) for item in found] == [(6, 18)]
 
 
 @pytest.mark.asyncio
