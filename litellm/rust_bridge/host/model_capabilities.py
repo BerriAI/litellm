@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Final, TypeAlias
@@ -11,7 +12,7 @@ import litellm
 from litellm.litellm_core_utils import fallback_generalizations
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIONS_KEY
-from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version, published
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -30,7 +31,28 @@ class _Held:
 
 
 _CatalogVersion: TypeAlias = tuple[int, int, int]
-_Fingerprint: TypeAlias = tuple[str, str | None, _Held, ModelCostVersion, int, tuple[_Held, ...]]
+_Fingerprint: TypeAlias = tuple[str, str | None, int, ModelCostVersion, int, tuple[_Held, ...]]
+
+
+class _CacheGeneration:
+    __slots__ = ("_count", "_lock", "_state")
+
+    def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
+        self._state: tuple[_Held, ModelCostVersion] | None = None
+        self._count: int = 0
+
+    def current(self, table: object, version: ModelCostVersion) -> int:
+        state: Final = (_Held(table), version)
+        with self._lock:
+            if self._state != state:
+                _capabilities.cache_clear()
+                self._state = state
+                self._count += 1
+            return self._count
+
+
+_CACHE_GENERATION: Final = _CacheGeneration()
 
 
 def _resolved_provider(model: str, custom_llm_provider: str | None) -> tuple[str, str]:
@@ -48,7 +70,8 @@ def _fingerprint(model: str, custom_llm_provider: str | None, resolved_model: st
     addresses never reused."""
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-    model_cost: Final = as_str_mapping(litellm.model_cost) or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the model map is an untyped dict of rows
+    current_table: Final = published()
+    model_cost: Final[Mapping[str, object]] = as_str_mapping(current_table) or {}
     keys: Final = dict.fromkeys(
         (
             *AnthropicModelInfo._model_map_lookup_candidates(model),  # pyright: ignore[reportPrivateUsage]  # the keys the capability walk reads
@@ -56,13 +79,15 @@ def _fingerprint(model: str, custom_llm_provider: str | None, resolved_model: st
             f"{provider}/{resolved_model}",
         )
     )
+    version: Final = model_cost_version()
+    entries: Final = tuple(_Held(model_cost.get(key)) for key in keys)
     return (
         model,
         custom_llm_provider,
-        _Held(model_cost),
-        model_cost_version(),
+        _CACHE_GENERATION.current(current_table, version),
+        version,
         len(model_cost),
-        tuple(_Held(model_cost.get(key)) for key in keys),
+        entries,
     )
 
 
