@@ -3217,7 +3217,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         le=KEY_EXPIRY_ALERT_MAX_DAYS,
         description=(
             "Email a key's owner once when the key has this many days or fewer left before it expires. "
-            "Applies to every key with an expiry date and an owner email, including existing keys. "
+            "Applies to every key with an expiry date and an owner email, including existing keys, "
+            "except the Admin UI session keys created at login. "
             "A key's metadata.key_expiry_alert_days overrides it. Off unless set."
         ),
     )
