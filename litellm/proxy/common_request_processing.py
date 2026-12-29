@@ -248,7 +248,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
-from litellm.proxy.guardrails.latency_added import CallBeside
+from litellm.proxy.guardrails.latency_added import CallBeside, first_request_out
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ParallelRequestLimiterHook,
@@ -4905,7 +4905,7 @@ class ProxyBaseLLMRequestProcessing:
                 del llm_call_task
         finally:
             await _cancel_pending_gather_tasks(tasks)
-            call_beside.record_latency_added()
+            call_beside.record_latency_added(went_out=first_request_out(logging_obj.model_call_details))
             del tasks
 
         response = responses[1]

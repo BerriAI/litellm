@@ -1,7 +1,8 @@
-"""A shipped during_call guardrail whose own work before its vendor call holds the event loop keeps the model call
-beside it from going out, and when its vendor then answers after that call ended, the caller waits for both. The
-Guardrails Monitor counts the two added together: the loop time the run's record held before the call ended plus its
-wait past that end. The guardrail is generic_guardrail_api, whose request to its vendor grows with the prompt."""
+"""A shipped during_call guardrail whose own work holds the event loop before the model call's request goes out keeps
+that request back, and when its vendor then answers after that call ended, the caller waits for both. The Guardrails
+Monitor counts the two added together. The guardrail is generic_guardrail_api, whose request to its vendor grows with
+the prompt. Loop time a run holds after the model call's request went out, while the provider works, delays nothing, so
+the Monitor leaves it out. The guardrail there is Presidio, parsing a long list of detections from its analyzer."""
 
 import json
 import threading
@@ -33,6 +34,11 @@ _HELD: Final = "held"
 _WARM: Final = "warm"
 _VENDOR_SECONDS: Final[Mapping[str, float]] = {_HELD: 1.6, _WARM: 0.0}
 _MESSAGES: Final = 30_000
+_PRESIDIO: Final = "presidio"
+_ANALYZE_SECONDS: Final = 0.1
+_ANONYMIZE_SECONDS: Final = 1.5
+_WORDS: Final = 30_000
+_PER_WORD: Final = 3
 _REQUESTS: Final = 3
 _MARK: Final = b"held-mark-"
 _MARK_LENGTH: Final = len(_MARK) + 32
@@ -83,17 +89,30 @@ def _config(path: Path, urls: tuple[str, str], names: Mapping[str, str]) -> Path
             },
         ],
         "guardrails": [
+            *(
+                {
+                    "guardrail_name": names[cell],
+                    "litellm_params": {
+                        "guardrail": "generic_guardrail_api",
+                        "mode": "during_call",
+                        "default_on": False,
+                        "api_base": f"{vendor_url}/{cell}",
+                        "api_key": "synthetic-guardrail-key",
+                    },
+                }
+                for cell in _VENDOR_SECONDS
+            ),
             {
-                "guardrail_name": names[cell],
+                "guardrail_name": names[_PRESIDIO],
                 "litellm_params": {
-                    "guardrail": "generic_guardrail_api",
+                    "guardrail": "presidio",
                     "mode": "during_call",
                     "default_on": False,
-                    "api_base": f"{vendor_url}/{cell}",
-                    "api_key": "synthetic-guardrail-key",
+                    "presidio_analyzer_api_base": vendor_url,
+                    "presidio_anonymizer_api_base": vendor_url,
+                    "pii_entities_config": {"EMAIL_ADDRESS": "MASK"},
                 },
-            }
-            for cell in _VENDOR_SECONDS
+            },
         ],
     }
     path.write_text(yaml.safe_dump(config))
@@ -114,6 +133,17 @@ def _body(mark: str) -> Mapping[str, JsonValue]:
     return {"model": _MODEL, "messages": [{"role": "user", "content": f"{mark} start"}, *history]}
 
 
+def _scan_body(mark: str) -> Mapping[str, JsonValue]:
+    """One long message of seven-character words, so the analyzer can report detections that Presidio takes loop time
+    to read."""
+    text: Final = " ".join(f"w{index:05d}" for index in range(_WORDS))
+    return {"model": _MODEL, "messages": [{"role": "user", "content": f"{mark} {text}"}]}
+
+
+def _detection(start: int) -> Mapping[str, JsonValue]:
+    return {"entity_type": "EMAIL_ADDRESS", "start": start, "end": start + 6, "score": 0.9}
+
+
 def _mark() -> str:
     return f"{_MARK.decode()}{uuid.uuid4().hex}"
 
@@ -122,7 +152,7 @@ def _mark() -> str:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-held-latency")
     tag: Final = uuid.uuid4().hex[:12]
-    names: Final = {cell: f"{cell}-{tag}" for cell in _VENDOR_SECONDS}
+    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDOR_SECONDS, _PRESIDIO)}
     seen: Final = _Seen(threading.Lock(), {})
 
     def provider(request: Request) -> Reply:
@@ -132,9 +162,21 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         return chat_reply(f"chatcmpl-{uuid.uuid4().hex}", "gpt-4o-mini", "ok", stream=False)
 
     def vendor(request: Request) -> Reply:
-        seen.note("vendor", request.body)
-        time.sleep(_VENDOR_SECONDS[request.target.strip("/").split("/", 1)[0]])
-        return Reply(body=json.dumps({"action": "NONE"}).encode())
+        cell: Final = request.target.strip("/").split("/", 1)[0]
+        if cell in _VENDOR_SECONDS:
+            seen.note("vendor", request.body)
+            time.sleep(_VENDOR_SECONDS[cell])
+            return Reply(body=json.dumps({"action": "NONE"}).encode())
+        body: Final = _JSON_OBJECT.validate_json(request.body) if request.body else {}
+        text: Final = str(body.get("text", ""))
+        if cell == "analyze":
+            seen.note("analyze", request.body)
+            time.sleep(_ANALYZE_SECONDS)
+            found: Final = [_detection(7 * (index // _PER_WORD)) for index in range(_PER_WORD * (len(text) // 7))]
+            return Reply(body=json.dumps(found).encode())
+        seen.note("anonymize", request.body)
+        time.sleep(_ANONYMIZE_SECONDS)
+        return Reply(body=json.dumps({"text": text, "items": []}).encode())
 
     with (
         wire_server(answering_model_discovery(provider)) as provider_server,
@@ -180,7 +222,8 @@ def _stored_runs(rig: _Rig, cell: str) -> tuple[dict[str, JsonValue], ...]:
     entries: Final = chain.from_iterable(
         list_value(object_value(row["metadata"]).get("guardrail_information") or []) for row in rows
     )
-    return tuple(object_value(entry) for entry in entries if object_value(entry)["guardrail_name"] == name)
+    during: Final = (object_value(entry) for entry in entries if object_value(entry)["guardrail_name"] == name)
+    return tuple(entry for entry in during if entry["guardrail_mode"] == "during_call")
 
 
 def _seconds(run: Mapping[str, JsonValue], field: str) -> float:
@@ -237,3 +280,54 @@ def test_a_during_call_run_that_holds_the_loop_before_the_call_and_outlasts_it_c
     assert all(_seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, _HELD) == detail["avgLatency"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Parse:
+    """One request Presidio scanned: when the model call's request reached the provider, when Presidio started and
+    finished reading its analyzer's detections, when the provider answered, and what the run stored."""
+
+    request_out: float
+    parse_began: float
+    parse_ended: float
+    answered: float
+    run: Mapping[str, JsonValue]
+
+    @property
+    def past_answer(self) -> float:
+        return _seconds(self.run, "end_time") - self.answered
+
+    @property
+    def parse(self) -> float:
+        return self.parse_ended - self.parse_began
+
+
+def _parse(rig: _Rig, mark: str, run: Mapping[str, JsonValue]) -> _Parse:
+    return _Parse(
+        request_out=rig.seen.get("provider", mark),
+        parse_began=rig.seen.get("analyze", mark) + _ANALYZE_SECONDS,
+        parse_ended=rig.seen.get("anonymize", mark),
+        answered=rig.seen.get("answered", mark),
+        run=run,
+    )
+
+
+def test_a_during_call_run_that_holds_the_loop_while_the_provider_works_leaves_that_time_out(rig: _Rig) -> None:
+    marks: Final = tuple(_mark() for _ in range(_REQUESTS))
+    statuses: Final = tuple(
+        rig.owned.gateway.request("POST", "/v1/chat/completions", _scan_body(mark), key=rig.keys[_PRESIDIO]).status_code
+        for mark in marks
+    )
+    assert statuses == (200,) * _REQUESTS, statuses
+    detail, stored = eventually(
+        lambda: (_detail(rig, _PRESIDIO), _stored_runs(rig, _PRESIDIO)),
+        lambda observed: len(observed[1]) == _REQUESTS and observed[0]["requestsEvaluated"] >= _REQUESTS,
+        seconds=70,
+    )
+    in_order: Final = sorted(stored, key=lambda run: _seconds(run, "start_time"))
+    parses: Final = tuple(_parse(rig, mark, run) for mark, run in zip(marks, in_order, strict=True))
+    assert all(parse.request_out < parse.parse_began for parse in parses), parses
+    assert all(parse.parse_ended < parse.answered and parse.parse >= 0.15 for parse in parses), parses
+    assert all(parse.past_answer > 0.5 for parse in parses), parses
+    assert all(_seconds(parse.run, "latency_added") - parse.past_answer < parse.parse / 2 for parse in parses), parses
+    assert all(_seconds(parse.run, "latency_added") >= parse.past_answer / 2 for parse in parses), parses
