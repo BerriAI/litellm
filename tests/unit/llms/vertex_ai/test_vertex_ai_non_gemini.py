@@ -1,14 +1,13 @@
+import asyncio
 import json
 import logging
 from collections.abc import Mapping
 from typing import Final
 
-import google.oauth2.credentials
 import pytest
 import vertexai
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from google.auth import identity_pool
 from google.cloud import aiplatform
 
 import litellm
@@ -121,30 +120,18 @@ def _use_a_host_service_account(tmp_path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.parametrize("as_json_string", [False, True], ids=["mapping", "json_string"])
-@pytest.mark.parametrize(
-    ("login", "expected_type"),
-    [
-        (AUTHORIZED_USER, google.oauth2.credentials.Credentials),
-        (WORKLOAD_IDENTITY, identity_pool.Credentials),
-    ],
-    ids=["authorized_user", "workload_identity"],
-)
-def test_a_non_service_account_login_reaches_vertex_init_as_the_call_s_credential(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, login: Mapping[str, object], expected_type: type, as_json_string: bool
+@pytest.mark.parametrize("login", [AUTHORIZED_USER, WORKLOAD_IDENTITY], ids=["authorized_user", "workload_identity"])
+def test_a_login_that_is_not_a_service_account_is_refused_before_vertex_is_called(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, login: Mapping[str, object], as_json_string: bool
 ) -> None:
     _use_a_host_service_account(tmp_path, monkeypatch)
     init_credentials: Final[list[object]] = []
+    monkeypatch.setattr(vertexai, "init", lambda *, credentials, **_: init_credentials.append(credentials))
 
-    def stop_at_init(*, credentials: object, **_: object) -> None:
-        init_credentials.append(credentials)
-        raise _InitReached
-
-    monkeypatch.setattr(vertexai, "init", stop_at_init)
-
-    with pytest.raises(litellm.APIConnectionError):
+    with pytest.raises(litellm.APIConnectionError, match="not in the expected format"):
         _complete_on_the_legacy_route(json.dumps(login) if as_json_string else login)
 
-    assert [type(credentials) for credentials in init_credentials] == [expected_type]
+    assert init_credentials == []
 
 
 def test_a_private_endpoint_is_built_with_the_call_s_own_credentials(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,3 +156,45 @@ def test_a_private_endpoint_is_built_with_the_call_s_own_credentials(tmp_path, m
         )
 
     assert endpoint_accounts == [CALLER_ACCOUNT]
+
+
+async def _acomplete_on_a_deployed_endpoint(arguments: Mapping[str, object], stream: bool) -> None:
+    response: Final = await litellm.acompletion(stream=stream, **arguments)
+    if stream:
+        async for _ in response:
+            pass
+
+
+def _call_a_deployed_endpoint(call: str, arguments: Mapping[str, object]) -> None:
+    if call == "completion":
+        litellm.completion(**arguments)
+        return
+    asyncio.run(_acomplete_on_a_deployed_endpoint(arguments, stream=call == "acompletion_stream"))
+
+
+@pytest.mark.parametrize("call", ["completion", "acompletion", "acompletion_stream"])
+def test_a_deployed_endpoint_client_is_built_with_the_call_s_own_credentials(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    _use_a_host_service_account(tmp_path, monkeypatch)
+    monkeypatch.setattr(vertexai, "init", lambda **_: None)
+    client_accounts: Final[list[str]] = []
+
+    def stop_at_client(*, credentials: object = None, **_: object) -> None:
+        client_accounts.append(getattr(credentials, "service_account_email", ""))
+        raise _InitReached
+
+    monkeypatch.setattr(aiplatform.gapic, "PredictionServiceClient", stop_at_client)
+    monkeypatch.setattr(aiplatform.gapic, "PredictionServiceAsyncClient", stop_at_client)
+    arguments: Final = {
+        "model": "vertex_ai/1234567890",
+        "messages": [{"role": "user", "content": "hi"}],
+        "vertex_credentials": _service_account(CALLER_ACCOUNT),
+        "vertex_project": "p",
+        "vertex_location": "us-central1",
+    }
+
+    with pytest.raises((litellm.APIConnectionError, litellm.InternalServerError)):
+        _call_a_deployed_endpoint(call, arguments)
+
+    assert client_accounts == [CALLER_ACCOUNT]

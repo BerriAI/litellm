@@ -229,10 +229,10 @@ class VertexBase:
                 if not isinstance(source, VertexCredentialsJson):
                     raise_vertex_credentials_failure(source)
                 json_obj: Mapping[str, object] = source.value
-                creds = build_vertex_credentials(source, self.credentials_from_json)
+                creds = build_vertex_credentials(source, self._credentials_from_json)
             elif isinstance(credentials, dict):
                 json_obj = credentials
-                creds = self.credentials_from_json(credentials)
+                creds = self._credentials_from_json(credentials)
             else:
                 raise ValueError(f"Invalid credentials type: {type(credentials)}")
 
@@ -259,7 +259,7 @@ class VertexBase:
 
         return creds, project_id
 
-    def credentials_from_json(self, json_obj: Mapping[str, object]) -> _VertexCredentialsObject:
+    def _credentials_from_json(self, json_obj: Mapping[str, object]) -> _VertexCredentialsObject:
         # Check if the JSON object contains Workload Identity Federation configuration
         if "type" in json_obj and json_obj["type"] == "external_account":
             # If environment_id key contains "aws" value it corresponds to an AWS config file
