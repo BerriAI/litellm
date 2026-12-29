@@ -13,7 +13,7 @@ use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Reason, Refused, elsewhere,
     fields::{IsSet, other, unknown},
 };
 
@@ -30,11 +30,12 @@ const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
 /// Python's does. `base_model` names the model whose prices, context window and capabilities the
-/// deployment takes.
-const HONORED_EXTRA_PARAMS: [&str; 4] = [
+/// deployment takes. `num_retries` is the retry budget of a call that fails on the deployment.
+const HONORED_EXTRA_PARAMS: [&str; 5] = [
     "weight",
     "additional_drop_params",
     "request_timeout",
+    "num_retries",
     "base_model",
 ];
 
@@ -42,7 +43,8 @@ const HONORED_EXTRA_PARAMS: [&str; 4] = [
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
 /// and `blocked`, which boot copies from its row, is honored while it is `false`. `base_model`
-/// names the model whose prices and context window the deployment takes.
+/// names the model whose prices and context window the deployment takes. The keys no call reads
+/// are [`elsewhere::model_info`].
 const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
@@ -212,6 +214,16 @@ fn is_no_seconds(request_timeout: Option<&Value>) -> bool {
     })
 }
 
+/// A `num_retries` other than a count or its digits, which Python reads with `int(str(value))`.
+fn is_no_count(num_retries: Option<&Value>) -> bool {
+    num_retries.is_some_and(|written| match written {
+        Value::Null => false,
+        Value::Number(count) => count.as_u64().is_none(),
+        Value::String(text) => text.is_empty() || !text.chars().all(|digit| digit.is_ascii_digit()),
+        _ => true,
+    })
+}
+
 /// The providers whose Rust route signs or logs in from the deployment's own `aws_*` or
 /// `vertex_*` params and the environment, with no host, so they need no `api_key`.
 const CLOUD_CREDENTIAL_PROVIDERS: [LlmProviders; 3] = [
@@ -230,9 +242,9 @@ fn signs_itself(params: &LitellmParams) -> bool {
 }
 
 /// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
-/// logged and charged under. A deployment with no `api_key` outside
-/// the cloud credential providers gets its credential from a flow the proxy can host and the
-/// gateway may not, as Entra and workload identity are.
+/// logged and charged under. Only the OpenAI and Azure clients read `organization`. A deployment
+/// with no `api_key` outside the cloud credential providers gets its credential from a flow the
+/// proxy can host and the gateway may not, as Entra and workload identity are.
 fn params(params: &LitellmParams) -> Vec<Box<str>> {
     let needs_api_key = !signs_itself(params);
     let LitellmParams {
@@ -259,7 +271,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         itpm,
         otpm,
         max_parallel_requests,
-        organization,
+        organization: _,
         tags: _,
         tag_regex,
         max_budget,
@@ -288,6 +300,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
         ),
+        ("num_retries", is_no_count(extra.get("num_retries"))),
     ]
     .into_iter()
     .filter(|(_, found)| *found)
@@ -299,7 +312,6 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             itpm,
             otpm,
             max_parallel_requests,
-            organization,
             tag_regex,
             max_budget,
             budget_duration,
@@ -342,7 +354,7 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
                     && value
                         .as_str()
                         .is_some_and(|mode| SERVED_MODES.contains(&mode));
-                (!off && !served_mode).then_some(key)
+                (!off && !served_mode && !elsewhere::model_info(key)).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))
@@ -564,6 +576,14 @@ mod tests {
     #[case::no_request_timeout_at_all(
         "      request_timeout: 0\n",
         "model_list.litellm_params.request_timeout"
+    )]
+    #[case::a_session_header_of_its_own(
+        "      provider_affinity_header: x-session-affinity\n",
+        "model_list.litellm_params.provider_affinity_header"
+    )]
+    #[case::a_signed_num_retries(
+        "      num_retries: \"+1\"\n",
+        "model_list.litellm_params.num_retries"
     )]
     #[case::a_request_timeout_as_text(
         "      request_timeout: \"30\"\n",

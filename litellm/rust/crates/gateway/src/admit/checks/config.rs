@@ -11,7 +11,7 @@ use litellm_config::{
 use litellm_python_compat::lenient::Lenient;
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Reason, Refused, elsewhere,
     fields::{IsSet, other, unknown},
 };
 use crate::admit::{Companion, PythonEnforced};
@@ -28,23 +28,13 @@ use crate::{
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
-/// The `general_settings` keys the config types do not name that the Rust app honors.
-/// `require_key_mcp_access_defined` and `mcp_user_permissions_mode` only shape which MCP servers a key
-/// reaches, which `admit` never admits.
-/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 11] = [
-    "supported_db_objects",
-    "encryption_algorithm",
-    "require_key_mcp_access_defined",
-    "mcp_user_permissions_mode",
-    "maximum_spend_logs_cleanup_cron",
-    "maximum_spend_logs_cleanup_target_size",
-    "maximum_spend_logs_size_check_interval",
-    "maximum_spend_logs_cleanup_batch_size",
-    "maximum_spend_logs_cleanup_batch_timeout",
-    "maximum_spend_logs_cleanup_max_batches",
-    "maximum_spend_logs_cleanup_run_budget",
-];
+/// The `general_settings` keys the config types do not name that a request the Rust app serves is
+/// shaped by, each honored. [`elsewhere::general`] lists the ones no such request is.
+const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
+
+/// What the proxy gives each user it creates. Every other place it reads them is a management
+/// route or the role of a user with none, which decides nothing on an inference route.
+const NEW_USER_PARAMS: &str = "default_internal_user_params";
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
@@ -274,8 +264,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
-/// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// cannot resolve as Python does. The settings that start the spend log cleanup jobs and the
+/// background health checks are [`unenforced`], and the interval only tunes those jobs.
 fn general(
     config: &Config,
     companion: Companion,
@@ -321,7 +311,7 @@ fn general(
         max_parallel_requests,
         global_max_parallel_requests,
         max_response_size_mb,
-        background_health_checks,
+        background_health_checks: _,
         store_model_in_db: _,
         disable_error_logs,
         use_redis_transaction_buffer,
@@ -388,7 +378,6 @@ fn general(
             user_header_mappings,
         ],
         on: [
-            background_health_checks,
             cancel_on_disconnect,
             return_raw_model_name,
             infer_model_from_keys,
@@ -419,7 +408,8 @@ fn general(
         "general_settings.",
         additional_fields
             .keys()
-            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools"),
+            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools")
+            .filter(|key| !elsewhere::general(key)),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -507,6 +497,15 @@ fn unkept(config: &Config) -> bool {
             || config.router_settings.request_timeout.is_some())
 }
 
+/// Whether signing in can create a user, whom Python gives the `default_internal_user_params`.
+fn creates_users(general: &GeneralSettings) -> bool {
+    general.enable_jwt_auth
+        && general
+            .litellm_jwtauth
+            .as_ref()
+            .is_some_and(|jwt| jwt.user_id_upsert)
+}
+
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
 /// tokens for before the call. The Rust app serves no caller that holds one.
 fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
@@ -526,8 +525,9 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
 /// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
-/// proxy's `is True` as off, where the two would label the same requests differently. The others
-/// the Rust app does not read only shape another route or the UI.
+/// proxy's `is True` as off, where the two would label the same requests differently.
+/// `default_internal_user_params` is named only when a call can create a user. The others the Rust
+/// app does not read only shape another route or the UI, as [`elsewhere::litellm`] lists.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -603,7 +603,10 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     .chain(response_cache(*cache, cache_params.as_ref()))
     .chain(other(
         "litellm_settings.",
-        additional_fields.keys(),
+        additional_fields
+            .keys()
+            .filter(|key| !elsewhere::litellm(key))
+            .filter(|key| *key != NEW_USER_PARAMS || creates_users(&config.general_settings)),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
@@ -934,6 +937,10 @@ mod tests {
     #[case::a_key_the_config_types_do_not_name(
         "router_settings:\n  provider_budget_config: {}\n",
         "router_settings.provider_budget_config"
+    )]
+    #[case::the_pass_through_timeout_a_messages_call_falls_back_to(
+        "general_settings:\n  pass_through_request_timeout: 30\n",
+        "general_settings.pass_through_request_timeout"
     )]
     #[case::an_unknown_general_setting_beside_the_encryption_algorithm(
         "general_settings:\n  encryption_algorithm: aes-256-gcm\n  future_setting: true\n",

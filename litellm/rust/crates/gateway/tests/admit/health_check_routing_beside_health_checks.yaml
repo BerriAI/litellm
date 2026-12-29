@@ -1,0 +1,20 @@
+# The background health checks only reach a call when `enable_health_check_routing` routes by what
+# they found, which the Rust app does not do.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    background_health_checks: true
+    enable_health_check_routing: true
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: general_settings.enable_health_check_routing
