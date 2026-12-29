@@ -1707,7 +1707,9 @@ def _capture_dispatch(logged: list):
     return _dispatch
 
 
-def _headers_config(*, transform_hidden_params: dict | None = None, usage: dict | None = None) -> Mock:
+def _headers_config(
+    *, transform_hidden_params: dict | None = None, usage: dict | None = None, served_model: str | None = None
+) -> Mock:
     """Config whose completed event carries a real ResponsesAPIResponse, so the logging copy
     performs a genuine model_dump/model_validate round trip."""
     mock_config = Mock(spec=BaseResponsesAPIConfig)
@@ -1726,6 +1728,7 @@ def _headers_config(*, transform_hidden_params: dict | None = None, usage: dict 
             tool_choice="auto",
             tools=[],
             usage=usage,
+            model=served_model,
         )
         if transform_hidden_params is not None:
             response._hidden_params.update(transform_hidden_params)
@@ -1759,6 +1762,31 @@ def _make_header_iterator(
         litellm_metadata={},
         custom_llm_provider="azure",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_held_for_guardrails_leaves_the_provider_model_for_the_chat_log() -> None:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-1",
+        function_id="1",
+    )
+    logging_obj._on_deferred_stream_complete = AsyncMock()
+    iterator: Final = _make_header_iterator(
+        headers={}, config=_headers_config(served_model="gpt-4o-mini-2024-07-18"), logging_obj=logging_obj
+    )
+    async for _ in iterator:
+        pass
+    parked: Final = logging_obj._deferred_stream_complete_args[0]
+    parked.dispatch.close()
+
+    logging_obj.record_provider_response_model(litellm.ModelResponse(model="gpt-4o-mini"))
+
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
 @pytest.mark.asyncio

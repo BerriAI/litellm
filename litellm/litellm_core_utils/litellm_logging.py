@@ -1570,6 +1570,7 @@ class Logging(LiteLLMLoggingBaseClass):
     success_logged_by_inner_completion: bool = False
     failed_call_response: object = None
     cached_model_prefix: str | None = None
+    parked_response_model: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -5085,6 +5086,7 @@ class Logging(LiteLLMLoggingBaseClass):
         model: Final = (
             hidden_params.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
             or (hidden_params.get("provider_response_model") if self.stream else None)
+            or self.parked_response_model
             or (fields.get("model") if fields is not None else getattr(returned, "model", None))
         )
         litellm_prefix: Final = recorded_model_prefix(returned) or self.cached_model_prefix or ""

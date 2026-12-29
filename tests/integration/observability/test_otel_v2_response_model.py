@@ -18,6 +18,16 @@ pytestmark: Final = pytest.mark.timeout(300)
 SERVED: Final = "gpt-4o-mini-2024-07-18"
 USAGE: Final = {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
 
+POST_CALL_GUARDRAIL: Final = {
+    "guardrail_name": "output-filter",
+    "litellm_params": {
+        "guardrail": "litellm_content_filter",
+        "mode": "post_call",
+        "default_on": False,
+        "blocked_words": [{"keyword": "never-said", "action": "BLOCK"}],
+    },
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Rig:
@@ -123,8 +133,10 @@ def _upstream(request: Request) -> Reply:
     return Reply(body=json.dumps({**head, "object": "chat.completion", "choices": [choice], "usage": USAGE}).encode())
 
 
-@pytest.fixture(scope="module")
-def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+@pytest.fixture(scope="module", params=[False, True], ids=["no-guardrail", "post-call-guardrail"])
+def rig(
+    request: pytest.FixtureRequest, audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Rig]:
     group: Final = "support-bot-" + uuid.uuid4().hex[:8]
     chat_only_group: Final = "chat-only-" + uuid.uuid4().hex[:8]
     claude_group: Final = "claude-" + uuid.uuid4().hex[:8]
@@ -136,6 +148,7 @@ def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Ite
         deployment: Final = {"api_base": provider.url, "api_key": "synthetic"}
         config: Final = {
             **base_config,
+            **({"guardrails": [POST_CALL_GUARDRAIL]} if request.param else {}),
             "litellm_settings": {**base_config.get("litellm_settings", {}), "callbacks": ["otel"]},
             "router_settings": {
                 **base_config.get("router_settings", {}),

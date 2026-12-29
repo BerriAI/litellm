@@ -904,6 +904,19 @@ def test_a_messages_reply_whose_provider_named_no_model_records_the_deployment_m
     assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini"
 
 
+@pytest.mark.parametrize(
+    ("chunk_model", "recorded"), [(None, "gpt-4o-mini-2024-07-18"), ("named-by-chunks", "named-by-chunks")]
+)
+def test_a_stream_whose_chunks_named_no_model_records_the_parked_response_model(
+    logging_obj: LitellmLogging, chunk_model: str | None, recorded: str
+) -> None:
+    response: Final = ModelResponse(model="gpt-4o-mini")
+    set_hidden_params(response, {"provider_response_model": chunk_model} if chunk_model else {})
+    logging_obj.parked_response_model = "gpt-4o-mini-2024-07-18"
+    logging_obj._client_facing_streaming_response(response)
+    assert logging_obj.model_call_details["provider_response_model"] == recorded
+
+
 @pytest.mark.parametrize("client_facing_stream_model", ["support-bot", None])
 def test_a_stream_records_the_model_its_chunks_named(
     logging_obj: LitellmLogging, client_facing_stream_model: str | None
