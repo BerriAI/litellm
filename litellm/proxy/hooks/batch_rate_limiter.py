@@ -90,6 +90,7 @@ from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, CounterIncremen
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
 from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader
+from litellm.types.utils import LlmProvidersSet
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -149,6 +150,35 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
         _BATCH_BODY_ADAPTER.validate_python(headers).get("x-litellm-model") if isinstance(headers, Mapping) else None
     )
     return header_model if isinstance(header_model, str) and header_model else None
+
+
+def _batch_create_provider(data: Mapping[str, object]) -> str:
+    """The provider a model-less batch create goes to, picked the way the batches endpoint picks it."""
+    proxy_server_request: Final = data.get("proxy_server_request")
+    request_line: Final[Mapping[str, object]] = (
+        _BATCH_BODY_ADAPTER.validate_python(proxy_server_request)
+        if isinstance(proxy_server_request, Mapping)
+        else MappingProxyType({})
+    )
+    url: Final = request_line.get("url")
+    path_segments: Final = urlsplit(url).path.rstrip("/").split("/") if isinstance(url, str) else []
+    path_provider: Final = (
+        path_segments[-3] if path_segments[-2:] == ["v1", "batches"] and len(path_segments) >= 3 else None
+    )
+    headers: Final = request_line.get("headers")
+    header_provider: Final = (
+        _BATCH_BODY_ADAPTER.validate_python(headers).get("custom-llm-provider")
+        if isinstance(headers, Mapping)
+        else None
+    )
+    return next(
+        (
+            provider
+            for provider in (path_provider, data.get("custom_llm_provider"), header_provider)
+            if isinstance(provider, str) and provider in LlmProvidersSet
+        ),
+        "openai",
+    )
 
 
 IncrementAmounts: TypeAlias = dict[Literal["requests", "tokens"], int]
@@ -286,11 +316,24 @@ _PROVIDER_BACK_ADVICE: Final = "Create the batch again once the provider serves 
 _RETRY_ADVICE: Final = "Create the batch again, and check the proxy logs if it keeps failing."
 
 
+class UnreadableBatchInputFile(HTTPException):
+    pass
+
+
+def _raise_if_the_routing_model_is_unknown(data: Mapping[str, object]) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import get_credentials_for_model
+    from litellm.proxy.proxy_server import llm_router
+
+    routing_model: Final = _batch_create_routing_model(data)
+    if routing_model is not None and llm_router is not None:
+        get_credentials_for_model(llm_router=llm_router, model_id=routing_model, operation_context="batch creation")
+
+
 def _unreadable_batch_input_file(
     file_id: str, status_code: int, advice: str, provider_status: int | None = None
-) -> HTTPException:
+) -> UnreadableBatchInputFile:
     provider_answer: Final = f" The provider answered {provider_status}." if provider_status is not None else ""
-    return HTTPException(
+    return UnreadableBatchInputFile(
         status_code=status_code,
         detail=(
             f"LiteLLM could not read batch input file {file_id} to check it against the batch limits and model "
@@ -299,7 +342,7 @@ def _unreadable_batch_input_file(
     )
 
 
-def _provider_read_refusal(file_id: str, error: Exception, reupload: bool) -> HTTPException:
+def _provider_read_refusal(file_id: str, error: Exception, reupload: bool) -> UnreadableBatchInputFile:
     provider_status: Final = _provider_status(error)
     refused_by_provider: Final = provider_status is not None and 400 <= provider_status < 500 and provider_status != 429
     return _unreadable_batch_input_file(
@@ -1601,6 +1644,54 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             raise _provider_read_refusal(file_id, e, reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
+    async def _batch_limits_apply(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        has_enqueued_scopes: bool,
+        descriptors: list["RateLimitDescriptor"] | None,
+    ) -> bool:
+        if has_enqueued_scopes or self._project_has_any_io_token_limits(user_api_key_dict):
+            return True
+        return self._has_applicable_batch_rate_limits(
+            descriptors
+            if descriptors is not None
+            else await self._create_batch_rate_limit_descriptors(user_api_key_dict=user_api_key_dict, data=data)
+        )
+
+    async def batch_usage_under_limits(
+        self,
+        input_file_id: str,
+        data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        has_enqueued_scopes: bool,
+        descriptors: list["RateLimitDescriptor"] | None,
+    ) -> BatchFileUsage | None:
+        """The batch file's usage, or None to let the batch through uncounted.
+
+        A file LiteLLM cannot read refuses the batch only when a batch limit or pool applies to it. A key whose only
+        batch rule is a model list keeps the batch going, since its rows' models can only be checked once the file
+        can be read.
+        """
+        try:
+            return await self.count_input_file_usage(
+                file_id=input_file_id,
+                custom_llm_provider=_batch_create_provider(data),  # pyright: ignore[reportArgumentType]  # any provider name the batches endpoint accepts
+                user_api_key_dict=user_api_key_dict,
+                data=data,
+                descriptors=descriptors,
+            )
+        except UnreadableBatchInputFile:
+            if await self._batch_limits_apply(data, user_api_key_dict, has_enqueued_scopes, descriptors):
+                _raise_if_the_routing_model_is_unknown(data)
+                raise
+            verbose_proxy_logger.warning(
+                "Batch input file %s could not be read, so its rows' models were not checked; no batch limit "
+                "applies to this request, so the batch goes ahead",
+                input_file_id,
+            )
+            return None
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_pre_call_hook(
         self,
@@ -1646,26 +1737,25 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 return data
 
             enqueued_limits: Final = self._batch_enqueued_token_limits(user_api_key_dict)
+            has_enqueued_scopes: Final = batch_enqueued_token_limits_apply(user_api_key_dict, enqueued_limits)
             should_skip, batch_rate_limit_descriptors = await self._should_skip_batch_input_file_processing(
                 data=data,
                 user_api_key_dict=user_api_key_dict,
-                has_enqueued_scopes=batch_enqueued_token_limits_apply(user_api_key_dict, enqueued_limits),
+                has_enqueued_scopes=has_enqueued_scopes,
             )
             if should_skip:
                 return data
 
-            # Get custom_llm_provider for token counting
-            custom_llm_provider: Final = data.get("custom_llm_provider", "openai")
-
-            # Count tokens and requests from input file
             verbose_proxy_logger.debug("Counting tokens from batch input file: %s", input_file_id)
-            batch_usage: Final = await self.count_input_file_usage(
-                file_id=input_file_id,
-                custom_llm_provider=custom_llm_provider,
-                user_api_key_dict=user_api_key_dict,
+            batch_usage: Final = await self.batch_usage_under_limits(
+                input_file_id=input_file_id,
                 data=data,
+                user_api_key_dict=user_api_key_dict,
+                has_enqueued_scopes=has_enqueued_scopes,
                 descriptors=batch_rate_limit_descriptors,
             )
+            if batch_usage is None:
+                return data  # pyright: ignore[reportUnknownVariableType]  # hook data is the untyped proxy request dict
 
             verbose_proxy_logger.debug(
                 "Batch input file usage - Tokens: %s, Requests: %s", batch_usage.total_tokens, batch_usage.request_count

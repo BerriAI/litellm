@@ -230,8 +230,8 @@ def copy_readabilities(llm_router: "Router", model_ids: Sequence[str]) -> tuple[
 def size_estimate_summary(size_bytes: int, row_model: str | None) -> BatchInputFileSummary:
     """A file LiteLLM never counted and cannot read, estimated from its size.
 
-    Tokens take the per-row size estimate over the whole file, and requests assume rows of 100 bytes, smaller than
-    nearly any real batch row, so the estimate errs high on every limit it is charged to.
+    Tokens take the per-row size estimate over the whole file, which runs high for English rows and low for rows heavy
+    in non-Latin text, emoji, or image links. Requests assume rows of 100 bytes, smaller than nearly any real batch row.
     """
     rows: Final = max(1, size_bytes // _MIN_BATCH_ROW_BYTES)
     return BatchInputFileSummary(
@@ -277,7 +277,7 @@ def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary | N
     """Count a batch input file from the bytes sent to the provider, which /v1/files has checked are OpenAI rows.
 
     A file over the counting cap is left uncounted and held to the size estimate at batch create, since counting one
-    takes about half a second per megabyte and would outlast the caller's upload timeout.
+    takes seconds per megabyte, more for many short rows, and would outlast the caller's upload timeout.
     """
     if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
         return None

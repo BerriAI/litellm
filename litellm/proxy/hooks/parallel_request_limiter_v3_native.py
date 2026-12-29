@@ -833,21 +833,23 @@ async def _prepared_batch(
         if not input_file_id:
             return None
         enqueued_limits: Final = batch._batch_enqueued_token_limits(auth)  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own enqueued-token limits
+        has_enqueued_scopes: Final = batch_enqueued_token_limits_apply(auth, enqueued_limits)
         should_skip, descriptors = await batch._should_skip_batch_input_file_processing(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the batch limiter's own skip decision over the untyped body
             data=data,
             user_api_key_dict=auth,
-            has_enqueued_scopes=batch_enqueued_token_limits_apply(auth, enqueued_limits),
+            has_enqueued_scopes=has_enqueued_scopes,
         )
         if should_skip:
             return None
-        provider: Final = data.get("custom_llm_provider", "openai")
-        usage: Final = await batch.count_input_file_usage(  # pyright: ignore[reportUnknownMemberType]  # the batch limiter reads the untyped body
-            file_id=input_file_id,  # pyright: ignore[reportArgumentType]  # passed through as the Python limiter does
-            custom_llm_provider=provider,  # pyright: ignore[reportArgumentType]  # passed through as the Python limiter does
-            user_api_key_dict=auth,
+        usage: Final = await batch.batch_usage_under_limits(
+            input_file_id=input_file_id,  # pyright: ignore[reportArgumentType]  # passed through as the Python limiter does
             data=data,
+            user_api_key_dict=auth,
+            has_enqueued_scopes=has_enqueued_scopes,
             descriptors=descriptors,
         )
+        if usage is None:
+            return None
         data["_batch_token_count"] = usage.total_tokens  # rebind-ok: the batch limiter reads the counts here
         data["_batch_request_count"] = usage.request_count  # rebind-ok: the batch limiter reads the counts here
         plan: Final = batch._batch_enqueued_token_plan(auth, data, usage, enqueued_limits)  # pyright: ignore[reportPrivateUsage]  # the batch limiter's own enqueued-token plan

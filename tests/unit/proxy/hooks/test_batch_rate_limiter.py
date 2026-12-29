@@ -9,7 +9,7 @@ are charged against a 24h token window instead of their minute counters.
 import base64
 import json
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -1412,6 +1412,111 @@ async def test_a_file_uploaded_straight_to_google_is_charged_to_the_batch_model_
 
     assert refused.value.status_code == 429
     assert limit_model in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        {"url": "http://proxy.test/azure/v1/batches", "headers": {}},
+        {"url": "http://proxy.test/v1/batches", "headers": {"custom-llm-provider": "azure"}},
+    ],
+    ids=["provider route", "provider header"],
+)
+async def test_a_raw_azure_batch_file_is_read_from_the_provider_its_route_or_header_names(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, request_line: dict[str, object]
+):
+    monkeypatch.setenv("AZURE_API_BASE", "https://batch-provider.openai.azure.test")
+    monkeypatch.setenv("AZURE_API_KEY", "azure-test-key")
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    content_route: Final = openai_files.get(
+        url__startswith="https://batch-provider.openai.azure.test/openai/files/file-azure-raw/content"
+    ).mock(return_value=httpx.Response(200, content=_rows_jsonl(rows)))
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = _token_counter_total(rows)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
+            cache=DualCache(),
+            data={"input_file_id": "file-azure-raw", "proxy_server_request": request_line},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
+    assert content_route.called
+
+
+@pytest.mark.asyncio
+async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider_its_route_names(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import _prepared_batch
+
+    monkeypatch.setenv("AZURE_API_BASE", "https://batch-provider.openai.azure.test")
+    monkeypatch.setenv("AZURE_API_KEY", "azure-test-key")
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    content_route: Final = openai_files.get(
+        url__startswith="https://batch-provider.openai.azure.test/openai/files/file-azure-raw/content"
+    ).mock(return_value=httpx.Response(200, content=_rows_jsonl(rows)))
+    _, _, batch_limiter = _make_limiters()
+
+    prepared: Final = await _prepared_batch(
+        batch_limiter,
+        {
+            "input_file_id": "file-azure-raw",
+            "proxy_server_request": {"url": "http://proxy.test/azure/v1/batches", "headers": {}},
+        },
+        UserAPIKeyAuth(api_key=hash_token("sk-azure-native"), rpm_limit=100),
+    )
+
+    assert isinstance(prepared, Mapping)
+    assert prepared["total_tokens"] == _token_counter_total(rows)
+    assert content_route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", [404, 503])
+async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_the_file_cannot_be_read(
+    openai_files: respx.MockRouter, provider_status: int
+):
+    openai_files.get("https://api.openai.com/v1/files/file-unreadable/content").mock(
+        return_value=httpx.Response(provider_status, json={"error": {"message": "cannot serve this file"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+    data: Final = {"input_file_id": "file-unreadable"}
+
+    admitted: Final = await batch_limiter.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-model-list"), models=["gpt-4o-mini"]),
+        cache=DualCache(),
+        data=data,
+        call_type="acreate_batch",
+    )
+
+    assert admitted is data
+    assert "_batch_request_count" not in data
+
+
+@pytest.mark.asyncio
+async def test_a_raw_file_routed_by_a_model_the_proxy_lacks_is_refused_as_an_invalid_model(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=_NEXT_PROXY_DEPLOYMENTS))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-unknown-route"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": "file-raw-upload", "model": "model-not-on-this-proxy"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert "Invalid model name passed in model=model-not-on-this-proxy" in str(refused.value.detail)
 
 
 _NEXT_PROXY_FILE: Final = "file-next123"
