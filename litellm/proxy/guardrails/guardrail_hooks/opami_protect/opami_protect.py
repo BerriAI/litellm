@@ -651,8 +651,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
         texts: Final = tuple(_readable(text) for _, text, _ in slots)
         replaced, entries = await self._detect_within_time(texts)
         checked: Final = tuple(map(self._checked, texts, replaced))
-        for (_, original, write), replacement in zip(slots, checked):
-            if replacement != original:
+        for (_, original, write), text, replacement in zip(slots, texts, checked):
+            if replacement != original and (replacement != text or _is_json_document(original)):
                 write(replacement)
         update_logged_copies(data)
         written: Final = MappingProxyType(

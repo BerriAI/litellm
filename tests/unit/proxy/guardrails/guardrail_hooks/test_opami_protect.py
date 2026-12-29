@@ -770,7 +770,7 @@ async def test_escaped_json_is_read_before_detection(monkeypatch):
     assert [m["content"] for m in sent["messages"]] == [
         '{"to": "[PERSON_1]"}',
         '{"path": "C:\\\\users"}',
-        "{not json \u00e3",
+        "{not json \\u00e3",
     ]
 
 
@@ -779,19 +779,21 @@ async def test_escaped_json_is_read_before_detection(monkeypatch):
     "typed, forwarded",
     [
         ('{"name":"Ana Silva","name":"ok \\u00e3"}', '{"name": "ok \u00e3"}'),
+        ("\\u0041na Silva", "[PERSON_1]"),
+        ("what is \\u00e3 in JS?", "what is \\u00e3 in JS?"),
+        ("[a\\u002dz]", "[a\\u002dz]"),
         ('{"a":1,"a":2}', '{"a":1,"a":2}'),
         ('{ "note" :  "ok" }', '{ "note" :  "ok" }'),
         ("print(a)  \n\n", "print(a)  \n\n"),
     ],
-    ids=["repeated_key", "no_escape_kept", "spacing_kept", "plain_kept"],
+    ids=["repeated_key", "escaped_name", "escape_kept", "regex_kept", "json_kept", "spacing_kept", "plain_kept"],
 )
-async def test_the_text_sent_on_is_the_text_that_was_checked(monkeypatch, typed, forwarded):
-    api = FakeOpami()
-    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+async def test_only_a_hidden_value_or_an_escaped_json_text_changes_what_is_sent_on(monkeypatch, typed, forwarded):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
 
     sent = await proxy.hide(_chat(typed))
 
-    assert sent["messages"][0]["content"] == forwarded == api.texts[0]
+    assert sent["messages"][0]["content"] == forwarded
 
 
 @pytest.mark.asyncio
