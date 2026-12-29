@@ -462,6 +462,27 @@ async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
     assert [scan_input["model"] for scan_input in scanner.inputs] == [entry["model"] for entry in entries]
 
 
+@pytest.mark.asyncio
+async def test_entries_that_change_an_earlier_entrys_template_are_scanned_and_count_toward_the_limit() -> None:
+    template: Final = {"model": "backup", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "clean"}}
+    variable_changes: Final = [
+        {"model": f"backup-{index}", "prompt_variables": {"topic": f"topic-{index}"}}
+        for index in range(MAX_SCANNED_FALLBACK_ENTRIES)
+    ]
+    with pytest.raises(HTTPException) as refused:
+        await scan_request_fallback_entries(_request(fallbacks=[template, *variable_changes]), _RecordingScanner())
+    assert refused.value.status_code == 400
+
+    scanner: Final = _RecordingScanner()
+    await scan_request_fallback_entries(_request(fallbacks=[template, *variable_changes[:2]]), scanner)
+    assert [scan_input["prompt_variables"] for scan_input in scanner.inputs] == [
+        {"topic": "clean"},
+        {"topic": "topic-0"},
+        {"topic": "topic-1"},
+    ]
+    assert all(scan_input["prompt_id"] == "topic_prompt" for scan_input in scanner.inputs)
+
+
 class _LoggingObj:
     def __init__(self) -> None:
         self.call_type: Final = "anthropic_messages"

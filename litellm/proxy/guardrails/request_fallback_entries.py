@@ -1,4 +1,5 @@
 import copy
+import itertools
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -113,6 +114,14 @@ def _carries_own_content(entry: Mapping[str, object]) -> bool:
     return "prompt_id" in entry or any(_is_content(key, value) for key, value in entry.items() if _overlaid(key))
 
 
+def _sets_template_fields(entry: Mapping[str, object]) -> bool:
+    return not _TEMPLATE_FIELDS.isdisjoint(entry)
+
+
+def _renders_inherited_template(entry: Mapping[str, object], inherited: Mapping[str, object]) -> bool:
+    return "prompt_id" in inherited and _sets_template_fields(entry)
+
+
 def _extra_body_content(entry: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = as_str_mapping(entry.get(_EXTRA_BODY_FIELD)) or {}
     return {key: value for key, value in extra_body.items() if key in PRE_CALL_CONTENT_KEYS}
@@ -197,6 +206,18 @@ def _request_fallback_chains(request: Mapping[str, object]) -> Iterator[tuple[Ma
 def _request_fallback_targets(request: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
     for chain in _request_fallback_chains(request):
         yield from chain
+
+
+def _follows_a_template(chain: Sequence[Mapping[str, object]], index: int) -> bool:
+    return any("prompt_id" in entry for entry in chain[:index])
+
+
+def _scanned_chain_targets(chain: Sequence[Mapping[str, object]]) -> Iterator[Mapping[str, object]]:
+    return (
+        target
+        for index, target in enumerate(chain)
+        if _needs_scan(target) or (_follows_a_template(chain, index) and _sets_template_fields(target))
+    )
 
 
 def has_content_fallback_entries(request: Mapping[str, object]) -> bool:
@@ -401,7 +422,7 @@ class _ScanState:
     async def after_own_content(
         self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
     ) -> "_ScanState":
-        if not _carries_own_content(target):
+        if not (_carries_own_content(target) or _renders_inherited_template(target, inherited)):
             return self.with_entry(target, target)
         overlay: Final = {**inherited, **{key: value for key, value in target.items() if _overlaid(key)}}
         result: Final = await _scan_once(self.request, overlay, scanner, renderer=self.renderer)
@@ -442,7 +463,7 @@ class _ScanState:
         state: _ScanState = self  # rebind-ok: each scanned entry adds its rebuilt entry
         inherited: Mapping[str, object] = MappingProxyType({})  # rebind-ok: the router lays each entry over the last
         for target in chain:
-            if _needs_scan(target):
+            if _needs_scan(target) or _renders_inherited_template(target, inherited):
                 state = await state.after(target, inherited, scanner)
             inherited = state.inherited_after(target, inherited)
         return state
@@ -477,7 +498,9 @@ async def scan_request_fallback_entries(
     scanner: EntryScanner,
     renderer: EntryRenderer | None = None,
 ) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
-    targets: Final = tuple(target for target in _request_fallback_targets(request) if _needs_scan(target))
+    targets: Final = tuple(
+        itertools.chain.from_iterable(_scanned_chain_targets(chain) for chain in _request_fallback_chains(request))
+    )
     if not targets:
         return request
     if len(targets) > MAX_SCANNED_FALLBACK_ENTRIES:

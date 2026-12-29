@@ -1319,6 +1319,24 @@ async def test_a_template_entry_no_guardrail_changes_is_left_for_the_fallback_to
 
 
 @pytest.mark.asyncio
+async def test_a_fallbacks_entry_that_only_changes_an_earlier_entrys_template_variables_is_scanned(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    _register_topic_template(monkeypatch, "backup-chat")
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    fallbacks: Final = [_template_entry("mangoes"), {"model": "backup-chat", "prompt_variables": {"topic": "pineapple"}}]
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data={**_request_with_fallback_entry("unused"), "fallbacks": fallbacks},
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_a_blocked_word_in_a_fallbacks_entrys_prompt_variables_refuses_the_request(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
