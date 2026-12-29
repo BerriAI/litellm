@@ -41,6 +41,19 @@ def _team_public_model_name(deployment: Mapping[str, object]) -> object:
     return model_info.get("team_public_model_name") if isinstance(model_info, Mapping) else None
 
 
+def teams_owning_deployments(llm_router: Router | None) -> frozenset[str]:
+    """The router tells teams apart only by the deployments they own, so it answers every team outside this set alike."""
+    if llm_router is None:
+        return frozenset()
+    registry: Final = llm_router.registry()
+    owners: Final = (
+        model_info.get("team_id")
+        for row in registry.deployments() or ()
+        if isinstance(model_info := row.get("model_info"), Mapping)
+    )
+    return frozenset((*(owner for owner in owners if isinstance(owner, str)), *registry.patterns(team=True)))
+
+
 def _alias_target(alias: str | RouterModelGroupAliasItem) -> str:
     return alias if isinstance(alias, str) else alias["model"]
 

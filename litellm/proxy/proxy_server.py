@@ -655,6 +655,7 @@ from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
 from litellm.proxy.common_utils.discoverable_model_filter import (
     discoverable_rows,
+    teams_owning_deployments,
     undiscoverable_model_groups,
     undiscoverable_model_names,
 )
@@ -14295,11 +14296,17 @@ def _describable_model_groups(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
     kept_alias_targets: frozenset[str],
+    undiscoverable_groups: frozenset[str] | None = None,
 ) -> DeployedModelGroups:
     listing_team_id: Final = team_id or user_api_key_dict.team_id
     return DeployedModelGroups(
         llm_router,
-        hidden_names | undiscoverable_model_groups(llm_router, user_api_key_dict, listing_team_id),
+        hidden_names
+        | (
+            undiscoverable_model_groups(llm_router, user_api_key_dict, listing_team_id)
+            if undiscoverable_groups is None
+            else undiscoverable_groups
+        ),
         listing_team_id,
         (
             frozenset((*(lookup_id for _, lookup_id in listed_entries), *kept_alias_targets))
@@ -14378,11 +14385,56 @@ def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResp
     return {**copy.deepcopy(row), "id": response_id}
 
 
+@dataclass(frozen=True, slots=True)
+class _ListingReads:
+    """The router reads one `/v1/models` request repeats per team, each done once for all the teams it answers alike:
+    those that own no deployment read as `unowning_team_id`, one of them."""
+
+    owning_team_ids: frozenset[str]
+    unowning_team_id: str | None
+    internal_to_public: Mapping[str, str]
+    model_row: "Callable[[str, bool, str | None, str | None], ModelInfoResponse]"
+    undiscoverable_names: Callable[[tuple[str, ...], str | None], frozenset[str]]
+    undiscoverable_groups: Callable[[str | None], frozenset[str]]
+
+    def router_team_id(self, team_id: str | None) -> str | None:
+        return team_id if team_id is None or team_id in self.owning_team_ids else self.unowning_team_id
+
+
+def _listing_reads(user_api_key_dict: UserAPIKeyAuth, team_ids: Sequence[str | None]) -> _ListingReads:
+    owning: Final = teams_owning_deployments(llm_router)
+
+    def model_row(
+        model_id: str, include_metadata: bool, fallback_type: str | None, team_id: str | None
+    ) -> "ModelInfoResponse":
+        return _listed_model_info(model_id, model_id, include_metadata, fallback_type, team_id)
+
+    def undiscoverable_names(names: tuple[str, ...], team_id: str | None) -> frozenset[str]:
+        return undiscoverable_model_names(names, llm_router, user_api_key_dict, team_id)
+
+    def undiscoverable_groups(team_id: str | None) -> frozenset[str]:
+        return undiscoverable_model_groups(llm_router, user_api_key_dict, team_id)
+
+    return _ListingReads(
+        owning_team_ids=owning,
+        unowning_team_id=next((team_id for team_id in team_ids if team_id is not None and team_id not in owning), None),
+        internal_to_public=TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
+        model_row=lru_cache(maxsize=None)(model_row),
+        undiscoverable_names=lru_cache(maxsize=None)(undiscoverable_names),
+        undiscoverable_groups=lru_cache(maxsize=None)(undiscoverable_groups),
+    )
+
+
 def _listed_rows(
-    entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
+    entries: Sequence[tuple[str, str]],
+    include_metadata: bool,
+    fallback_type: str | None,
+    team_id: str | None,
+    reads: _ListingReads,
 ) -> "tuple[ModelInfoResponse, ...]":
+    router_team_id: Final = reads.router_team_id(team_id)
     rows_by_lookup_id: Final = {
-        lookup_id: _listed_model_info(lookup_id, lookup_id, include_metadata, fallback_type, team_id)
+        lookup_id: reads.model_row(lookup_id, include_metadata, fallback_type, router_team_id)
         for lookup_id in dict.fromkeys(lookup_id for _, lookup_id in entries)
     }
     return tuple(_row_listed_as(rows_by_lookup_id[lookup_id], response_id) for response_id, lookup_id in entries)
@@ -14401,8 +14453,13 @@ async def _key_model_listing(
     fallback_type: str | None = None,
     offered_model_names: Sequence[str] = (),
     healthy_only: bool | None = None,
+    shared_reads: _ListingReads | None = None,
 ) -> _KeyModelListing:
     from litellm.proxy.utils import get_available_model_listing_for_user
+
+    listing_team_id: Final = team_id or user_api_key_dict.team_id
+    reads: Final = shared_reads or _listing_reads(user_api_key_dict, (listing_team_id,))
+    router_team_id: Final = reads.router_team_id(listing_team_id)
 
     available: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
@@ -14420,18 +14477,19 @@ async def _key_model_listing(
         served_model=dispatcher(caller_aliases),
     )
     names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
-    excluded: Final = hidden_names | undiscoverable_model_names(
-        names, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
-    )
-    translated_entries: Final = TeamModelNameTranslator.listing_entries(
-        [name for name in names if name not in excluded], llm_router, general_settings_view()
+    excluded: Final = hidden_names | reads.undiscoverable_names(names, router_team_id)
+    offered: Final = tuple(name for name in names if name not in excluded)
+    translated_entries: Final = (
+        TeamModelNameTranslator.public_name_entries(offered, reads.internal_to_public)
+        if reads.internal_to_public
+        else tuple((name, name) for name in offered)
     )
     verdict: Final = await _listing_callback_verdict(
         user_api_key_dict,
         tuple(response_id for response_id, _ in translated_entries),
         translated_entries,
         caller_aliases,
-        TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
+        reads.internal_to_public,
         available.team_alias_targets,
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
@@ -14443,16 +14501,21 @@ async def _key_model_listing(
                 listed_entries,
                 caller_aliases,
                 _describable_model_groups(
-                    listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
+                    listed_entries,
+                    hidden_names,
+                    user_api_key_dict,
+                    team_id,
+                    verdict.kept_alias_targets,
+                    reads.undiscoverable_groups(router_team_id),
                 ),
-                ClaudeCodeRoutingNames(llm_router, team_id or user_api_key_dict.team_id),
+                ClaudeCodeRoutingNames(llm_router, listing_team_id),
             )
             if entry[0] not in verdict.hid
         ),
         alias_lookup_id,
     )
     return _KeyModelListing(
-        rows=_listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
+        rows=_listed_rows(entries, include_metadata, fallback_type, listing_team_id, reads),
         entries=entries,
         labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
@@ -14483,32 +14546,44 @@ async def _jwt_user_teams(user_api_key_dict: UserAPIKeyAuth) -> Sequence[str]:
     return () if user is None else user.teams
 
 
+class _ListModels(Protocol):
+    def __call__(
+        self, auth: UserAPIKeyAuth, aliases: CallerAliases, /, *, shared_reads: _ListingReads | None = None
+    ) -> Awaitable[_KeyModelListing]: ...
+
+
 async def _team_model_listing(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str,
-    list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
+    list_models: _ListModels,
+    shared_reads: _ListingReads,
 ) -> tuple[str, _KeyModelListing] | None:
     from litellm.proxy.utils import listing_auth_for_team
 
     as_team: Final = await listing_auth_for_team(
         user_api_key_dict, team_id, prisma_client, user_api_key_cache, proxy_logging_obj
     )
-    return None if as_team is None else (team_id, await list_models(as_team, await request_caller_aliases(as_team)))
+    if as_team is None:
+        return None
+    return team_id, await list_models(as_team, await request_caller_aliases(as_team), shared_reads=shared_reads)
 
 
 async def _model_selected_team_listings(
     user_api_key_dict: UserAPIKeyAuth,
-    list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
+    list_models: _ListModels,
 ) -> tuple[tuple[str, _KeyModelListing], ...]:
     team_ids: Final = await proxy_jwt.model_selected_teams(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
     )
     other_ids: Final = tuple(team_id for team_id in dict.fromkeys(team_ids) if team_id != user_api_key_dict.team_id)
+    if not other_ids:
+        return ()
     slots: Final = asyncio.Semaphore(PROXY_DB_LOOKUP_MAX_CONCURRENCY)
+    shared_reads: Final = _listing_reads(user_api_key_dict, other_ids)
 
     async def listed_within_slots(team_id: str) -> tuple[str, _KeyModelListing] | None:
         async with slots:
-            return await _team_model_listing(user_api_key_dict, team_id, list_models)
+            return await _team_model_listing(user_api_key_dict, team_id, list_models, shared_reads)
 
     outcomes: Final = await asyncio.gather(*map(listed_within_slots, other_ids), return_exceptions=True)
     for team_id, outcome in zip(other_ids, outcomes, strict=True):

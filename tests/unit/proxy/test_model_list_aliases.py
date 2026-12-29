@@ -29,6 +29,7 @@ from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, F
 from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
+from litellm.proxy import utils as proxy_utils
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_ModelTable,
@@ -44,7 +45,9 @@ from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
 
-def _deployment(model_name: str, model: str = "openai/gpt-4.1-mini", **model_info: str | bool) -> dict[str, object]:
+def _deployment(
+    model_name: str, model: str = "openai/gpt-4.1-mini", **model_info: str | bool | list[str]
+) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {"model": model, "api_key": "sk-fake"},
@@ -803,7 +806,9 @@ def _key_holding_a_team_alias_target(target: str) -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("target", "gated"), [("paused", "unrelated"), ("hidden", "unrelated"), ("gpt-4.1", "gpt-4.1")])
+@pytest.mark.parametrize(
+    ("target", "gated"), [("paused", "unrelated"), ("hidden", "unrelated"), ("gpt-4.1", "gpt-4.1")]
+)
 @_LISTING_GATES
 async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_the_listing_hides_that_model(
     router: Router,
@@ -1463,6 +1468,76 @@ async def test_anthropic_listing_describes_each_row_as_the_listing_of_the_team_t
 
     assert ("b-chat", "team b's own model") in union, union
     assert union == [*own, *(row for row in other if row[0] not in dict(own))]
+
+
+def _caller_in(team: LiteLLM_TeamTableCachedObj, groups: Sequence[str]) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team.team_id,
+        jwt_claims={"groups": list(groups)},
+        **team_grants(team, None, "u"),
+    )
+
+
+async def _listing_rows(team: LiteLLM_TeamTableCachedObj, groups: Sequence[str]) -> list[dict[str, object]]:
+    response: Final = await proxy_server.model_list(
+        user_api_key_dict=_caller_in(team, groups), request=_models_request()
+    )
+    return response["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["team-b", "team-c", "team-d"])
+async def test_a_team_that_owns_deployments_shares_no_row_or_hidden_name_with_the_teams_that_own_none(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    owned: Final = {"team_id": owner, "team_public_model_name": "owned/*"}
+    owning_router: Final = Router(
+        model_list=[
+            _deployment("everyone", id="everyone"),
+            _deployment("owned/*", model="openai/*", id="shared-route", discoverable=False),
+            _deployment(f"model_name_{owner}_owned", model="openai/*", id="owned-route", **owned),
+            _deployment("half-hidden", id="hidden-for-most", discoverable=False),
+            _deployment("half-hidden", id="shown-to-owner", team_id=owner, supported_endpoints=["/v1/embeddings"]),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", owning_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", owning_router.model_list)
+    first: Final = _team("team-a", ["everyone"], {})
+    others: Final = tuple(
+        _team(team_id, ["everyone", "half-hidden", "owned/gpt-4.1"], {f"{team_id}/half": "half-hidden"})
+        for team_id in ("team-b", "team-c", "team-d")
+    )
+    await _store_teams(team_rows, first, *others)
+
+    alone: Final = [row for team in (first, *others) for row in await _listing_rows(team, [team.team_id])]
+    merged: Final = await _listing_rows(first, [first.team_id, *(team.team_id for team in others)])
+
+    assert f"{owner}/half" in [row["id"] for row in merged], merged
+    assert {row["id"]: row for row in merged} == {row["id"]: row for row in reversed(alone)}
+
+
+@pytest.mark.asyncio
+async def test_a_model_many_teams_list_is_read_from_the_router_once_for_all_of_them(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: Final[list[str]] = []
+    build: Final = proxy_utils.create_model_info_response
+
+    def counted(model_id: str, **options: object) -> object:
+        built.append(model_id)
+        return build(model_id, **options)
+
+    monkeypatch.setattr(proxy_utils, "create_model_info_response", counted)
+    first: Final = _team("team-a", ["gpt-4.1-mini"], {})
+    others: Final = tuple(_team(f"team-{n}", ["gpt-4.1-mini"], {f"{n}-fast": "gpt-4.1-mini"}) for n in range(6))
+    await _store_teams(team_rows, first, *others)
+
+    rows: Final = await _listing_rows(first, [first.team_id, *(team.team_id for team in others)])
+
+    assert [row["id"] for row in rows] == ["gpt-4.1-mini", *(f"{n}-fast" for n in range(6))]
+    assert built == ["gpt-4.1-mini"] * 2
 
 
 class _ListingFailureFor(CustomLogger):
