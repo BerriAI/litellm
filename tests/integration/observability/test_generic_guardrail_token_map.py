@@ -27,6 +27,8 @@ TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
 TOKEN_MAP_PARTLY_MASKED: Final = "token-map-partly-masked"
 TOKEN_MAP_DOMAINS: Final = "token-map-domains"
+TOKEN_MAP_BRACKETED: Final = "token-map-bracketed"
+TOKEN_MAP_BRACKET_ENDS: Final = "token-map-bracket-ends"
 TOKEN_MAP_REPLICAS: Final = "token-map-replicas"
 TOKEN_MAP_QUOTED_TRUE: Final = "token-map-quoted-true"
 TOKEN_MAP_CHECKS_REPLY: Final = "token-map-checks-reply"
@@ -99,7 +101,8 @@ _CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
 _JSON: Final = TypeAdapter(dict[str, JsonValue])
 _EMAILS: Final = re.compile(r"[\w.]+@[\w.]+\w")
 _DOMAINS: Final = re.compile(r"(?<=@)[\w.]+\w")
-_PLACEHOLDERS: Final = re.compile(r"<(?:EMAIL|NAME)_\d+>|\w\*{3}@\[DOMAIN_\d+\]")
+_BRACKET_ENDS: Final = re.compile(r"\d\u27e9")
+_PLACEHOLDERS: Final = re.compile(r"<(?:EMAIL|NAME)_\d+>|\w\*{3}@\[DOMAIN_\d+\]|\u27e8EMAIL_\[END_\d+\]")
 _MARKERS: Final = re.compile(r"ref-[0-9a-f]{32}")
 _SPEND_ROWS: Final = (
     'SELECT request_id, messages, response, proxy_server_request, metadata FROM "LiteLLM_SpendLogs" '
@@ -133,6 +136,10 @@ def _found_by(kind: object, text: str) -> dict[str, str]:
             return {f"{email[0]}***@{email.partition('@')[2]}": email for email in _EMAILS.findall(text)}
         case "domains":
             return {f"[DOMAIN_{number}]": domain for number, domain in enumerate(_DOMAINS.findall(text), start=1)}
+        case "bracketed":
+            return {f"\u27e8EMAIL_{number}\u27e9": email for number, email in enumerate(_EMAILS.findall(text), start=1)}
+        case "bracket_ends":
+            return {f"[END_{number}]": end for number, end in enumerate(_BRACKET_ENDS.findall(text), start=1)}
         case _:
             return _numbered(_EMAILS.findall(text), "EMAIL")
 
@@ -270,7 +277,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         if body["model"] == CUT_MODEL:
             opening: Final = _chat_frame("chatcmpl-cut", {"index": 0, "delta": {"role": "assistant", "content": ""}})
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
-        sent: Final = json.dumps(body.get("messages") or body.get("input"))
+        sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
@@ -434,6 +441,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
                         _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
+                        _guardrail(TOKEN_MAP_BRACKETED, pii.url, kind="bracketed"),
+                        _guardrail(TOKEN_MAP_BRACKET_ENDS, pii.url, kind="bracket_ends"),
                         _guardrail(TOKEN_MAP_REPLICAS, pii.url),
                         _guardrail(TOKEN_MAP_REPLICAS, f"{pii.url}/replica"),
                         _guardrail(
@@ -636,24 +645,40 @@ def test_an_agent_tool_call_carries_the_real_values_as_valid_json(rig: Rig, stre
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize(
+    ("guardrails", "sent_to_the_model"),
+    [
+        pytest.param([TOKEN_MAP_PARTLY_MASKED, TOKEN_MAP_DOMAINS], "j***@[DOMAIN_1]", id="plain"),
+        pytest.param([TOKEN_MAP_BRACKETED, TOKEN_MAP_BRACKET_ENDS], "\u27e8EMAIL_[END_1]", id="escaped_in_json"),
+    ],
+)
 def test_a_value_is_restored_when_a_second_guardrail_masks_part_of_the_placeholder_of_the_first(
-    rig: Rig, stream: bool
+    rig: Rig, guardrails: list[str], sent_to_the_model: str, stream: bool
 ) -> None:
     _ = rig.provider.drain()
 
-    served: Final = _chat(
-        rig,
-        _marker(),
-        f"Look up {EMAIL}",
-        [TOKEN_MAP_PARTLY_MASKED, TOKEN_MAP_DOMAINS],
-        stream=stream,
-        tools=TOOLS,
-    )
+    served: Final = _chat(rig, _marker(), f"Look up {EMAIL}", guardrails, stream=stream, tools=TOOLS)
 
     assert served.status == 200, served.raw
     assert (served.text, json.loads(served.arguments)) == (f"Writing to {EMAIL}.", {"who": [EMAIL]})
     sent: Final = _provider_bodies(rig)
-    assert len(sent) == 1 and "j***@[DOMAIN_1]" in sent[0] and "example.com" not in sent[0], sent
+    assert len(sent) == 1 and "example.com" not in sent[0], sent
+    assert sent_to_the_model in json.dumps(json.loads(sent[0]), ensure_ascii=False)
+
+
+def test_a_complete_json_reply_is_restored_when_two_guardrails_masked_a_placeholder_json_has_to_escape(
+    rig: Rig,
+) -> None:
+    served: Final = _chat(
+        rig,
+        _marker(),
+        f"List {EMAIL}",
+        [TOKEN_MAP_BRACKETED, TOKEN_MAP_BRACKET_ENDS],
+        response_format={"type": "json_object"},
+    )
+
+    assert served.status == 200, served.raw
+    assert json.loads(served.text) == {"recipients": [EMAIL]}
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

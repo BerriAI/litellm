@@ -4331,6 +4331,19 @@ class TestTokenMapReplies:
         assert "".join(_delta_text(item) for item in out) == f'"{served_value}"'
 
     @pytest.mark.asyncio
+    async def test_a_complete_json_reply_is_restored_when_its_escaped_placeholder_was_masked_twice(self) -> None:
+        log, request = _restoring_request({"\u27e8NAME_1\u27e9": QUOTED_NAME}, response_format={"type": "json_object"})
+        log.guardrail_token_maps.open_slot("ids")
+        log.guardrail_token_maps.keep("ids", {"[ID_1]": "1\u27e9"})
+        written: Final = json.dumps({"name": "\u27e8NAME_[ID_1]", "body": json.dumps(["\u27e8NAME_[ID_1]"])})
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(written), request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse)
+        restored: Final = json.loads(served.choices[0].message.content or "")
+        assert (restored["name"], json.loads(restored["body"])) == (QUOTED_NAME, [QUOTED_NAME])
+
+    @pytest.mark.asyncio
     async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
         _, request = _restoring_request(
             {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}
@@ -4342,6 +4355,20 @@ class TestTokenMapReplies:
         )
 
         assert json.loads("".join(_delta_text(item) for item in out)) == {"name": QUOTED_NAME}
+
+    @pytest.mark.asyncio
+    async def test_a_json_reply_streamed_character_by_character_sends_no_piece_of_a_placeholder(self) -> None:
+        _, request = _restoring_request(
+            {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}
+        )
+        written: Final = json.dumps({"name": PLACEHOLDER, "note": "a \\ b", "again": PLACEHOLDER})
+
+        out: Final = await _served_stream(
+            request, [*map(_stream_chunk, written), _stream_chunk("", finish_reason="stop")]
+        )
+
+        restored: Final = json.loads("".join(_delta_text(item) for item in out))
+        assert restored == {"name": QUOTED_NAME, "note": "a \\ b", "again": QUOTED_NAME}
 
     @pytest.mark.asyncio
     async def test_streamed_tool_call_arguments_are_held_and_leave_restored_as_valid_json(self) -> None:

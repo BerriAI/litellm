@@ -6,7 +6,13 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_json, restored_text, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import (
+    RestoredText,
+    TokenMap,
+    restored_json,
+    restored_text,
+    token_maps_of,
+)
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 _JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
@@ -41,9 +47,16 @@ class ReplyRestorer(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: object = None,
     ) -> GenericGuardrailAPIInputs:
-        token_map: Final = token_maps_of(logging_obj).restoring
+        token_maps: Final = token_maps_of(logging_obj)
+        token_map: Final = token_maps.restoring
         as_json: Final = _asks_for_a_json_reply(request_data, logging_obj)
-        texts: Final = tuple(restored_text(text, token_map, as_json=as_json) for text in inputs.get("texts", []))
+        is_whole_json: Final = as_json and not token_maps.serves_a_stream
+        texts: Final = tuple(
+            RestoredText(restored_json(text, token_map), 0)
+            if is_whole_json
+            else restored_text(text, token_map, as_json=as_json)
+            for text in inputs.get("texts", [])
+        )
         tool_calls: Final = [_with_restored_arguments(call, token_map) for call in inputs.get("tool_calls") or ()]
         return {
             "texts": [text.text for text in texts],

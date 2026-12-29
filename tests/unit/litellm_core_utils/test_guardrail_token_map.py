@@ -342,6 +342,28 @@ def test_a_stream_never_takes_back_text_around_a_placeholder_that_was_masked_twi
     assert sent[-1] == whole
 
 
+@pytest.mark.parametrize("ascii_only", [True, False])
+@pytest.mark.parametrize(
+    ("second_answer", "written"),
+    [
+        ({"[ID_1]": "1\u27e9"}, "Mail \u27e8EMAIL_[ID_1] now"),
+        ({"[ID_1]": "\u27e8EMAIL"}, "Mail [ID_1]_1\u27e9 now"),
+        ({"[ID_1]": "1\u27e9 now"}, "Mail \u27e8EMAIL_[ID_1]"),
+    ],
+    ids=["over_its_last_character", "over_its_first_character", "past_its_end"],
+)
+def test_a_placeholder_json_has_to_escape_is_restored_in_json_when_another_guardrail_masked_part_of_it(
+    second_answer: dict[str, str], written: str, ascii_only: bool
+) -> None:
+    token_maps: Final = _open_for("emails", "ids")
+    assert _park(token_maps, "emails", {"\u27e8EMAIL_1\u27e9": EMAIL}) is None
+    assert _park(token_maps, "ids", second_answer) is None
+    body: Final = json.dumps([written], ensure_ascii=ascii_only)
+    arguments: Final = json.dumps({"note": written, "body": body}, ensure_ascii=ascii_only)
+    restored: Final = json.loads(restored_json(arguments, token_maps.restoring))
+    assert (restored["note"], json.loads(restored["body"])) == (f"Mail {EMAIL} now", [f"Mail {EMAIL} now"])
+
+
 def test_a_guardrail_asked_again_still_restores_what_another_one_masked_in_between() -> None:
     token_maps: Final = _masked_twice({"[DOMAIN_1]": "example.com"})
     assert _park(token_maps, "emails", {"[LINE_1]": "cc j***@[DOMAIN_1]"}) is None

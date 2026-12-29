@@ -161,11 +161,22 @@ def _json_held_in(json_string: str) -> str | None:
     return held
 
 
+def _restored_string(json_string: str, token_map: TokenMap) -> str:
+    """Looks for the placeholders in what the string says. A piece of a placeholder that a later guardrail masked goes
+    back in unescaped, and in the JSON itself it would sit next to escaped characters of the same placeholder."""
+    try:
+        said: Final = _JSON_STRING.validate_json(json_string)
+    except ValidationError:
+        return restored_text(json_string, token_map, as_json=True).text
+    restored: Final = restored_text(said, token_map).text
+    return json_string if restored == said else json.dumps(restored, ensure_ascii=False)
+
+
 def _restored_part(part: str, token_map: TokenMap) -> str:
     held: Final = _json_held_in(part)
     rewritten: Final = part if held is None else json.dumps(restored_json(held, token_map), ensure_ascii=False)
     if held is None or _json_held_in(rewritten) in (None, held):
-        return restored_text(part, token_map, as_json=True).text
+        return _restored_string(part, token_map)
     return rewritten
 
 
