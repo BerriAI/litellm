@@ -403,8 +403,8 @@ def test_a_new_model_missing_from_the_launch_list_fails(
     unlisted: Final = _adding(key, _launch_list(), litellm_provider=provider, mode=mode)
     expected: Final = (
         f"{key} is a new model that this pull request does not launch test; add {name} to models in "
-        f"{guard.LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave "
-        "neither empty"
+        f"{guard.LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason "
+        "it cannot run there, and leave neither empty"
     )
     assert _failures(unlisted, base=LAUNCH_BASE, bot=bot) == (expected,)
     for empty in (json.dumps({"models": {name: []}}), json.dumps({"not_launched_here": {name: ""}})):

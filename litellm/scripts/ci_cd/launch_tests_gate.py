@@ -13,7 +13,8 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from itertools import chain
 from typing import Final
 
 LAUNCH_MODELS_PATH: Final = "tests/e2e/model_launch/launch_models.json"
@@ -29,7 +30,11 @@ def added_launches(base: str, head: str) -> frozenset[tuple[str, str]]:
 
 def _launches(launch_models: str) -> frozenset[tuple[str, str]]:
     models: Final = json.loads(launch_models)["models"] if launch_models else {}
-    return frozenset((model, route) for model, routes in models.items() for route in routes)
+    return frozenset(chain.from_iterable(_routes_of(model, routes) for model, routes in models.items()))
+
+
+def _routes_of(model: str, routes: Sequence[str]) -> Iterator[tuple[str, str]]:
+    return ((model, route) for route in routes)
 
 
 def unbuilt_reason(head_ref: str, head_repo: str, repo: str) -> str | None:
