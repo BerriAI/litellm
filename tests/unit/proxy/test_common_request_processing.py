@@ -330,6 +330,279 @@ def test_include_guardrail_response_requested_is_false_without_exact_true():
     assert include_guardrail_response_requested({}) is False
 
 
+class _TeamLabelHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        metadata: Final = data.setdefault("metadata", {})
+        metadata["requester_metadata"] = {**(metadata.get("requester_metadata") or {}), "litellm-team": "ai-platform"}
+        return data
+
+
+class _UserIdDroppingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        requester_metadata: Final = data["metadata"]["requester_metadata"]
+        data["metadata"]["requester_metadata"] = {
+            **{key: value for key, value in requester_metadata.items() if key != "user_id"},
+            "litellm-team": "ai-platform",
+        }
+        return data
+
+
+class _RequesterMetadataDeletingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        del data["metadata"]["requester_metadata"]
+        return data
+
+
+class _LitellmMetadataUserIdDroppingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        data["litellm_metadata"]["requester_metadata"].pop("user_id")
+        return data
+
+
+class _MetadataReplacingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        data["metadata"] = {"user_id": "set-by-hook"}
+        return data
+
+
+class _MetadataPoppingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        data.pop("metadata")
+        return data
+
+
+class _PassingGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        return data
+
+
+class _HookBlockedRequest(Exception):
+    pass
+
+
+class _RejectingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: str
+    ) -> dict:
+        raise _HookBlockedRequest
+
+
+async def _pre_call_with_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    processing: ProxyBaseLLMRequestProcessing,
+    route_type: str,
+    path: str,
+    hooks: Sequence[CustomLogger],
+) -> dict[str, object]:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setattr(litellm, "callbacks", list(hooks))
+    data, _ = await processing.common_processing_pre_call_logic(
+        request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type=route_type,
+    )
+    return data
+
+
+async def _pre_call_with_team_label_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    path: str,
+    body: dict[str, object],
+    *hooks: CustomLogger,
+) -> dict[str, object]:
+    return await _pre_call_with_hooks(
+        monkeypatch,
+        ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)),
+        route_type,
+        path,
+        hooks or (_TeamLabelHook(),),
+    )
+
+
+_LITELLM_METADATA_ROUTE_BODIES: Final = [
+    pytest.param(
+        "anthropic_messages",
+        "/v1/messages",
+        {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        id="messages",
+    ),
+    pytest.param("aresponses", "/v1/responses", {"model": "m", "input": "hi"}, id="responses"),
+    pytest.param(
+        "acreate_batch",
+        "/v1/batches",
+        {"input_file_id": "file-abc", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+        id="batches",
+    ),
+]
+
+
+def _requester_metadata_bucket(data: Mapping[str, object]) -> object:
+    litellm_metadata: Final = data["litellm_metadata"]
+    assert isinstance(litellm_metadata, dict)
+    return litellm_metadata.get("requester_metadata")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+async def test_a_hooks_requester_metadata_joins_the_callers_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+) -> None:
+    data: Final = await _pre_call_with_team_label_hook(
+        monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1"}}
+    )
+
+    assert _requester_metadata_bucket(data) == {"user_id": "caller-1", "litellm-team": "ai-platform"}
+    assert data["metadata"]["requester_metadata"] == _requester_metadata_bucket(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+async def test_a_hook_that_creates_metadata_can_still_read_what_it_wrote_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+) -> None:
+    data: Final = await _pre_call_with_team_label_hook(monkeypatch, route_type, path, body)
+
+    assert _requester_metadata_bucket(data) == {"litellm-team": "ai-platform"}
+    assert data["metadata"] == {"requester_metadata": {"litellm-team": "ai-platform"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+async def test_a_guardrail_on_a_request_without_metadata_sends_the_provider_none_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+) -> None:
+    guardrail: Final = _PassingGuardrail(guardrail_name="passing", event_hook="pre_call", default_on=True)
+
+    data: Final = await _pre_call_with_team_label_hook(monkeypatch, route_type, path, body, guardrail)
+
+    assert "metadata" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+@pytest.mark.parametrize(
+    ("hook", "provider_metadata"),
+    [
+        pytest.param(_MetadataReplacingHook(), {"metadata": {"user_id": "set-by-hook"}}, id="hook-replaces-metadata"),
+        pytest.param(_MetadataPoppingHook(), {}, id="hook-removes-metadata"),
+    ],
+)
+async def test_a_hook_that_rewrites_the_provider_metadata_keeps_the_callers_labels_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    path: str,
+    body: dict[str, object],
+    hook: CustomLogger,
+    provider_metadata: dict[str, object],
+) -> None:
+    data: Final = await _pre_call_with_team_label_hook(
+        monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1", "app": "qa"}}, hook
+    )
+
+    assert _requester_metadata_bucket(data) == {"user_id": "caller-1", "app": "qa"}
+    assert {key: data[key] for key in ("metadata",) if key in data} == provider_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+@pytest.mark.parametrize(
+    "sent",
+    [
+        pytest.param({"user_api_key_team_alias": "forged"}, id="proxy-owned-key"),
+        pytest.param({"litellm-team": "ai-platform"}, id="same-value-as-the-hook"),
+    ],
+)
+async def test_a_callers_nested_requester_metadata_stays_nested_beside_the_hooks_label_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object], sent: dict[str, str]
+) -> None:
+    data: Final = await _pre_call_with_team_label_hook(
+        monkeypatch, route_type, path, {**body, "metadata": {"requester_metadata": sent}}
+    )
+
+    assert _requester_metadata_bucket(data) == {"requester_metadata": sent, "litellm-team": "ai-platform"}
+    assert data["metadata"]["requester_metadata"] == _requester_metadata_bucket(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+@pytest.mark.parametrize(
+    ("hooks", "expected"),
+    [
+        pytest.param((_UserIdDroppingHook(),), {"litellm-team": "ai-platform"}, id="hook-drops-a-key"),
+        pytest.param((_RequesterMetadataDeletingHook(),), {}, id="hook-deletes-requester-metadata"),
+        pytest.param(
+            (_LitellmMetadataUserIdDroppingHook(), _TeamLabelHook()),
+            {"litellm-team": "ai-platform"},
+            id="another-hook-dropped-it-from-litellm-metadata",
+        ),
+    ],
+)
+async def test_a_key_a_hook_drops_stays_dropped_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: str,
+    path: str,
+    body: dict[str, object],
+    hooks: tuple[CustomLogger, ...],
+    expected: dict[str, str],
+) -> None:
+    data: Final = await _pre_call_with_team_label_hook(
+        monkeypatch, route_type, path, {**body, "metadata": {"user_id": "caller-1"}}, *hooks
+    )
+
+    assert _requester_metadata_bucket(data) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), _LITELLM_METADATA_ROUTE_BODIES)
+async def test_a_request_a_later_hook_rejects_logs_the_hooks_label_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route_type: str, path: str, body: dict[str, object]
+) -> None:
+    processing: Final = ProxyBaseLLMRequestProcessing(data={**body, "metadata": {"user_id": "caller-1"}})
+
+    with pytest.raises(_HookBlockedRequest):
+        await _pre_call_with_hooks(monkeypatch, processing, route_type, path, (_TeamLabelHook(), _RejectingHook()))
+
+    logging_obj: Final = processing.data["litellm_logging_obj"]
+    assert isinstance(logging_obj, LiteLLMLoggingObj)
+    logged_params: Final = logging_obj.model_call_details["litellm_params"]
+    assert _requester_metadata_bucket(logged_params) == {"user_id": "caller-1", "litellm-team": "ai-platform"}
+
+
+@pytest.mark.asyncio
+async def test_a_hooks_requester_metadata_stays_in_metadata_on_chat_completions(monkeypatch: pytest.MonkeyPatch) -> None:
+    data: Final = await _pre_call_with_team_label_hook(
+        monkeypatch,
+        "acompletion",
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "metadata": {"user_id": "caller-1"}},
+    )
+
+    metadata: Final = data["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["requester_metadata"]["user_id"] == "caller-1"
+    assert metadata["requester_metadata"]["litellm-team"] == "ai-platform"
+    assert "requester_metadata" not in (data.get("litellm_metadata") or {})
+
+
 def _chat_image(uri: str) -> dict[str, object]:
     return {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]}]}
 
