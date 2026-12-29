@@ -1,5 +1,6 @@
 //! What a Messages request carries in its body.
 
+use axum::http::HeaderMap;
 use litellm_gateway_inference::{
     call_controls,
     messages::{END_USER_KEYS, REQUEST_SETTINGS},
@@ -7,7 +8,7 @@ use litellm_gateway_inference::{
 use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use serde_json::{Map, Value};
 
-use super::{Admit, Reason, Refused, end_user, metadata};
+use super::{Admit, Reason, Refused, end_user, head::TOTAL_TIMEOUT_HEADER, metadata};
 
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
@@ -52,6 +53,16 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
     .map(|(over, _)| over)
     .or_else(|| end_user::unread_source(fields))
     .map(|over| Reason::new(Refused::Body, over))
+}
+
+/// An `x-litellm-total-timeout` that bounds the call, which Python then cancels once the time is up.
+/// It ignores the header, whatever it holds, on a call whose `stream` is `true`.
+pub(in crate::admit) fn total_timeout(
+    headers: &HeaderMap,
+    fields: &Map<String, Value>,
+) -> Option<Reason> {
+    (headers.contains_key(TOTAL_TIMEOUT_HEADER) && fields.get("stream") != Some(&Value::Bool(true)))
+        .then(|| Reason::new(Refused::Headers, TOTAL_TIMEOUT_HEADER))
 }
 
 /// The proxy's MCP gateway and the advisor are tools the proxy answers itself.

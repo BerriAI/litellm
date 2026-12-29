@@ -494,8 +494,7 @@ pub struct LiteLlmSettings {
     pub enable_redis_auth_cache: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub store_audit_logs: Option<bool>,
-    #[serde_as(as = "IsTrue")]
-    pub strip_base64_files_from_logs: bool,
+    pub strip_base64_files_from_logs: Option<IsTrueFlag>,
     #[serde(deserialize_with = "one_or_many")]
     #[redact(fixed = 3)]
     pub callbacks: Option<Vec<Value>>,

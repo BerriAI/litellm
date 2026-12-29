@@ -523,7 +523,9 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::body_fields(&self, &fields) {
+        if let Some(reason) = checks::body_fields(&self, &fields)
+            .or_else(|| checks::total_timeout(&parts.headers, &fields))
+        {
             return Err(refuse(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();

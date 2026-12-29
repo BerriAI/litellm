@@ -30,6 +30,8 @@ impl CredentialExtractor for Bearer {
     }
 }
 
+/// The key of `x-litellm-api-key`, else of `Authorization`, else of the first key header, as
+/// Python's `get_api_key` reads a request's.
 pub struct BearerOrXApiKey;
 
 impl CredentialExtractor for BearerOrXApiKey {
@@ -38,6 +40,10 @@ impl CredentialExtractor for BearerOrXApiKey {
             return Bearer.extract(parts);
         };
         single(parts, header)
+            .map(|value| match header {
+                LITELLM_API_KEY => value.strip_prefix("Bearer ").unwrap_or(value),
+                _ => value,
+            })
             .and_then(token)
             .map(Credential::Token)
             .ok_or(Error::InvalidApiKey(None))
@@ -53,11 +59,15 @@ impl CredentialExtractor for BearerOrXApiKey {
     }
 }
 
+/// The one key header that is read before `Authorization`, and with or without `Bearer`.
+pub const LITELLM_API_KEY: &str = "x-litellm-api-key";
 const API_KEY: &str = "api-key";
 const X_API_KEY: &str = "x-api-key";
 
 fn key_header(parts: &Parts) -> Option<&'static str> {
-    if !blank(parts, AUTHORIZATION) {
+    if parts.headers.contains_key(LITELLM_API_KEY) {
+        Some(LITELLM_API_KEY)
+    } else if !blank(parts, AUTHORIZATION) {
         None
     } else if !blank(parts, API_KEY) {
         Some(API_KEY)
@@ -222,6 +232,11 @@ mod tests {
     #[case::duplicate(&[("x-api-key", "key"), ("x-api-key", "key")], None)]
     #[case::duplicate_api_key(&[("api-key", "key"), ("api-key", "key"), ("x-api-key", "x")], None)]
     #[case::missing(&[], None)]
+    #[case::litellm_key(&[("x-litellm-api-key", "key")], Some("key"))]
+    #[case::litellm_key_as_a_bearer(&[("x-litellm-api-key", "Bearer key")], Some("key"))]
+    #[case::litellm_key_wins(&[("authorization", "Bearer bearer"), ("api-key", "api"), ("x-litellm-api-key", "key")], Some("key"))]
+    #[case::empty_litellm_key_does_not_fall_back(&[("authorization", "Bearer bearer"), ("x-litellm-api-key", "")], None)]
+    #[case::duplicate_litellm_key(&[("x-litellm-api-key", "key"), ("x-litellm-api-key", "key")], None)]
     fn bearer_or_x_api_key_reads_key_headers_only_without_authorization(
         #[case] headers: &[(&str, &str)],
         #[case] expected: Option<&str>,

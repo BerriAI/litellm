@@ -25,7 +25,7 @@ use litellm_python_compat::json;
 use litellm_redaction::SecretRedactor;
 use litellm_router_core::Router;
 use litellm_spend_log_row::without_message_content;
-use litellm_standard_logging::StandardLoggingPayload;
+use litellm_standard_logging::{StandardLoggingPayload, strip_file_parts};
 use litellm_token_counter::TokenCounter;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -112,6 +112,8 @@ pub struct LoggingPayloads {
     /// `litellm.turn_off_message_logging is True`: a payload keeps no prompt or answer, unless
     /// the request's own headers say otherwise.
     messages_off: bool,
+    /// `litellm.strip_base64_files_from_logs is True`: a payload's messages keep no attachment.
+    files_stripped: bool,
     counter: OnceLock<Option<TokenCounter>>,
 }
 
@@ -122,6 +124,7 @@ impl Default for LoggingPayloads {
             router: None,
             redactor: SecretRedactor::new(MINIMUM_CUSTOM_KEY_LENGTH),
             messages_off: false,
+            files_stripped: false,
             counter: OnceLock::new(),
         }
     }
@@ -142,6 +145,16 @@ impl LoggingPayloads {
     pub fn with_messages_off(self, messages_off: bool) -> Self {
         Self {
             messages_off,
+            ..self
+        }
+    }
+
+    /// These payloads, without the files, images, audio and video of their messages when
+    /// `files_stripped`.
+    #[must_use]
+    pub fn with_files_stripped(self, files_stripped: bool) -> Self {
+        Self {
+            files_stripped,
             ..self
         }
     }
@@ -183,7 +196,17 @@ impl LoggingPayloads {
             now: SystemTime::now(),
             count_tokens: &count_tokens,
         };
-        match standard_logging_payload(entries, &context) {
+        let built = standard_logging_payload(entries, &context).map(|payload| {
+            if self.files_stripped {
+                StandardLoggingPayload {
+                    messages: strip_file_parts(payload.messages),
+                    ..payload
+                }
+            } else {
+                payload
+            }
+        });
+        match built {
             Ok(payload) if self.redacts(entries) => without_message_content(payload)
                 .inspect_err(|error| {
                     tracing::error!(error = %litellm_error::Report::new(error), "the standard logging payload was not redacted, so it is not logged");
@@ -399,5 +422,36 @@ mod tests {
             false => (sent, json!({})),
         };
         assert_eq!((payload.messages, payload.response), expected);
+    }
+
+    #[rstest]
+    #[case::stripped(true, json!([{"type": "text", "text": "Hey"}]))]
+    #[case::kept(false, json!([{"type": "text", "text": "Hey"}, {"type": "image", "source": {}}]))]
+    fn a_payload_keeps_its_files_unless_the_setting_strips_them(
+        #[case] files_stripped: bool,
+        #[case] logged: Value,
+    ) {
+        let built = || {
+            record::write(|entries| {
+                entries.call_type = Some(CallType::AnthropicMessages);
+                entries.logged_request.messages = json!([{"role": "user", "content": [
+                    {"type": "text", "text": "Hey"},
+                    {"type": "image", "source": {}}
+                ]}]);
+                entries.fail(CallFailure::ClientDisconnected, None);
+                LoggingPayloads::default()
+                    .with_files_stripped(files_stripped)
+                    .build(entries)
+            })
+            .flatten()
+        };
+        let payload = record::scope(CallRecord::new(), async { built() })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload.messages,
+            json!([{"role": "user", "content": logged}])
+        );
     }
 }

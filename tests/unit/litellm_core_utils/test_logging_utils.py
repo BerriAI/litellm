@@ -4,9 +4,11 @@ Tests for litellm.litellm_core_utils.logging_utils — base64 truncation helpers
 
 import asyncio, datetime, importlib, litellm, os, pytest_asyncio
 import copy
+import json
 import sys
 import threading
 from itertools import chain
+from pathlib import Path
 from types import FrameType
 from unittest.mock import MagicMock
 
@@ -1291,3 +1293,14 @@ def test_content_leaves_tells_apart_prompts_that_repeat_different_parts():
     second = {"type": "text", "text": "second"}
 
     assert content_leaves([first, second, first]) != content_leaves([second, second, first])
+
+
+def test_the_part_types_stripped_from_the_logs_are_the_ones_the_rust_gateway_strips() -> None:
+    crate: Final = Path(__file__).parents[3] / "litellm/rust/crates/standard-logging"
+    listed: Final = json.loads((crate / "tests/fixtures/attachment_part_types.json").read_text())
+    text: Final = {"type": "text", "text": "kept"}
+
+    assert strip_file_parts_from_messages([{"content": [*({"type": kind} for kind in listed), text]}]) == [
+        {"content": [text]}
+    ]
+    assert set(listed) == logging_utils._ATTACHMENT_PART_TYPES

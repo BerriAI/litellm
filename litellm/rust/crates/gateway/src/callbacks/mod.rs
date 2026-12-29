@@ -255,6 +255,16 @@ impl Callbacks {
         }
     }
 
+    /// These callbacks, reading payloads whose messages hold no files when `files_stripped`
+    /// (`litellm_settings.strip_base64_files_from_logs`).
+    #[must_use]
+    pub fn with_files_stripped(self, files_stripped: bool) -> Self {
+        Self {
+            payloads: self.payloads.with_files_stripped(files_stripped),
+            ..self
+        }
+    }
+
     /// These callbacks, with each call's pre-call work recorded in `services` when it is set.
     #[must_use]
     pub fn recording_into(self, services: Option<Arc<Services>>) -> Self {
