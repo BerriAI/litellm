@@ -56,6 +56,12 @@ RoutingStrategyName: TypeAlias = Literal[
 ]
 
 TRUSTED_CALLBACK_VARS_FIELD: Final = "litellm_trusted_callback_vars"
+
+
+class ProxyStampedCallbackVars(dict[str, str]):  # mutable-ok: read as the plain dict it replaces, and deep-copied
+    """Callback vars the proxy put on the request itself. A parsed request body never holds this type."""
+
+
 ADDRESSED_RESPONSE_ID_FIELD: Final = "_litellm_addressed_response_id"
 ADDRESSED_COMPARISON_RESPONSE_ID_FIELD: Final = "_litellm_addressed_comparison_response_id"
 STREAM_USAGE_INJECTED_FIELD: Final = "_litellm_stream_usage_injected"

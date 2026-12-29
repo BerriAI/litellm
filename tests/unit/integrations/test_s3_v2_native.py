@@ -56,6 +56,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.interactions import InteractionsAPIResponse
+from litellm.types.litellm_params import ProxyStampedCallbackVars
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.callback_logs_endpoints import CallbackLogRecord
 
@@ -1735,7 +1736,7 @@ async def test_an_org_destination_gets_its_own_events_and_every_one_the_proxy_wi
     failure: Final = Exception("forced failure for the S3 logging test")
     own: Final = {
         **{f"{event}_callback": ["s3_v2"] for event in entry},
-        "litellm_trusted_callback_vars": {"s3_bucket_name": "org-bucket"},
+        "litellm_trusted_callback_vars": ProxyStampedCallbackVars(s3_bucket_name="org-bucket"),
     }
     for mock_response in ("hi there", failure):
         if nested:
@@ -1764,8 +1765,19 @@ async def test_an_org_destination_gets_its_own_events_and_every_one_the_proxy_wi
         {"litellm_trusted_callback_vars": {"s3_bucket_name": "org-bucket"}},
         {"success_callback": ["s3_v2"]},
         {"metadata": {"user_api_key_auth": {"org_id": "org-2"}, "user_api_key_org_id": "org-2"}},
+        {
+            "success_callback": ["s3_v2"],
+            "litellm_trusted_callback_vars": {"s3_bucket_name": "a-clients-choice", "s3_path": "chosen"},
+        },
     ],
-    ids=["nothing", "the caller", "only the destination", "only the logger", "a client's own metadata"],
+    ids=[
+        "nothing",
+        "the caller",
+        "only the destination",
+        "only the logger",
+        "a client's own metadata",
+        "a destination the proxy did not stamp",
+    ],
 )
 async def test_a_call_made_inside_an_orgs_request_logs_only_to_its_bucket(
     bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, carried: Mapping[str, object]
@@ -2035,6 +2047,18 @@ async def test_a_health_check_logs_proxy_wide_whoever_asks_for_it(bucket: FakeBu
 
 
 @pytest.mark.asyncio
+async def test_a_destination_the_proxy_did_not_stamp_is_not_used_outside_an_orgs_request(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    not_stamped: Final = {
+        "success_callback": ["s3_v2"],
+        "litellm_trusted_callback_vars": {"s3_bucket_name": "a-clients-choice", "s3_aws_role_name": "a-role"},
+    }
+    no_org: Final = _serving(UserAPIKeyAuth(api_key="no-org"))
+    assert await _buckets_of_a_nested_and_a_later_call(bucket, monkeypatch, not_stamped, no_org) == ("logs", "logs")
+
+
+@pytest.mark.asyncio
 async def test_calls_for_one_destination_share_a_logger_and_other_destinations_do_not(
     bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2144,7 +2168,7 @@ async def test_an_orgs_history_key_is_the_object_its_log_is_in_next_to_an_operat
         messages=[{"role": "user", "content": "hi"}],
         mock_response="hi there",
         success_callback=["s3_v2"],
-        litellm_trusted_callback_vars={"s3_bucket_name": "org-bucket", **org_prefix},
+        litellm_trusted_callback_vars=ProxyStampedCallbackVars(s3_bucket_name="org-bucket", **org_prefix),
     )
 
     async def log_written() -> None:
