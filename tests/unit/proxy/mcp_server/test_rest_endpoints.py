@@ -22,6 +22,7 @@ from starlette.requests import Request
 from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
@@ -5274,6 +5275,156 @@ async def test_every_rest_route_dispatches_with_the_callers_selected_credential(
 
     assert response.status_code == 200
     assert {authorization for _, authorization in upstream.requests} == {f"Bearer {token}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [[1], "x", 5, True])
+@pytest.mark.parametrize(
+    ("tool_name", "inner_tool"),
+    [("tickets-add", None), ("mcp_tool_search", None), ("mcp_tool_call", None), ("mcp_tool_call", "tickets-add")],
+)
+async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, inner_tool: str | None, arguments: object
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    sent: Final = arguments if inner_tool is None else {"tool_name": inner_tool, "arguments": arguments}
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": tool_name, "arguments": sent}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"detail": {"error": "invalid_parameter", "message": "arguments must be an object"}},
+    )
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("tool_name", ["tickets-add", "mcp_tool_search", "mcp_tool_call"])
+async def test_a_list_of_pairs_as_the_outer_arguments_is_a_400(monkeypatch: pytest.MonkeyPatch, tool_name: str) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"server_id": "tickets", "name": tool_name, "arguments": [["title", "x"]]}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (400, "invalid_parameter")
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{"title": "x"}, [["title", "x"]]])
+async def test_mcp_tool_call_runs_the_tool_with_inner_arguments_given_as_an_object_or_a_list_of_pairs(
+    monkeypatch: pytest.MonkeyPatch, arguments: object
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"name": "mcp_tool_call", "arguments": {"tool_name": "tickets-add", "arguments": arguments}}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("body", "status_code", "error"),
+    [
+        ({"name": "mcp_tool_search"}, 403, "forbidden"),
+        ({"name": "mcp_tool_call"}, 403, "forbidden"),
+        ({"name": "tickets-add", "server_id": "unknown"}, 404, "server_not_found"),
+        ({"name": "tickets-add"}, 400, "missing_parameter"),
+        ({"server_id": "tickets"}, 400, "missing_parameter"),
+    ],
+)
+async def test_a_call_refused_for_another_reason_keeps_that_error_when_arguments_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], status_code: int, error: str
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {**body, "arguments": [1]})
+    )
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (status_code, error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{"title": "x"}, [1]])
+async def test_mcp_tool_call_without_an_accessible_server_is_a_403_whatever_the_arguments(
+    monkeypatch: pytest.MonkeyPatch, arguments: object
+) -> None:
+    server: Final = tickets_server(overrides={"allow_all_keys": False})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"name": "mcp_tool_call", "arguments": {"tool_name": "tickets-add", "arguments": arguments}}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (403, {"detail": "User not allowed to call this tool."})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_call_rejected_for_non_object_arguments_is_still_recorded_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    await _rest(
+        stored_caller_granted(None),
+        ("POST", "/mcp-rest/tools/call", None, {"server_id": "tickets", "name": "tickets-add", "arguments": [1]}),
+    )
+
+    failure_hook.assert_awaited_once()
+    assert failure_hook.await_args.kwargs["original_exception"].status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{}, {"arguments": None}, {"arguments": []}, {"arguments": 0}, {"arguments": ""}])
+async def test_omitted_or_empty_tool_arguments_still_run_the_tool(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": "tickets-add", **arguments}
+
+    response: Final = await _rest(stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
 
 
 @pytest.mark.asyncio

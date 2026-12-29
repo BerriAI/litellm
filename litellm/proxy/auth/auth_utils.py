@@ -262,20 +262,52 @@ def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: objec
 
 
 @cache
+def _forwarded_allow_ips_at_server_start() -> str | None:
+    return os.environ.get("FORWARDED_ALLOW_IPS")
+
+
+def record_forwarded_allow_ips_at_server_start() -> None:
+    """Remember the FORWARDED_ALLOW_IPS the server is about to resolve the forwarders it trusts from.
+
+    Runs at import and again once the CLI has decrypted KMS environment variables, both before the config file or the
+    database can add environment_variables to os.environ. A value set after that changes nothing in the server.
+    """
+    _forwarded_allow_ips_at_server_start.cache_clear()
+    _forwarded_allow_ips_at_server_start()
+
+
+record_forwarded_allow_ips_at_server_start()
+
+
+@cache
 def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
     verbose_proxy_logger.warning(
         "allowed_ips is set and FORWARDED_ALLOW_IPS is not, so uvicorn and gunicorn take the client address from "
         "X-Forwarded-For on connections from 127.0.0.1, and anything that connects from this host can pick the "
         "address allowed_ips sees. Set FORWARDED_ALLOW_IPS=127.0.0.1,::1 if a reverse proxy on this host fronts "
-        "LiteLLM, or set it to an empty value to trust no forwarder."
+        "LiteLLM, or set it to an empty value to trust no forwarder. Set it in the environment LiteLLM starts with: "
+        "under environment_variables in the config file it is applied after the server has started and changes nothing."
     )
 
 
-def warn_if_ip_allowlist_trusts_loopback_forwarders(
-    environ: Mapping[str, str], use_x_forwarded_for: bool | None
+@cache
+def _warn_ip_allowlist_trusts_every_forwarder() -> None:
+    verbose_proxy_logger.warning(
+        "allowed_ips is set and FORWARDED_ALLOW_IPS is *, so uvicorn and gunicorn take the client address from "
+        "X-Forwarded-For on every connection, and anything that can send LiteLLM a request can pick the address "
+        "allowed_ips sees. Set FORWARDED_ALLOW_IPS to the addresses of the reverse proxies that front LiteLLM."
+    )
+
+
+def warn_if_ip_allowlist_trusts_forwarders_it_should_not(
+    forwarded_allow_ips: str | None, use_x_forwarded_for: bool | None
 ) -> None:
-    if use_x_forwarded_for is not True and "FORWARDED_ALLOW_IPS" not in environ:
+    if use_x_forwarded_for is True:
+        return
+    if forwarded_allow_ips is None:
         _warn_ip_allowlist_trusts_loopback_forwarders()
+    elif "*" in (entry.strip() for entry in forwarded_allow_ips.split(",")):
+        _warn_ip_allowlist_trusts_every_forwarder()
 
 
 def enforce_key_ip_allowlist(
@@ -286,7 +318,7 @@ def enforce_key_ip_allowlist(
     if not allowed_ips:
         return
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
         client_address: Final = _parse_client_address(client_ip)
@@ -318,7 +350,7 @@ def _check_valid_ip(
     if allowed_ips is None:  # if not set, assume true
         return True, None
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
