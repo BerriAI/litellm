@@ -517,3 +517,61 @@ def test_batch_reconciliation_delivers_each_configured_logger_once(gateway: Gate
                 BATCH_PROMPT_TOKENS,
                 BATCH_COMPLETION_TOKENS,
             )
+
+
+def _end_user_spend(end_user_id: str) -> float:
+    rows: Final = read_rows('SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = %s', (end_user_id,))
+    return float(str(rows[0]["spend"])) if rows else 0.0
+
+
+@pytest.mark.timeout(300)
+def test_batch_billed_by_the_cost_poller_counts_against_the_end_user_budget(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        scenario_id: Final = f"batch-end-user-{uuid.uuid4().hex[:12]}"
+        handle: Final = register_scenario(scenario_id, batch_routes("gpt-4o-mini"))
+        scenario.cleanups.callback(delete_scenario, handle)
+        model: Final = scenario.model(
+            api_base=handle.api_base(),
+            input_cost_per_token=INPUT_COST_PER_TOKEN,
+            output_cost_per_token=OUTPUT_COST_PER_TOKEN,
+        )
+        key: Final = scenario.key(models=[model])
+        end_user_id: Final = f"end-user-{uuid.uuid4().hex}"
+        gateway.post("/customer/new", {"user_id": end_user_id, "max_budget": BATCH_SPEND / 2})
+        scenario.cleanups.callback(gateway.request, "POST", "/customer/delete", {"user_ids": [end_user_id]})
+        end_user_headers: Final = {"x-litellm-end-user-id": end_user_id}
+        file_response: Final = gateway.request_multipart(
+            "/v1/files",
+            {"purpose": "batch", "target_model_names": model},
+            {"file": ("in.jsonl", batch_input_file(model), "application/jsonl")},
+            key=key,
+        )
+        assert file_response.status_code == 200, file_response.text
+        batch_body: Final[dict[str, JsonValue]] = {
+            "input_file_id": string_value(JSON_OBJECT.validate_json(file_response.content)["id"]),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "model": model,
+        }
+        batch_response: Final = gateway.request("POST", "/v1/batches", batch_body, key=key, headers=end_user_headers)
+        assert batch_response.status_code == 200, batch_response.text
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT spend, end_user FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=\'aretrieve_batch\'',
+                (sha256(key.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=120,
+        )
+        assert float(rows[0]["spend"]) == pytest.approx(BATCH_SPEND), dict(rows[0])
+        assert rows[0]["end_user"] == end_user_id, dict(rows[0])
+        end_user_spend: Final = eventually(
+            lambda: _end_user_spend(end_user_id),
+            lambda spend: spend > 0,
+            seconds=120,
+            return_last_on_timeout=True,
+        )
+        assert end_user_spend == pytest.approx(BATCH_SPEND), f"end user {end_user_id} was charged {end_user_spend}"
+        refused: Final = gateway.request("POST", "/v1/batches", batch_body, key=key, headers=end_user_headers)
+        assert refused.status_code == 422, refused.text
+        assert object_value(refused.json()["error"])["type"] == "budget_exceeded", refused.text

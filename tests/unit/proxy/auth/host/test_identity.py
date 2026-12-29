@@ -304,6 +304,26 @@ async def test_a_key_auto_registered_without_the_key_checks_carries_the_jwt_and_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key_owner", "expected"), [("u", 2), ("someone-else", None), (None, None)])
+async def test_a_key_auto_registered_without_the_key_checks_carries_only_its_own_owners_parallel_request_cap(
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]], key_owner: str | None, expected: int | None
+) -> None:
+    token: Final = await project_outcome(
+        RustIdentity.AutoRegisteredJwt(
+            claims={"sub": "u"},
+            end_user_id=None,
+            user_email=None,
+            org_id=None,
+            user=LiteLLM_UserTable(user_id="u", max_parallel_requests=2),
+            key=UserAPIKeyAuth(token="hashed", user_id=key_owner, max_parallel_requests=7),
+            project=None,
+        )
+    )
+
+    assert (token.user_id, token.user_max_parallel_requests, token.max_parallel_requests) == (key_owner, expected, 7)
+
+
+@pytest.mark.asyncio
 async def test_a_mapped_key_without_an_owner_takes_the_model_budget_of_the_user_the_policy_loaded(
     project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
 ) -> None:

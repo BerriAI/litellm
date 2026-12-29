@@ -34,6 +34,8 @@ from pydantic import JsonValue
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from litellm.constants import REALTIME_GUARDRAIL_EVENT_ID_PREFIX
+from litellm.litellm_core_utils.core_helpers import without
 from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
@@ -1022,7 +1024,9 @@ def test_list_mode_transcript_guardrail_still_turns_auto_response_off_and_answer
         ), session
         assert session.transcript_fields == ({"transcript": TRANSCRIPT},), session
         assert session.error_messages == (), session
-        assert _sent(observed) == (
+        gate, *later = _sent(observed)
+        assert str(gate.get("event_id")).startswith(REALTIME_GUARDRAIL_EVENT_ID_PREFIX), gate
+        assert (without(gate, "event_id"), *later) == (
             _update_frame(INJECTED_UPDATE),
             _update_frame(VOICE_UPDATE_GATED),
             COMMIT,

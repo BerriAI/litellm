@@ -11,4 +11,4 @@ Rules
 - A host passes in what only it can price. Everything that follows from the request itself is derived here
 - Unknown input is refused, never dropped
 - This crate does no I/O and holds no queue. It never depends on `spend-log-writer`, `callbacks-spend-log`, `config`, or a Redis or database crate
-- Legacy spend accounting (`use_spend_logs_ledger: false`) is not ported to Rust. The Python proxy builds its balance updates and daily rows, and a gateway sends such a request to Python. Do not add a legacy balance, daily row, or key type here
+- Legacy spend accounting is not ported to Rust. The Python proxy builds its balance updates and daily rows for the requests it serves with `use_spend_logs_ledger` unset or `false`; a request the gateway serves stores a delivery either way. Do not add a legacy balance, daily row, or key type here

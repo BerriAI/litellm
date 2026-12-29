@@ -15,10 +15,12 @@ from openai.types.create_embedding_response import Usage
 
 import litellm
 from litellm import completion
+from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.litellm_proxy.chat.transformation import LiteLLMProxyChatConfig
 from tests._vcr_conftest_common import rewound_new_episodes_cassette
 from tests.capturing_transport import CapturingTransport
+from tests.thinking_after_text import FORWARDED_TURN, MESSAGES, TURN, WRITTEN, assistant_turn_sent_upstream
 
 _GATEWAY_EMBEDDING_RESPONSE: Final = CreateEmbeddingResponse(
     object="list",
@@ -687,3 +689,12 @@ def test_translate_developer_role_leaves_a_later_developer_message_in_place_for_
         {"role": "system", "content": "Answer with exactly one word."},
         {"role": "user", "content": "What is the capital of France?"},
     ]
+
+
+@pytest.mark.parametrize("turn", [TURN, FORWARDED_TURN], ids=["text_offset", "already_forwarded"])
+def test_litellm_proxy_gets_plain_thinking_blocks_and_can_restore_the_order(turn: dict[str, object]) -> None:
+    sent: Final = assistant_turn_sent_upstream("litellm_proxy/claude", turn)
+
+    assert sent == FORWARDED_TURN
+    replayed: Final = anthropic_messages_pt([MESSAGES[0], sent, MESSAGES[2]], "claude-opus-5-6", "anthropic")
+    assert replayed[1] == {"role": "assistant", "content": WRITTEN}

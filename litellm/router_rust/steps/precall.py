@@ -47,6 +47,7 @@ from litellm.rust_bridge.tokenizer import get_encoding, native_encoding
 from litellm.types.decisions import (
     DecisionsIRMessages,
     DecisionsIRState,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
 )
@@ -975,6 +976,8 @@ def _route_capability_resolvers() -> Mapping[str, Callable[[str, "LlmProviders"]
     return {
         "adecisions": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # litellm's config lookup
         "decisions": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
+        "asystemone": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
+        "systemone": ProviderConfigManager.get_provider_decisions_config,  # pyright: ignore[reportUnknownMemberType]  # see above
     }
 
 
@@ -990,6 +993,7 @@ def serves_route_capability(handler: str | None) -> bool:
 def cannot_serve_route(deployment: Mapping[str, object], group: str, handler: str) -> bool:
     """Not ``_deployment_serves_route``: the deployment's provider has no config for the call."""
     from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
 
     resolver: Final = _route_capability_resolvers().get(handler)
     params: Final = as_str_mapping(deployment.get("litellm_params"))
@@ -998,7 +1002,9 @@ def cannot_serve_route(deployment: Mapping[str, object], group: str, handler: st
     try:
         model, provider_name = _capability_model_and_provider(params, group)
         provider: Final = next((member for member in LlmProviders if member.value == provider_name), None)
-        return provider is None or resolver(model, provider) is None
+        if provider is None:
+            return ProviderConfigManager.get_custom_provider_decisions_config(model, provider_name) is None
+        return resolver(model, provider) is None
     except Exception as e:  # noqa: BLE001  # best-effort capability filter, as the Python core keeps it
         verbose_router_logger.debug(
             "litellm.router.py::_deployment_serves_route: keeping deployment for model=%s. Got - %s", group, e
@@ -1020,10 +1026,24 @@ def _content_parts(message: object) -> Sequence[object]:
     return parts_of((as_str_mapping(message) or {}).get("content"))
 
 
+def _is_file_input_part(part: object) -> bool:
+    match part:
+        case {"type": "input_file"} | OpenAIDecisionInputFile():
+            return True
+        case _:
+            return False
+
+
 def request_carries_json_input(request_input: object) -> bool:
     """A Decisions ``input`` holding an ``input_json`` part, as sent or as validated messages."""
     messages: Final = parts_of(request_input)
     return any(map(_is_json_input_part, chain.from_iterable(map(_content_parts, messages))))
+
+
+def request_carries_file_input(request_input: object) -> bool:
+    """A Decisions ``input`` holding an ``input_file`` part, as sent or as validated messages."""
+    messages: Final = parts_of(request_input)
+    return any(map(_is_file_input_part, chain.from_iterable(map(_content_parts, messages))))
 
 
 def refuses_decisions_media(
@@ -1033,9 +1053,10 @@ def refuses_decisions_media(
     *,
     audio: bool,
     videos: bool,
+    documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
 ) -> bool:
-    """``_decisions_deployment_refuses_media``, JSON input parts included."""
+    """``_decisions_deployment_refuses_media``, JSON and file input parts included."""
     from litellm.decisions.call import deployment_refuses_media
 
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
@@ -1049,6 +1070,7 @@ def refuses_decisions_media(
             {**params, **sent_kwargs},
             audio=audio,
             videos=videos,
+            documents=documents,
             decision_input=decision_input,
         )
     except Exception as e:  # noqa: BLE001  # best-effort filter: a deployment it cannot resolve answers for itself
