@@ -362,6 +362,7 @@ _WHITESPACE_ESCAPE: Final = re.compile(r"\\(?:[ntrfv]|x0[9a-dA-D]|u000[9a-dA-D])
 _ESCAPE_RUN: Final = re.compile(f"(?:{_WHITESPACE_ESCAPE.pattern})+")
 _VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
 _WHITESPACE_ESCAPED_CHARS: Final = MappingProxyType({"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v"})
+_DECODED_READING_REACH: Final = 512
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -697,12 +698,13 @@ def _escaped_character(escape: re.Match[str]) -> str:
 @dataclass(frozen=True, slots=True)
 class _EscapesDecoded:
     text: str
+    origin: int
     escape_offsets: tuple[int, ...]
     lengths_dropped_through: tuple[int, ...]
 
     def original_offset(self, offset: int) -> int:
         escapes_before: Final = bisect_left(self.escape_offsets, offset)
-        return offset + (self.lengths_dropped_through[escapes_before - 1] if escapes_before else 0)
+        return self.origin + offset + (self.lengths_dropped_through[escapes_before - 1] if escapes_before else 0)
 
     def at_original_offsets(self, item: PresidioAnalyzeResponseItem) -> PresidioAnalyzeResponseItem:
         return item | {
@@ -711,11 +713,22 @@ class _EscapesDecoded:
         }
 
 
-def _escapes_decoded(text: str) -> _EscapesDecoded:
-    escapes: Final = tuple(_WHITESPACE_ESCAPE.finditer(text))
+def _escape_neighborhoods(text: str, runs: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    padded: Final = tuple(
+        (max(0, start - _DECODED_READING_REACH), min(len(text), end + _DECODED_READING_REACH)) for start, end in runs
+    )
+    firsts: Final = (index for index in range(1, len(padded)) if padded[index][0] > padded[index - 1][1])
+    return tuple((padded[first][0], padded[last - 1][1]) for first, last in pairwise((0, *firsts, len(padded))))
+
+
+def _escapes_decoded(text: str, neighborhood: tuple[int, int]) -> _EscapesDecoded:
+    origin, end = neighborhood
+    piece: Final = text[origin:end]
+    escapes: Final = tuple(_WHITESPACE_ESCAPE.finditer(piece))
     lengths_dropped_through: Final = tuple(accumulate(len(escape[0]) - 1 for escape in escapes))
     return _EscapesDecoded(
-        text=_WHITESPACE_ESCAPE.sub(_escaped_character, text),
+        text=_WHITESPACE_ESCAPE.sub(_escaped_character, piece),
+        origin=origin,
         escape_offsets=tuple(
             escape.start() - dropped for escape, dropped in zip(escapes, (0, *lengths_dropped_through))
         ),
@@ -741,7 +754,7 @@ def _detection_start(item: PresidioAnalyzeResponseItem) -> int:
 
 
 def _detection_end(item: PresidioAnalyzeResponseItem) -> tuple[str, int]:
-    return (str(item.get("entity_type")), item.get("end") or 0)
+    return (_detection_type(item), item.get("end") or 0)
 
 
 def _detection_order(item: PresidioAnalyzeResponseItem) -> tuple[str, int, int]:
@@ -769,19 +782,52 @@ def _detection_score(item: PresidioAnalyzeResponseItem) -> float:
     return item.get("score") or 0.0
 
 
+def _has_a_span(item: PresidioAnalyzeResponseItem) -> bool:
+    return item.get("start") is not None and item.get("end") is not None
+
+
+def _detection_type(item: PresidioAnalyzeResponseItem) -> str:
+    return str(item.get("entity_type"))
+
+
+def _detection_type_and_start(item: PresidioAnalyzeResponseItem) -> tuple[str, int]:
+    return (_detection_type(item), _detection_start(item))
+
+
+def _detection_position(item: PresidioAnalyzeResponseItem) -> tuple[int, int]:
+    return (_detection_start(item), item.get("end") or 0)
+
+
+def _overlaps_joined(same_type: Sequence[PresidioAnalyzeResponseItem]) -> Iterator[PresidioAnalyzeResponseItem]:
+    reach: Final = tuple(accumulate((item.get("end") or 0 for item in same_type), max))
+    firsts: Final = (
+        index for index in range(1, len(same_type)) if _detection_start(same_type[index]) >= reach[index - 1]
+    )
+    return (
+        max(same_type[first:last], key=_detection_score)
+        | {"start": _detection_start(same_type[first]), "end": reach[last - 1]}
+        for first, last in pairwise((0, *firsts, len(same_type)))
+    )
+
+
 def _escape_runs_before_a_value(text: str) -> tuple[tuple[int, int], ...]:
     return tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
+
+
+def _runs_after_no_backslash(text: str, runs: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    return tuple(run for run in runs if not run[0] or text[run[0] - 1] != "\\")
 
 
 def _merged_readings(
     found: Sequence[PresidioAnalyzeResponseItem],
     found_with_line_breaks: Sequence[PresidioAnalyzeResponseItem],
     runs: Sequence[tuple[int, int]],
+    runs_to_move_past: Sequence[tuple[int, int]],
 ) -> tuple[PresidioAnalyzeResponseItem, ...]:
-    run_starts: Final = tuple(run_start for run_start, _ in runs)
     run_ends: Final = tuple(run_end for _, run_end in runs)
-    run_start_set: Final = frozenset(run_starts)
-    first: Final = tuple(_moved_past_its_escapes(item, runs, run_starts) for item in found)
+    run_start_set: Final = frozenset(run_start for run_start, _ in runs)
+    starts_to_move_past: Final = tuple(run_start for run_start, _ in runs_to_move_past)
+    first: Final = tuple(_moved_past_its_escapes(item, runs_to_move_past, starts_to_move_past) for item in found)
     added: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
     candidates: Final = (*first, *added)
     groups: Final = groupby(sorted(candidates, key=_detection_order), key=_detection_end)
@@ -1050,17 +1096,18 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         right after a literal whitespace escape such as ``\\n``, ``\\t`` or
         ``\\x0a``. When such an escape comes right before a character a value
         can start with (a digit, an uppercase or non-ASCII letter, ``(`` or
-        ``+``), the text is analyzed again with every whitespace escape decoded
-        to the character it stands for, as a shell or JSON reader would, and
-        that reading's offsets are mapped back. Its detections that start right
-        after such a run of escapes, end right before one, or reach across one
-        are added after the first reading's. A first-reading detection that
-        starts inside such a run starts after it instead, and of the detections
-        of one type that end at the same place a narrower one is kept only when
-        it scores higher than every wider one, so a score threshold applied
-        later never loses the value. A lowercase letter after the escape reads
-        as the rest of a word, as in ``\\rho`` or ``C:\\Users\\nancy``, so
-        nothing is added for it.
+        ``+``), the text around each such escape is analyzed again with every
+        whitespace escape decoded to the character it stands for, as a shell or
+        JSON reader would, and that reading's offsets are mapped back. Its
+        detections that start right after such a run of escapes, end right
+        before one, or reach across one are added after the first reading's. A
+        first-reading detection that starts inside such a run starts after it
+        instead, unless a backslash comes right before the run, and of the
+        detections of one type that end at the same place a narrower one is
+        kept only when it scores higher than every wider one, so a score
+        threshold applied later never loses the value. A lowercase letter after
+        the escape reads as the rest of a word, as in ``\\rho`` or
+        ``C:\\Users\\nancy``, so nothing is added for it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1090,9 +1137,30 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if not runs:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
-        decoded: Final = _escapes_decoded(text)
-        found_in_decoded: Final = await self._analyze_text_once(decoded.text, presidio_config, request_data)
-        return list(_merged_readings(found, tuple(map(decoded.at_original_offsets, found_in_decoded)), runs))
+        found_in_decoded: Final = tuple(
+            [
+                await self._analyze_decoded(_escapes_decoded(text, neighborhood), presidio_config, request_data)
+                for neighborhood in _escape_neighborhoods(text, runs)
+            ]
+        )
+        return list(
+            _merged_readings(
+                found, tuple(chain.from_iterable(found_in_decoded)), runs, _runs_after_no_backslash(text, runs)
+            )
+        )
+
+    async def _analyze_decoded(
+        self,
+        decoded: _EscapesDecoded,
+        presidio_config: PresidioPerRequestConfig | None,
+        request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
+    ) -> tuple[PresidioAnalyzeResponseItem, ...]:
+        found: Final = await (
+            self._analyze_text_chunked(decoded.text, presidio_config, request_data)
+            if _json_escaped_len(decoded.text) > self.presidio_analyze_chunk_size_bytes
+            else self._analyze_text_once(decoded.text, presidio_config, request_data)
+        )
+        return tuple(map(decoded.at_original_offsets, found))
 
     async def _analyze_text_once(
         self,
@@ -1368,10 +1436,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         A detection in an overlap region is reported by both neighbouring
         chunks, and a boundary entity can additionally be reported truncated by
         the chunk that saw only its head or tail. Same-entity-type detections
-        with overlapping remapped spans are therefore resolved by keeping the
-        longest span (highest score on ties) — mirroring the same-type conflict
-        removal Presidio's AnalyzerEngine applies within a single call, and
-        keeping overlapping spans from corrupting the numbered-token rewriter.
+        with overlapping remapped spans are therefore joined into one detection
+        covering all of them, with the highest score, as Presidio's anonymizer
+        joins them after a single call. That keeps overlapping spans from
+        corrupting the numbered-token rewriter without unmasking either span.
         Detections of DIFFERENT entity types may still overlap, exactly as in a
         single-call response. The merged list is sorted by position.
         """
@@ -1386,26 +1454,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     item["end"] = item_end + char_offset
                 remapped.append(item)
 
-        def _priority(item: PresidioAnalyzeResponseItem) -> tuple[int, float]:
-            span_start: Final = item.get("start") or 0
-            span_end: Final = item.get("end") or 0
-            return (-(span_end - span_start), -(item.get("score") or 0.0))
-
-        merged: Final[list[PresidioAnalyzeResponseItem]] = []
-        kept_spans_by_type: Final[dict[str, list[tuple[int, int]]]] = {}
-        for item in sorted(remapped, key=_priority):
-            item_start = item.get("start")
-            item_end = item.get("end")
-            if item_start is None or item_end is None:
-                merged.append(item)
-                continue
-            kept_spans = kept_spans_by_type.setdefault(str(item.get("entity_type")), [])
-            if any(item_start < kept_end and kept_start < item_end for kept_start, kept_end in kept_spans):
-                continue
-            kept_spans.append((item_start, item_end))
-            merged.append(item)
-        merged.sort(key=lambda r: (r.get("start") or 0, r.get("end") or 0))
-        return merged
+        unplaced: Final = tuple(item for item in remapped if not _has_a_span(item))
+        by_type: Final = groupby(
+            sorted(filter(_has_a_span, remapped), key=_detection_type_and_start), key=_detection_type
+        )
+        joined: Final = chain.from_iterable(_overlaps_joined(tuple(same_type)) for _, same_type in by_type)
+        return sorted((*unplaced, *joined), key=_detection_position)
 
     async def _post_presidio_anonymize(
         self,

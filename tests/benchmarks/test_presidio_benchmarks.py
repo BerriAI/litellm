@@ -48,4 +48,4 @@ def test_presidio_escape_runs_over_a_long_run_before_a_lowercase_letter() -> Non
 
 @pytest.mark.benchmark
 def test_presidio_merge_of_both_readings_over_many_values_after_escapes() -> None:
-    assert len(_merged_readings(PHONE_DETECTIONS, PHONE_DETECTIONS, PHONE_RUNS)) == len(PHONE_RUNS)
+    assert len(_merged_readings(PHONE_DETECTIONS, PHONE_DETECTIONS, PHONE_RUNS, PHONE_RUNS)) == len(PHONE_RUNS)
