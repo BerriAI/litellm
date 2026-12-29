@@ -3962,6 +3962,78 @@ async def test_window_spend_queue_is_flushed_without_redis_buffer():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, key_spend_after_recovery",
+    [
+        pytest.param(httpx.ConnectError("database is down"), [0.5], id="never reached the database: sent again"),
+        pytest.param(httpx.ReadError("connection dropped"), [], id="may have applied: not sent twice"),
+    ],
+)
+async def test_spend_flushed_while_the_database_is_down_is_written_once_it_is_back(
+    failure: Exception, key_spend_after_recovery: list[float]
+):
+    db_writer = DBSpendUpdateWriter()
+    for entity_type, entity_id in ((Litellm_EntityType.USER, "u1"), (Litellm_EntityType.KEY, "k1")):
+        await db_writer.spend_update_queue.add_update(
+            SpendUpdateQueueItem(entity_type=entity_type, entity_id=entity_id, response_cost=0.5)
+        )
+    batcher = MagicMock()
+    prisma_client = MagicMock()
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    async def flush(*transactions):
+        prisma_client.db.tx = MagicMock(side_effect=[*transactions, *(_good_tx(batcher) for _ in range(10))])
+        await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+            prisma_client=prisma_client, n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+        )
+
+    with pytest.raises(type(failure)):
+        await flush(_good_tx(batcher), _failing_tx(failure))
+    await flush()
+    await flush()
+
+    def written(table):
+        return [c.kwargs["data"]["spend"]["increment"] for c in table.update_many.call_args_list]
+
+    assert written(batcher.litellm_usertable) == [0.5]
+    assert written(batcher.litellm_verificationtoken) == key_spend_after_recovery
+
+
+@pytest.mark.asyncio
+async def test_tag_spend_flushed_while_the_database_is_down_is_written_once_it_is_back():
+    db_writer = DBSpendUpdateWriter()
+    await db_writer.spend_update_queue.add_update(
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.TAG,
+            entity_id="t1",
+            response_cost=0.5,
+            billed_at=datetime.now(timezone.utc),
+        )
+    )
+    down = httpx.ConnectError("database is down")
+    batcher = MagicMock()
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_tagtable.find_many = AsyncMock(side_effect=down)
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    async def flush(*transactions):
+        prisma_client.db.tx = MagicMock(side_effect=[*transactions, *(_good_tx(batcher) for _ in range(10))])
+        await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+            prisma_client=prisma_client, n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+        )
+
+    with pytest.raises(httpx.ConnectError):
+        await flush(_failing_tx(down))
+    await flush()
+    await flush()
+
+    increments = [c.kwargs["data"]["spend"]["increment"] for c in batcher.litellm_tagtable.update_many.call_args_list]
+    assert increments == [0.5]
+
+
+@pytest.mark.asyncio
 async def test_window_spend_queue_is_handed_to_the_redis_buffer():
     """Multi-pod deployments buffer through Redis, so the window queue has to
     ride the same rpush path as the daily queues."""
