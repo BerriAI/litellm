@@ -529,6 +529,87 @@ async def test_test_model_connection_probes_with_only_the_databricks_pair_it_sen
     assert probed["api_base"] == _DBX_BASE
 
 
+async def _probed_databricks_params(
+    configured: dict[str, str],
+    stored: dict[str, str] | None,
+    sent: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object] | None = None,
+) -> Mapping[str, object]:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="dbx-stored", credential_values=stored, credential_info={})] if stored else [],
+    )
+    router: Final = MagicMock()
+    router.registry.return_value.deployments.return_value = [
+        {
+            "model_name": "dbx",
+            "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _DBX_BASE, **configured},
+            "model_info": {},
+        }
+    ]
+    ahealth_check: Final = AsyncMock(return_value={"status": "healthy"})
+    user: Final = MagicMock()
+    user.user_id = "test-user"
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.general_settings", general_settings or {}),
+        patch(
+            "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+            AsyncMock(),
+        ),
+        patch("litellm.proxy.health_endpoints._health_endpoints.litellm.ahealth_check", ahealth_check),
+        patch(
+            "litellm.proxy.health_endpoints._health_endpoints.run_with_timeout",
+            AsyncMock(return_value={"status": "healthy"}),
+        ),
+    ):
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": "dbx", **sent},
+            model_info={},
+            user_api_key_dict=user,
+        )
+    return ahealth_check.call_args.kwargs["model_params"]
+
+
+_DBX_PAIR: Final = MappingProxyType(
+    {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "stored"), [(dict(_DBX_PAIR), None), ({"litellm_credential_name": "dbx-stored"}, dict(_DBX_PAIR))], ids=["inline", "stored"])
+async def test_test_model_connection_never_sends_a_configured_pair_to_a_probe_endpoint(
+    configured: dict[str, str], stored: dict[str, str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: Final = await _probed_databricks_params(
+        configured,
+        stored,
+        {"api_base": "https://probe.example/serving-endpoints"},
+        monkeypatch,
+        general_settings={"allow_client_side_credentials": True},
+    )
+
+    assert probed["api_base"] == "https://probe.example/serving-endpoints"
+    assert not {"databricks_client_id", "databricks_client_secret", "litellm_credential_name"} & probed.keys()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_keeps_the_configured_pair_under_a_blank_probe_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed: Final = await _probed_databricks_params(
+        dict(_DBX_PAIR), None, {"databricks_client_id": "", "databricks_client_secret": None}, monkeypatch
+    )
+
+    assert {key: probed.get(key) for key in _DBX_PAIR} == dict(_DBX_PAIR)
+
+
 @pytest.mark.asyncio
 async def test_test_model_connection_uses_model_info_id_to_disambiguate_duplicate_model_names():
     """

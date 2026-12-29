@@ -560,6 +560,20 @@ def _deployment_entra_rejection_kwargs() -> dict[str, object]:
         } | {"exception": raised}
 
 
+def _deployment_databricks_oauth_rejection_kwargs() -> dict[str, object]:
+    from litellm.llms.databricks.common_utils import DatabricksOAuthRejectionError
+
+    reason: Final = "OAuth M2M token request failed: invalid_client"
+    try:
+        raise litellm.AuthenticationError(message=reason, llm_provider="databricks", model="dbrx") from (
+            DatabricksOAuthRejectionError(status_code=401, message=reason)
+        )
+    except litellm.AuthenticationError as raised:
+        return {
+            key: value for key, value in _provider_auth_failure_kwargs().items() if key not in CALLED_THE_PROVIDER
+        } | {"exception": raised}
+
+
 def _deployment_github_app_rejection_kwargs() -> dict[str, object]:
     private_key: Final = (
         rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -612,6 +626,20 @@ class TestProviderAuthFailures:
     ):
         await prometheus_logger.async_log_failure_event(
             kwargs=_deployment_entra_rejection_kwargs(),
+            response_obj=None,
+            start_time=None,
+            end_time=None,
+        )
+
+        assert _metric_values("litellm_llm_api_failed_requests_metric_total", "deployment-1") == [1.0]
+        assert _metric_values("litellm_deployment_failure_responses_total", "deployment-1") == [1.0]
+
+    @pytest.mark.asyncio
+    async def test_log_failure_event_records_databricks_rejecting_the_deployment_pair_before_the_call(
+        self, prometheus_logger
+    ):
+        await prometheus_logger.async_log_failure_event(
+            kwargs=_deployment_databricks_oauth_rejection_kwargs(),
             response_obj=None,
             start_time=None,
             end_time=None,

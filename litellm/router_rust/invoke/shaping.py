@@ -551,6 +551,7 @@ def _clientside_deployment(
 
 _DATABRICKS_PROVIDERS: Final = frozenset({LlmProviders.DATABRICKS.value, LlmProviders.DATABRICKS_AGENT.value})
 _NO_OVERRIDES: Final[Mapping[str, object]] = MappingProxyType({})
+_CONFIGURED_DATABRICKS_AUTH_KEYS: Final = frozenset({*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key"})
 
 
 def _configured_databricks_auth_a_caller_overrides(
@@ -581,7 +582,9 @@ def _configured_databricks_auth_a_caller_overrides(
     if stored.keys().isdisjoint(blanked):
         return MappingProxyType(dict.fromkeys(blanked, ""))
     kept: Final = (
-        {} if caller_base else {key: value for key, value in stored.items() if key not in blanked and key != "api_key"}
+        {}
+        if caller_base
+        else {key: value for key, value in stored.items() if key not in _CONFIGURED_DATABRICKS_AUTH_KEYS}
     )
     return MappingProxyType({**kept, **dict.fromkeys(blanked, ""), "litellm_credential_name": ""})
 

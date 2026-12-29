@@ -82,6 +82,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     normalize_requested_service_tier,
 )
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
+from litellm.llms.databricks.common_utils import caused_by_databricks_oauth_rejection
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.llms.github_copilot.per_user_auth import is_github_copilot_per_user_request
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
@@ -698,6 +699,7 @@ def _is_deployment_failure(exception: openai.APIError, logged_call: Mapping[str,
             logged_call.get("api_call_start_time") is None
             and not isinstance(exception, DeploymentCredentialAuthenticationError)
             and not caused_by_entra_rejection(exception)
+            and not caused_by_databricks_oauth_rejection(exception)
         )
         or _used_a_caller_credential(logged_call)
     )

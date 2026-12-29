@@ -265,18 +265,23 @@ def _without_configured_databricks_auth(
     config_base: Mapping[str, object], request_params: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the merge base the probe params are built on
     """A probe that sends any part of its own Databricks pair is authenticated by that pair alone, as a routed request
-    is, so the configured key, pair and stored credential stay out while the stored credential's other values stay."""
+    is, so the configured key, pair and stored credential stay out while the stored credential's other values stay.
+    A probe that chose its own endpoint gets no configured pair, from the deployment or a stored credential."""
     resolved_provider: Final = next(
         (provider for provider in map(_declared_provider, (config_base, request_params)) if provider is not None), None
     )
     sends_pair: Final = any(not is_blank_credential(request_params.get(key)) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
-    if resolved_provider not in _DATABRICKS_PROVIDERS or not sends_pair:
+    chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
+    if resolved_provider not in _DATABRICKS_PROVIDERS or not (sends_pair or chose_endpoint):
         return dict(config_base)
     name: Final = config_base.get("litellm_credential_name")
     stored: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) and name else {}
-    return {
-        key: value for key, value in {**config_base, **stored}.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS
-    }
+    configured: Final = {**config_base, **stored}
+    if not sends_pair and not any(configured.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
+        return dict(config_base)
+    if not sends_pair:
+        return {key: value for key, value in config_base.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS}
+    return {key: value for key, value in configured.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS}
 
 
 def _declared_provider(params: Mapping[str, object]) -> str | None:
@@ -2823,7 +2828,11 @@ async def test_model_connection(
                 dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
             )
         )
-        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base)
+        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base) | frozenset(
+            key
+            for key in DATABRICKS_OAUTH_KWARGS_KEYS
+            if key in request_params and is_blank_credential(request_params[key])
+        )
         litellm_params = {
             **config_base,
             **{key: value for key, value in request_params.items() if key not in blank_credentials},
