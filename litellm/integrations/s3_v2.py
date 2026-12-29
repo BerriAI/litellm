@@ -266,12 +266,15 @@ _STRIPPER: Final = _Base64Stripper()
 
 def legacy_should_log(kwargs: Mapping[str, object], *, can_be_disabled: bool = True) -> bool:
     from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 
     if litellm.global_disable_no_log_param:
         return True
     litellm_params: Final = kwargs.get("litellm_params", {})
     lookup: Final = getattr(litellm_params, "get", None)
     if callable(lookup) and lookup("no-log", False) is True:
+        return False
+    if is_redacted_no_log_call(litellm_params):
         return False
     return not can_be_disabled or not litellm_logging.callback_disabled_dynamically(
         callback=CALLBACK_NAME,
