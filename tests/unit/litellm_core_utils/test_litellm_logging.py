@@ -3643,8 +3643,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -6714,9 +6712,7 @@ async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_
 
     await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
 
-    stored: Final = TypeAdapter(dict[str, object]).validate_json(
-        await asyncio.to_thread(stored_bodies.get, timeout=10)
-    )
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(await asyncio.to_thread(stored_bodies.get, timeout=10))
     assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
@@ -11794,6 +11790,49 @@ def test_the_cost_one_reply_reported_is_not_charged_for_the_next_discarded_reply
     price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
 
     assert logging_obj.failed_attempts_owed_on_success[-1][1] == pytest.approx(20 * price["input_cost_per_token"])
+
+
+@pytest.mark.parametrize("stated_by_provider", [False, True])
+def test_every_round_of_a_refused_tool_loop_is_billed_at_its_own_cost(stated_by_provider: bool) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    for tokens, cost in ((10, 0.1), (20, 0.2), (40, 0.4)):
+        reply = _upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1})
+        (logging_obj.record_upstream_charge if stated_by_provider else logging_obj.record_route_cost)(cost)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
+    answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
+    price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
+
+    logging_obj._success_handler_helper_fn(result=answer)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    own_cost: Final = 12 * price["input_cost_per_token"] + 7 * price["output_cost_per_token"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (82, 10)
+    assert payload["response_cost"] == pytest.approx(0.7 + own_cost)
+
+
+def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=False)
+    logging_obj.record_tool_loop_reply(_upstream_messages_reply({"input_tokens": 10, "output_tokens": 1}))
+    logging_obj.carry_failed_attempt_usage()
+    owed_before: Final = logging_obj.failed_attempts_owed_on_success
+    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=20, total_tokens=20))
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success[len(owed_before) :]] == [20]
 
 
 def test_a_discarded_reply_is_still_billed_when_the_answer_reports_no_usage() -> None:

@@ -131,11 +131,30 @@ def test_a_rescue_with_a_gateway_mcp_tool_still_bills_the_blocked_attempt_at_the
 def _refuses_or_answers(request: Request) -> Reply:
     if "/refusing/" not in request.target:
         return _respond(request)
+    body: Final = json.loads(request.body)
+    asks_for_tool: Final = "tools" in body and f"/after-{len(body['messages']) // 2}-tools/" not in request.target
+    ending: Final[dict[str, JsonValue]] = (
+        {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_{uuid.uuid4().hex}",
+                    "name": body["tools"][0]["name"],
+                    "input": {"a": 2, "b": 3},
+                }
+            ],
+            "stop_reason": "tool_use",
+        }
+        if asks_for_tool
+        else {
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": None, "explanation": "declined"},
+        }
+    )
     refused: Final[dict[str, JsonValue]] = {
         "id": f"msg_{uuid.uuid4().hex}",
-        "content": [],
-        "stop_reason": "refusal",
-        "stop_details": {"type": "refusal", "category": None, "explanation": "declined"},
+        **ending,
         "usage": {"input_tokens": 11, "output_tokens": 2},
         **({"cost": 0.03} if "/refusing/edenai" in request.target else {}),
     }
@@ -241,3 +260,54 @@ def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_answers_row_like_a
         assert "tools/call" in str(peer.drain())
 
         assert _row_of(failing if recovery == "retry" else answering) == _row_of(direct)
+
+
+@pytest.mark.parametrize("tool_rounds", (1, 2))
+@pytest.mark.parametrize("refusing_model", ("anthropic/claude-haiku-5-5", "edenai/anthropic/claude-haiku-5-5"))
+def test_a_refusal_after_mcp_tool_rounds_bills_every_round_plus_the_answer(
+    gateway: Gateway, refusing_model: str, tool_rounds: int
+) -> None:
+    with wire_server(_refuses_or_answers) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "math" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias)
+        refusing, refused_directly = (
+            scenario.model(
+                model=refusing_model,
+                api_base=f"{wire.url}/after-{tool_rounds}-tools/refusing/{refusing_model.split('/')[0]}",
+                api_key="synthetic-refusing-key",
+            )
+            for _ in range(2)
+        )
+        rescuer, answered_directly = (
+            scenario.model(model="deepseek/deepseek-chat", api_base=wire.url, api_key="synthetic-deepseek-key")
+            for _ in range(2)
+        )
+        body: Final[dict[str, JsonValue]] = {
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "add 2 and 3"}],
+        }
+        tool: Final[dict[str, JsonValue]] = {
+            "type": "mcp",
+            "server_label": "litellm",
+            "server_url": f"litellm_proxy/mcp/{alias}",
+            "require_approval": "never",
+        }
+        rescued: Final = gateway.request(
+            "POST",
+            "/v1/messages",
+            {**body, "model": refusing, "tools": [tool], "content_policy_fallbacks": [{refusing: [rescuer]}]},
+        )
+        direct: Final = tuple(
+            gateway.request("POST", "/v1/messages", {**body, "model": model})
+            for model in (refused_directly, answered_directly)
+        )
+        assert [reply.status_code for reply in (rescued, *direct)] == [200, 200, 200], rescued.text
+        assert "Waves fold light." in rescued.text
+        assert str(peer.drain()).count("tools/call") == tool_rounds
+
+        row: Final = _row_of(rescuer)
+        round_cost, answer = (float(str(_row_of(model)["spend"])) for model in (refused_directly, answered_directly))
+        rounds: Final = tool_rounds + 1
+        assert round_cost > 0
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (11 * rounds + 12, 2 * rounds + 7)
+        assert float(str(row["spend"])) == pytest.approx(round_cost * rounds + answer)

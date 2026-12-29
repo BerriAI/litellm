@@ -423,6 +423,15 @@ class _EnterpriseAlertingLoggers(NamedTuple):
     smtp_email: type[CustomLogger]
 
 
+class _ServedReply(NamedTuple):
+    """A reply with the costs and the chat completion it was served with, which the next reply on the call replaces."""
+
+    response: object
+    upstream_charge: float | None
+    route_cost: float | None
+    bridged: ModelResponse | None
+
+
 class BridgedChatRequest(NamedTuple):
     optional_params: Mapping[str, object]
     litellm_params: Mapping[str, object]
@@ -1784,6 +1793,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._provider_reported_cost: float | None = None
         self._route_priced_cost: float | None = None
         self._upstream_charge: float | None = None
+        self._tool_loop_replies: tuple[_ServedReply, ...] = ()
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -4375,9 +4385,9 @@ class Logging(LiteLLMLoggingBaseClass):
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        upstream_charge: Final = self._upstream_charge
-        self._upstream_charge = None
-        if self._carry_parked_success(content_policy_fallback, upstream_charge):
+        tool_loop_replies: Final = self._tool_loop_replies
+        self._tool_loop_replies = ()
+        if self._carry_parked_success(content_policy_fallback, tool_loop_replies):
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
@@ -4403,30 +4413,49 @@ class Logging(LiteLLMLoggingBaseClass):
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
-    def _carry_parked_success(self, content_policy_fallback: bool, upstream_charge: float | None) -> bool:
+    def _take_reply(self, response: object) -> _ServedReply:
+        charge: Final = self._upstream_charge
+        self._upstream_charge = None
+        return _ServedReply(response, charge, self._route_priced_cost, self.bridged_model_response)
+
+    def record_tool_loop_reply(self, response: object) -> None:
+        """Only the first reply of a gateway tool loop is parked, so each reply is kept with what it was served at, for
+        a content policy fallback to owe them all."""
+        self._tool_loop_replies = (*self._tool_loop_replies, self._take_reply(response))
+
+    def _discarded_round(self, discarded: _ServedReply) -> ServedRound | None:
+        self._route_priced_cost = discarded.route_cost
+        self.bridged_model_response = discarded.bridged
+        priced: Final = self.served_round(discarded.response)
+        if not discarded.upstream_charge:
+            return priced
+        return priced[0] if priced is not None else Usage(), discarded.upstream_charge
+
+    def _carry_parked_success(self, content_policy_fallback: bool, tool_loop_replies: tuple[_ServedReply, ...]) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
         back from) is owed by whichever attempt ends the request, instead of being logged in its place."""
         parked: Final = self.deferred_success_result
+        last_reply: Final = self._take_reply(None if parked is None else parked[0])
         if parked is None or not self.unpark_success_log():
             return False
-        priced: Final = self.served_round(parked[0])
-        served: Final = (
-            (priced[0] if priced is not None else Usage(), upstream_charge)
-            if content_policy_fallback and upstream_charge
-            else priced
+        discarded: Final = (
+            tuple(self._discarded_round(each) for each in tool_loop_replies or (last_reply,))
+            if content_policy_fallback
+            else (self.served_round(parked[0]),)
         )
+        served: Final = tuple(attempt for attempt in discarded if attempt is not None)
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
             self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
-        if served is None:
+        if not served:
             return True
         self.model_call_details["failed_attempts_usage"] = (
             *self.model_call_details.get("failed_attempts_usage", ()),
-            served,
+            *served,
         )
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, served)
+        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, *served)
         return True
 
     def unpark_success_log(self) -> bool:

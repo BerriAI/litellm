@@ -80,8 +80,10 @@ async def anthropic_messages_with_mcp(
     upstream provider as a url it cannot reach.
     """
     import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.messages.adapters.handler import request_safeguards_evaluator
     from litellm.llms.anthropic.messages.native.handler import proxy_classifies_tool_uses
+    from litellm.llms.anthropic.messages.native.utils import get_safeguard_refusal_stop_details
     from litellm.llms.anthropic.messages.safeguards import with_safeguard_results
     from litellm.mcp_client.tools import (
         transform_mcp_tool_to_anthropic_tool,
@@ -149,6 +151,7 @@ async def anthropic_messages_with_mcp(
         if classified_here
         else base_call_args
     )
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
     working_messages: Sequence[Mapping[str, object]] = tuple(messages)
     response: AnthropicMessagesResponse = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
         messages=list(working_messages), stream=False, **loop_call_args
@@ -188,6 +191,8 @@ async def anthropic_messages_with_mcp(
             {"role": "assistant", "content": list(_get_response_content(response))},
             _build_tool_result_message(tool_results),
         )
+        if isinstance(logging_obj, Logging):
+            logging_obj.record_tool_loop_reply(response)
         response = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
             messages=list(working_messages), stream=False, **loop_call_args
         )
@@ -198,6 +203,8 @@ async def anthropic_messages_with_mcp(
             model,
         )
 
+    if isinstance(logging_obj, Logging) and get_safeguard_refusal_stop_details(response) is not None:
+        logging_obj.record_tool_loop_reply(response)
     client_response: Final = (
         await with_safeguard_results(response, request_safeguards_evaluator(kwargs, working_messages))
         if classified_here
