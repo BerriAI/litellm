@@ -1115,6 +1115,7 @@ async def test_prompt(
             llm_router=llm_router,
             model=data.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
 
         # Use ProxyBaseLLMRequestProcessing to go through all proxy logic

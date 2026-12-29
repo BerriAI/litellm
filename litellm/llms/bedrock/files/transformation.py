@@ -87,7 +87,6 @@ from ..common_utils import (
     deployment_model_info,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
-    without_bedrock_native_output_opt_in,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -246,12 +245,6 @@ _DECODED_JSON: Final = TypeAdapter(object)
 class _BedrockBatchRecord(TypedDict):
     recordId: ReadOnly[str]
     modelInput: ReadOnly[Mapping[str, object]]
-
-
-class _S3UploadResponse(TypedDict, total=False):
-    Key: ReadOnly[str]
-    Bucket: ReadOnly[str]
-    ContentLength: ReadOnly[int]
 
 
 class _BedrockS3RequestParams(AwsAuthParams):
@@ -1181,15 +1174,13 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
             _check_batch_record_service_tier(requested_service_tier, model, drop_params)
             config: Final = AmazonAnthropicClaudeConfig()
-            litellm_params: Final = without_bedrock_native_output_opt_in(
-                {
-                    "model_info": {
-                        "supports_native_structured_output": bedrock_batch_record_takes_native_output(
-                            _invoke_route_model(model), optional_params.get("response_format"), model_info
-                        )
-                    }
+            litellm_params: Final = {
+                "model_info": {
+                    "supports_native_structured_output": bedrock_batch_record_takes_native_output(
+                        _invoke_route_model(model), optional_params.get("response_format"), model_info
+                    )
                 }
-            )
+            }
             mapped_params = get_optional_params(
                 model=_invoke_route_model(model),
                 custom_llm_provider="bedrock",
@@ -1936,24 +1927,6 @@ class BedrockJsonlFilesTransformation:
     Transforms OpenAI /v1/files/* requests to Bedrock S3 file uploads for batch processing
     """
 
-    def transform_openai_file_content_to_bedrock_file_content(
-        self, openai_file_content: FileTypes | None = None
-    ) -> tuple[str, str]:
-        """
-        Transforms OpenAI FileContentRequest to Bedrock S3 file format
-        """
-
-        if openai_file_content is None:
-            raise ValueError("contents of file are None")
-        # Read the content of the file
-        file_content: Final = self._get_content_from_openai_file(openai_file_content)
-
-        batch_input_lines: Final = _parse_batch_jsonl(file_content)
-        bedrock_jsonl_content: Final = BedrockFilesConfig().transform_batch_input_lines(batch_input_lines)
-        bedrock_jsonl_string: Final = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
-        first_model: Final = batch_input_lines[0].record.get("body", {}).get("model", "") if batch_input_lines else ""
-        return bedrock_jsonl_string, _batch_s3_object_name(first_model)
-
     def _get_content_from_openai_file(self, openai_file_content: FileTypes) -> str:
         """
         Helper to extract content from various OpenAI file types and return as string.
@@ -1986,26 +1959,3 @@ class BedrockJsonlFilesTransformation:
             content = file_content.read()
 
         return _decode_batch_input(content)
-
-    def transform_s3_bucket_response_to_openai_file_object(
-        self, create_file_data: CreateFileRequest, s3_upload_response: _S3UploadResponse
-    ) -> OpenAIFileObject:
-        """
-        Transforms S3 Bucket upload file response to OpenAI FileObject
-        """
-        # S3 response typically contains ETag, key, etc.
-        object_key: Final = s3_upload_response.get("Key", "")
-        bucket_name: Final = s3_upload_response.get("Bucket", "")
-
-        # Extract filename from object key
-        filename: Final = object_key.split("/")[-1] if "/" in object_key else object_key
-
-        return OpenAIFileObject(
-            purpose=create_file_data.get("purpose", "batch"),
-            id=f"s3://{bucket_name}/{object_key}",
-            filename=filename,
-            created_at=int(time.time()),  # Current timestamp
-            status="uploaded",
-            bytes=s3_upload_response.get("ContentLength", 0),
-            object="file",
-        )

@@ -1,3 +1,4 @@
+import hashlib
 import operator
 from collections.abc import Mapping
 from datetime import datetime
@@ -6,13 +7,18 @@ from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # moved UserAPIKeyAuth fields and the Span alias are typed Any
     Final,
+    Literal,
     TypeAlias,
 )
 
 from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-validator input without copying it
 
-from litellm.constants import JWT_SESSION_KEY_PREFIX
+from litellm.constants import (
+    JWT_SESSION_KEY_HASHED_USER_ID_PREFIX,
+    JWT_SESSION_KEY_MAX_USER_ID_BYTES,
+    JWT_SESSION_KEY_PREFIX,
+)
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
@@ -48,13 +54,27 @@ def is_jwt(token: str | None) -> bool:
     return len(parts) == 3
 
 
+def jwt_session_key(user_id: object) -> str | None:
+    """The daily rollups index this key next to the user id, so an id near Postgres's index row limit is hashed.
+
+    An id already spelled like a hashed one is hashed too, so it never shares the longer id's key.
+    """
+    if not isinstance(user_id, str) or not user_id:
+        return None
+    raw_user_id: Final = user_id.encode("utf-8", "surrogatepass")
+    if len(raw_user_id) > JWT_SESSION_KEY_MAX_USER_ID_BYTES or user_id.startswith(
+        JWT_SESSION_KEY_HASHED_USER_ID_PREFIX
+    ):
+        hashed_user_id: Final = hashlib.sha256(raw_user_id).hexdigest()
+        return f"{JWT_SESSION_KEY_PREFIX}-{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX}{hashed_user_id}"
+    return f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
+
+
 def is_own_jwt_session_key(api_key: object, user_id: object) -> bool:
-    return isinstance(user_id, str) and bool(user_id) and api_key == f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
+    return api_key is not None and api_key == jwt_session_key(user_id)
 
 
 def hash_token(token: str) -> str:
-    import hashlib
-
     # Hash the string using SHA-256
     hashed_token: Final = hashlib.sha256(token.encode()).hexdigest()
 
@@ -277,6 +297,8 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     mcp_admitted_user_subject: bool = Field(default=False, exclude=True)
     requires_fresh_policy: bool = Field(default=False, exclude=True)
     mcp_explicit_grants_only: bool = Field(default=False, exclude=True)
+    # One MCP grant source of this caller under mcp_user_permissions_mode: additive. None resolves normally.
+    mcp_grant_source: Literal["team", "user"] | None = Field(default=None, exclude=True)
     # team_id -> that team's mcp_rpm_limit map, for a keyless admitted subject that reaches MCP
     # servers through several teams at once and therefore has no single team_id for the limiter to
     # key off. Server-only and stripped from validated input for the same reason as the marker
@@ -368,6 +390,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("customer_hierarchy_started_at", None)
         values.pop("team_created_at", None)
         values.pop("mcp_explicit_grants_only", None)
+        values.pop("mcp_grant_source", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)
         values.pop("mcp_forwards_caller_authorization", None)
@@ -427,22 +450,6 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
             team_id=LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
             key_alias=LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
             team_alias=LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
-        )
-
-    @classmethod
-    def get_litellm_cli_user_api_key_auth(cls) -> "UserAPIKeyAuth":
-        """
-        Returns a `UserAPIKeyAuth` object for the litellm internal health check service account.
-
-        This is used to track number of requests/spend for health check calls.
-        """
-        from litellm.constants import LITTELM_CLI_SERVICE_ACCOUNT_NAME
-
-        return cls(
-            api_key=LITTELM_CLI_SERVICE_ACCOUNT_NAME,
-            team_id=LITTELM_CLI_SERVICE_ACCOUNT_NAME,
-            key_alias=LITTELM_CLI_SERVICE_ACCOUNT_NAME,
-            team_alias=LITTELM_CLI_SERVICE_ACCOUNT_NAME,
         )
 
     @classmethod

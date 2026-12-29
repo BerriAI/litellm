@@ -600,7 +600,7 @@ if MCP_AVAILABLE:
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
     from litellm.proxy.mcp_server import operations
-    from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
+    from litellm.proxy.mcp_server.auth_profile_selection import hold_last_grant_read, resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
@@ -1189,7 +1189,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
-    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
+    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, granted_artifact_tools
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1246,7 +1246,7 @@ if MCP_AVAILABLE:
                     # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
                     if (
                         artifact_database_connected()
-                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and await granted_artifact_tools((await authorization()).user_api_key_auth)
                         and not await subscriptions.has_targets(authorization)
                     ):
                         return
@@ -2756,6 +2756,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        hold_last_grant_read()
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)

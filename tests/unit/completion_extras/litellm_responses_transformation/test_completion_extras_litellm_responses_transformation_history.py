@@ -323,6 +323,20 @@ def test_an_edited_chat_field_wins_over_the_recorded_items(
     assert sent[4]["arguments"] == expected_arguments
 
 
+def test_recorded_reasoning_another_model_minted_is_not_replayed_to_openai() -> None:
+    minted_on_bedrock: Final = {
+        **FIRST_REASONING,
+        "encrypted_content": "litellm_reasoning_origin:bedrock/openai.gpt-6.1-sol:enc_first",
+    }
+    assistant: Final = _assistant_turn((minted_on_bedrock, SECOND_REASONING, WEATHER_CALL), stream=False)
+    assert "openai_responses_replay" in _replayed_fields(assistant)
+
+    sent: Final = _next_turn_input(assistant)
+
+    assert [item.get("encrypted_content") for item in sent[1:-1]] == ["enc_second", None]
+    assert _types(sent[1:-1]) == ["reasoning", "function_call"]
+
+
 def _without_replay(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if key != "openai_responses_replay"}
 
