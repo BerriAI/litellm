@@ -122,7 +122,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -506,6 +506,7 @@ _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
+COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -550,7 +551,6 @@ in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
 
 _ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
 _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
-_FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 
 def _attribute_defined_on(owner: object, name: str) -> object:
@@ -558,7 +558,7 @@ def _attribute_defined_on(owner: object, name: str) -> object:
 
 
 def _is_first_party_module_name(module_name: str) -> bool:
-    return module_name.partition(".")[0] in _FIRST_PARTY_PACKAGES
+    return module_name.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _is_defined_by_litellm(definition: object) -> bool:
@@ -5332,7 +5332,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, ExtractionResponse)
             or (
                 isinstance(logging_result, InteractionsAPIResponse)
-                and logging_result.usage is not None
+                and (logging_result.usage is not None or logging_result.status == "completed")
                 and self._is_interactions_create_call_type()
             )
             or isinstance(logging_result, dict)
@@ -5356,9 +5356,10 @@ class Logging(LiteLLMLoggingBaseClass):
         (``create_interaction``/``acreate_interaction``); the SDK sets it from
         the decorated function name (``create``/``acreate``).
 
-        Recognition additionally requires a usage block (checked at the call
-        site): a ``background=true`` create returns ``in_progress`` without
-        usage, and billing it would write a $0 spend log under the interaction
+        Recognition additionally requires a usage block or a ``completed``
+        status (checked at the call site): a song is billed per output and
+        Vertex returns it without usage, while a ``background=true`` create
+        returns ``in_progress`` without usage, and billing it would write a $0 spend log under the interaction
         id that collides with the row the background poll task writes once the
         interaction completes (see
         ``litellm.interactions.background_cost_polling``).
@@ -7618,7 +7619,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         completed: Final = (
             InteractionsAPIResponse.model_validate(result.interaction)
-            if result.event_type == "interaction.completed" and result.interaction is not None
+            if result.event_type in COMPLETED_INTERACTION_EVENT_TYPES and result.interaction is not None
             else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
@@ -8442,14 +8443,20 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                server_span_metadata_keys_from_yaml,
             )
 
             yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
+            yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
+                    if yaml_server_span_keys is not None:
+                        callback.config.server_span_metadata_keys = yaml_server_span_keys
                     return callback
             otel_settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
             otel_logger_v2: Final = build_otel_v2_logger(

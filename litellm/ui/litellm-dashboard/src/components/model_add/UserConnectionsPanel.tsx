@@ -16,6 +16,7 @@ import { Providers } from "@/components/provider_info_helpers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 
 import GithubCopilotConnectModal from "./GithubCopilotConnectModal";
@@ -43,8 +44,8 @@ export default function UserConnectionsPanel() {
       const result = await claudeCodeConnectCall(accessToken, name);
       setGrant({ ...result, owner: accessToken, credential: name });
       await refreshConnections();
-    } catch {
-      toast.error(t("modelAdd.userConnectionsPanel.issueFailed"));
+    } catch (error) {
+      toast.error(`${t("modelAdd.userConnectionsPanel.issueFailed")} ${extractProxyErrorMessage(error)}`);
     } finally {
       setIssuing(false);
     }

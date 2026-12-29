@@ -619,10 +619,12 @@ def test_genai_mapper_cache_hit_attrs():
 
     attrs: Final = GenAIMapper().map(replace(_full_llm_call(), cache_hit=True, saved_cache_cost=0.002))
     assert attrs[LiteLLM.CACHE_HIT] is True
+    assert attrs["gen_ai.response.cached"] is True
     assert attrs[LiteLLM.SAVED_CACHE_COST] == 0.002
 
     uncached: Final = GenAIMapper().map(_full_llm_call())
     assert LiteLLM.CACHE_HIT not in uncached
+    assert "gen_ai.response.cached" not in uncached
     assert LiteLLM.SAVED_CACHE_COST not in uncached
 
 
