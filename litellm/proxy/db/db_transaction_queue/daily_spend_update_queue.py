@@ -1,16 +1,23 @@
 import asyncio
 from collections.abc import Coroutine
 from copy import deepcopy
-from typing import Final
+from typing import Final, TypeGuard  # noqa: TID251  # TypeIs intersects the two TypedDicts and drops __setitem__
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
-from litellm.proxy._types import BaseDailySpendTransaction
+from litellm.proxy._types import BaseDailySpendTransaction, DailyTagSpendTransaction
+from litellm.proxy.db.daily_spend_bulk_upsert import only_user_id
 from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     BaseUpdateQueue,
     service_logger_obj,
 )
 from litellm.types.services import ServiceTypes
+
+
+def _is_tag_transaction(
+    transaction: BaseDailySpendTransaction,
+) -> TypeGuard[DailyTagSpendTransaction]:  # guard-ok: only a tag transaction has a tag key
+    return "tag" in transaction
 
 
 class DailySpendUpdateQueue(BaseUpdateQueue):
@@ -118,6 +125,8 @@ class DailySpendUpdateQueue(BaseUpdateQueue):
             for _key, payload in _update.items():
                 if _key in aggregated_daily_spend_update_transactions:
                     daily_transaction = aggregated_daily_spend_update_transactions[_key]
+                    if _is_tag_transaction(daily_transaction):
+                        daily_transaction["user_id"] = only_user_id((daily_transaction, payload))
                     daily_transaction["spend"] += payload["spend"]
                     daily_transaction["prompt_tokens"] += payload["prompt_tokens"]
                     daily_transaction["completion_tokens"] += payload["completion_tokens"]

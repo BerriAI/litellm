@@ -195,7 +195,7 @@ def _recorded_user_id(row: SpendRow) -> str | None:
     return "" if has_usage else None
 
 
-def _only_user_id(rows: Sequence[SpendRow]) -> str | None:
+def only_user_id(rows: Sequence[SpendRow]) -> str | None:
     """The one user behind the rows, '' when their usage is not all one user's, None when they hold no usage."""
     recorded: Final = frozenset(user_id for user_id in map(_recorded_user_id, rows) if user_id is not None)
     if not recorded:
@@ -218,7 +218,7 @@ def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
             if table.records_cache_cost
             else {}
         ),
-        **({"user_id": _only_user_id(group)} if table.carries_user_id else {}),
+        **({"user_id": only_user_id(group)} if table.carries_user_id else {}),
     }
 
 
@@ -259,7 +259,7 @@ def _row_params(
             else ()
         ),
         *((None if request_id is None else _as_text(request_id),) if table.carries_request_id else ()),
-        *((_only_user_id((transaction,)),) if table.carries_user_id else ()),
+        *((only_user_id((transaction,)),) if table.carries_user_id else ()),
     )
 
 

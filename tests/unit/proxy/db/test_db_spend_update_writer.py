@@ -1968,7 +1968,15 @@ async def test_add_spend_log_transaction_to_daily_tag_transaction_with_request_i
             )
 
 
-@pytest.mark.parametrize(("users", "stored"), [(("alice", "alice"), "alice"), (("alice", "bob"), ""), ((None,), "")])
+@pytest.mark.parametrize(
+    ("users", "stored"),
+    [
+        (("alice", "alice"), "alice"),
+        (("alice", "bob"), ""),
+        ((None,), ""),
+        pytest.param(tuple(f"user-{index}" for index in range(250)), "", id="more users on one key than a batch holds"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_daily_tag_row_stores_the_user_unless_its_key_served_several(
     users: tuple[str | None, ...], stored: str

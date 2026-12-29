@@ -11,7 +11,7 @@ from litellm.proxy._types import (
     Litellm_EntityType,
     SpendUpdateQueueItem,
 )
-from typing import get_args
+from typing import Final, get_args
 
 from litellm.proxy._types import BaseDailySpendTransaction
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
@@ -596,3 +596,59 @@ async def test_optional_metric_missing_from_an_older_payload_still_aggregates(
     assert updates[0][test_key]["autorouter_savings_spend"] == pytest.approx(0.25)
     assert updates[0][test_key]["total_response_time_ms"] == 900
     assert updates[0][test_key]["timed_requests"] == 1
+
+
+_ONE_REQUEST: Final = {"prompt_tokens": 10, "completion_tokens": 5, "api_requests": 1, "successful_requests": 1}
+_NO_USAGE: Final = {"prompt_tokens": 0, "completion_tokens": 0, "api_requests": 0, "successful_requests": 0}
+
+
+def _tag_update(usage: dict[str, int], spend: float = 0.0, **user: str | None) -> dict[str, dict[str, object]]:
+    return {"one-tag-row": {"tag": "User-Agent: cli", "spend": spend, "failed_requests": 0, **usage, **user}}
+
+
+@pytest.mark.parametrize(
+    ("updates", "user_id"),
+    [
+        pytest.param((_tag_update(_ONE_REQUEST, user_id="alice"),) * 3, "alice", id="one user"),
+        pytest.param(
+            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_ONE_REQUEST, user_id="bob")), "", id="two users"
+        ),
+        pytest.param(
+            (
+                _tag_update(_ONE_REQUEST, user_id="alice"),
+                _tag_update(_ONE_REQUEST, user_id="bob"),
+                _tag_update(_ONE_REQUEST, user_id="alice"),
+            ),
+            "",
+            id="the first user again after another",
+        ),
+        pytest.param(
+            (_tag_update(_ONE_REQUEST), _tag_update(_ONE_REQUEST, user_id="alice")), "", id="older release, then a user"
+        ),
+        pytest.param(
+            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_ONE_REQUEST)), "", id="a user, then older release"
+        ),
+        pytest.param(
+            (_tag_update(_NO_USAGE), _tag_update(_ONE_REQUEST, user_id="alice")),
+            "alice",
+            id="an update without usage, then a user",
+        ),
+        pytest.param(
+            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_NO_USAGE)),
+            "alice",
+            id="a user, then an update without usage",
+        ),
+    ],
+)
+def test_queued_tag_usage_keeps_a_user_only_while_all_of_it_is_theirs(
+    updates: tuple[dict[str, dict[str, object]], ...], user_id: str
+) -> None:
+    merged: Final = DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(list(updates))
+
+    assert [(row["user_id"], row["api_requests"], row["prompt_tokens"]) for row in merged.values()] == [
+        (
+            user_id,
+            sum(row["api_requests"] for update in updates for row in update.values()),
+            sum(row["prompt_tokens"] for update in updates for row in update.values()),
+        )
+    ]

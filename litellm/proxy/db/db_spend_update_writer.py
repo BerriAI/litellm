@@ -3977,6 +3977,6 @@ class DBSpendUpdateWriter:
             daily_transaction = DailyTagSpendTransaction(
                 tag=tag, **base_daily_transaction, request_id=payload["request_id"], user_id=user_id
             )
-            daily_transaction_key = json.dumps((*conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction), user_id))
+            daily_transaction_key = json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction))
 
             await self.daily_tag_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
