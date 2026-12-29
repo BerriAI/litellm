@@ -1937,8 +1937,12 @@ async def test_idle_stateful_get_stream_ends_when_the_proxy_gets_an_exit_signal(
             request: Final = asyncio.create_task(handle_streamable_http_mcp(scope, AsyncMock(), AsyncMock()))
             await asyncio.wait_for(stream_open.wait(), timeout=5)
             signal.raise_signal(getattr(signal, exit_signal))
-            await asyncio.wait_for(request, timeout=5)
+            await asyncio.wait((request,), timeout=5)
+            ended: Final = request.done()
+            request.cancel()
     finally:
         signal.signal(signal.SIGTERM, original_sigterm)
         signal.signal(signal.SIGINT, original_sigint)
         GracefulShutdownManager.reset()
+
+    assert ended, "the idle GET stream was still open 5 seconds after the exit signal"
