@@ -1490,14 +1490,6 @@ def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
 
 
-def filters_beta_headers(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
-    """Whether the call's provider config filters the caller's `anthropic-beta` before Python's client encodes it."""
-    config: Final = native_messages_config(
-        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base
-    )
-    return config is not None and config.should_filter_anthropic_beta_headers()
-
-
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
     return anthropic_beta_headers_manager.loaded_beta_headers_config()
 
