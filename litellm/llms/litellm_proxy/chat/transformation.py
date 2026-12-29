@@ -11,7 +11,7 @@ import litellm
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.litellm_core_utils.prompt_templates.common_utils import with_text_offsets_beside_thinking_blocks
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
-from litellm.types.router import LiteLLM_Params
+from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import add_path_to_api_base
 
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -85,7 +85,7 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
 
     @staticmethod
     def should_use_litellm_proxy_by_default(
-        litellm_params: LiteLLM_Params | None = None,
+        litellm_params: GenericLiteLLMParams | None = None,
     ):
         """
         Returns True if litellm proxy should be used by default for a given request

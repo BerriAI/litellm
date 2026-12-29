@@ -872,6 +872,46 @@ async def test_chatgpt_image_generation_keeps_a_deployment_login_on_its_own_host
     assert login_host.calls.last.request.headers["authorization"] == "Bearer login-token"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("env_switch", "module_switch", "per_call_switch"),
+    [("True", False, {}), ("False", True, {}), ("False", False, {"use_litellm_proxy": True})],
+    ids=["env-var", "module-flag", "per-call"],
+)
+async def test_chatgpt_image_generation_under_any_litellm_proxy_switch_sends_the_env_proxy_key(
+    asynchronous: bool,
+    env_switch: str,
+    module_switch: bool,
+    per_call_switch: dict[str, bool],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "http://env-proxy.example")
+    monkeypatch.setenv("USE_LITELLM_PROXY", env_switch)
+    monkeypatch.setattr(litellm, "use_litellm_proxy", module_switch)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    env_proxy: Final = respx_mock.post(url__regex=r"^http://env-proxy\.example/").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    params: Final = {
+        "model": "chatgpt/gpt-image-2",
+        "prompt": "A blue circle",
+        "api_key": "caller-token",
+        **per_call_switch,
+    }
+
+    await litellm.aimage_generation(**params) if asynchronous else litellm.image_generation(**params)
+
+    assert env_proxy.call_count == 1
+    assert env_proxy.calls.last.request.headers["authorization"] == "Bearer env-key"
+
+
 def test_image_generation_without_a_model_or_provider_fails_before_calling_any_provider(
     respx_mock: respx.MockRouter,
 ) -> None:

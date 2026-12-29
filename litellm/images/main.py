@@ -171,7 +171,10 @@ def _chatgpt_image_params(kwargs: Mapping[str, object]) -> GenericLiteLLMParams:
 def _provider_lookup_api_key(api_key: str | None, chatgpt_params: GenericLiteLLMParams | None) -> str | None:
     from litellm.llms.chatgpt.authenticator import get_chatgpt_auth_file
 
-    return None if get_chatgpt_auth_file(chatgpt_params) else api_key
+    routed_to_litellm_proxy: Final = litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
+        litellm_params=chatgpt_params
+    )
+    return None if routed_to_litellm_proxy or get_chatgpt_auth_file(chatgpt_params) else api_key
 
 
 def _chatgpt_image_headers(model: str, params: GenericLiteLLMParams, headers: Mapping[str, str]) -> Mapping[str, str]:
