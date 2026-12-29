@@ -37,6 +37,7 @@ from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body
@@ -10397,6 +10398,40 @@ def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(mock_re
     assert metadata["user_api_key_user_email"] == "real@example.com"
     assert metadata["user_api_key_org_id"] == "real-org"
     assert metadata["user_api_key_end_user_id"] == "test-user"
+
+
+@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
+def test_init_kwargs_body_metadata_headers_cannot_turn_off_message_redaction(
+    mock_request, mock_user_api_key_dict, metadata_slot: str
+):
+    result: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=mock_request(),
+        user_api_key_dict=mock_user_api_key_dict,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://test.com", request_body={}),
+        litellm_call_id="test-call-id",
+        logging_obj=LiteLLMLoggingObj(
+            model="test-model",
+            messages=[],
+            stream=False,
+            call_type="test-call-type",
+            start_time=datetime(2026, 1, 15, 12, 0, 0),
+            litellm_call_id="test-call-id",
+            function_id="test-function-id",
+        ),
+        _parsed_body={
+            metadata_slot: {"headers": {"litellm-disable-message-redaction": "true"}, "trace_id": "client-trace"}
+        },
+    )
+
+    metadata: Final = result["litellm_params"]["metadata"]
+    assert "headers" not in metadata
+    assert metadata["trace_id"] == "client-trace"
+    assert should_redact_message_logging(
+        {
+            "litellm_params": result["litellm_params"],
+            "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+        }
+    )
 
 
 def test_init_kwargs_no_authenticated_identity_field_is_client_settable(mock_request, mock_user_api_key_dict):
