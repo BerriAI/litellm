@@ -2264,6 +2264,22 @@ def _without_upstream_client_management(registration: Mapping[str, object]) -> M
     return {key: value for key, value in registration.items() if key not in _UPSTREAM_CLIENT_MANAGEMENT_KEYS}
 
 
+async def _reuse_winning_dcr_client(mcp_server: MCPServer, current_redirect_uri: str | None = None) -> bool:
+    """After a save lost to another sign-in, adopt the winner's client. The primary is read first so a
+    lagging replica cannot hide the winner; when the primary cannot be read, the replica copy may still
+    answer, and a replica without the winner ends in the same failed save as an unreachable primary."""
+    try:
+        return await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
+    except Exception as exc:  # noqa: BLE001  # the primary dropped after the losing save; try the replica
+        verbose_logger.debug(
+            "register_client_with_server: primary read of the winning DCR client failed for server_id=%s, "
+            "reading the replica: %s",
+            mcp_server.server_id,
+            exc,
+        )
+        return await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri)
+
+
 async def _persist_dcr_client_registration(
     mcp_server: MCPServer,
     registration_response: object,
@@ -2403,11 +2419,7 @@ async def _persist_dcr_client_registration(
             _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
             return "persisted"
         if stored is not None:
-            return (
-                "reused"
-                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
-                else "failed"
-            )
+            return "reused" if await _reuse_winning_dcr_client(mcp_server, current_redirect_uri) else "failed"
         if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
             if replace_stale_client:
                 await upsert_mcp_server_oauth_client_credentials(
@@ -2420,8 +2432,7 @@ async def _persist_dcr_client_registration(
                 server_id=mcp_server.server_id,
                 credentials=credentials,
             ):
-                winner: Final = await _load_store_dcr_credentials(mcp_server, for_write=True)
-                return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
+                return "reused" if await _reuse_winning_dcr_client(mcp_server) else "failed"
         _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
         return "persisted"
     except Exception as exc:  # noqa: BLE001

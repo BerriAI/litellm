@@ -12,6 +12,7 @@ import { DiscoverableMCPServer, DiscoverMCPServersResponse, MCPServer } from "@/
 import { CatalogServers } from "./CatalogInstall/CatalogServers";
 import { mcpLogoImg } from "./CreateMCPServer";
 import { resolveLogoSrc } from "@/lib/assetPaths";
+import { PROXY_ADMIN_TRANSPORTS } from "./mcpAccess";
 
 const ALL_CATEGORIES = "All";
 const CATEGORY_LABELS = new Map<string, ParseKeys>([
@@ -36,9 +37,11 @@ interface MCPDiscoveryProps {
   onCustomServer: () => void;
   accessToken: string | null;
   canInstall: boolean;
+  remoteOnly?: boolean;
   existing: MCPServer[];
   accessGroups: string[];
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
+  onAddClient: (client: NonNullable<DiscoverableMCPServer["oauth_client"]>) => void;
 }
 
 const INITIAL_COLORS = [
@@ -102,9 +105,11 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   onCustomServer,
   accessToken,
   canInstall,
+  remoteOnly,
   existing,
   accessGroups,
   onInstalled,
+  onAddClient,
 }) => {
   const { t } = useTranslation();
   const categoryLabel = (category: string) => {
@@ -125,8 +130,10 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
       setError(null);
       fetchDiscoverableMCPServers(accessToken)
         .then((data: DiscoverMCPServersResponse) => {
-          setServers(data.servers || []);
-          setCategories(data.categories || []);
+          const offered = (data.servers || []).filter((s) => !remoteOnly || !PROXY_ADMIN_TRANSPORTS.has(s.transport));
+          const used = new Set(offered.map((s) => s.category));
+          setServers(offered);
+          setCategories((data.categories || []).filter((category) => !remoteOnly || used.has(category)));
           setShowProxyUrlWarning(data.proxy_base_url_configured === false);
         })
         .catch((err: Error) => {
@@ -136,7 +143,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
           setLoading(false);
         });
     }
-  }, [isVisible, accessToken, t]);
+  }, [isVisible, accessToken, remoteOnly, t]);
 
   useEffect(() => {
     if (isVisible) {
@@ -261,6 +268,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
               categoryLabel={categoryLabel}
               onInstalled={onInstalled}
               onOpenForm={onSelectServer}
+              onAddClient={onAddClient}
             />
           )}
 

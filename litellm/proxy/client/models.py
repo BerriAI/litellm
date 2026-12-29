@@ -1,9 +1,10 @@
 import builtins
 from collections.abc import Mapping
+from itertools import chain
 from typing import Any, Final
 
 import requests
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 
@@ -11,6 +12,17 @@ from .exceptions import NotFoundError, UnauthorizedError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+class _ModelPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[Mapping[str, object], ...] = ()
+    total_pages: int = 1
+
+
+_WILDCARD_PAGE_SIZE: Final = 500
+_MAX_WILDCARD_PAGES: Final = 20
 
 
 class ModelsManagementClient:
@@ -218,6 +230,35 @@ class ModelsManagementClient:
                 response=requests.Response(),  # Empty response since we didn't make a direct request
             )
         )
+
+    def wildcard_groups(self) -> tuple[Mapping[str, object], ...]:
+        """
+        Get the deployments whose model name is a wildcard pattern, such as `anthropic/*`.
+
+        `info` lists each model a wildcard serves under its own name, so the pattern itself is only here.
+
+        Raises:
+            UnauthorizedError: If the request fails with a 401 status code
+            requests.exceptions.RequestException: If the request fails with any other error
+        """
+        first: Final = self._wildcard_page(1)
+        later: Final = map(self._wildcard_page, range(2, min(first.total_pages, _MAX_WILDCARD_PAGES) + 1))
+        return (*first.data, *chain.from_iterable(page.data for page in later))
+
+    def _wildcard_page(self, page: int) -> "_ModelPage":
+        try:
+            response: Final = requests.get(
+                f"{self._base_url}/v2/model/info",
+                headers=self._get_headers(),
+                params={"wildcard_only": "true", "page": page, "size": _WILDCARD_PAGE_SIZE},
+                timeout=self._timeout,
+            )
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            if e.response.status_code == 401:
+                raise UnauthorizedError(e)
+            raise
+        return _ModelPage.model_validate_json(response.content)
 
     def info(self, return_request: bool = False) -> builtins.list[dict[str, Any]] | requests.Request:
         """

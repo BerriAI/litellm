@@ -88,10 +88,8 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
 ) -> None:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_PAUSED
-    from litellm_admin_mcp import server as connector_server
-    from litellm_admin_mcp.gateway import Gateway
 
-    from litellm.proxy import proxy_server
+    from litellm.proxy import admin_mcp, proxy_server
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
     from litellm.proxy.shutdown.scheduled_jobs import AwaitableAsyncIOExecutor
 
@@ -114,10 +112,10 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
         if failure_phase == "shutdown":
             raise RuntimeError("shutdown failed")
 
-    def connector_app(_gateway: Gateway) -> FastAPI:
+    def connector_app(*_args: object) -> FastAPI:
         return FastAPI(lifespan=failing_connector)
 
-    monkeypatch.setattr(connector_server, "create_http_app", connector_app)
+    monkeypatch.setattr(admin_mcp, "_create_http_app", connector_app)
     expected_error: Final = (
         HTTPException if failure_phase == "license"
         else asyncio.CancelledError if failure_phase == "cancelled"
@@ -148,6 +146,7 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
     import httpx2
 
     from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
+    from litellm.proxy.route_metadata import RouteCategory, route_category
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "list_teams")
@@ -162,7 +161,9 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             "admin_mcp_permissions": {"tools": ["list_teams"], "action_allowed": True},
         }
 
-    @admin_mcp_proxy.get("/team/list", operation_id="list_team_team_list_get")
+    @admin_mcp_proxy.get(
+        "/team/list", operation_id="list_team_team_list_get", openapi_extra=route_category(RouteCategory.MANAGEMENT)
+    )
     async def list_teams() -> dict[str, object]:
         started.set()
         await release.wait()
@@ -4873,6 +4874,19 @@ def test_background_response_settings_refresh_and_respect_config(
     assert proxy_server.polling_via_cache_enabled == (["openai"] if config_owned else False)
     assert proxy_server.native_background_mode == (["config-native"] if config_owned else [])
     assert proxy_server.polling_cache_ttl == (900 if config_owned else 3600)
+
+
+def test_bad_stored_background_mode_still_applies_the_other_litellm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "public_model_groups", None)
+    config: Final = proxy_server.ProxyConfig()
+
+    config._apply_litellm_settings_db_values(
+        {"responses": {"background_mode": {"ttl": "soon"}}, "public_model_groups": ["house-model"]}
+    )
+
+    assert litellm.public_model_groups == ["house-model"]
 
 
 @pytest.mark.asyncio

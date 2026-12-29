@@ -8,15 +8,21 @@ Canonical definition for ``litellm_mcpservertable``. Re-exported from
 import enum
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import Field, ValidationInfo, field_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
-from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
+from litellm.types.mcp import (
+    MCPAuth,
+    MCPAuthType,
+    MCPCredentials,
+    MCPTokenEndpointAuthMethod,
+    MCPTransportType,
+)
 from litellm.types.mcp_server.mcp_server_manager import (
     MCPInfo,
     MCPOAuthIdentityBinding,
@@ -24,10 +30,6 @@ from litellm.types.mcp_server.mcp_server_manager import (
     PinnedMCPTool,
     parse_pinned_tools,
 )
-
-
-def _is_unset(value: object) -> bool:
-    return value is None
 
 
 class MCPEnvVarScope(str, enum.Enum):
@@ -56,6 +58,26 @@ class MCPEnvVar(LiteLLMPydanticObjectBase):
     value: str = ""
     scope: MCPEnvVarScope = MCPEnvVarScope.global_
     description: str | None = None
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+# An answer leaves an absent setting out, so it can be sent back as a request.
+_ABSENT: Final[object] = Field(exclude_if=_is_none)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileView:
+    """A named account as answers show it: never a secret or a client id."""
+
+    id: str
+    auth_type: MCPAuth
+    oauth2_flow: Annotated[Literal["client_credentials"] | None, _ABSENT] = None
+    token_url: Annotated[str | None, _ABSENT] = None
+    scopes: Annotated[tuple[str, ...] | None, _ABSENT] = None
+    token_endpoint_auth_method: Annotated[MCPTokenEndpointAuthMethod | None, _ABSENT] = None
 
 
 class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
@@ -122,8 +144,16 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     byok_api_key_help_url: str | None = None
     has_user_credential: bool | None = None
     connected_app_reachable: bool | None = None
-    needs_oauth_client: SkipJsonSchema[str | None] = Field(default=None, exclude_if=_is_unset)
-    """The vendor whose OAuth client an admin still has to add. Only set while the catalog switch is on."""
+    needs_oauth_client: str | None = Field(
+        default=None,
+        description="The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+    )
+    can_add_to_toolset: bool | None = Field(
+        default=None,
+        description="Whether the caller's roles let them put a tool of this server in a toolset. "
+        "Set only for a caller who changes toolsets through a role.",
+        exclude_if=lambda value: value is None,
+    )
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None
@@ -137,6 +167,8 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     submitted_at: datetime | None = None
     reviewed_at: datetime | None = None
     review_notes: str | None = None
+    # Attached to an admin's answer after the role check, never held by the registry.
+    auth_profiles: tuple[ProfileView, ...] | Literal["unreadable"] | None = Field(default=None, exclude_if=_is_none)
 
     @field_validator("events", "oauth_identity_binding", mode="before")
     @classmethod

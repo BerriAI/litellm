@@ -331,6 +331,7 @@ export interface InputSchemaProperty {
   enum?: string[]; // For enum values
   default?: any; // For default values
   items?: InputSchemaProperty | InputSchemaProperty[]; // For array item schemas
+  minItems?: number;
   anyOf?: InputSchemaProperty[];
   oneOf?: InputSchemaProperty[];
 }
@@ -414,6 +415,7 @@ export type CallMCPToolResponse = {
 // Props for the main component
 export interface MCPToolsViewerProps {
   serverId: string;
+  managesServers?: boolean;
   accessToken: string | null;
   auth_type?: string | null;
   /** Backend OAuth2 grant; `client_credentials` marks an M2M server. */
@@ -440,10 +442,27 @@ export interface MCPToolsViewerProps {
 
 export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescription";
 
+/** The auth types a named account can use. */
+export const ACCOUNT_AUTH_TYPES = ["api_key", "bearer_token", "token", "basic", "authorization", "oauth2"] as const;
+export type AccountAuthType = (typeof ACCOUNT_AUTH_TYPES)[number];
+
+export interface AuthProfileView {
+  id: string;
+  auth_type: AccountAuthType;
+  oauth2_flow?: "client_credentials" | null;
+  token_url?: string | null;
+  scopes?: readonly string[] | null;
+  token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post" | null;
+}
+
+/** A server read's `auth_profiles`; "unreadable" when the stored set can't be parsed. */
+export type StoredAccounts = readonly AuthProfileView[] | "unreadable" | null;
+
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
   needs_oauth_client?: string | null;
+  can_add_to_toolset?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;
@@ -520,6 +539,9 @@ export interface MCPServer {
    * Stored as a list so the UI can preserve admin-entered ordering.
    */
   env_vars?: MCPEnvVar[] | null;
+
+  /** Named accounts, on a proxy admin's reads only. */
+  auth_profiles?: StoredAccounts;
 }
 
 export function mcpServerDisplayName(server: MCPServer): string {
@@ -594,9 +616,11 @@ export interface DiscoverableMCPServer {
   self_hosted?: boolean;
   one_click?: boolean;
   oauth_client?: {
-    vendor?: string;
+    vendor: string;
+    vendor_name: string;
     setup_url: string;
     scopes: string[];
+    callback_pattern?: string;
     token_endpoint_auth_method?: string;
   };
   command?: string | null;
@@ -605,6 +629,7 @@ export interface DiscoverableMCPServer {
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
   proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];

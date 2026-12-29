@@ -6,11 +6,13 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups, missing_access_groups
 from litellm.proxy.management_helpers.object_permission_utils import (
     ObjectPermissionUpsert,
     prepare_object_permission_upsert,
 )
-from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile
+from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
+from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, NewKeyPermission
@@ -35,6 +37,8 @@ class GrantedKeyWriter:
     client: "PrismaClient"
     permission: ObjectPermissionUpsert
     grants: Mapping[str, str]
+    budget: Mapping[str, object] | None
+    groups: tuple[str, ...]
 
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
         from prisma.errors import UniqueViolationError
@@ -50,19 +54,26 @@ class GrantedKeyWriter:
                 )
                 if written != 1:
                     raise HTTPException(status_code=409, detail="Could not save MCP grants. Retry key creation.")
-                return await tx.litellm_verificationtoken.create(
+                if self.budget is not None:
+                    await tx.litellm_budgettable.create(data=self.budget)
+                key: Final = await tx.litellm_verificationtoken.create(
                     data={**data, "object_permission_id": row.object_permission_id},
                     include={"litellm_budget_table": True},
                 )
+                await attach_new_key_to_groups(tx, key.token, self.groups)
+                return key
         except UniqueViolationError as exc:
             raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
 
 
+# Reads the servers as a tool call does, so a save on another worker is seen at once.
+@catalog_operation(global_manager)
 async def granted_key_writer(
     client: "PrismaClient | None",
     data: GenerateKeyRequest,
     fields: Mapping[str, object],
     grants: Mapping[str, str],
+    budget: Mapping[str, object] | None,
     team: "LiteLLM_TeamTable | None",
     owner_role: str | None,
 ) -> GrantedKeyWriter:
@@ -82,6 +93,7 @@ async def granted_key_writer(
         team_id=data.team_id,
         org_id=data.organization_id or (team.organization_id if team else None),
         agent_id=data.agent_id,
+        access_group_ids=data.access_group_ids or [],
         object_permission=LiteLLM_ObjectPermissionTable.model_validate(
             {**fields, "object_permission_id": permission.object_permission_id}
         ),
@@ -105,16 +117,19 @@ async def granted_key_writer(
     allowed: Final = await global_mcp_server_manager.get_allowed_mcp_servers(holder, access=access)
 
     def profile_id(server_id: str) -> str:
-        server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
-        if server is None or server_id in global_mcp_server_manager.registry or server_id not in allowed:
-            raise HTTPException(status_code=400, detail="MCP grants require an accessible config server ID.")
+        server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
+        if server is None or server_id not in allowed:
+            raise HTTPException(status_code=400, detail="MCP grants require an accessible server ID.")
         selected: Final = select_auth_profile(server, (grants,))
         if selected is None:
             return RESERVED_PROFILE_ID
-        # The YAML loader accepts only client credentials. Static profiles belong to stored servers.
-        if isinstance(selected, ClientCredentialsAuthProfile):
+        if isinstance(selected, (ClientCredentialsAuthProfile, StaticAuthProfile)):
             return selected.id
         raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
 
     canonical: Final = {server_id: profile_id(server_id) for server_id in grants}
-    return GrantedKeyWriter(client, permission, canonical)
+    groups: Final = tuple(dict.fromkeys(data.access_group_ids or ()))
+    missing: Final = await missing_access_groups(client, groups) if groups else ()
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Access group(s) not found: {', '.join(missing)}")
+    return GrantedKeyWriter(client, permission, canonical, budget, groups)

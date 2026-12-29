@@ -1611,3 +1611,294 @@ async def test_input_passed_beside_the_request_counts_against_the_pinned_deploym
         assert picked["model_info"]["id"] == expected
     finally:
         router.discard()
+
+
+def _mock_deployment(deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": "g",
+        "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>", "mock_response": "ok"},
+        "model_info": {"id": deployment_id},
+    }
+
+
+async def _served_by(router: litellm.Router, team_id: str | None = None) -> list[str]:
+    responses: Final = [
+        await router.acompletion(
+            model="g",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_hash": "caller-1", "user_api_key_team_id": team_id},
+        )
+        for _ in range(20)
+    ]
+    return [response._hidden_params["model_id"] for response in responses]
+
+
+COMPLEXITY_ROUTER_OVER_MOCKS: Final = {
+    "model_name": "smart",
+    "litellm_params": {
+        "model": "auto_router/complexity_router",
+        "complexity_router_config": {
+            "tiers": {tier: "g" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+            "deployment_affinity": True,
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_models", [[], [COMPLEXITY_ROUTER_OVER_MOCKS]], ids=["alone", "complexity-router"])
+async def test_caller_affinity_holds_again_after_the_pinned_deployment_is_recreated(
+    other_models: list[dict[str, object]],
+):
+    router: Final = litellm.Router(
+        model_list=[_mock_deployment("a"), _mock_deployment("b"), *other_models],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (pinned,) = set(await _served_by(router))
+
+    router.delete_deployment(id=pinned)
+    router.add_deployment(litellm.types.router.Deployment(**_mock_deployment(f"{pinned}-recreated")))
+
+    served: Final = await _served_by(router)
+    assert set(served) == {served[0]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registered", "pinned", "served", "kept"),
+    [
+        (("a", "b"), {"model_id": "a"}, "b", {"model_id": "a"}),
+        (("a", "b"), "a", "b", "a"),
+        (("b", "c"), {"model_id": "a"}, "b", {"model_id": "b"}),
+        (("b", "c"), "a", "b", {"model_id": "b"}),
+        (("c",), {"model_id": "a"}, "b", {"model_id": "a"}),
+        ((), {"model_id": "a"}, "b", {"model_id": "a"}),
+    ],
+    ids=[
+        "registered-pin-stays",
+        "registered-legacy-pin-stays",
+        "deleted-pin-is-replaced",
+        "deleted-legacy-pin-is-replaced",
+        "unregistered-deployment-takes-no-pin",
+        "empty-registry-keeps-the-pin",
+    ],
+)
+async def test_a_caller_pin_moves_only_from_a_deleted_deployment_to_a_registered_one(
+    registered: tuple[str, ...], pinned: object, served: str, kept: object
+):
+    pins: Final = memory_pins()
+    callback: Final = DeploymentAffinityCheck(
+        pins=pins,
+        ttl_seconds=60,
+        enable_user_key_affinity=True,
+        enable_responses_api_affinity=False,
+        registered_deployment_ids=lambda model_group, team_id: registered if model_group == "g" else (),
+    )
+    cache_key: Final = DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1")
+    await pins.set(cache_key, pinned, 60)
+
+    await callback.async_pre_call_deployment_hook(
+        kwargs={
+            "metadata": {"user_api_key_hash": "caller-1", "deployment_model_name": "g"},
+            "model_info": {"id": served},
+        },
+        call_type=None,
+    )
+
+    assert await pins.get(cache_key) == kept
+
+
+def _team_deployment(deployment_id: str, team_id: str = "team-1") -> dict[str, object]:
+    return {
+        **_mock_deployment(deployment_id),
+        "model_name": f"model_name_{team_id}_{deployment_id}",
+        "model_info": {"id": deployment_id, "team_id": team_id, "team_public_model_name": "g"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_caller_affinity_holds_for_team_models_sharing_a_public_name():
+    router: Final = litellm.Router(
+        model_list=[_team_deployment("a"), _team_deployment("b")],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (pinned,) = set(await _served_by(router, team_id="team-1"))
+
+    router.delete_deployment(id=pinned)
+    router.add_deployment(litellm.types.router.Deployment(**_team_deployment(f"{pinned}-recreated")))
+
+    served: Final = await _served_by(router, team_id="team-1")
+    assert set(served) == {served[0]}
+
+
+@pytest.mark.asyncio
+async def test_one_caller_keeps_a_separate_pin_per_team_for_the_same_public_name():
+    router: Final = litellm.Router(
+        model_list=[_team_deployment(f"{team}-{name}", team) for team in ("team-1", "team-2") for name in "ab"],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (first,) = set(await _served_by(router, team_id="team-1"))
+    (second,) = set(await _served_by(router, team_id="team-2"))
+
+    assert (first.split("-")[1], second.split("-")[1]) == ("1", "2")
+    assert set(await _served_by(router, team_id="team-1")) == {first}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", ["shared", "team"])
+async def test_caller_affinity_holds_when_shared_and_team_deployments_serve_one_model_group(pinned: str):
+    deployments: Final = {
+        "shared": _mock_deployment("shared"),
+        "team": {
+            **_mock_deployment("team"),
+            "model_info": {"id": "team", "team_id": "team-1", "team_public_model_name": "public-g"},
+        },
+    }
+    other: Final = "team" if pinned == "shared" else "shared"
+    router: Final = litellm.Router(
+        model_list=[deployments[pinned]],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    assert set(await _served_by(router, team_id="team-1")) == {pinned}
+
+    router.add_deployment(litellm.types.router.Deployment(**deployments[other]))
+
+    assert set(await _served_by(router, team_id="team-1")) == {pinned}
+
+
+MIXED_TEAM_DEPLOYMENT: Final = {
+    **_mock_deployment("team"),
+    "model_info": {"id": "team", "team_id": "team-1", "team_public_model_name": "public-g"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned", "failover"), [("team", "shared"), ("shared", "team")])
+@pytest.mark.parametrize("requested", ["g", "an-alias-of-g", "an-auto-router"])
+async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(
+    pinned: str, failover: str, requested: str
+):
+    deployments: Final = {"shared": _mock_deployment("shared"), "team": MIXED_TEAM_DEPLOYMENT}
+    callback: Final = DeploymentAffinityCheck(
+        pins=memory_pins(),
+        ttl_seconds=60,
+        enable_user_key_affinity=True,
+        enable_responses_api_affinity=False,
+        registered_deployment_ids=lambda model_group, team_id: (
+            ("auto-router-marker",) if model_group == "an-auto-router" else ("shared", "team")
+        ),
+        deployments_named=lambda model_name: tuple(deployments.values()) if model_name == "g" else (),
+    )
+    metadata: Final = {
+        "user_api_key_hash": "caller-1",
+        "user_api_key_team_id": "team-1",
+        "deployment_model_name": "g",
+        "model_group": requested,
+    }
+    for served in (pinned, failover):
+        await callback.async_pre_call_deployment_hook(
+            kwargs={"metadata": metadata, "model_info": deployments[served]["model_info"]}, call_type=None
+        )
+
+    kept: Final = await callback.async_filter_deployments(
+        model="g", healthy_deployments=list(deployments.values()), messages=None, request_kwargs={"metadata": metadata}
+    )
+
+    assert kept == [deployments[pinned]]
+
+
+@pytest.mark.asyncio
+async def test_a_group_only_affinity_setting_pins_callers_served_by_the_team_deployment():
+    router: Final = litellm.Router(
+        model_list=[_mock_deployment("shared"), MIXED_TEAM_DEPLOYMENT],
+        model_group_affinity_config={"g": ["deployment_affinity"]},
+    )
+    served: Final = {
+        caller: {
+            (
+                await router.acompletion(
+                    model="g",
+                    messages=[{"role": "user", "content": "hi"}],
+                    metadata={"user_api_key_hash": caller, "user_api_key_team_id": "team-1"},
+                )
+            )._hidden_params["model_id"]
+            for _ in range(8)
+        }
+        for caller in (f"caller-{index}" for index in range(40))
+    }
+
+    assert all(len(ids) == 1 for ids in served.values()), served
+    assert {next(iter(ids)) for ids in served.values()} == {"shared", "team"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["public-g", "an-alias-of-public-g"])
+async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_public_name(requested: str):
+    router: Final = litellm.Router(
+        model_group_alias={"an-alias-of-public-g": "public-g"},
+        model_list=[
+            _mock_deployment("shared"),
+            *({**MIXED_TEAM_DEPLOYMENT, "model_info": {**MIXED_TEAM_DEPLOYMENT["model_info"], "id": name}} for name in "ab"),
+        ],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    callback: Final = next(cb for cb in router.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck))
+    await callback.pins.set(
+        DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1"), {"model_id": "shared"}, 60
+    )
+
+    served: Final = [
+        (
+            await router.acompletion(
+                model=requested,
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_hash": "caller-1", "user_api_key_team_id": "team-1"},
+            )
+        )._hidden_params["model_id"]
+        for _ in range(20)
+    ]
+
+    assert served == [served[0]] * 20 and served[0] in ("a", "b")
+
+
+@pytest.mark.asyncio
+async def test_a_caller_pinned_to_shared_still_gets_a_team_pin_when_an_auto_router_picks_the_public_name():
+    deployments: Final = {"shared": _mock_deployment("shared"), "team": MIXED_TEAM_DEPLOYMENT}
+    callback: Final = DeploymentAffinityCheck(
+        pins=memory_pins(),
+        ttl_seconds=60,
+        enable_user_key_affinity=True,
+        enable_responses_api_affinity=False,
+        registered_deployment_ids=lambda model_group, team_id: ("team",) if model_group == "public-g" else (),
+        deployments_named=lambda model_name: tuple(deployments.values()) if model_name == "g" else (),
+    )
+    await callback.pins.set(
+        DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1"), {"model_id": "shared"}, 60
+    )
+
+    await callback.async_pre_call_deployment_hook(
+        kwargs={
+            "metadata": {
+                "user_api_key_hash": "caller-1",
+                "user_api_key_team_id": "team-1",
+                "deployment_model_name": "g",
+                "model_group": "an-auto-router",
+                "pre_routing_selected_model": "public-g",
+            },
+            "model_info": MIXED_TEAM_DEPLOYMENT["model_info"],
+        },
+        call_type=None,
+    )
+
+    kept: Final = await callback.async_filter_deployments(
+        model="public-g",
+        healthy_deployments=[MIXED_TEAM_DEPLOYMENT],
+        messages=None,
+        request_kwargs={"metadata": {"user_api_key_hash": "caller-1", "user_api_key_team_id": "team-1"}},
+    )
+    team_pin: Final = await callback.pins.get(
+        DeploymentAffinityCheck.get_affinity_cache_key(model_group="team:6:team-1:public-g", user_key="caller-1")
+    )
+
+    assert kept == [MIXED_TEAM_DEPLOYMENT]
+    assert team_pin is not None

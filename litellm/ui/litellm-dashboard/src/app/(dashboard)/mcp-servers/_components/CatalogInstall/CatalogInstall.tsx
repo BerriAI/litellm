@@ -74,10 +74,12 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     if (!accessToken) return false;
     const title = server.title || server.name;
     setAdding(server.name);
+    // Nobody can use a server that still needs a client, so it starts with admins whatever the picker says
+    const granted = server.oauth_client ? "admins" : access;
     const response = await installMCPServers(accessToken, {
       servers: [server.name],
-      access_groups: access === "groups" ? groups : [],
-      allow_all_keys: access === "everyone",
+      access_groups: granted === "groups" ? groups : [],
+      allow_all_keys: granted === "everyone",
     });
     const refusal = response?.errors[0]?.error;
     // A lost answer may still have added it, so the list is read again then too
