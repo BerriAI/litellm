@@ -116,6 +116,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     MCPServerAccess,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
+    mcp_grant_user_id,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, takes_profiles, verify_profile_token
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
@@ -469,7 +470,7 @@ class MCPServerConfig(TypedDict, total=False):
     whatever the admin wrote, and each read applies its own default."""
 
     server_id: ReadOnly[str]
-    additional_auth: ReadOnly[Sequence[Mapping[str, JsonValue]]]
+    auth_profiles: ReadOnly[Sequence[Mapping[str, JsonValue]]]
     protocol_version: ReadOnly[MCPUpstreamProtocol]
     alias: str
     description: str
@@ -742,13 +743,13 @@ def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConf
 
 
 def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthProfile, ...]:
-    profiles: Final = parse_auth_profiles(name, config.get("additional_auth"))
+    profiles: Final = parse_auth_profiles(name, config.get("auth_profiles"))
     if isinstance(profiles, InvalidAuthProfiles):
         raise _invalid_profile_config(name, profiles.message)
     if not profiles:
         return ()
     if _pinned_config_server_id(config.get("server_id"), name) is None:
-        raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
+        raise _invalid_profile_config(name, "auth_profiles requires a pinned server_id")
     if not takes_profiles(
         config.get("transport", MCPTransport.http),
         spec_path=config.get("spec_path"),
@@ -756,7 +757,7 @@ def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthPr
         auth_type=config.get("auth_type"),
     ):
         raise _invalid_profile_config(
-            name, "additional_auth requires an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
+            name, "auth_profiles requires an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
         )
     error: Final = profile_credentials_error(name, profiles)
     if error is not None:
@@ -1859,7 +1860,7 @@ def _consumes_caller_authorization(server: MCPServer) -> bool:
 
 _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
-        "additional_auth",
+        "auth_profiles",
         "authentication_token",
         "client_secret",
         "client_private_key",
@@ -3228,7 +3229,7 @@ class MCPServerManager:
         profiles: Final = {
             name: _config_auth_profiles(name, config)
             for name, config in mcp_servers_config.items()
-            if config.get("additional_auth") is not None
+            if config.get("auth_profiles") is not None
         }
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
@@ -3552,7 +3553,7 @@ class MCPServerManager:
                 rpm=server_config.get("rpm", None),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
-                additional_auth=profiles.get(server_name) or None,
+                auth_profiles=profiles.get(server_name) or None,
             )
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
@@ -4329,7 +4330,7 @@ class MCPServerManager:
     async def _get_active_submitted_mcp_server_ids_for_user(
         self, user_api_key_auth: UserAPIKeyAuth | None
     ) -> list[str]:
-        submitter_user_id: str | None = getattr(user_api_key_auth, "user_id", None) if user_api_key_auth else None
+        submitter_user_id: Final = mcp_grant_user_id(user_api_key_auth) if user_api_key_auth else None
         if not submitter_user_id:
             return []
 

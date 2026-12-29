@@ -2067,6 +2067,57 @@ def test_record_agentic_loop_names_the_requested_model_for_follow_up_calls() -> 
     assert details["websearch_interception_converted_stream"] is True
 
 
+def test_record_agentic_loop_clears_stale_converted_stream_flag_on_reused_logger() -> None:
+    logger: Final = _agentic_logger([])
+    messages_host.record_agentic_loop(
+        {
+            "model": "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "litellm_logging_obj": logger,
+            "_websearch_interception_converted_stream": True,
+        },
+        "bedrock",
+    )
+    assert logger.model_call_details["websearch_interception_converted_stream"] is True
+
+    messages_host.record_agentic_loop(
+        {
+            "model": "anthropic/claude-sonnet-4-5",
+            "litellm_logging_obj": logger,
+        },
+        "anthropic",
+    )
+    assert logger.model_call_details["websearch_interception_converted_stream"] is False
+
+
+def test_mcp_gateway_clears_stale_converted_stream_flag_on_reused_logger(monkeypatch: pytest.MonkeyPatch) -> None:
+    logger: Final = _agentic_logger([])
+    logger.model_call_details["websearch_interception_converted_stream"] = True
+
+    def _stub_mcp(**_kwargs: object) -> str:
+        return "ok"
+
+    monkeypatch.setattr(mcp_handler, "anthropic_messages_with_mcp", _stub_mcp)
+
+    result: Final = messages_host._gateway(
+        {
+            "model": "anthropic/claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "api_key": "synthetic-key",
+            "litellm_logging_obj": logger,
+        },
+        [{"role": "user", "content": "hi"}],
+        None,
+        model="anthropic/claude-sonnet-4-5",
+        provider="anthropic",
+        tools=[dict(MCP_REFERENCE)],
+        presanitized=True,
+    )
+    assert result == "ok"
+    assert logger.model_call_details["websearch_interception_converted_stream"] is False
+
+
 def test_agentic_stream_tags_the_head_only_when_a_hook_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
 

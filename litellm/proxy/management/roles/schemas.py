@@ -3,6 +3,8 @@ from typing import Annotated, Final, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from litellm.proxy.management.roles.permissions import Permission
+
 # Postgres cannot store a NUL, so an id or a text with one is refused here rather than failing at the database.
 STORABLE: Final = r"^[^\x00]*$"
 RoleName: TypeAlias = Annotated[
@@ -14,9 +16,9 @@ RoleDescription: TypeAlias = Annotated[str, StringConstraints(max_length=500, pa
 class PermissionResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    name: str
+    name: Permission
     description: str
-    trusted: bool = Field(description="Gives real power over the gateway, so grant it with care")
+    sensitive: bool = Field(description="Gives real power over the gateway, so grant it with care")
 
 
 class RoleResponse(BaseModel):
@@ -25,11 +27,7 @@ class RoleResponse(BaseModel):
     role_id: str
     name: str
     description: str
-    permissions: tuple[str, ...]
-    unknown_permissions: tuple[str, ...] = Field(
-        default=(),
-        description="Stored by a newer LiteLLM version. They grant nothing here. Send them in `permissions` to keep them",
-    )
+    permissions: tuple[Permission, ...]
     version: int = Field(description="Send it back to change the role")
 
 
@@ -38,7 +36,7 @@ class RoleTemplateResponse(BaseModel):
 
     name: str
     description: str
-    permissions: tuple[str, ...]
+    permissions: tuple[Permission, ...]
 
 
 class RolesResponse(BaseModel):
@@ -56,7 +54,7 @@ class CreateRoleRequest(BaseModel):
 
     name: RoleName
     description: RoleDescription = ""
-    permissions: frozenset[str] = Field(min_length=1)
+    permissions: frozenset[Permission] = Field(min_length=1)
 
 
 class UpdateRoleRequest(CreateRoleRequest):
@@ -82,4 +80,4 @@ class AssignedRolesResponse(BaseModel):
 class MyPermissionsResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    permissions: tuple[str, ...]
+    permissions: tuple[Permission, ...]

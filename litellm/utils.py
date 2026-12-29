@@ -84,6 +84,7 @@ from litellm.constants import (
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     MODEL_INFO_CACHE_SIZE,
     NON_INFERENCE_CALL_TYPES,
+    OLLAMA_PROVIDERS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
@@ -4150,7 +4151,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None:
+            if bare_model_key is not None and _reads_bare_row_capabilities(model, custom_llm_provider):
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -6722,6 +6723,7 @@ def get_optional_params(
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
+    _litellm_responses_api_bridge_allowed: bool = True,
     *,
     best_effort: object = None,
     api_base: str | None = None,
@@ -6739,6 +6741,7 @@ def get_optional_params(
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
+    passed_params.pop("_litellm_responses_api_bridge_allowed")
     provider_config: Final = _chat_provider_config(model, custom_llm_provider, base_model)
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
@@ -6802,7 +6805,12 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        _bedrock_route_for_request(
+            model,
+            {**passed_params, "_litellm_responses_api_bridge_allowed": _litellm_responses_api_bridge_allowed},
+            additional_drop_params,
+            model_info,
+        )
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -8325,7 +8333,7 @@ def _look_up_model_info(
             if callable(provider_get_model_info):
                 try:
                     provider_model_info: Final = provider_get_model_info(
-                        model=model,
+                        model=ollama_routed_model(model, custom_llm_provider),
                         api_base=api_base,
                         api_key=api_key,
                     )
@@ -8857,6 +8865,20 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
+def _reads_bare_row_capabilities(model: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider not in OLLAMA_PROVIDERS:
+        return True
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    return OllamaModelInfo.is_in_loaded_cost_map(model)
+
+
+def ollama_routed_model(model: str, custom_llm_provider: object) -> str:
+    if custom_llm_provider not in OLLAMA_PROVIDERS or model.partition("/")[0] in OLLAMA_PROVIDERS:
+        return model
+    return f"{custom_llm_provider}/{model}"
+
+
 def _model_info_comes_from_a_server(model: str | None, custom_llm_provider: str | None) -> bool:
     provider: Final = custom_llm_provider or (model or "").partition("/")[0]
     return provider in PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER
@@ -9052,6 +9074,16 @@ def get_model_info_for_call(
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_server_derived_model_info(model, custom_llm_provider)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+
+
+def get_base_model_info_for_call(
+    model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
+) -> ModelInfo:
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    if custom_llm_provider in OLLAMA_PROVIDERS and OllamaModelInfo.is_named_in_price_map(model):
+        return _cached_server_model_info(model, custom_llm_provider, catalog_only=True)
+    return get_model_info_for_call(model, custom_llm_provider, api_base, api_key)
 
 
 def _clear_model_info_caches() -> None:
@@ -12307,7 +12339,7 @@ class ProviderConfigManager:
             # Dynamic model listing for Ollama server
             from litellm.llms.ollama.common_utils import OllamaModelInfo
 
-            return OllamaModelInfo()
+            return OllamaModelInfo(custom_llm_provider=provider.value)
         elif LlmProviders.VLLM == provider:
             from litellm.llms.vllm.common_utils import VLLMModelInfo
 
@@ -12800,6 +12832,12 @@ class ProviderConfigManager:
             ),
             None,
         )
+
+    @staticmethod
+    def get_custom_provider_decisions_config(model: str, provider: str | None) -> BaseDecisionsConfig | None:
+        """The Decisions config the `CustomLLM` registered for `provider` serves `model` with, if it has one."""
+        handler: Final = ProviderConfigManager.get_custom_llm_handler(provider)
+        return None if handler is None else handler.decisions_config(model)
 
     @staticmethod
     def get_custom_provider_video_config(provider: str) -> BaseVideoConfig | None:

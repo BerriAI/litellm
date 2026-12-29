@@ -585,6 +585,7 @@ const MCPToolsViewer = ({
                     error={selectedOutcome?.error ?? null}
                     isLoading={isCallingTool}
                     onClose={() => void setToolUrlState({ tool: null })}
+                    viewOnly={mcpToolsResponse?.fromRole}
                   />
                 </div>
               )}

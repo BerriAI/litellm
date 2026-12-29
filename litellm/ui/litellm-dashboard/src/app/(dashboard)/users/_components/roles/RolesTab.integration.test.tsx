@@ -16,8 +16,8 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 }));
 
 const PERMISSIONS = [
-  { name: "mcp.server.read", description: "See every MCP server", trusted: false },
-  { name: "mcp.server.connection.update", description: "Change where a server connects", trusted: true },
+  { name: "mcp.server.read", description: "See every MCP server", sensitive: false },
+  { name: "mcp.server.connection.update", description: "Change where a server connects", sensitive: true },
 ];
 
 const VIEWER = {
@@ -25,7 +25,6 @@ const VIEWER = {
   name: "MCP Viewer",
   description: "Sees servers",
   permissions: ["mcp.server.read"],
-  unknown_permissions: [],
   version: 1,
 };
 
@@ -34,7 +33,6 @@ const CUSTOM = {
   role_id: "r1",
   name: "Night shift",
   permissions: ["mcp.server.connection.update"],
-  unknown_permissions: ["mcp.from.a.newer.release"],
   version: 3,
 };
 
@@ -96,7 +94,7 @@ describe("RolesTab", () => {
     renderWithProviders(<RolesTab />);
 
     expect(await screen.findByRole("row", { name: /MCP Viewer.*MCP servers \(1\)/ })).toBeInTheDocument();
-    expect(screen.getByRole("row", { name: /Night shift.*MCP servers \(1\), Other \(1\)/ })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Night shift.*MCP servers \(1\)/ })).toBeInTheDocument();
   });
 
   it("says what a role is on an empty list, with the one Create Role button", async () => {
@@ -166,7 +164,7 @@ describe("RolesTab", () => {
     await userEvent.click(await screen.findByRole("button", { name: /^Night shift/ }));
     const view = within(await screen.findByRole("dialog", { name: "Night shift" }));
 
-    stored.mockReturnValue([VIEWER, { ...CUSTOM, permissions: ["mcp.server.read"], unknown_permissions: [] }]);
+    stored.mockReturnValue([VIEWER, { ...CUSTOM, permissions: ["mcp.server.read"] }]);
     await act(() => testQueryClient.refetchQueries());
     expect(await view.findByText("mcp.server.read")).toBeInTheDocument();
     expect(view.queryByText("mcp.server.connection.update")).not.toBeInTheDocument();
@@ -181,29 +179,25 @@ describe("RolesTab", () => {
     await userEvent.click(await screen.findByRole("button", { name: /^Night shift/ }));
 
     const view = within(await screen.findByRole("dialog", { name: "Night shift" }));
-    expect(view.getAllByRole("heading", { level: 4 }).map((area) => area.textContent)).toEqual([
-      "MCP servers",
-      "Other",
-    ]);
+    expect(view.getAllByRole("heading", { level: 4 }).map((area) => area.textContent)).toEqual(["MCP servers"]);
     expect(view.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "Change where a server connects Trustedmcp.server.connection.update",
-      "Added by a newer LiteLLM versionmcp.from.a.newer.release",
+      "Change where a server connects Sensitivemcp.server.connection.update",
     ]);
   });
 
-  it("lists a role's permissions in the server's order and explains Trusted only when one is", async () => {
+  it("lists a role's permissions in the server's order and explains Sensitive only when one is", async () => {
     stored.mockReturnValue([{ ...CUSTOM, permissions: ["mcp.server.connection.update", "mcp.server.read"] }, VIEWER]);
     renderWithProviders(<RolesTab />);
     await userEvent.click(await screen.findByRole("button", { name: /^Night shift/ }));
 
     const view = within(await screen.findByRole("dialog", { name: "Night shift" }));
-    expect(view.getByText(/^Trusted permissions give/)).toBeInTheDocument();
+    expect(view.getByText(/^Sensitive permissions give/)).toBeInTheDocument();
     expect(view.getAllByRole("listitem")[0]).toHaveTextContent("mcp.server.read");
     await userEvent.click(view.getByRole("button", { name: "Close" }));
     await userEvent.click(await screen.findByRole("button", { name: /^MCP Viewer/ }));
 
     const viewer = within(await screen.findByRole("dialog", { name: "MCP Viewer" }));
-    expect(viewer.queryByText(/^Trusted permissions give/)).not.toBeInTheDocument();
+    expect(viewer.queryByText(/^Sensitive permissions give/)).not.toBeInTheDocument();
   });
 
   it("keeps a pending save visible until it completes", async () => {
@@ -258,11 +252,11 @@ describe("RolesTab", () => {
     expect(answerWrite.mock.calls.map(([request]) => request.method)).toEqual(["PUT", "DELETE"]);
   });
 
-  it("creates a role from the chosen permissions and marks the trusted one", async () => {
+  it("creates a role from the chosen permissions and marks the sensitive one", async () => {
     renderWithProviders(<RolesTab />);
     await userEvent.click(await screen.findByRole("button", { name: "Create Role" }));
     const picker = await screen.findByRole("group", { name: "Permissions" });
-    expect(within(picker).getAllByText("Trusted")).toHaveLength(1);
+    expect(within(picker).getAllByText("Sensitive")).toHaveLength(1);
 
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: " Connectors " } });
     await userEvent.click(within(picker).getByRole("checkbox", { name: "Change where a server connects" }));
@@ -289,7 +283,7 @@ describe("RolesTab", () => {
     expect(answerWrite).not.toHaveBeenCalled();
   });
 
-  it("saves an edit with the version it was loaded at and keeps permissions it does not know", async () => {
+  it("saves an edit with the version it was loaded at", async () => {
     renderWithProviders(<RolesTab />);
     await openEditor();
     fireEvent.change(screen.getByRole("textbox", { name: "Description" }), { target: { value: "after hours" } });
@@ -301,22 +295,20 @@ describe("RolesTab", () => {
     const saved = {
       name: "Night shift",
       description: "after hours",
-      permissions: ["mcp.server.connection.update", "mcp.from.a.newer.release"],
+      permissions: ["mcp.server.connection.update"],
       version: 3,
     };
     expect(await request.json()).toEqual(saved);
   });
 
-  it("renames a role that holds only permissions it does not know", async () => {
+  it("asks for a permission before saving a role that was sent with none", async () => {
     stored.mockReturnValue([VIEWER, { ...CUSTOM, permissions: [] }]);
     renderWithProviders(<RolesTab />);
     await openEditor();
-    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Late shift" } });
     await save();
 
-    await waitFor(() => expect(answerWrite).toHaveBeenCalledTimes(1));
-    const sent = await answerWrite.mock.calls[0][0].json();
-    expect(sent).toMatchObject({ name: "Late shift", permissions: ["mcp.from.a.newer.release"] });
+    expect(await screen.findByText("Choose at least one permission")).toBeInTheDocument();
+    expect(answerWrite).not.toHaveBeenCalled();
   });
 
   it("saves the version it was loaded at after a refresh brings a newer one", async () => {

@@ -105,12 +105,20 @@ class UserProviderConnection(LiteLLMBaseModel):
     connected: bool
     github_login: str | None = None
     connected_at: str | None = None
+    auth_type: str | None = None
 
 
 class UserProviderConnectionsResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     connections: list[UserProviderConnection]  # mutable-ok: pydantic response model field
+
+
+class ClaudeCodeGrant(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    connection_token: str = Field(repr=False)
+    base_path: str
 
 
 class UserConnectionStartResponse(LiteLLMBaseModel):
