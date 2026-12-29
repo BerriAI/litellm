@@ -41605,6 +41605,14 @@
               ],
               "title": "Auth Type"
             },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
+            },
             "authorization_url": {
               "anyOf": [
                 {
@@ -43455,6 +43463,14 @@
               ],
               "title": "Auth Type"
             },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
+            },
             "authorization_url": {
               "anyOf": [
                 {
@@ -44660,6 +44676,14 @@
                 }
               ],
               "title": "Auth Type"
+            },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
             },
             "authorization_url": {
               "anyOf": [
@@ -46940,6 +46964,14 @@
               ],
               "title": "Auth Type"
             },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
+            },
             "authorization_url": {
               "anyOf": [
                 {
@@ -47657,6 +47689,14 @@
                 }
               ],
               "title": "Auth Type"
+            },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
             },
             "authorization_url": {
               "anyOf": [
@@ -49740,6 +49780,14 @@
               ],
               "title": "Auth Type"
             },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
+            },
             "authorization_url": {
               "anyOf": [
                 {
@@ -50626,6 +50674,14 @@
                 }
               ],
               "title": "Auth Type"
+            },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
             },
             "authorization_url": {
               "anyOf": [
@@ -53965,6 +54021,14 @@
                 }
               ],
               "title": "Auth Type"
+            },
+            "authorization_servers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Authorization Servers",
+              "type": "array"
             },
             "authorization_url": {
               "anyOf": [

@@ -147,6 +147,23 @@ describe("edit root: children that gate by early return null", () => {
     expect(editRoot({ transport: "http", auth_type: "oauth2" })).not.toContain("dcr_bridge");
   });
 
+  it("mounts authorization_servers for every auth type that writes its own protected resource metadata", () => {
+    for (const authType of ["none", "api_key", "bearer_token", "oauth2", "oauth2_token_exchange"]) {
+      expect(editRoot({ transport: "http", auth_type: authType })).toContain("authorization_servers");
+      expect(createRoot({ transport: "http", auth_type: authType })).toContain("authorization_servers");
+    }
+  });
+
+  it("unmounts authorization_servers for the client-forwarded modes, on stdio, and before a transport is picked", () => {
+    for (const authType of ["true_passthrough", "oauth_delegate"]) {
+      expect(editRoot({ transport: "http", auth_type: authType })).not.toContain("authorization_servers");
+      expect(createRoot({ transport: "http", auth_type: authType })).not.toContain("authorization_servers");
+    }
+    expect(editRoot({ transport: "stdio", auth_type: "none" })).not.toContain("authorization_servers");
+    expect(createRoot({ transport: "stdio" })).not.toContain("authorization_servers");
+    expect(createRoot({ transport: "" })).not.toContain("authorization_servers");
+  });
+
   it("unmounts dcr_bridge with its parent section on stdio", () => {
     expect(editRoot({ transport: "stdio", auth_type: "true_passthrough" })).not.toContain("dcr_bridge");
   });
@@ -239,13 +256,19 @@ const expectCreateSets = (
 
 describe("edit root: exact mounted set per auth configuration", () => {
   it("http + none", () => {
-    expectEditSets(HTTP_NONE, { root: [...ALWAYS, "url", "auth_type", "env_vars", ...PERMS], credentials: [] });
+    expectEditSets(HTTP_NONE, {
+      root: [...ALWAYS, "url", "auth_type", "authorization_servers", "env_vars", ...PERMS],
+      credentials: [],
+    });
   });
 
   it("http + api_key", () => {
     expectEditSets(
       { transport: "http", auth_type: "api_key" },
-      { root: [...ALWAYS, "url", "auth_type", "env_vars", ...PERMS], credentials: ["auth_value"] },
+      {
+        root: [...ALWAYS, "url", "auth_type", "authorization_servers", "env_vars", ...PERMS],
+        credentials: ["auth_value"],
+      },
     );
   });
 
@@ -257,6 +280,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
           ...ALWAYS,
           "url",
           "auth_type",
+          "authorization_servers",
           "oauth_flow_type",
           "token_url",
           "env_vars",
@@ -283,6 +307,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
           ...ALWAYS,
           "url",
           "auth_type",
+          "authorization_servers",
           "oauth_flow_type",
           "issuer",
           "authorization_url",
@@ -314,6 +339,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
           ...ALWAYS,
           "url",
           "auth_type",
+          "authorization_servers",
           "token_exchange_profile",
           "token_exchange_endpoint",
           "audience",
@@ -334,6 +360,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
           ...ALWAYS,
           "url",
           "auth_type",
+          "authorization_servers",
           "token_exchange_profile",
           "token_exchange_endpoint",
           "env_vars",
@@ -352,6 +379,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
           ...ALWAYS,
           "url",
           "auth_type",
+          "authorization_servers",
           "token_exchange_endpoint",
           "audience",
           "subject_token_type",
@@ -386,7 +414,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
   it("openapi + none", () => {
     expectEditSets(
       { transport: "openapi", auth_type: "none" },
-      { root: [...ALWAYS, "spec_path", "auth_type", "env_vars", ...PERMS], credentials: [] },
+      { root: [...ALWAYS, "spec_path", "auth_type", "authorization_servers", "env_vars", ...PERMS], credentials: [] },
     );
   });
 });
@@ -395,7 +423,10 @@ describe("create root: exact mounted set per configuration", () => {
   it("http + none", () => {
     expectCreateSets(
       { transport: "http", auth_type: "none" },
-      { root: [...ALWAYS, "source_url", "url", "auth_type", "env_vars", ...PERMS], credentials: [] },
+      {
+        root: [...ALWAYS, "source_url", "url", "auth_type", "authorization_servers", "env_vars", ...PERMS],
+        credentials: [],
+      },
     );
   });
 
@@ -411,6 +442,7 @@ describe("create root: exact mounted set per configuration", () => {
           "byok_description",
           "byok_api_key_help_url",
           "auth_type",
+          "authorization_servers",
           "env_vars",
           ...PERMS,
         ],
@@ -439,6 +471,7 @@ describe("create root: exact mounted set per configuration", () => {
           "source_url",
           "url",
           "auth_type",
+          "authorization_servers",
           "oauth_flow_type",
           "issuer",
           "authorization_url",

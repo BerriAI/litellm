@@ -42,6 +42,7 @@ _DISCOVERY: Final = frozenset(
         "dcr_bridge",
         "per_server_oauth_discovery",
         "forward_client_meta",
+        "authorization_servers",
         "is_byok",
         "byok_description",
         "byok_api_key_help_url",

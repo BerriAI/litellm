@@ -362,6 +362,14 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                     )}
                   </div>
                 </div>
+                {mcpServer.authorization_servers && mcpServer.authorization_servers.length > 0 && (
+                  <div className="grid grid-cols-3 gap-4 py-3">
+                    <p className="text-sm font-medium text-muted-foreground">
+                      {t("mcpServers.serverView.settings.fields.authorizationServers")}
+                    </p>
+                    <div className="col-span-2 text-sm">{mcpServer.authorization_servers.join(", ")}</div>
+                  </div>
+                )}
                 <div className="grid grid-cols-3 gap-4 py-3">
                   <p className="text-sm font-medium text-muted-foreground">
                     {t("mcpServers.serverView.settings.fields.allowAllKeys")}

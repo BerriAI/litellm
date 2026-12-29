@@ -14,7 +14,11 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
-import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
+import {
+  AUTH_TYPES_REQUIRING_CREDENTIALS,
+  normalizeAuthorizationServers,
+  reduceStaticHeaders,
+} from "./createServerPayload";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export type MCPAccessGroupValue = string | { readonly name?: string };
@@ -300,6 +304,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    authorization_servers: rawAuthorizationServers,
     ...rawRestValues
   } = values;
 
@@ -427,6 +432,9 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     // Include token_validation when it is set (non-null) or when clearing an existing value
     ...(tokenValidation.value !== null || mcpServer.token_validation
       ? { token_validation: tokenValidation.value }
+      : {}),
+    ...(Array.isArray(rawAuthorizationServers)
+      ? { authorization_servers: normalizeAuthorizationServers(rawAuthorizationServers) }
       : {}),
     ...credentialsEntry,
   };

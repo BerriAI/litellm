@@ -31,7 +31,7 @@ ASKS: Final = {
         tool_name_to_display_name extra_headers static_headers env_vars command args env issuer authorization_url
         token_url registration_url oauth2_flow token_exchange_endpoint audience subject_token_type
         token_exchange_profile allow_all_keys available_on_public_internet delegate_auth_to_upstream
-        oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok
+        oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok authorization_servers
         preserve_explicit_oauth_settings
         auth_profiles""".split(),
         "admin",
