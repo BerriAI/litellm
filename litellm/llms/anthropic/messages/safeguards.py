@@ -177,6 +177,25 @@ class ClassifierAcompletion(Protocol):
     ) -> "Awaitable[ModelResponse | CustomStreamWrapper]": ...
 
 
+class ClassifierMessagesCallKwargs(ProxySubCallLoggingKwargs):
+    model: ReadOnly[str]
+    max_tokens: ReadOnly[int]
+    system: ReadOnly[str]
+    num_retries: ReadOnly[int]
+    litellm_metadata: ReadOnly[Mapping[str, object]]
+    metadata: ReadOnly[NotRequired[Mapping[str, str]]]
+    allowed_model_region: ReadOnly[NotRequired[str]]
+
+
+class ClassifierAmessages(Protocol):
+    def __call__(
+        self,
+        *,
+        messages: Sequence[Mapping[str, object]],
+        **kwargs: Unpack[ClassifierMessagesCallKwargs],  # kwargs-ok: aanthropic_messages owns them
+    ) -> Awaitable[object]: ...
+
+
 class ClassifierDecisionsCallKwargs(ProxySubCallLoggingKwargs):
     model: ReadOnly[str]
     num_retries: ReadOnly[int]
@@ -243,6 +262,7 @@ class SafeguardsEvaluator:
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
     adecisions: ClassifierAdecisions | None = None
     flag_threshold: float = DECISIONS_CLASSIFIER_FLAG_THRESHOLD
+    amessages: ClassifierAmessages | None = None
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -311,7 +331,14 @@ class SafeguardsEvaluator:
     async def _classify(self, tool_uses: Sequence[ToolUseUnderReview]) -> Mapping[str, SafeguardToolUseVerdict] | None:
         if self.adecisions is not None:
             return await self._decisions_verdicts(self.adecisions, tool_uses)
-        response: Final = await self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs())
+        response: Final[object] = await (
+            self.amessages(
+                messages=({"role": "user", "content": self._classifier_content(tool_uses)},),
+                **self._messages_call_kwargs(),
+            )
+            if self.amessages is not None
+            else self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs())
+        )
         parsed: Final = _parse_classifier_output(_response_text(response))
         if parsed is None:
             return None
@@ -372,6 +399,23 @@ class SafeguardsEvaluator:
             {**base, "safety_identifier": end_user_id, "drop_params": True}
             if isinstance(end_user_id, str) and end_user_id
             else base
+        )
+        if self.allowed_model_region is None:
+            return with_user
+        return {**with_user, "allowed_model_region": self.allowed_model_region}
+
+    def _messages_call_kwargs(self) -> ClassifierMessagesCallKwargs:
+        end_user_id: Final = self.litellm_metadata.get("user_api_key_end_user_id")
+        base: Final[ClassifierMessagesCallKwargs] = {
+            **self.logging_kwargs,
+            "model": self.classifier_model,
+            "max_tokens": CLASSIFIER_MAX_TOKENS,
+            "system": self.system_prompt,
+            "num_retries": 0,
+            "litellm_metadata": self.litellm_metadata,
+        }
+        with_user: Final[ClassifierMessagesCallKwargs] = (
+            {**base, "metadata": {"user_id": end_user_id}} if isinstance(end_user_id, str) and end_user_id else base
         )
         if self.allowed_model_region is None:
             return with_user
@@ -489,12 +533,21 @@ def _positive_int(configured: object, default: int) -> int:
     return configured
 
 
-def classifier_model(litellm_metadata: object) -> str | None:
-    """The configured classifier, else the model group the router sent this request to."""
+def classifier_turned_off() -> bool:
+    return proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_MODEL_SETTING_KEY) is False
+
+
+def routed_model_group(litellm_metadata: object) -> str | None:
     metadata: Final = _mapping(litellm_metadata) or {}
     model_group: Final = metadata.get("model_group")
-    routed: Final = model_group if isinstance(model_group, str) and model_group else None
-    return read_classifier_model_setting() or routed
+    return model_group if isinstance(model_group, str) and model_group else None
+
+
+def classifier_model(litellm_metadata: object) -> str | None:
+    """The configured classifier, else the model group the router sent this request to, unless set to false."""
+    if classifier_turned_off():
+        return None
+    return read_classifier_model_setting() or routed_model_group(litellm_metadata)
 
 
 def proxy_serves_safeguards(safeguards: object, litellm_metadata: object) -> bool:
@@ -521,9 +574,13 @@ def build_safeguards_evaluator(
     classifier: Final = classifier_model(litellm_metadata)
     if classifier is None:
         return None
+    routed: Final = read_classifier_model_setting() is None
+    router_amessages: Final[ClassifierAmessages | None] = getattr(llm_router, "aanthropic_messages", None)
+    if routed and router_amessages is None:
+        return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
     router_adecisions: Final[ClassifierAdecisions | None] = getattr(llm_router, "adecisions", None)
-    is_decisions_model: Final = classifier_is_decisions_model(
+    is_decisions_model: Final = not routed and classifier_is_decisions_model(
         classifier, llm_router, getattr(user_api_key_auth, "team_id", None)
     )
 
@@ -552,6 +609,7 @@ def build_safeguards_evaluator(
             (router_adecisions if router_adecisions is not None else _sdk_adecisions) if is_decisions_model else None
         ),
         flag_threshold=read_flag_threshold_setting(),
+        amessages=router_amessages if routed else None,
     )
 
 
@@ -962,6 +1020,9 @@ def _text_of(part: object) -> str:
 
 
 def _response_text(response: object) -> str:
+    message_fields: Final = _mapping(response)
+    if message_fields is not None and "content" in message_fields:
+        return _content_text(message_fields.get("content"))
     choices: Final[object] = getattr(response, "choices", None)
     first: Final = next(iter(_objects(choices)), None)
     message: Final[object] = getattr(first, "message", None)

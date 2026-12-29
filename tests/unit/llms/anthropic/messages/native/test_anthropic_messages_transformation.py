@@ -382,7 +382,18 @@ _CLASSIFIER_SETTINGS: Final = {"safeguards_classifier_model": "classifier"}
             id="routed_model_group_as_classifier",
         ),
         pytest.param(
-            GenericLiteLLMParams(litellm_metadata={"model_group": ""}), False, {}, AUTO_MODE_SAFEGUARDS, id="blank_group"
+            GenericLiteLLMParams(litellm_metadata={"model_group": ""}),
+            False,
+            {},
+            AUTO_MODE_SAFEGUARDS,
+            id="blank_group",
+        ),
+        pytest.param(
+            GenericLiteLLMParams(litellm_metadata={"model_group": "sail-claude"}),
+            False,
+            {"safeguards_classifier_model": False},
+            AUTO_MODE_SAFEGUARDS,
+            id="classifier_set_to_false",
         ),
     ),
 )
@@ -473,6 +484,7 @@ async def test_a_json_provider_gets_safeguards_and_the_beta_together_unless_drop
     sent: Final = received[0]
     assert json.loads(sent.content).get("safeguards") == forwarded
     assert sent.headers["anthropic-beta"] == forwarded_beta
+    assert "safeguard_results" not in response
     assert response["content"][0]["text"] == "hello"
 
 

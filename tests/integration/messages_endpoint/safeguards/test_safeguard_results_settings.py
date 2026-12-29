@@ -79,6 +79,15 @@ def test_integer_classifier_model_setting_has_the_routed_model_review_its_own_to
         assert rig.gateway.client.get("/health/liveliness").status_code == 200
 
 
+def test_classifier_model_false_leaves_the_reply_unchanged(tmp_path: Path) -> None:
+    with safeguards_rig(tmp_path, classifier_model=False) as rig:
+        body, request_nonce = classify(rig)
+        assert "safeguard_results" not in body, body
+        assert len(tool_use_ids(body)) == 1, body
+        received: Final = rig.received(request_nonce)
+        assert [request.target for request in received] == [CHAT_TARGET]
+
+
 def test_unknown_classifier_model_name_is_unsupported_with_one_warning(tmp_path: Path) -> None:
     with safeguards_rig(tmp_path, classifier_model=UNKNOWN_CLASSIFIER) as rig:
         log_offset: Final = rig.owned.log.stat().st_size
