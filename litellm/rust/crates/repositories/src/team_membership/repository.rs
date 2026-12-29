@@ -251,11 +251,9 @@ async fn claim_locked_member(
         Some(false) => {}
     }
     let locked = connections
-        .with(Side::Writer, async |db| {
-            match organization_role {
-                Some(_) => queries::lock_user_allowing_references(db, user_id).await,
-                None => queries::lock_user(db, user_id).await,
-            }
+        .with(Side::Writer, async |db| match organization_role {
+            Some(_) => queries::lock_user_allowing_references(db, user_id).await,
+            None => queries::lock_user(db, user_id).await,
         })
         .await?;
     let Some(user_email) = locked else {

@@ -799,7 +799,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::joins_as_the_role_given(Some("member-add-org"), Some("internal_user"), None, Some("internal_user"))]
+    #[case::joins_as_the_role_given(
+        Some("member-add-org"),
+        Some("internal_user"),
+        None,
+        Some("internal_user")
+    )]
     #[case::keeps_the_role_already_held(
         Some("member-add-org"),
         Some("internal_user"),
@@ -807,7 +812,12 @@ mod tests {
         Some("org_admin")
     )]
     #[case::stays_out_without_a_role(Some("member-add-org"), None, None, None)]
-    #[case::joins_nothing_when_the_team_has_no_organization(None, Some("internal_user"), None, None)]
+    #[case::joins_nothing_when_the_team_has_no_organization(
+        None,
+        Some("internal_user"),
+        None,
+        None
+    )]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn member_add_given_an_organization_role_adds_the_user_to_the_teams_organization(
