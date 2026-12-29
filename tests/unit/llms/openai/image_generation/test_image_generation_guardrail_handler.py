@@ -2,6 +2,7 @@
 Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
+import asyncio
 import json
 from collections import UserString
 from enum import Enum, IntEnum
@@ -351,7 +352,7 @@ async def test_a_key_the_guardrail_writes_into_the_request_is_kept() -> None:
 )
 @pytest.mark.asyncio
 async def test_a_key_a_guardrail_writes_reaches_the_live_request_when_its_return_value_is_dropped(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, str | list[dict[str, str]]]],
 ) -> None:
     live_request: Final[dict[str, object]] = {"prompt": "a kite", "messages": messages}
 
@@ -361,6 +362,45 @@ async def test_a_key_a_guardrail_writes_reaches_the_live_request_when_its_return
 
     written: Final = {key: live_request.get(key) for key in ("prompt", "messages", "guardrail_note")}
     assert written == {"prompt": "a kite", "messages": messages, "guardrail_note": "checked"}
+
+
+class _StampsUserAfterOthersFinish(CustomGuardrail):
+    def __init__(self, stamp: str | None, others_finished: asyncio.Event, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # pyright: ignore[reportArgumentType]  # forwards the guardrail's own keyword arguments
+        self.stamp: Final = stamp
+        self.others_finished: Final = others_finished
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: dict[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        if self.stamp is None:
+            await self.others_finished.wait()
+        else:
+            request_data["user"] = self.stamp  # rebind-ok: a guardrail may write into the request it is given
+            self.others_finished.set()
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+async def test_a_slow_guardrail_that_writes_nothing_keeps_what_a_faster_parallel_guardrail_wrote() -> None:
+    live_request: Final[dict[str, object]] = {
+        "prompt": "a kite",
+        "user": "from-the-client",
+        "messages": [{"role": "user", "content": [{"type": "input_text", "text": "a kite"}]}],
+    }
+    stamped: Final = asyncio.Event()
+    handler: Final = OpenAIImageGenerationHandler()
+
+    await asyncio.gather(
+        handler.process_input_messages(
+            live_request, _StampsUserAfterOthersFinish(None, stamped, guardrail_name="slow", run_in_parallel=True)
+        ),
+        handler.process_input_messages(
+            live_request, _StampsUserAfterOthersFinish("stamped", stamped, guardrail_name="fast", run_in_parallel=True)
+        ),
+    )
+
+    assert live_request["user"] == "stamped"
 
 
 def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
