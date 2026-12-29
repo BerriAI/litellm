@@ -444,9 +444,9 @@ describe("HealthCheckComponent", () => {
       const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
       const alphaButton = () => screen.getAllByTestId("run-health-check-btn")[0];
 
-      const startHungCheck = async (check: string) => {
+      const startHungCheck = async (check: string, hang = () => new Promise(() => {})) => {
         const queryClient = new QueryClient();
-        mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+        mockIndividualModelHealthCheckCall.mockImplementation(hang);
         const view = await renderHealthCheck(props, queryClient);
         if (check === "selected") fireEvent.click(screen.getByTestId("datatable-select-row-id-alpha"));
         const trigger = check === "selected" ? screen.getByTestId("run-health-checks") : alphaButton();
@@ -487,6 +487,52 @@ describe("HealthCheckComponent", () => {
         expect(alphaButton()).toBeDisabled();
       });
 
+      it("shows the last known result again after coming back", async () => {
+        const stored = { status: "healthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": stored } });
+        const hungCheck = await startHungCheck("row");
+        expect(screen.queryByText("healthy")).not.toBeInTheDocument();
+
+        await comeBack("leaving the tab", hungCheck);
+
+        expect(await screen.findByText("healthy")).toBeInTheDocument();
+      });
+
+      it.each(["row", "selected"])("ignores the late answer of a hung %s check that was run again", async (check) => {
+        let failHungCheck = () => {};
+        let finishSecondCheck = () => {};
+        const hungCheck = await startHungCheck(
+          check,
+          () => new Promise((_, reject) => (failHungCheck = () => reject(new Error("late")))),
+        );
+        await comeBack("leaving the tab", hungCheck);
+        mockIndividualModelHealthCheckCall.mockImplementation(
+          () => new Promise((resolve) => (finishSecondCheck = () => resolve({ healthy_count: 1, unhealthy_count: 0 }))),
+        );
+        await userEvent.setup().click(alphaButton());
+
+        await act(async () => failHungCheck());
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+        expect(alphaButton()).toBeDisabled();
+
+        await act(async () => finishSecondCheck());
+        expect(await screen.findByText("healthy")).toBeInTheDocument();
+      });
+
+      it("sorts a running check ahead of an unknown result, whatever its last result was", async () => {
+        const stored = (status: string) => ({ status, checked_at: "2024-01-15T10:00:00Z", error_message: null });
+        mockLatestHealthChecksCall.mockResolvedValue({
+          latest_health_checks: { "id-alpha": stored("unhealthy"), "id-beta": stored("unknown") },
+        });
+        await startHungCheck("row");
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /Health Status/ }));
+
+        await waitFor(() => expect(rowIds()).toEqual(["id-alpha", "id-beta"]));
+      });
+
       it("does not check the model again in a full run after coming back", async () => {
         await comeBack("leaving the tab", await startHungCheck("row"));
 
@@ -505,6 +551,29 @@ describe("HealthCheckComponent", () => {
 
         expect(alphaButton()).toBeDisabled();
       });
+    });
+
+    it("shows the stored results of the second load when two loads overlap and the first one fails", async () => {
+      const queryClient = new QueryClient();
+      const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
+      const stored = { status: "healthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+      let failFirstLoad = () => {};
+      let finishSecondLoad = () => {};
+      mockLatestHealthChecksCall
+        .mockImplementationOnce(() => new Promise((_, reject) => (failFirstLoad = () => reject(new Error("down")))))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishSecondLoad = () => resolve({ latest_health_checks: { "id-alpha": stored } });
+            }),
+        );
+      const view = await renderHealthCheck(props, queryClient);
+      await act(async () => view.rerender(<Harness {...props} modelData={{ data: [makeModel("id-alpha")] }} />));
+
+      await act(async () => failFirstLoad());
+      await act(async () => finishSecondLoad());
+
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
     });
 
     it("keeps a fresh result when stored results requested before it arrive later", async () => {

@@ -176,15 +176,27 @@ const checkedAtOr = (checkedAt: string | null | undefined, fallback: string): st
 const lastSuccessAtOr = (checkData: LatestHealthCheck, fallback: string): string =>
   checkData.status === "healthy" ? checkedAtOr(checkData.checked_at, fallback) : fallback;
 
-const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
-  ...(current ?? { lastCheck: "None" }),
-  status: "checking",
+const startChecking = (current: HealthStatus | undefined, checkId: symbol): HealthStatus => ({
+  ...(current ?? { status: "none", lastCheck: "None" }),
   loading: true,
   canRerun: false,
+  checkId,
 });
 
-const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus =>
-  current && (current.loading || stored.lastCheck === "None") ? current : stored;
+const ifCurrentCheck =
+  (modelId: string, checkId: symbol, update: (statuses: HealthStatusMap) => HealthStatusMap) =>
+  (statuses: HealthStatusMap): HealthStatusMap =>
+    statuses[modelId]?.checkId === checkId ? update(statuses) : statuses;
+
+const mergeStoredStatus = (
+  current: HealthStatus | undefined,
+  stored: HealthStatus,
+  requestedAt: number,
+): HealthStatus => {
+  if (!current) return stored;
+  const wasCheckedSinceRequest = Date.parse(current.lastCheck) > requestedAt;
+  return current.loading || stored.lastCheck === "None" || wasCheckedSinceRequest ? current : stored;
+};
 
 const isBlocking = (status: HealthStatus | undefined): boolean => Boolean(status?.loading && !status.canRerun);
 
@@ -255,7 +267,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     if (!accessToken || !modelData?.data) return;
 
     const initializeHealthStatuses = async () => {
-      const statusesAtStart = getModelHealthStatuses();
+      const requestedAt = Date.now();
       const healthStatusMap: HealthStatusMap = {};
 
       // Initialize all models with default state using model ids
@@ -313,23 +325,26 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         ...Object.fromEntries(
           Object.entries(healthStatusMap).map(([modelId, stored]) => [
             modelId,
-            prev[modelId] === statusesAtStart[modelId] ? mergeStoredStatus(prev[modelId], stored) : prev[modelId],
+            mergeStoredStatus(prev[modelId], stored, requestedAt),
           ]),
         ),
       }));
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData, setModelHealthStatuses, getModelHealthStatuses]);
+  }, [accessToken, modelData, setModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
       if (!accessToken || isBlocking(getModelHealthStatuses()[modelId])) return;
 
+      const checkId = Symbol();
       setModelHealthStatuses((prev) => ({
         ...prev,
-        [modelId]: startChecking(prev[modelId]),
+        [modelId]: startChecking(prev[modelId], checkId),
       }));
+      const setResult = (update: (prev: HealthStatusMap) => HealthStatusMap) =>
+        setModelHealthStatuses(ifCurrentCheck(modelId, checkId, update));
 
       try {
         const response = await individualModelHealthCheckCall(accessToken, modelId);
@@ -339,7 +354,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           const rawError =
             response.unhealthy_endpoints[0]?.error || i18n.t("modelDashboard.healthCheckComponent.healthCheckFailed");
           const errorMessage = extractMeaningfulError(rawError);
-          setModelHealthStatuses((prev) => ({
+          setResult((prev) => ({
             ...prev,
             [modelId]: {
               status: "unhealthy",
@@ -351,7 +366,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             },
           }));
         } else {
-          setModelHealthStatuses((prev) => ({
+          setResult((prev) => ({
             ...prev,
             [modelId]: {
               status: "healthy",
@@ -390,7 +405,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         const currentTime = new Date().toISOString();
         const rawError = error instanceof Error ? error.message : String(error);
         const errorMessage = extractMeaningfulError(rawError);
-        setModelHealthStatuses((prev) => ({
+        setResult((prev) => ({
           ...prev,
           [modelId]: {
             status: "unhealthy",
@@ -431,15 +446,21 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     const statusesAtStart = getModelHealthStatuses();
     const modelsToCheck = requestedModels.filter((modelId) => hasSelection || !statusesAtStart[modelId]?.loading);
 
+    const checkId = Symbol();
     setModelHealthStatuses((prev) => ({
       ...prev,
       ...Object.fromEntries(
-        modelsToCheck.map((modelId) => [modelId, { ...startChecking(prev[modelId]), inFullRun: !hasSelection }]),
+        modelsToCheck.map((modelId) => [
+          modelId,
+          { ...startChecking(prev[modelId], checkId), inFullRun: !hasSelection },
+        ]),
       ),
     }));
 
     const checkModel = async (modelId: string) => {
       if (!accessToken) return;
+      const setResult = (update: (prev: HealthStatusMap) => HealthStatusMap) =>
+        setModelHealthStatuses(ifCurrentCheck(modelId, checkId, update));
 
       try {
         const response = await individualModelHealthCheckCall(accessToken, modelId);
@@ -449,7 +470,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           const rawError =
             response.unhealthy_endpoints[0]?.error || t("modelDashboard.healthCheckComponent.healthCheckFailed");
           const errorMessage = extractMeaningfulError(rawError, t);
-          setModelHealthStatuses((prev) => ({
+          setResult((prev) => ({
             ...prev,
             [modelId]: {
               status: "unhealthy",
@@ -461,7 +482,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             },
           }));
         } else {
-          setModelHealthStatuses((prev) => ({
+          setResult((prev) => ({
             ...prev,
             [modelId]: {
               status: "healthy",
@@ -477,7 +498,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         const currentTime = new Date().toISOString();
         const rawError = error instanceof Error ? error.message : String(error);
         const errorMessage = extractMeaningfulError(rawError, t);
-        setModelHealthStatuses((prev) => ({
+        setResult((prev) => ({
           ...prev,
           [modelId]: {
             status: "unhealthy",
@@ -578,7 +599,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           model_info: model.model_info,
           provider: model.provider,
           litellm_model_name: model.litellm_model_name,
-          health_status: status.status,
+          health_status: isBlocking(status) ? "checking" : status.status,
           last_check: status.lastCheck,
           last_success: status.lastSuccess || "None",
           health_loading: isListingModels || isBlocking(status),
