@@ -79,12 +79,18 @@ class _Automation(BaseModel):
     type: str | None = None
 
 
+def _first_due(automation_type: str | None, run_at: int | None) -> int | None:
+    return run_at if automation_type == _ONE_TIME_AUTOMATION else None
+
+
 class _CreatedAutomation(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     object: str
     target: _Target | None = None
+    type: str | None = None
+    run_at: int | None = None
 
 
 class _InvocationSource(BaseModel):
@@ -125,6 +131,8 @@ class _ListedAutomation(BaseModel):
     id: str
     created_at: int
     created_by: _CreatedBy
+    type: str | None = None
+    run_at: int | None = None
 
     def created_in(self, session_id: str, created_from: int, created_before: float) -> bool:
         return (
@@ -148,6 +156,13 @@ class CreatedAgentsAutomation:
     automation_id: str
     upstream_url: str
     model: str
+    first_due: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCreatedAutomation:
+    automation_id: str
+    first_due: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +265,7 @@ def created_agents_automation(
         automation_id=created.id,
         upstream_url="/".join((f"{parsed_url.scheme}://{parsed_url.netloc}", *prefix)),
         model=agent.model if agent is not None and agent.model else "unknown",
+        first_due=_first_due(created.type, created.run_at),
     )
 
 
@@ -344,7 +360,7 @@ async def agent_created_automations(
     created_from: int,
     created_before: float,
     after: str | None = None,
-) -> tuple[str, ...] | None:
+) -> tuple[AgentCreatedAutomation, ...] | None:
     cursor: Final = "" if after is None else f"&after={quote(after, safe='')}"
     page: Final = await _read_json(
         get,
@@ -361,7 +377,7 @@ async def agent_created_automations(
         )
         return None
     created: Final = tuple(
-        automation.id
+        AgentCreatedAutomation(automation_id=automation.id, first_due=_first_due(automation.type, automation.run_at))
         for automation in page.data
         if automation.created_in(turn_start.session_id, created_from, created_before)
     )
@@ -539,14 +555,15 @@ class OpenAIAgentsAutomationSweep:
             *(
                 self.creators.register(
                     AgentsAutomationCreator(
-                        automation_id=automation_id,
+                        automation_id=automation.automation_id,
                         upstream_url=watch.upstream_url,
                         scope_headers=watch.payer.scope_headers,
                         context=watch.payer.context,
                         key_id=watch.payer.key_id,
-                    )
+                    ),
+                    automation.first_due,
                 )
-                for automation_id in created
+                for automation in created
             )
         )
         await self.watches.forget(watch.watch_id)

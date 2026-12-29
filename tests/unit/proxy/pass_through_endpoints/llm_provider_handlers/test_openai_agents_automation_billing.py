@@ -238,7 +238,7 @@ def _stored_row(data: Mapping[str, object]) -> _CreatorRow:
         upstream_origin=str(data["upstream_origin"]),
         create_context=getattr(data["create_context"], "data"),
         last_invocation_id=None,
-        poll_lease_expires_at=datetime(2026, 12, 25, 12, 44, 1, tzinfo=timezone.utc),
+        poll_lease_expires_at=data["poll_lease_expires_at"],
     )
 
 
@@ -1643,3 +1643,56 @@ async def test_a_manual_run_whose_session_is_gone_bills_nothing_and_never_holds_
 
     assert await proxy.billed() == {}
     assert proxy.creators.rows[AUTOMATION_ID].last_invocation_id == "ainv_manual_1"
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_keeps_updating_its_own_automation_keeps_paying_and_adds_no_payer_history(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(_AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))))
+    await _create_automation(proxy)
+    for minute in range(3):
+        await _relay(
+            proxy,
+            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+            {"name": f"renamed {minute}"},
+            _automation(NEW_SESSION_TARGET),
+            start_time=datetime.fromtimestamp(RUN_CREATED_AT - 300 + minute * 60, tz=timezone.utc),
+        )
+
+    await proxy.sweep().sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_new_1"]["api_key"] == CREATOR_KEY_HASH
+    assert proxy.creators.rows[AUTOMATION_ID].earlier_payers == []
+
+
+@pytest.mark.asyncio
+async def test_a_one_time_automation_is_not_polled_before_its_run_time_unless_a_run_now_wakes_it(
+    local_model_cost_map: None,
+):
+    run_at: Final = RUN_CREATED_AT + 2 * 24 * 60 * 60
+    proxy: Final = _proxy(
+        _AgentsApi(
+            {
+                **_new_session_run_replies((_invocation("ainv_manual_1", NEW_SESSION_ID, manual=True),)),
+                f"{AUTOMATIONS_URL}/{AUTOMATION_ID}": (_automation(NEW_SESSION_TARGET),),
+            }
+        )
+    )
+    await _create_automation(proxy, response_body={**_automation(NEW_SESSION_TARGET), "run_at": run_at})
+
+    await proxy.sweep().sweep()
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=1)).sweep()
+    assert INVOCATIONS_URL not in proxy.api.urls
+    assert proxy.creators.rows[AUTOMATION_ID].poll_lease_expires_at == datetime.fromtimestamp(run_at, tz=timezone.utc)
+
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+        {},
+        _invocation("ainv_manual_1", None, status="queued", manual=True),
+    )
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=1, minutes=1)).sweep()
+
+    assert list(await proxy.billed()) == ["ainv_manual_1"]

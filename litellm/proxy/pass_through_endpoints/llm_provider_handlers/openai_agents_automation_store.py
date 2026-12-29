@@ -116,6 +116,7 @@ class _NewCreatorRow(TypedDict):
     upstream_url: ReadOnly[str]
     upstream_origin: ReadOnly[str]
     create_context: ReadOnly[object]
+    poll_lease_expires_at: ReadOnly[datetime]
 
 
 class _CreatorKey(TypedDict):
@@ -174,7 +175,7 @@ class AgentsAutomationCreatorTable(Protocol):
 
 
 class AgentsAutomationCreatorStore(Protocol):
-    async def register(self, creator: AgentsAutomationCreator) -> None: ...
+    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> None: ...
 
     async def find(self, automation_id: str) -> LeasedAgentsAutomation | None: ...
 
@@ -207,6 +208,12 @@ def _json(data: Mapping[str, object]) -> object:
     from prisma import Json  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
 
     return Json(dict(data))
+
+
+def _same_key(earlier: AgentsAutomationPayer, later: AgentsAutomationPayer) -> bool:
+    if earlier.key_id is not None and later.key_id is not None:
+        return earlier.key_id == later.key_id
+    return earlier.context.metadata.get("user_api_key") == later.context.metadata.get("user_api_key")
 
 
 def _json_list(data: Sequence[object]) -> object:
@@ -252,12 +259,13 @@ class PrismaAgentsAutomationCreatorStore:
     table: Callable[[], AgentsAutomationCreatorTable | None] = _proxy_creator_table
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
-    async def register(self, creator: AgentsAutomationCreator) -> None:
+    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> None:
         new_row: Final = _NewCreatorRow(
             automation_id=creator.automation_id,
             upstream_url=creator.upstream_url,
             upstream_origin=upstream_origin(creator.upstream_url),
             create_context=_stored_payer(creator.payer),
+            poll_lease_expires_at=datetime.fromtimestamp(first_due or 0, tz=timezone.utc),
         )
         await self._query(
             lambda table: table.create_many([new_row], skip_duplicates=True),
@@ -333,7 +341,11 @@ class PrismaAgentsAutomationCreatorStore:
             for earlier in current.creator.earlier_payers
             if earlier.until > changed_at - OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS
         )
-        earlier_payers: Final = (*kept, EarlierPayer(until=changed_at, payer=current.creator.payer))
+        earlier_payers: Final = (
+            kept
+            if _same_key(current.creator.payer, payer)
+            else (*kept, EarlierPayer(until=changed_at, payer=current.creator.payer))
+        )
         await self._query(
             lambda table: table.update_many(
                 data=_Reassigned(

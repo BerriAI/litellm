@@ -505,7 +505,7 @@ class PassThroughEndpointLogging:
         )
         if created is not None:
             await self.agents_automation_creators.register(
-                _creator(created.automation_id, created.upstream_url, calling_key)
+                _creator(created.automation_id, created.upstream_url, calling_key), created.first_due
             )
         if changed is not None:
             await self.agents_automation_creators.reassign(
@@ -618,12 +618,12 @@ class PassThroughEndpointLogging:
     async def record_agent_automations(
         self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, created_from: int, created_before: float
     ) -> None:
-        automation_ids: Final = await agent_created_automations(
-            self.agents_api_get, turn_start, created_from, created_before
-        )
+        created: Final = await agent_created_automations(self.agents_api_get, turn_start, created_from, created_before)
         payer: Final = await self._turn_payer(turn_start, row)
-        for automation_id in automation_ids or ():
-            await self.agents_automation_creators.register(_creator(automation_id, turn_start.base_url, payer))
+        for automation in created or ():
+            await self.agents_automation_creators.register(
+                _creator(automation.automation_id, turn_start.base_url, payer), automation.first_due
+            )
         await self.agents_automation_watches.recheck(
             _watch_id(turn_start, row),
             created_from,
