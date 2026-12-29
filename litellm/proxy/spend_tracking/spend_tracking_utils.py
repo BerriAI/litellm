@@ -3,14 +3,14 @@ import ipaddress
 import os
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, cast, runtime_checkable
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -44,8 +44,10 @@ from litellm.litellm_core_utils.batch_utils import (
     pays_only_its_guardrail,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     get_litellm_metadata_from_kwargs,
+    loads_json_object,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -59,7 +61,9 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
+from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+from litellm.litellm_core_utils.provider_error_fields import map_nested_error_strings as _map_nested_error_strings
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -69,6 +73,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -77,6 +82,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     with_compaction_summary,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -95,7 +101,11 @@ from litellm.types.utils import (
     VectorStoreSearchResponse,
 )
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
-from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX
+from litellm.types.videos.utils import (
+    VIDEO_COST_REQUEST_ID_SUFFIX,
+    VIDEO_STATUS_CALL_TYPES,
+    VIDEO_STATUS_REQUEST_ID_SUFFIX,
+)
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -148,22 +158,25 @@ def _is_cli_session_alias(value: str, key_alias: object) -> bool:
     return value.startswith(f"{CLI_SESSION_KEY_PREFIX}-") and value == key_alias
 
 
-def _is_non_secret_key_value(value: str, *, key_alias: object = None) -> bool:
+def _is_non_secret_key_value(value: str, *, key_alias: object = None, user_id: object = None) -> bool:
     return (
         value in _NON_SECRET_KEY_ALIASES
         or is_valid_sha256_hash(value)
         or _HASHED_JWT_RE.fullmatch(value) is not None
         or _is_cli_session_alias(value, key_alias)
+        or is_own_jwt_session_key(value, user_id)
     )
 
 
-def redact_logged_api_key(value: str | None, *, already_redacted: bool = False, key_alias: object = None) -> str | None:
+def redact_logged_api_key(
+    value: str | None, *, already_redacted: bool = False, key_alias: object = None, user_id: object = None
+) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     stripped: Final = re.sub(r"(?i)^bearer ", "", value)
     if not stripped:
         return None
-    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias):
+    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias, user_id=user_id):
         return stripped
     return hash_token(stripped)
 
@@ -193,6 +206,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "agent_actor_chain",
     )
 )
 
@@ -228,6 +242,11 @@ def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared
 def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     email: Final = metadata.get("user_api_key_user_email")
     return email if isinstance(email, str) and email.strip() else None
+
+
+def _stored_actor_chain(metadata: Mapping[object, object]) -> str | None:
+    chain: Final = metadata.get("agent_actor_chain")
+    return chain if isinstance(chain, str) else None
 
 
 _CUSTOMER_METADATA_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
@@ -280,6 +299,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     azure_spillover: AzureSpillover | None = None,
     used_client_oauth_token: bool | None = None,
     subscription_usage: ClaudeSubscriptionUsage | None = None,
+    no_log: bool = False,
     kubernetes_pod_routing: StandardLoggingKubernetesPodRouting | None = None,
     is_silent_experiment: bool = False,
     route_call_type: str | None = None,
@@ -351,6 +371,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
+        agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,
@@ -369,14 +390,15 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
-    _key_alias: Final = metadata.get("user_api_key_alias")
+    _key_alias: Final = clean_metadata["user_api_key_alias"]
+    _user_id: Final = clean_metadata["user_api_key_user_id"]
     _already_redacted: Final = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == _raw_key
     )
     clean_metadata["user_api_key"] = redact_logged_api_key(
-        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias
+        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias, user_id=_user_id
     )
     clean_metadata["applied_guardrails"] = applied_guardrails
     clean_metadata["batch_models"] = batch_models
@@ -384,10 +406,14 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     clean_metadata["batch_failed_requests"] = batch_failed_requests
     clean_metadata["mcp_tool_call_metadata"] = mcp_tool_call_metadata
     clean_metadata["vector_store_request_metadata"] = _get_vector_store_request_for_spend_logs_payload(
-        vector_store_request_metadata, metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata)
+        vector_store_request_metadata,
+        metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata),
+        no_log=no_log,
     )
     clean_metadata["guardrail_information"] = _sanitize_guardrail_information_for_spend_logs(
-        guardrail_information, metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata)
+        guardrail_information,
+        metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata),
+        no_log=no_log,
     )
     clean_metadata["usage_object"] = usage_object
     clean_metadata["model_map_information"] = model_map_information
@@ -407,6 +433,8 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
         return BATCH_COST_REQUEST_ID_SUFFIX
     if settles_background_response(call_type, metadata, kwargs):
         return BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
+    if call_type in VIDEO_STATUS_CALL_TYPES:
+        return VIDEO_STATUS_REQUEST_ID_SUFFIX
     return ""
 
 
@@ -639,22 +667,58 @@ def _snapshotless_cost_breakdown(  # pyright: ignore[reportUnusedFunction]  # sh
         return None
 
 
+def _prefix_hashes_match_stored_prompt(hashes: Mapping[str, object], prompt_tokens: object) -> bool:
+    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or prompt_tokens < 1:
+        return False
+    block_size: Final = hashes.get("block_size")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        return False
+    hash_ids: Final = as_object_list(hashes.get("hash_ids"))
+    if hash_ids is None:
+        return False
+    return len(hash_ids) == 1 + (prompt_tokens - 1) // block_size and all(isinstance(value, str) for value in hash_ids)
+
+
+def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendLogsPayload:
+    metadata_text: Final = payload["metadata"]
+    if "prefix_block_hashes" not in metadata_text:
+        return payload
+    metadata: Final = loads_json_object(metadata_text)
+    spend_logs_metadata: Final = None if metadata is None else as_str_mapping(metadata.get("spend_logs_metadata"))
+    if metadata is None or spend_logs_metadata is None or "prefix_block_hashes" not in spend_logs_metadata:
+        return payload
+    hashes: Final = as_str_mapping(spend_logs_metadata.get("prefix_block_hashes"))
+    if hashes is not None and (
+        hashes.get("tokenizer_source") != "model"
+        or _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"])
+    ):
+        return payload
+    retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
+    status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
+    retained: Final = {**metadata, "spend_logs_metadata": {**retained_spend, **status}}
+    return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+
+
 def get_logging_payload(
-    kwargs: dict | None,
+    kwargs: dict[str, object] | None,
     response_obj: object,
     start_time: datetime,
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    if kwargs is None:
-        kwargs = {}
+    call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+    payload: Final = _without_incoherent_prefix_block_hashes(
+        legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
+    )
+    return cast(  # cast-ok: the conformed copy has the payload's keys
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
+    )
 
 
 def caller_session_for_accounting(kwargs: Mapping[str, object]) -> str | None:
@@ -730,13 +794,35 @@ async def _query_raw_rows(
     return await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
 
 
+class SpendLogEqualityFilters(NamedTuple):
+    sql: str
+    params: tuple[str, ...]
+
+
+def spend_log_equality_filters(
+    team_id: str | None, customer_id: str | None, first_param: int
+) -> SpendLogEqualityFilters:
+    """Leaves an unset filter out of the SQL, since Postgres keeps planning around a `$n IS NULL OR` it cannot drop."""
+    chosen: Final = tuple(
+        (column, value)
+        for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id))
+        if value is not None
+    )
+    return SpendLogEqualityFilters(
+        sql="".join(f"AND {column} = ${index} " for index, (column, _) in enumerate(chosen, start=first_param)),
+        params=tuple(value for _, value in chosen),
+    )
+
+
 async def get_spend_by_team(
     start_date: dt,
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
-    sql_query: Final = """
+    filters: Final = spend_log_equality_filters(team_id, customer_id, first_param=3)
+    sql_query: Final = f"""
     WITH SpendByModelApiKey AS (
         SELECT
             date_trunc('day', sl."startTime") AS group_by_day,
@@ -754,7 +840,7 @@ async def get_spend_by_team(
         WHERE
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-            AND ($3::text IS NULL OR sl.team_id = $3)
+            {filters.sql}
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -791,7 +877,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, *filters.params)
     if db_response is None:
         return []
 
@@ -1171,11 +1257,12 @@ def _redact_prompt_leaks_in_error_string(text: str) -> str:
 def _sanitize_guardrail_information_for_spend_logs(
     guardrail_information: list[StandardLoggingGuardrailInformation] | None,
     metadata: Mapping[str, object] | None = None,
+    no_log: bool = False,
 ) -> list[StandardLoggingGuardrailInformation] | None:
     """
-    When ``store_prompts_in_spend_logs`` is False, redact prompt-carrying fields
+    When ``store_prompts_in_spend_logs`` is False, blank prompt-carrying fields
     (``guardrail_request``, ``guardrail_response``, ``match_details``,
-    ``classification``) before they land in ``LiteLLM_SpendLogs.metadata``.
+    ``classification``) to ``None`` before they land in ``LiteLLM_SpendLogs.metadata``.
 
     Guardrail hooks may echo the LLM request payload back into
     ``guardrail_response``, and two first-party hooks
@@ -1191,17 +1278,53 @@ def _sanitize_guardrail_information_for_spend_logs(
     here to match OTEL's defensive read pattern; otherwise iteration would
     yield the dict's keys and crash the whole spend-log write.
     """
-    if guardrail_information is None or stores_full_prompts_in_spend_logs(metadata):
+    if guardrail_information is None or (not no_log and stores_full_prompts_in_spend_logs(metadata)):
         return guardrail_information
     entries: Final = [guardrail_information] if isinstance(guardrail_information, dict) else guardrail_information
     return [_redact_prompt_fields_in_guardrail_entry(entry) for entry in entries if isinstance(entry, dict)]
+
+
+def _holds_nothing(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, (str, list, tuple, dict)):
+        return not value
+    return False
+
+
+def _has_text_key(keys: Iterable[object]) -> bool:
+    return any(isinstance(key, str) for key in keys)
+
+
+def _stored_prompt_field(value: object) -> object:
+    """What a prompt-carrying field is stored as when prompts are not stored: the value itself when its
+    JSON form holds nothing, otherwise ``None``.
+
+    The native row builder makes the same choice on the JSON form of the value, where a string of NUL
+    bytes is ``""``, an empty set is ``[]``, and a dict with no string key or a pydantic model with no
+    field is ``{}``. Only those shapes can have an empty form, so only they are checked: a large value
+    is never walked, and a dict stops at its first string key.
+    """
+    if _holds_nothing(value):
+        return value
+    if isinstance(value, str):
+        return None if strip_null_bytes(value) else ""
+    if isinstance(value, set):
+        return None if value else []
+    text_keyed: Final = as_str_mapping(value)
+    if isinstance(value, dict) and text_keyed is not None:
+        return None if _has_text_key(text_keyed) else {}
+    if isinstance(value, BaseModel) and not type(value).model_fields and not value.model_extra:
+        return {}
+    return None
 
 
 def _redact_prompt_fields_in_guardrail_entry(
     entry: StandardLoggingGuardrailInformation,
 ) -> StandardLoggingGuardrailInformation:
     """
-    Replace prompt-carrying fields with the redaction marker. Purely numeric
+    Store ``None`` in place of every prompt-carrying field that holds a value. A field whose JSON
+    form is ``None`` or an empty string, list or dict is stored as that empty form. Purely numeric
     compression stats inside ``guardrail_response`` (e.g. Headroom's
     ``tokens_saved``) cannot carry prompt content, so they are preserved as a
     stats-only dict; spend aggregation reads them via
@@ -1210,7 +1333,7 @@ def _redact_prompt_fields_in_guardrail_entry(
     preserved_stats: Final = numeric_compression_stats(entry)
     redacted: Final[StandardLoggingGuardrailInformation] = {
         **entry,
-        **{key: REDACTED_BY_LITELM_STRING for key in PROMPT_CARRYING_GUARDRAIL_FIELDS if key in entry},
+        **{key: _stored_prompt_field(value) for key, value in entry.items() if key in PROMPT_CARRYING_GUARDRAIL_FIELDS},
     }
     if preserved_stats is None:
         return redacted
@@ -1221,6 +1344,7 @@ def sanitize_error_information_for_spend_logs(
     error_information: StandardLoggingPayloadErrorInformation | None,
     original_exception: BaseException | None = None,
     metadata: Mapping[str, object] | None = None,
+    no_log: bool = False,
 ) -> StandardLoggingPayloadErrorInformation | None:
     """
     Sanitize ``error_information`` before it lands in ``LiteLLM_SpendLogs.metadata``.
@@ -1239,8 +1363,8 @@ def sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    if not isinstance(error_information, Mapping):
+        return error_information
 
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}
@@ -1249,11 +1373,18 @@ def sanitize_error_information_for_spend_logs(
     )
     sanitized = cast(dict, {**persisted})
 
-    if not stores_full_prompts_in_spend_logs(metadata):
+    if no_log or not stores_full_prompts_in_spend_logs(metadata):
         for field in ("error_message", "traceback"):
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            sanitized["provider_specific_fields"] = _map_nested_error_strings(
+                _OBJECT_MAPPING.validate_python(provider_fields),
+                _redact_prompt_leaks_in_error_string,
+                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1332,9 +1463,15 @@ def _masked_ip_text(text: str) -> str:
 
 
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 
@@ -1342,11 +1479,12 @@ def _error_information_without_ip_addresses(error_information: Mapping[object, o
 def _get_vector_store_request_for_spend_logs_payload(
     vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None,
     metadata: Mapping[str, object] | None = None,
+    no_log: bool = False,
 ) -> list[StandardLoggingVectorStoreRequest] | None:
     """
     If user does not want to store prompts and responses, then remove the content from the vector store request metadata
     """
-    if stores_full_prompts_in_spend_logs(metadata):
+    if not no_log and stores_full_prompts_in_spend_logs(metadata):
         return vector_store_request_metadata
 
     if vector_store_request_metadata is None:
@@ -1380,8 +1518,17 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
     return value is False or (isinstance(value, str) and str_to_bool(value) is False)
 
 
+def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if litellm_params is None:
+        return False
+    return (
+        litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
+    ) or is_redacted_no_log_call(litellm_params)
+
+
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:
-    return should_store_prompts_and_responses_in_spend_logs(
+    return not is_no_log_call(kwargs) and should_store_prompts_and_responses_in_spend_logs(
         _SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(get_litellm_metadata_from_kwargs(dict(kwargs)))
     )
 

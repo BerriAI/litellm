@@ -1,3 +1,4 @@
+import contextlib
 import threading
 import uuid
 from collections.abc import Generator, Iterator, Mapping
@@ -36,11 +37,13 @@ _BRIDGED: Final = "openai/gpt-5.3-codex"
 _PROVIDER_KEY: Final = "synthetic-hosted-vllm-key"
 _ANSWER: Final = "scripted answer before the upstream stalls"
 _FALLBACK_ANSWER: Final = "scripted answer from the fallback deployment"
+_REQUEST_ID: Final = "req_scripted_stall"
 _PROMPT: Final = "Keep streaming while the upstream thinks."
 _CHAT_TARGET: Final = "/v1/chat/completions"
 _RESPONSES_TARGET: Final = "/v1/responses"
 _STREAM_TIMEOUT_SECONDS: Final = 1
 _DEPLOYMENT_TIMEOUT_SECONDS: Final = 30
+_CLIENT_PATIENCE_SECONDS: Final = 0.7
 _PAUSE_SECONDS: Final = 3.0
 _ROW_SECONDS: Final = 60
 _HOLD_SECONDS: Final = 2.0 * _ROW_SECONDS
@@ -50,7 +53,15 @@ _EITHER_GROUP_ROWS: Final = 'SELECT status, metadata FROM "LiteLLM_SpendLogs" WH
 _OWNED_PROXY: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 Endpoint = Literal["chat", "responses", "messages"]
-Shape = Literal["prompt", "pause_after_content", "pause_after_role", "stall_before_first", "hold_headers", "fail"]
+Shape = Literal[
+    "prompt",
+    "pause_after_content",
+    "pause_after_role",
+    "stall_before_first",
+    "hold_headers",
+    "end_after_content",
+    "fail",
+]
 
 
 def _stream_parts(target: str, answer: str) -> tuple[bytes, bytes, bytes]:
@@ -61,7 +72,13 @@ def _stream_parts(target: str, answer: str) -> tuple[bytes, bytes, bytes]:
 
 
 def _sse(chunks: tuple[bytes, ...], *, pause: float = 0, gate: threading.Event | None = None) -> Reply:
-    return Reply(content_type="text/event-stream", chunks=chunks, pause_between_chunks=pause, gate_before_first=gate)
+    return Reply(
+        content_type="text/event-stream",
+        chunks=chunks,
+        pause_between_chunks=pause,
+        gate_before_first=gate,
+        headers={"x-request-id": _REQUEST_ID},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +99,8 @@ class _Peer:
                 return _sse((opened, delta, closed))
             case "pause_after_content":
                 return _sse((opened + delta, closed), pause=_PAUSE_SECONDS)
+            case "end_after_content":
+                return _sse((opened + delta,))
             case "pause_after_role":
                 return _sse((opened, delta + closed), pause=_PAUSE_SECONDS)
             case "stall_before_first":
@@ -207,6 +226,44 @@ def test_a_native_responses_stream_that_stalls_past_its_stream_timeout_fails_wit
         observed: Final = (failed["code"], *_logged_failure(gateway, model))
         assert observed == ("request_timeout", "408", "Timeout"), (failed, observed)
         assert _upstream_targets(wire) == (_RESPONSES_TARGET,)
+
+
+@pytest.mark.parametrize(
+    ("shape", "error_class"),
+    (
+        pytest.param("pause_after_content", "Timeout", id="stalls-after-output"),
+        pytest.param("pause_after_role", "Timeout", id="stalls-before-output"),
+        pytest.param("end_after_content", "APIConnectionError", id="ends-early"),
+    ),
+)
+def test_a_broken_native_responses_stream_logs_the_provider_request_id_and_keeps_it_from_the_client(
+    gateway: Gateway, shape: Shape, error_class: str
+) -> None:
+    with _peer(shape) as wire, gateway.scenario() as scenario:
+        model, _ = _deployment(scenario, wire)
+        response: Final = _streamed(gateway, "responses", model)
+        error: Final = _failure_row(gateway, _ROWS, (model,))
+        assert (error["error_class"], error["error_provider_request_id"]) == (error_class, _REQUEST_ID), error
+        assert _REQUEST_ID not in response.text, response.text
+
+
+def test_a_native_responses_stream_the_client_leaves_logs_the_provider_request_id(gateway: Gateway) -> None:
+    with _peer("pause_after_content") as wire, gateway.scenario() as scenario:
+        model, _ = _deployment(scenario, wire)
+        with (
+            contextlib.suppress(httpx.ReadTimeout),
+            gateway.client.stream(
+                "POST",
+                "/v1/responses",
+                json=_body("responses", model, _EXTRA),
+                headers={"Authorization": f"Bearer {gateway.key}"},
+                timeout=_CLIENT_PATIENCE_SECONDS,
+            ) as response,
+        ):
+            assert next(response.iter_lines()), response.status_code
+        rows: Final = eventually(lambda: gateway.rows(_ROWS, (model,)), lambda found: len(found) >= 1, _ROW_SECONDS)
+        error: Final = object_value(object_value(rows[0]["metadata"])["error_information"])
+        assert (error["error_code"], error["error_provider_request_id"]) == ("499", _REQUEST_ID), error
 
 
 def test_a_messages_stream_that_stalls_past_its_stream_timeout_ends_with_a_timeout_error_event_and_logs_it(

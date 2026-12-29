@@ -2,6 +2,7 @@ pub mod active_teams;
 pub mod auth_cache;
 pub mod cache_invalidation;
 mod codec;
+pub mod config_sync;
 pub mod deployment_health;
 mod dual_cache;
 mod error;
@@ -19,6 +20,7 @@ pub mod sensitive_route_pins;
 pub mod spend_counters;
 #[cfg(test)]
 mod test_support;
+pub mod transaction_buffer;
 mod value;
 
 pub use codec::DecodeError;

@@ -33,6 +33,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_config_validation import (
+    CALLBACK_VARS_REDACTED,
     callback_config_error,
     conflicting_callback_var_error,
     conflicting_span_scope_error,
@@ -59,6 +60,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  #
     refresh_cached_team,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.management_helpers.team_secret_manager_settings import team_without_secrets
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.utils import OTEL_DESTINATION_VARS
@@ -69,7 +71,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 
-_CALLBACK_VARS_REDACTED: Final = "***REDACTED***"
+_CALLBACK_VARS_REDACTED: Final = CALLBACK_VARS_REDACTED
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -492,7 +494,7 @@ async def add_team_callbacks(
 
         return {
             "status": "success",
-            "data": new_team_row,
+            "data": team_without_secrets(new_team_row),
         }
 
     except HTTPException as e:

@@ -39,10 +39,6 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/fine-tuning/",
     "/v1/responses",
     "/responses",
-    "/v1/threads",
-    "/threads",
-    "/v1/assistants",
-    "/assistants",
     "/v1/vector_stores",
     "/vector_stores",
     "/v1/indexes",
@@ -86,6 +82,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     # Google data plane (v1beta is the Google AI Studio version)
     "/v1beta/",
     "/interactions",
+    "/v1/interactions",
     # Provider passthrough
     "/anthropic/",
     "/azure/",
@@ -108,7 +105,6 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/langfuse/",
     "/vllm/",
     "/mistral/",
-    "/typesafe/",
     "/openrouter/",
     "/nvidia_nim/",
     "/groq/",
@@ -128,7 +124,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     # Health & ops
     "/health",
     "/metrics",
-    "/watsonx",
+    "/watsonx/",
 )
 
 GATEWAY_EXACT_PATHS: frozenset[str] = frozenset(

@@ -155,7 +155,7 @@ class JinaAIEmbeddingConfig(BaseEmbeddingConfig):
         response_json: Final = _json_body(raw_response)
         ## LOGGING
         logging_obj.post_call(
-            input=input,
+            input=request_data.get("input"),
             api_key=api_key,
             additional_args={"complete_input_dict": request_data},
             original_response=response_json,
@@ -171,7 +171,7 @@ class JinaAIEmbeddingConfig(BaseEmbeddingConfig):
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         default_headers: Final = {
             "Content-Type": "application/json",
         }

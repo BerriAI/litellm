@@ -16,6 +16,7 @@ import litellm
 from litellm import LlmProviders
 from litellm.litellm_core_utils.core_helpers import keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.common_utils import without_text_offsets
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
@@ -44,7 +45,7 @@ def _fake_streamed_model_response(payload: object) -> ModelResponse:
 async def make_call(
     client: AsyncHTTPHandler | None,
     api_base: str,
-    headers: dict[str, str],
+    headers: Mapping[str, object],
     data: str,
     model: str,
     messages: Sequence[object],
@@ -81,7 +82,7 @@ async def make_call(
 def make_sync_call(
     client: HTTPHandler | None,
     api_base: str,
-    headers: dict[str, str],
+    headers: Mapping[str, object],
     data: str,
     model: str,
     messages: Sequence[object],
@@ -230,7 +231,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         self,
         *,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         custom_prompt_dict: dict,
@@ -243,7 +244,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         acompletion: object = None,
         litellm_params: dict[str, object] = {},
         logger_fn: object = None,
-        headers: dict | None = None,
+        headers: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
         timeout: float | httpx.Timeout | None = None,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         custom_endpoint: bool | None = None,
@@ -277,7 +278,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
 
         data: Final = {
             "model": model,
-            "messages": messages,
+            "messages": messages and list(map(without_text_offsets, messages)),
             **optional_params,
             **extra_body,
         }

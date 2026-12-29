@@ -27,13 +27,14 @@ it above.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias, get_args
+from typing import Final, Literal, Protocol, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.reasoning_effort_strength import (
+    DEFAULT_REASONING_EFFORT,
     REASONING_EFFORT_STRENGTH_ORDER,
     ReasoningEffortRounding,
     nearest_declared_reasoning_effort,
@@ -126,11 +127,14 @@ def declared_reasoning_efforts_for_map_key(key: str) -> tuple[str, ...] | None:
 
 
 _ROUNDING_KEY: Final = "reasoning_effort_rounding"
-_DEFAULT_EFFORT: Final = "default"
 _EFFORT_KEY: Final = "effort"
-_LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_ORDER, _DEFAULT_EFFORT))
+_LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_ORDER, DEFAULT_REASONING_EFFORT))
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
 _PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
+_ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
+)
+_ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE: Final = frozenset(("openrouter",))
 
 
 def deployment_reasoning_effort_levels(deployment_model_info: object) -> tuple[str, ...] | None:
@@ -183,6 +187,70 @@ def provider_reads_thinking(thinking: object, *, model: str, custom_llm_provider
     return "thinking" in (get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider) or ())
 
 
+def _cost_map_knows_model(model: str, custom_llm_provider: str) -> bool:
+    try:
+        info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for unmapped models
+        return False
+    return info["key"] in catalog_with_runtime_registrations() or any(
+        flag is not None for flag in (info.get("thinking_on_by_default"), info.get("thinking_always_on"))
+    )
+
+
+def _false_leaves_thinking_on(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: RequestedReasoningEffort,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+) -> bool:
+    if thinking is not False or _requested_level(reasoning_effort) not in (None, "none"):
+        return False
+    deciding_model: Final = (
+        model if base_model is None or _cost_map_knows_model(model, custom_llm_provider) else base_model
+    )
+    return AnthropicModelInfo.thinks_unless_disabled(deciding_model, custom_llm_provider)
+
+
+def _thinking_with_false_resolved(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: RequestedReasoningEffort,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+) -> AnthropicThinkingParam | None:
+    if thinking is not False:
+        return thinking
+    omitting_thinking_keeps_it_on: Final = custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING and (
+        _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
+    )
+    return AnthropicThinkingParam(type="disabled") if omitting_thinking_keeps_it_on else None
+
+
+def _effort_with_false_as_none(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: RequestedReasoningEffort,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    call_sets_provider_reasoning: bool,
+) -> RequestedReasoningEffort:
+    effort_none_turns_thinking_off: Final = (
+        reasoning_effort is None
+        and not call_sets_provider_reasoning
+        and custom_llm_provider in _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE
+        and _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
+    )
+    return "none" if effort_none_turns_thinking_off else reasoning_effort
+
+
 def adaptive_thinking_beside_effort(
     thinking: AnthropicThinkingParam | None,
     effort: object,
@@ -217,7 +285,7 @@ def keeps_effort(requested: RequestedReasoningEffort, resolved: RequestedReasoni
     since the caller asked for the provider's own default in place of the budget's."""
     requested_level: Final = _requested_level(requested)
     return requested_level is not None and (
-        requested_level == _DEFAULT_EFFORT or _requested_level(resolved) is not None
+        requested_level == DEFAULT_REASONING_EFFORT or _requested_level(resolved) is not None
     )
 
 
@@ -236,10 +304,14 @@ def _rounding(value: object) -> ReasoningEffortRounding | None:
             return None
 
 
-def _deployment_rounding(deployment_model_info: object) -> ReasoningEffortRounding:
+def configured_reasoning_effort_rounding() -> ReasoningEffortRounding:
+    return _rounding(litellm.reasoning_effort_rounding) or "up"
+
+
+def deployment_reasoning_effort_rounding(deployment_model_info: object) -> ReasoningEffortRounding:
     own_info: Final = as_str_mapping(deployment_model_info)
     own: Final = _rounding(own_info.get(_ROUNDING_KEY)) if own_info is not None else None
-    return own or _rounding(litellm.reasoning_effort_rounding) or "up"
+    return own or configured_reasoning_effort_rounding()
 
 
 def _requested_level(requested: object) -> str | None:
@@ -268,6 +340,12 @@ def model_group_from_metadata(*metadata: object) -> str | None:
     return next((group for group in groups if isinstance(group, str)), None)
 
 
+class RemapLogger(Protocol):
+    def warning(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None: ...
+
+    def info(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentReasoningEffort:
     value: RequestedReasoningEffort
@@ -282,6 +360,7 @@ def resolve_deployment_reasoning_effort(
     deployment_model_info: object,
     model_group: str | None,
     drop_params: bool,
+    remap_logger: RemapLogger = verbose_logger,
 ) -> DeploymentReasoningEffort:
     requested_level: Final = _requested_level(requested)
     unchanged: Final = DeploymentReasoningEffort(value=requested, deployment_accepts_effort=False)
@@ -290,10 +369,10 @@ def resolve_deployment_reasoning_effort(
     declared: Final = deployment_reasoning_effort_levels(deployment_model_info)
     if declared is None:
         return unchanged
-    rounding: Final = _deployment_rounding(deployment_model_info)
+    rounding: Final = deployment_reasoning_effort_rounding(deployment_model_info)
     rounded_level: Final = (
         None
-        if requested_level == _DEFAULT_EFFORT
+        if requested_level == DEFAULT_REASONING_EFFORT
         else nearest_declared_reasoning_effort(requested_level, declared, rounding)
     )
     sent_level: Final = None if drop_params and rounded_level not in declared else rounded_level
@@ -301,6 +380,7 @@ def resolve_deployment_reasoning_effort(
     if sent_level == requested_level:
         return DeploymentReasoningEffort(value=requested, deployment_accepts_effort=deployment_accepts_effort)
     _log_remap(
+        remap_logger,
         requested_level=requested_level,
         sent_level=sent_level,
         rounding=rounding,
@@ -322,14 +402,17 @@ class ChatReasoning:
 
 def resolve_chat_reasoning(
     reasoning_effort: RequestedReasoningEffort,
-    thinking: AnthropicThinkingParam | None,
+    requested_thinking: AnthropicThinkingParam | Literal[False] | None,
     output_config: Mapping[str, object] | None,
     *,
     model: str,
+    base_model: str | None = None,
     custom_llm_provider: str,
     deployment_model_info: object,
     model_group: str | None,
     drop_params: bool,
+    call_sets_provider_reasoning: bool = False,
+    remap_logger: RemapLogger = verbose_logger,
 ) -> ChatReasoning:
     def resolve(requested: RequestedReasoningEffort) -> DeploymentReasoningEffort:
         return resolve_deployment_reasoning_effort(
@@ -339,9 +422,27 @@ def resolve_chat_reasoning(
             deployment_model_info=deployment_model_info,
             model_group=model_group,
             drop_params=drop_params,
+            remap_logger=remap_logger,
         )
 
-    explicit: Final = resolve(reasoning_effort)
+    thinking_base_model: Final = base_model or None
+    thinking: Final = _thinking_with_false_resolved(
+        requested_thinking,
+        reasoning_effort,
+        model=model,
+        base_model=thinking_base_model,
+        custom_llm_provider=custom_llm_provider,
+    )
+    explicit: Final = resolve(
+        _effort_with_false_as_none(
+            requested_thinking,
+            reasoning_effort,
+            model=model,
+            base_model=thinking_base_model,
+            custom_llm_provider=custom_llm_provider,
+            call_sets_provider_reasoning=call_sets_provider_reasoning,
+        )
+    )
     output: Final = resolve(output_config).value
     if thinking is None or deployment_reasoning_effort_levels(deployment_model_info) is None:
         return ChatReasoning(effort=explicit, thinking=thinking, output_config=output)
@@ -372,7 +473,7 @@ def resolve_chat_reasoning(
             thinking=None,
             output_config=output,
         )
-    if _requested_level(reasoning_effort if explicit_kept else output_config) != _DEFAULT_EFFORT:
+    if _requested_level(reasoning_effort if explicit_kept else output_config) != DEFAULT_REASONING_EFFORT:
         return ChatReasoning(effort=explicit, thinking=thinking, output_config=output)
     return ChatReasoning(
         effort=explicit,
@@ -390,6 +491,7 @@ def _provider_model(model: str, custom_llm_provider: str | None) -> str:
 
 
 def _log_remap(
+    logger: RemapLogger,
     *,
     requested_level: str,
     sent_level: str | None,
@@ -417,8 +519,8 @@ def _log_remap(
             "reasoning_effort_rounding": rounding,
         }
     )
-    if sent_level is None and requested_level != _DEFAULT_EFFORT:
-        verbose_logger.warning(
+    if sent_level is None and requested_level != DEFAULT_REASONING_EFFORT:
+        logger.warning(
             "Dropping reasoning level %s (drop_params=True) for deployment %s, model group %s, model %s because its "
             "model_info.reasoning_effort_levels does not list that level. List every level the deployment supports.",
             logged_requested_level,
@@ -428,7 +530,7 @@ def _log_remap(
             extra=extra,
         )
         return
-    verbose_logger.info(
+    logger.info(
         "reasoning_effort %s sent as %s (rounding %s) to deployment %s, model group %s, model %s",
         logged_requested_level,
         logged_sent_level,
@@ -496,10 +598,32 @@ def gpt_5_row_refuses_reasoning_effort(
     return declared is not None and level not in declared
 
 
+_ANTHROPIC_THINKING_PROVIDERS: Final = frozenset(
+    (
+        "anthropic",
+        "anthropic_google_cloud",
+        "azure_ai",
+        "bedrock",
+        "bedrock_converse",
+        "bedrock_mantle",
+        "databricks",
+        "vertex_ai-anthropic_models",
+    )
+)
+
+
 def _supports_none_reasoning_effort(model_info: Mapping[str, object], flag: object) -> bool:
     """Opt-in only where a request path refuses the level. AzureOpenAIGPT5Config raises
     UnsupportedParamsError on reasoning_effort='none' without an explicit true, and it is selected
-    only for the gpt-5 family, so every other azure deployment keeps the opt-out default."""
+    only for the gpt-5 family, so every other azure deployment keeps the opt-out default. A model
+    that always thinks refuses the level too where LiteLLM maps it to Anthropic's thinking param,
+    unless it can fall back to between-tools thinking. Gateways that take the level as is keep it."""
+    if (
+        model_info.get("thinking_always_on") is True
+        and model_info.get("supports_between_tools_thinking") is not True
+        and model_info.get("litellm_provider") in _ANTHROPIC_THINKING_PROVIDERS
+    ):
+        return flag is True
     if model_info.get("litellm_provider") != "azure":
         return flag is not False
 

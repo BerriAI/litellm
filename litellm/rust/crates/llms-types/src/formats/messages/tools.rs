@@ -566,7 +566,7 @@ pub enum MessagesToolParam {
 #[cfg(test)]
 mod tests {
     use crate::formats::messages::{
-        AdvisorTool, AdvisorToolName, CacheControl, UrlSourceToolReference,
+        AdvisorTool, AdvisorToolName, CacheControl, CacheTtl, UrlSourceToolReference,
     };
     use serde_json::Map;
 
@@ -819,7 +819,7 @@ mod tests {
     #[case::text_editor_20250429(
         json!({"type":"text_editor_20250429","name":"str_replace_based_edit_tool","cache_control":{"type":"ephemeral","ttl":"1h"}}),
         BuiltinMessagesTool::TextEditor20250429(ClientTool {
-            cache_control: Some(cache_control("ephemeral", "1h")),
+            cache_control: Some(cache_control("ephemeral", CacheTtl::OneHour)),
             ..client_tool(StrReplaceBasedEditToolName::StrReplaceBasedEditTool)
         })
     )]
@@ -1045,7 +1045,7 @@ mod tests {
             model: String::from("claude-opus-5-5"),
             allowed_callers: None,
             cache_control: None,
-            caching: Some(cache_control("ephemeral", "5m")),
+            caching: Some(cache_control("ephemeral", CacheTtl::FiveMinutes)),
             defer_loading: None,
             max_tokens: Some(2048),
             max_uses: None,
@@ -1223,10 +1223,12 @@ mod tests {
         }
     }
 
-    fn cache_control(cache_type: &str, ttl: &str) -> CacheControl {
+    fn cache_control(cache_type: &str, ttl: CacheTtl) -> CacheControl {
         CacheControl {
-            cache_type: Some(String::from(cache_type)),
-            ttl: Some(crate::recognized::Recognized::Known(String::from(ttl))),
+            cache_type: Some(crate::recognized::Recognized::Known(String::from(
+                cache_type,
+            ))),
+            ttl: Some(crate::recognized::Recognized::Known(ttl)),
             ..CacheControl::default()
         }
     }

@@ -16,11 +16,17 @@ class ChildSpec:
 
 
 def python_spec(
-    platform: Platform, command: Sequence[str], private: PlatformListener, server: PythonServer
+    platform: Platform,
+    command: Sequence[str],
+    private: PlatformListener,
+    server: PythonServer,
+    prometheus_multiproc_dir: str | None = None,
 ) -> ChildSpec:
     return ChildSpec(
         argv=(*command, "--port", str(private.port)),
-        env_overrides=supervised_environment(Supervised(private.listener, server.trusted_proxies)),
+        env_overrides=supervised_environment(
+            Supervised(private.listener, server.trusted_proxies, prometheus_multiproc_dir)
+        ),
         spawn=platform.spawn_options(private.pass_fds),
     )
 

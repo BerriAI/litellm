@@ -10,7 +10,7 @@ import {
 } from "@/data/compliancePrompts";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { useTerminology } from "@/contexts/TerminologyContext";
-import { getGuardrailsList, testPoliciesAndGuardrails } from "@/components/networking";
+import { testPoliciesAndGuardrails } from "@/components/networking";
 import PolicySelector, { getPolicyOptionEntries } from "@/components/policies/PolicySelector";
 import { Policy } from "@/components/policies/types";
 import { makeOpenAIChatCompletionRequest } from "@/components/llm_calls/chat_completion";
@@ -52,6 +52,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import Papa from "papaparse";
 import { Trans, useTranslation } from "react-i18next";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 const CATEGORY_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   lock: Lock,
@@ -157,7 +158,11 @@ export default function ComplianceUI({
   const frameworks = getFrameworks(term);
 
   const [policyValueToLabel, setPolicyValueToLabel] = useState<Map<string, string>>(new Map());
-  const [guardrailOptions, setGuardrailOptions] = useState<GuardrailOption[]>([]);
+  const guardrailOptions: GuardrailOption[] = useGuardrailList(accessToken).names.map((name) => ({
+    id: name,
+    name,
+    type: "litellm_content_filter",
+  }));
   const [selectedPolicies, setSelectedPolicies] = useState<string[]>([]);
   const [selectedGuardrails, setSelectedGuardrails] = useState<string[]>([]);
   const [showGuardrailDropdown, setShowGuardrailDropdown] = useState(false);
@@ -189,25 +194,6 @@ export default function ComplianceUI({
     const entries = getPolicyOptionEntries(policies);
     setPolicyValueToLabel(new Map(entries.map((e) => [e.value, e.label])));
   }, []);
-
-  useEffect(() => {
-    if (!accessToken) return;
-    const fetchGuardrails = async () => {
-      try {
-        const guardrailsRes = await getGuardrailsList(accessToken).catch(() => ({ guardrails: [] }));
-        setGuardrailOptions(
-          (guardrailsRes.guardrails || []).map((g: { guardrail_name: string }) => ({
-            id: g.guardrail_name,
-            name: g.guardrail_name,
-            type: "litellm_content_filter",
-          })),
-        );
-      } catch {
-        setGuardrailOptions([]);
-      }
-    };
-    fetchGuardrails();
-  }, [accessToken]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -953,7 +939,7 @@ export default function ComplianceUI({
                       }}
                       className={`flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-sm transition-colors ${showCsvUpload ? "bg-info/10 text-info" : "text-muted-foreground hover:bg-accent"}`}
                     >
-                      <Upload className="w-3 h-3" /> {t("playground.compliance.library.csv")}
+                      <Upload className="w-3 h-3" /> CSV
                     </button>
                   </div>
                 </div>

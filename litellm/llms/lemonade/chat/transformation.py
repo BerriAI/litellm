@@ -11,7 +11,13 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import (
+    RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.model_cost_table import AnsweredLate, FailedLookup, LookupUnanswered
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -28,6 +34,12 @@ _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _OPAQUE_VALUE: Final = TypeAdapter(object)
+_MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
+    RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
+_MODEL_INFO_ANSWERS: Final = AnsweredLate[Mapping[str, object] | FailedLookup[Mapping[str, object]]](
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS
+)
 
 
 class _JsonResponse(Protocol):
@@ -59,7 +71,7 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
         self,
         repeat_penalty: float | None = None,
         functions: Sequence[object] | None = None,
-        logit_bias: dict | None = None,
+        logit_bias: Mapping[str, object] | None = None,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         n: int | None = None,
@@ -68,7 +80,7 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
         temperature: int | None = None,
         top_p: int | None = None,
         top_k: int | None = None,
-        response_format: dict | None = None,
+        response_format: Mapping[str, object] | None = None,
         tools: Sequence[object] | None = None,
     ) -> None:
         locals_: Final[Mapping[str, object]] = dict(locals())
@@ -139,7 +151,7 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
         return None
 
     @staticmethod
-    def _get_provider_specific_entry(model_info: Mapping[str, object]) -> dict:
+    def _get_provider_specific_entry(model_info: Mapping[str, object]) -> dict[str, object]:
         provider_specific_entry = model_info.get("provider_specific_entry")
         if not isinstance(provider_specific_entry, dict):
             provider_specific_entry = {}
@@ -187,22 +199,43 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, object]:
+        looked_up: Final = self.look_up_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
+
+    def look_up_model_info(
+        self,
+        model: str,
+        api_base: str | None = None,
+        api_key: str | None = None,
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         if model.startswith("lemonade/"):
             model = model.split("/", 1)[1]
 
         api_base, api_key = self._get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
-        encoded_model: Final = quote(model, safe="")
+        server_api_base: Final = str(api_base).rstrip("/").removesuffix("/chat/completions")
+        try:
+            return _MODEL_INFO_ANSWERS.result(
+                (model, server_api_base, api_key),
+                lambda: self._ask_server_for_model_info(model, server_api_base, api_key),
+            )
+        except LookupUnanswered:
+            verbose_logger.debug("LemonadeError: Model info is still being looked up.")
+            return FailedLookup(self._get_default_model_info(model))
 
+    def _ask_server_for_model_info(
+        self, model: str, server_api_base: str, api_key: str | None
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         try:
             response: Final = litellm.module_level_client.get(
-                url=join_api_base(str(api_base), f"models/{encoded_model}"),
+                url=join_api_base(server_api_base, f"models/{quote(model, safe='')}"),
                 headers=self._get_auth_headers(api_key),
+                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
             model_info: Final = _json_body(response)
         except Exception:
             verbose_logger.debug("LemonadeError: Could not get model info.")
-            return self._get_default_model_info(model)
+            return FailedLookup(self._get_default_model_info(model))
 
         model_info_fields: Final = _JSON_DICT.validate_python(model_info)
         max_input_tokens: Final = self._get_context_window(model_info_fields)

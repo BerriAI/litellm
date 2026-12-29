@@ -12,6 +12,7 @@ from litellm._logging import (
     trace_id_var,
     verbose_logger,
 )
+from litellm._logging_facilities import hold_to_proxy_filters
 from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
 from litellm.litellm_core_utils.secret_redaction import (
     _python_redact_internal_details,
@@ -94,6 +95,27 @@ def test_native_records_reach_the_logger_rust_names(caplog: pytest.LogCaptureFix
     ]
 
 
+def test_native_database_lines_stay_on_the_sdk_logger_until_the_database_facility_has_a_level(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database: Final = ("LiteLLM Proxy.database",)
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert logger.context(database)[1] == (logging.WARNING,)
+        logger.emit(database[0], logging.WARNING, "unset", "writer.rs", 1, "litellm_spend_log_writer", {}, ("", ""))
+        hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=False)
+        try:
+            with caplog.at_level(logging.DEBUG, logger=database[0]):
+                assert logger.context(database)[1] == (logging.DEBUG,)
+                logger.emit(database[0], logging.DEBUG, "set", "writer.rs", 2, "litellm_spend_log_writer", {}, ("", ""))
+        finally:
+            hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=True)
+
+    assert [(record.name, record.getMessage()) for record in caplog.records] == [
+        ("LiteLLM", "unset"),
+        ("LiteLLM Proxy.database", "set"),
+    ]
+
+
 def test_native_redis_timeouts_share_the_redis_py_timeout_throttle(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -144,9 +166,9 @@ def test_native_redis_timeouts_share_the_redis_py_timeout_throttle(
     ),
 )
 def test_native_credential_patterns_match_python(text: str) -> None:
-    from litellm.rust_bridge._native import NativeDiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
-    processor: Final = NativeDiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
+    processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
     assert processor.redact_text(text) == python_redact_string(text)
     assert processor.redact_structured_text("api_key", "secret123") == python_redact_structured_value(
         "api_key", "secret123"
@@ -154,21 +176,21 @@ def test_native_credential_patterns_match_python(text: str) -> None:
 
 
 def test_native_client_redaction_matches_python() -> None:
-    from litellm.rust_bridge._native import NativeDiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
     text: Final = "error at /etc/secrets/config on db.internal\nTraceback (most recent call last):\nsecret"
-    processor: Final = NativeDiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
+    processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
     assert processor.redact_client_message(text) == _python_redact_internal_details(text)
 
 
 def test_native_diagnostic_batch_matches_python() -> None:
-    from litellm.rust_bridge._native import NativeDiagnosticProcessor
+    from litellm.rust_bridge._rust import DiagnosticProcessor
 
     message: Final = "é" * 110 + "sk-" + "q" * 48 + "界" * 1000
     exception: Final = "document=" + "Q" * 200
     stack: Final = "api_key=secret123"
     leaves: Final = (("api_key", "secret123"), (None, "safe"))
-    processor: Final = NativeDiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
+    processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
     rust: Final = processor.process_diagnostic(message, exception, stack, leaves, (True, 20, 500))
     python: Final = _python_process_diagnostic(message, exception, stack, leaves, True, 20, 500)
 

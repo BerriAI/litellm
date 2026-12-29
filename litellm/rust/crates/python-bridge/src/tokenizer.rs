@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use litellm_error::Report;
-use litellm_host_python::{enter_native, release_gil};
+use litellm_host_python::{enter_rust, release_gil};
 #[cfg(feature = "fast")]
 use litellm_token_counter::fast::{FastCounter, FastTokenizer};
 use litellm_token_counter::{Error, TextCodec};
@@ -46,7 +46,7 @@ const HOST_MODULE: &str = "litellm.rust_bridge.host.tokenizers";
 
 #[cfg(feature = "tiktoken")]
 pub(crate) fn load_tiktoken(py: Python<'_>, encoding: &str) -> PyResult<TiktokenTokenizer> {
-    enter_native()?;
+    enter_rust()?;
     let resources: std::path::PathBuf = PyModule::import(py, HOST_MODULE)?
         .getattr("tiktoken_resource_dir")?
         .call0()?
@@ -153,7 +153,7 @@ impl Codec {
 
 /// The loaded model is shared: `TokenCounter::from_tokenizer` counts with the same parse,
 /// and the opt-in count-only counter is derived from it once, on first use.
-#[pyclass(frozen, module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, module = "litellm.rust_bridge._rust")]
 pub(crate) struct Tokenizer {
     inner: Arc<Codec>,
     #[cfg(feature = "fast")]
@@ -180,7 +180,7 @@ impl Tokenizer {
     fn from_json(py: Python<'_>, tokenizer_json: &str) -> PyResult<Self> {
         #[cfg(feature = "huggingface")]
         {
-            enter_native()?;
+            enter_rust()?;
             let tokenizer = release_gil(py, || HuggingFaceTokenizer::from_json(tokenizer_json))
                 .map_err(|error| token_count_error_to_pyerr(error.into()))?;
             Ok(Self::new(Codec::HuggingFace(tokenizer)))
@@ -202,7 +202,7 @@ impl Tokenizer {
     ) -> PyResult<Self> {
         #[cfg(feature = "huggingface")]
         {
-            enter_native()?;
+            enter_rust()?;
             let path: String = PyModule::import(py, HOST_MODULE)?
                 .getattr("download_tokenizer")?
                 .call1((identifier, revision, token))?
@@ -219,21 +219,21 @@ impl Tokenizer {
     }
 
     fn encode(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<Vec<u32>> {
-        enter_native()?;
+        enter_rust()?;
         let text = self.text(text)?;
         release_gil(py, || self.inner.codec().encode(&text)).map_err(token_count_error_to_pyerr)
     }
 
     #[pyo3(signature = (ids, skip_special_tokens = true))]
     fn decode(&self, py: Python<'_>, ids: Vec<u32>, skip_special_tokens: bool) -> PyResult<String> {
-        enter_native()?;
+        enter_rust()?;
         release_gil(py, || self.inner.codec().decode(&ids, skip_special_tokens))
             .map_err(token_count_error_to_pyerr)
     }
 
     #[pyo3(signature = (text, fast = false))]
     fn count(&self, py: Python<'_>, text: &Bound<'_, PyString>, fast: bool) -> PyResult<usize> {
-        enter_native()?;
+        enter_rust()?;
         let text = self.text(text)?;
         let counter = self.counter(py, fast);
         release_gil(py, || {
@@ -256,7 +256,7 @@ impl Tokenizer {
         text: &Bound<'_, PyString>,
         allowed: Vec<String>,
     ) -> PyResult<Vec<u32>> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.tiktoken()?;
         encode_allowing(py, tokenizer, &self.text(text)?, &allowed)
     }
@@ -268,7 +268,7 @@ impl Tokenizer {
         text: &Bound<'_, PyString>,
         allowed: Vec<String>,
     ) -> PyResult<Vec<u32>> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.tiktoken()?;
         encode_allowing(py, tokenizer, &text.to_cow()?, &allowed)
     }
@@ -281,7 +281,7 @@ impl Tokenizer {
         text: &Bound<'_, PyString>,
         allowed: Vec<String>,
     ) -> PyResult<(Vec<u32>, Vec<Vec<u32>>)> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.tiktoken()?;
         let text = text.to_cow()?;
         Ok(release_gil(py, || {
@@ -334,7 +334,7 @@ impl Tokenizer {
 
     #[cfg(feature = "tiktoken")]
     fn decode_bytes<'py>(&self, py: Python<'py>, ids: Vec<u32>) -> PyResult<Bound<'py, PyBytes>> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.tiktoken()?;
         let bytes = release_gil(py, || tokenizer.decode_bytes(&ids))
             .map_err(|error| TokenizerError::DecodeBytes(error.into()))?;
@@ -354,7 +354,7 @@ impl Tokenizer {
         add_special_tokens: bool,
         fast: bool,
     ) -> PyResult<HuggingFaceEncoding> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.huggingface()?;
         let sequence = sequence.input(is_pretokenized)?;
         let input = match pair {
@@ -378,7 +378,7 @@ impl Tokenizer {
         add_special_tokens: bool,
         fast: bool,
     ) -> PyResult<Vec<HuggingFaceEncoding>> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.huggingface()?;
         let inputs = inputs
             .into_iter()
@@ -405,7 +405,7 @@ impl Tokenizer {
     #[cfg(feature = "huggingface")]
     #[pyo3(signature = (pretty = false))]
     fn to_json(&self, py: Python<'_>, pretty: bool) -> PyResult<String> {
-        enter_native()?;
+        enter_rust()?;
         let tokenizer = self.huggingface()?;
         release_gil(py, || tokenizer.to_json(pretty))
             .map_err(|error| token_count_error_to_pyerr(Error::from(error)))
@@ -641,7 +641,7 @@ fn direction<T>(value: &str, left: T, right: T, what: &'static str) -> PyResult<
 /// `tokenizers.Encoding`, mutable like the original: `pad`, `truncate` and `set_sequence_id`
 /// change it in place.
 #[cfg(feature = "huggingface")]
-#[pyclass(module = "litellm.rust_bridge._native")]
+#[pyclass(module = "litellm.rust_bridge._rust")]
 pub(crate) struct HuggingFaceEncoding {
     inner: Encoding,
 }

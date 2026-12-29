@@ -5,12 +5,11 @@ from datetime import datetime
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Protocol, get_type_hints
+from typing import Annotated, Final, Protocol, get_type_hints
 
 import anyio
-import orjson
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
-from fastapi.responses import ORJSONResponse
+import meteorjson
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import TypeAdapter
 
 import litellm
@@ -31,22 +30,21 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
+    await_llm_call_cancelling_on_disconnect,
     create_response,
     hierarchical_router_settings_updates,
-    log_llm_api_exception,
     resolve_litellm_call_id,
+    response_cost_with_failed_attempts,
+    stream_response_cost_header_value,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
+    dispatches_url_model,
     numeric_form_fields,
+    read_json_route_body,
     resolve_inference_model,
 )
-from litellm.proxy.common_utils.openai_error_payload import (
-    error_status_code,
-    litellm_call_id_headers,
-    openai_error_param,
-    openai_error_type,
-)
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
@@ -54,13 +52,15 @@ from litellm.types.utils import CallTypes, ImageResponse
 
 router: Final = APIRouter()
 _IMAGE_GENERATION_MODEL_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 IMAGE_EDIT_NUMERIC_FORM_FIELDS: Final = numeric_form_fields(get_type_hints(ImageEditRequestParams))
 IMAGE_EDIT_OPTIONAL_FIELD_DEFAULTS: Final = MappingProxyType({"prompt": None, "image": None})
 
 IMAGE_ARRAY_FIELD: Final = "image[]"
 MASK_ARRAY_FIELD: Final = "mask[]"
-BRACKETED_FILE_FIELDS: Final = frozenset({IMAGE_ARRAY_FIELD, MASK_ARRAY_FIELD})
+MARKUP_ARRAY_FIELD: Final = "markup[]"
+BRACKETED_FILE_FIELDS: Final = frozenset({IMAGE_ARRAY_FIELD, MASK_ARRAY_FIELD, MARKUP_ARRAY_FIELD})
 
 
 class _PostCallSuccessHook(Protocol):
@@ -160,21 +160,22 @@ async def batch_to_bytesio(
 @router.post(
     "/v1/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )
 @router.post(
     "/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )
 @router.post(
     "/openai/deployments/{model:path}/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "image_generation", group_alias="ignored")
 async def image_generation(
     request: Request,
     fastapi_response: Response,
@@ -195,9 +196,9 @@ async def image_generation(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        body: Final = await request.body()
-        data = orjson.loads(body) | data
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
+        body: Final = await read_json_route_body(request)
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -274,12 +275,18 @@ async def image_generation(
             user_model=user_model,
             user_api_key_dict=user_api_key_dict,
         )
-        generated: Final = await llm_call
+        generated: Final = (
+            await await_llm_call_cancelling_on_disconnect(request, asyncio.ensure_future(llm_call))
+            if streams
+            else await llm_call
+        )
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
 
-        async def response_headers(served: object) -> dict[str, str]:
+        request_logging_obj: Final = _REQUEST_FIELDS.validate_python(data).get("litellm_logging_obj")
+
+        async def response_headers(served: object, *, streamed: bool) -> dict[str, str]:
             hidden_params: Final = getattr(served, "_hidden_params", {}) or {}
             # Call response headers hook (matches base_process_llm_request behavior)
             callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -295,7 +302,13 @@ async def image_generation(
                     cache_key=hidden_params.get("cache_key", None) or "",
                     api_base=hidden_params.get("api_base", None) or "",
                     version=version,
-                    response_cost=hidden_params.get("response_cost", None) or "",
+                    response_cost=(
+                        stream_response_cost_header_value(
+                            isinstance(served, ImageResponse), hidden_params, request_logging_obj
+                        )
+                        if streamed
+                        else response_cost_with_failed_attempts(hidden_params.get("response_cost"), request_logging_obj)
+                    ),
                     model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
                     call_id=hidden_params.get("litellm_call_id", None) or "",
                     request_data=data,
@@ -313,7 +326,7 @@ async def image_generation(
                     event_prefix="image_generation",
                 ),
                 media_type="text/event-stream",
-                headers=await response_headers(generated),
+                headers=await response_headers(generated, streamed=True),
                 request=request,
                 general_settings=general_settings,
             )
@@ -323,35 +336,18 @@ async def image_generation(
             data=data, user_api_key_dict=user_api_key_dict, response=generated
         )
 
-        fastapi_response.headers.update(await response_headers(response))
+        fastapi_response.headers.update(await response_headers(response, streamed=False))
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        raise await ProxyBaseLLMRequestProcessing(
+            data=data, route_type=CallTypes.aimage_generation.value
+        ).handle_llm_api_exception(
+            e=e,
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=data,
-            dispatched_call_type=CallTypes.aimage_generation.value,
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
         )
-        log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e)),
-                type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
-                param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
-                code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
-            )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=openai_error_type(e, error_status_code(e, 500)),
-                param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
-                openai_code=getattr(e, "code", None),
-                code=error_status_code(e, 500),
-            )
 
 
 @router.post(
@@ -367,17 +363,20 @@ async def image_generation(
 @router.post(
     "/openai/deployments/{model:path}/images/edits",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "image_edit", group_alias="applied")
 async def image_edit_api(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    image: list[UploadFile] | None = File(None),
-    image_array: list[UploadFile] | None = File(None, alias=IMAGE_ARRAY_FIELD),
-    mask: list[UploadFile] | None = File(None),
-    mask_array: list[UploadFile] | None = File(None, alias=MASK_ARRAY_FIELD),
+    image: Annotated[Sequence[UploadFile] | None, File()] = None,
+    image_array: Annotated[Sequence[UploadFile] | None, File(alias=IMAGE_ARRAY_FIELD)] = None,
+    mask: Annotated[Sequence[UploadFile] | None, File()] = None,
+    mask_array: Annotated[Sequence[UploadFile] | None, File(alias=MASK_ARRAY_FIELD)] = None,
+    markup: Annotated[Sequence[UploadFile] | None, File()] = None,
+    markup_array: Annotated[Sequence[UploadFile] | None, File(alias=MARKUP_ARRAY_FIELD)] = None,
     model: str | None = None,
 ):
     """
@@ -397,10 +396,8 @@ async def image_edit_api(
         raise HTTPException(status_code=422, detail="Cannot specify both 'image' and 'image[]'")
     if mask is not None and mask_array is not None:
         raise HTTPException(status_code=422, detail="Cannot specify both 'mask' and 'mask[]'")
-    if image is None and image_array is not None:
-        image = image_array
-    if mask is None and mask_array is not None:
-        mask = mask_array
+    if markup is not None and markup_array is not None:
+        raise HTTPException(status_code=422, detail="Cannot specify both 'markup' and 'markup[]'")
 
     # if image is None:
     #     raise HTTPException(status_code=422, detail="Field required: image")
@@ -435,14 +432,17 @@ async def image_edit_api(
     }
     if "stream" in data:
         data["stream"] = image_stream_requested(data["stream"])
-    image_files: Final = await batch_to_bytesio(image)
-    mask_files: Final = await batch_to_bytesio(mask)
+    image_files: Final = await batch_to_bytesio(image if image is not None else image_array)
+    mask_files: Final = await batch_to_bytesio(mask if mask is not None else mask_array)
+    markup_files: Final = await batch_to_bytesio(markup if markup is not None else markup_array)
     if image_files:
         data["image"] = image_files
     if mask_files:
         data["mask"] = mask_files
+    if markup_files:
+        data["markup"] = markup_files[0]
 
-    for _field in ("image", "mask"):
+    for _field in ("image", "mask", "markup"):
         if _field in data and isinstance(data[_field], str):
             raise HTTPException(
                 status_code=422,

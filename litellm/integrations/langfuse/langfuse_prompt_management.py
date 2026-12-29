@@ -160,8 +160,8 @@ class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogge
             langfuse_host=langfuse_host,
         )
         self.tracing = acquire_langfuse_tracing(
-            public_key=str(self.public_key),
-            secret_key=str(self.secret_key),
+            public_key=self.public_key,
+            secret_key=self.secret_key,
             base_url=self.langfuse_host,
             environment=LangFuseLogger.resolve_deployment_environment(),
             release=configured_release(),
@@ -213,7 +213,7 @@ class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogge
         messages: list[AllMessageValues],
         non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: LiteLLMLoggingObj,
         prompt_spec: PromptSpec | None = None,
@@ -225,7 +225,7 @@ class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogge
     ) -> tuple[
         str,
         list[AllMessageValues],
-        dict,
+        dict[str, object],
     ]:
         return self.get_chat_completion_prompt(
             model,

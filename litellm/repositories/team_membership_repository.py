@@ -8,7 +8,7 @@ from litellm.models.team import Member
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.repositories import rust_database
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustTeamMembershipRepository
+from litellm.rust_bridge._rust import RustTeamMembershipRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts

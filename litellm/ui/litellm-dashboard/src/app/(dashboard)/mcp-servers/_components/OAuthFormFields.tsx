@@ -10,7 +10,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OAUTH_FLOW } from "@/components/mcp_tools/types";
-import { MountedFormField } from "@/components/common_components/MountedFormField";
+import { McpFormField as MountedFormField } from "./McpFormField";
+import { useCanEdit } from "./LockableSection";
 import { requiredRule } from "@/components/common_components/formRules";
 import TokenEndpointAuthMethodField from "./TokenEndpointAuthMethodField";
 import UpstreamTokenHeaderField from "./UpstreamTokenHeaderField";
@@ -23,6 +24,8 @@ import {
   textControl,
 } from "./mcpFieldRules";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 interface OAuthFlowStatus {
   startOAuthFlow: () => void;
@@ -86,8 +89,10 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
   initialFlowType,
   docsUrl,
 }) => {
+  const canManageSecrets = useCanEdit("proxy_admin");
   const { t } = useTranslation();
   const oauthFlowItems = OAUTH_FLOW_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }));
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
   const requiredWhenCreating = (message: string) =>
     isEditing ? undefined : { validate: { required: requiredRule(message) } };
 
@@ -109,7 +114,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               <SelectValue placeholder={t("mcpServers.oauthFormFields.flowType.placeholder")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={OAUTH_FLOW.M2M}>
+              <SelectItem value={OAUTH_FLOW.M2M} disabled={!canManageSecrets}>
                 <div>
                   <span className="font-medium">{t("mcpServers.oauthFormFields.flowType.m2m.label")}</span>
                   <span className="ml-2 text-xs text-muted-foreground">
@@ -403,17 +408,21 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               <p className="text-sm text-muted-foreground">
                 {t("mcpServers.oauthFormFields.interactive.authorize.description")}
               </p>
-              <Button
-                variant="secondary"
-                onClick={oauthFlow.startOAuthFlow}
-                disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-              >
-                {oauthFlow.status === "authorizing"
-                  ? t("mcpServers.oauthFormFields.interactive.authorize.authorizing")
-                  : oauthFlow.status === "exchanging"
-                    ? t("mcpServers.oauthFormFields.interactive.authorize.exchanging")
-                    : t("mcpServers.oauthFormFields.interactive.authorize.start")}
-              </Button>
+              <ControlPlaneActionTooltip reason={unavailableReason}>
+                <Button
+                  variant="secondary"
+                  onClick={oauthFlow.startOAuthFlow}
+                  disabled={
+                    !!unavailableReason || oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"
+                  }
+                >
+                  {oauthFlow.status === "authorizing"
+                    ? t("mcpServers.oauthFormFields.interactive.authorize.authorizing")
+                    : oauthFlow.status === "exchanging"
+                      ? t("mcpServers.oauthFormFields.interactive.authorize.exchanging")
+                      : t("mcpServers.oauthFormFields.interactive.authorize.start")}
+                </Button>
+              </ControlPlaneActionTooltip>
               {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
               {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
                 <p className="text-sm text-success">

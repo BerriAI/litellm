@@ -22,6 +22,7 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 
 
 class TestAgentCoreAcceptHeader:
@@ -61,9 +62,7 @@ class TestAgentCoreAcceptHeader:
             )
             # Verify _sign_request was called with Accept header already set
             call_args = mock_sign.call_args
-            passed_headers = call_args.kwargs.get("headers") or call_args[1].get(
-                "headers", {}
-            )
+            passed_headers = call_args.kwargs.get("headers") or call_args[1].get("headers", {})
             assert "Accept" in passed_headers
             assert passed_headers["Accept"] == "application/json, text/event-stream"
 
@@ -82,9 +81,7 @@ class TestAgentCoreAcceptHeader:
         mock_response = Mock(spec=httpx.Response)
         mock_response.status_code = 200
         mock_response.headers = {"content-type": "application/json"}
-        mock_response.json.return_value = {
-            "result": {"role": "assistant", "content": [{"text": "agent reply"}]}
-        }
+        mock_response.json.return_value = {"result": {"role": "assistant", "content": [{"text": "agent reply"}]}}
 
         with patch.object(client, "post", return_value=mock_response) as mock_post:
             response = litellm.completion(
@@ -251,9 +248,7 @@ class TestAgentCoreNonStreamingJsonFormats:
         """
         mock_response = Mock(spec=httpx.Response)
         mock_response.headers = {"content-type": "application/json"}
-        mock_response.json.return_value = {
-            "response": [{"text": "Strands agent response via non-streaming"}]
-        }
+        mock_response.json.return_value = {"response": [{"text": "Strands agent response via non-streaming"}]}
         parsed = config._get_parsed_response(mock_response)
         assert parsed["content"] == "Strands agent response via non-streaming"
         assert parsed["usage"] is None
@@ -324,9 +319,7 @@ class TestAgentCoreStreamingJsonFallback:
         mock_response.headers = {"content-type": "application/json"}
         mock_response.aread = AsyncMock(return_value=json.dumps(json_body).encode())
 
-        with patch.object(
-            client, "post", new_callable=AsyncMock, return_value=mock_response
-        ):
+        with patch.object(client, "post", new_callable=AsyncMock, return_value=mock_response):
             response = await litellm.acompletion(
                 model="bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/test_agent",
                 messages=[{"role": "user", "content": "test"}],
@@ -359,9 +352,7 @@ class TestAgentCoreStreamingJsonFallback:
         mock_response.read.return_value = b"not valid json {{"
 
         with patch.object(client, "post", return_value=mock_response):
-            with pytest.raises(
-                Exception, match="Failed to read/parse JSON response body"
-            ):
+            with pytest.raises(Exception, match="Failed to read/parse JSON response body"):
                 litellm.completion(
                     model="bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/test_agent",
                     messages=[{"role": "user", "content": "test"}],
@@ -386,12 +377,8 @@ class TestAgentCoreStreamingJsonFallback:
         mock_response.headers = {"content-type": "application/json"}
         mock_response.aread = AsyncMock(return_value=b"not valid json {{")
 
-        with patch.object(
-            client, "post", new_callable=AsyncMock, return_value=mock_response
-        ):
-            with pytest.raises(
-                Exception, match="Failed to read/parse JSON response body"
-            ):
+        with patch.object(client, "post", new_callable=AsyncMock, return_value=mock_response):
+            with pytest.raises(Exception, match="Failed to read/parse JSON response body"):
                 await litellm.acompletion(
                     model="bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/test_agent",
                     messages=[{"role": "user", "content": "test"}],
@@ -438,9 +425,7 @@ class TestAgentCoreMultimodalContent:
             "optional_params": {"forward_multimodal_content": True},
         }
 
-    def test_string_content_payload_byte_identical_to_legacy(
-        self, config, transform_kwargs
-    ):
+    def test_string_content_payload_byte_identical_to_legacy(self, config, transform_kwargs):
         """String content → exactly {"prompt": "<text>"}, no extra fields."""
         messages = [{"role": "user", "content": "hello agent"}]
         payload = config.transform_request(messages=messages, **transform_kwargs)
@@ -646,6 +631,7 @@ class TestAgentCoreMultimodalContent:
         assert payload["content"] == content
         assert payload["content"] is not content
 
+
 @pytest.mark.usefixtures("fake_provider_credentials")
 def test_bedrock_agentcore_without_api_key_uses_sigv4():
     """
@@ -692,10 +678,7 @@ def test_bedrock_agentcore_without_api_key_uses_sigv4():
 
         # Session ID should still be present
         assert "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id" in headers
-        assert (
-            headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"]
-            == "sigv4-test-session"
-        )
+        assert headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"] == "sigv4-test-session"
 
 
 def test_agentcore_transform_response_sse():
@@ -977,14 +960,9 @@ def test_bedrock_agentcore_with_all_parameters():
 
         # Check session and user IDs
         assert "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id" in headers
-        assert (
-            headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"]
-            == "full-test-session-id"
-        )
+        assert headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"] == "full-test-session-id"
         assert "X-Amzn-Bedrock-AgentCore-Runtime-User-Id" in headers
-        assert (
-            headers["X-Amzn-Bedrock-AgentCore-Runtime-User-Id"] == "full-test-user-id"
-        )
+        assert headers["X-Amzn-Bedrock-AgentCore-Runtime-User-Id"] == "full-test-user-id"
 
         # Verify JSON body
         assert "data" in call_kwargs
@@ -1081,9 +1059,7 @@ def test_bedrock_agentcore_with_session_and_user():
         headers = call_kwargs["headers"]
         print(f"Headers: {headers}")
         assert "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id" in headers
-        assert (
-            headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"] == "session-abc-123"
-        )
+        assert headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"] == "session-abc-123"
         assert "X-Amzn-Bedrock-AgentCore-Runtime-User-Id" in headers
         assert headers["X-Amzn-Bedrock-AgentCore-Runtime-User-Id"] == "user-xyz-789"
 
@@ -1204,10 +1180,7 @@ def test_bedrock_agentcore_with_custom_params():
         headers = call_kwargs["headers"]
         print(f"Headers: {headers}")
         assert "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id" in headers
-        assert (
-            headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"]
-            == "litellm-test-session-id-12345678901234567890"
-        )
+        assert headers["X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"] == "litellm-test-session-id-12345678901234567890"
 
         # Verify the request body - should just be the payload
         assert "data" in call_kwargs or "json" in call_kwargs
@@ -1365,3 +1338,45 @@ def test_get_complete_url_sends_a_non_string_runtime_endpoint_to_that_endpoint()
     )
 
     assert url.startswith(f"{vpc_endpoint}/runtimes/")
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_counts_audio_only_when_agentcore_forwards_it() -> None:
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues], optional_params: dict[str, object]) -> int:
+        return (
+            AmazonAgentCoreConfig()
+            .transform_response(
+                model="bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/test",
+                raw_response=httpx.Response(
+                    200, json={"result": {"role": "assistant", "content": [{"text": "It asks for Friday."}]}}
+                ),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    text_only: Final = prompt_tokens(_TEXT_ONLY, {})
+    assert prompt_tokens(_SPOKEN_QUESTION, {}) == text_only
+    assert prompt_tokens(_SPOKEN_QUESTION, {"forward_multimodal_content": True}) > text_only

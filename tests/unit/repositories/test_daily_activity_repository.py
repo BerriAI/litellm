@@ -1,12 +1,16 @@
+import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
 from litellm import constants
+from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.repositories.daily_activity_repository import DailyActivityRepository
 from litellm.repositories.daily_activity_sql import (
     ExportCursor,
@@ -580,6 +584,119 @@ async def test_key_metadata_propagates_active_token_lookup_failures() -> None:
         await repository.key_metadata(frozenset(("active",)), None)
 
     assert database.litellm_deletedverificationtoken.find_many_calls == []
+
+
+@pytest.mark.asyncio
+async def test_empty_report_keeps_independent_query_events_when_guardrail_read_fails() -> None:
+    from prisma.errors import PrismaError
+
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
+    transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
+    client: Final = MagicMock()
+    transaction._engine = AsyncMock()
+    client.read_db._copy.return_value = transaction
+    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+    repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
+        snapshot: Final = await repository.report_snapshot(
+            _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=True
+        )
+        await asyncio.sleep(0)
+
+    assert not snapshot.groups.pages
+    assert snapshot.entities is not None and not snapshot.entities.pages
+    assert snapshot.guardrails is None
+    events: Final = tuple(call.kwargs["event_metadata"] for call in hooks.async_service_success_hook.await_args_list)
+    assert tuple(event for event in events if "table_name" in event) == (
+        {"table_name": "LiteLLM_DailyUserSpend"},
+        {"table_name": "LiteLLM_DailyUserSpend"},
+    )
+    hooks.async_service_failure_hook.assert_awaited_once()
+    assert hooks.async_service_failure_hook.await_args.kwargs["event_metadata"] == {
+        "table_name": "LiteLLM_DailyGuardrailUsageUnits"
+    }
+
+
+class _PooledDatabase:
+    """Postgres behind Prisma's pgbouncer mode: Prisma has run a statement by the time the caller gets the transaction."""
+
+    def __init__(self) -> None:
+        self._isolation = "ReadCommitted"
+        self._tx_id: str | None = None
+        self.isolation_of_reads: frozenset[str] = frozenset()
+        self.finished: tuple[str, ...] = ()
+
+    @property
+    def _engine(self) -> "_PooledDatabase":
+        return self
+
+    def _copy(self) -> "_PooledDatabase":
+        return self
+
+    async def start_transaction(self, *, content: str) -> str:
+        self._isolation = json.loads(content).get("isolation_level", "ReadCommitted")
+        return "report"
+
+    async def commit_transaction(self, tx_id: str) -> None:
+        self.finished = (*self.finished, f"commit {tx_id}")
+
+    async def rollback_transaction(self, tx_id: str) -> None:
+        self.finished = (*self.finished, f"rollback {tx_id}")
+
+    async def execute_raw(self, query: str, /, *args: object) -> int:
+        if "ISOLATION LEVEL" in query:
+            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+        return 0
+
+    async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
+        assert self._tx_id == "report", "the report read outside its transaction"
+        self.isolation_of_reads = self.isolation_of_reads | {self._isolation}
+        return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_already_ran_in_the_transaction() -> None:
+    database: Final = _PooledDatabase()
+    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
+
+    snapshot: Final = await repository.report_snapshot(
+        _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=False
+    )
+
+    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
+    assert snapshot.groups.api_keys == frozenset(("pooled-key",))
+    assert database.isolation_of_reads == frozenset(("RepeatableRead",))
+    assert database.finished == ("commit report",)
+
+
+class _RotatingDatabase:
+    """A wrapper whose engine is replaced between two reads of it, as a database token refresh does."""
+
+    def __init__(self) -> None:
+        self.copies: tuple[_PooledDatabase, ...] = ()
+
+    @property
+    def _engine(self) -> _PooledDatabase:
+        return _PooledDatabase()
+
+    def _copy(self) -> _PooledDatabase:
+        self.copies = (*self.copies, _PooledDatabase())
+        return self.copies[-1]
+
+
+@pytest.mark.asyncio
+async def test_report_snapshot_starts_its_transaction_on_the_engine_it_reads_from() -> None:
+    database: Final = _RotatingDatabase()
+    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
+
+    snapshot: Final = await repository.report_snapshot(
+        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
+    )
+
+    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
+    assert tuple(copy.isolation_of_reads for copy in database.copies) == (frozenset(("RepeatableRead",)),)
+    assert tuple(copy.finished for copy in database.copies) == (("commit report",),)
 
 
 @pytest.mark.asyncio

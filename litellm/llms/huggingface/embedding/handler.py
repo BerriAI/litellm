@@ -143,7 +143,7 @@ class HuggingFaceEmbedding(BaseLLM):
 
         return data
 
-    def _process_optional_params(self, data: dict, optional_params: Mapping[str, object]) -> dict:
+    def _process_optional_params(self, data: dict, optional_params: Mapping[str, object]) -> dict[str, object]:
         special_options_keys: Final = config.get_special_options_params()
         special_parameters_keys: Final = [
             "min_length",
@@ -246,7 +246,7 @@ class HuggingFaceEmbedding(BaseLLM):
         model_response.data = output_data
         model_response.model = model
         input_tokens = 0
-        for text in input:
+        for text in [input] if isinstance(input, str) else input:
             input_tokens += len(encoding.encode_ordinary(text))
 
         setattr(

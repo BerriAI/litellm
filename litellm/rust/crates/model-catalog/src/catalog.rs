@@ -7,6 +7,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::bundled::BUNDLED_REGISTRY;
 use crate::error::{Error, Loaded, Rejects, Repr, pointer_child, pointer_for_key};
 use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
 use crate::model::Model;
@@ -15,6 +16,7 @@ use crate::view::CatalogView;
 use crate::wire::{EntryWire, Fields};
 
 const SAMPLE_SPEC: &str = "sample_spec";
+const WEB_SEARCH_TOOL_PRICE: &str = "web_search_tool_cost_per_query";
 /// The top-level key of the rules block, which is never a model row
 pub const FALLBACK_GENERALIZATIONS: &str = "fallback_generalizations";
 
@@ -27,7 +29,6 @@ pub struct IntegrityLimits {
 #[derive(Clone, Debug)]
 pub struct ModelEntry {
     fields: Fields,
-    model: Option<Model>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,11 +124,38 @@ impl IntegrityLimits {
         min_reference_ratio: 0.0,
     };
 
+    /// What every host uses unless its operator sets otherwise: at least 50 models and half the bundled count
+    pub const DEFAULT: Self = Self {
+        min_model_count: 50,
+        min_reference_ratio: 0.5,
+    };
+
+    pub fn min_model_count(&self) -> usize {
+        self.min_model_count
+    }
+
+    pub fn min_reference_ratio(&self) -> f64 {
+        self.min_reference_ratio
+    }
+
     pub fn new(min_model_count: usize, min_reference_ratio: f64) -> Option<Self> {
         (0.0..=1.0).contains(&min_reference_ratio).then_some(Self {
             min_model_count,
             min_reference_ratio,
         })
+    }
+
+    /// `DEFAULT` with the limits a host's operator set over it, or the ratio outside 0 to 1 that was refused
+    pub fn over_default(
+        min_model_count: Option<usize>,
+        min_reference_ratio: Option<f64>,
+    ) -> Result<Self, f64> {
+        let ratio = min_reference_ratio.unwrap_or(Self::DEFAULT.min_reference_ratio);
+        Self::new(
+            min_model_count.unwrap_or(Self::DEFAULT.min_model_count),
+            ratio,
+        )
+        .ok_or(ratio)
     }
 }
 
@@ -139,14 +167,19 @@ impl ModelEntry {
     pub fn fields(&self) -> &Fields {
         &self.fields
     }
-
-    pub fn model(&self) -> Option<&Model> {
-        self.model.as_ref()
-    }
 }
 
 impl Catalog {
     pub fn parse(body: &[u8]) -> Result<Loaded<Self>, Error> {
+        Self::parse_rows(body, read_row)
+    }
+
+    /// The bundled registry, which CI validates. Rows are indexed but not lowered, so row problems are not collected
+    pub fn parse_bundled() -> Result<Loaded<Self>, Error> {
+        Self::parse_rows(BUNDLED_REGISTRY, read_trusted_row)
+    }
+
+    fn parse_rows(body: &[u8], read: fn(&Fields) -> RowRead) -> Result<Loaded<Self>, Error> {
         let document = match text_after_byte_order_mark(body) {
             Some(text) => serde_json::from_str::<Fields>(&text),
             None => serde_json::from_slice::<Fields>(body),
@@ -173,7 +206,7 @@ impl Catalog {
                     continue;
                 }
             };
-            let row = read_row(&fields);
+            let row = read(&fields);
             problems.extend(
                 row.problems
                     .into_iter()
@@ -191,13 +224,7 @@ impl Catalog {
             if let Some(aliases) = row.aliases {
                 alias_lists.push((name.clone(), aliases));
             }
-            entries.insert(
-                name,
-                ModelEntry {
-                    fields,
-                    model: row.model,
-                },
-            );
+            entries.insert(name, ModelEntry { fields });
         }
         if entries.is_empty() {
             return Err(Error::new("", Repr::Empty));
@@ -287,6 +314,11 @@ impl Catalog {
                     )
                 })
         });
+        let unbilled = catalog
+            .rows()
+            .entries
+            .iter()
+            .flat_map(|(model, entry)| unbilled_web_search_tool_prices(model, entry.fields()));
         let no_fallback_rules = catalog
             .fallback_rules()
             .is_none_or(<[_]>::is_empty)
@@ -294,6 +326,7 @@ impl Catalog {
         errors
             .into_iter()
             .chain(unread)
+            .chain(unbilled)
             .chain(no_fallback_rules)
             .collect()
     }
@@ -306,7 +339,7 @@ impl Catalog {
             .collect()
     }
 
-    pub fn written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
+    pub fn entries_as_written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
         let mut sections = self.sections.iter().peekable();
         let mut entries = self.rows().entries.iter();
         (0..self.rows().entries.len() + self.sections.len()).map_while(move |index| match sections
@@ -325,7 +358,7 @@ impl Catalog {
         })
     }
 
-    pub fn served(&self) -> impl Iterator<Item = (&str, &Fields)> {
+    pub fn served_entries(&self) -> impl Iterator<Item = (&str, &Fields)> {
         let rows = self.rows();
         rows.entries
             .iter()
@@ -388,7 +421,7 @@ impl Catalog {
             })
             .collect();
         let removed_positions: HashSet<usize> = self
-            .written()
+            .entries_as_written()
             .enumerate()
             .filter(|(_, (key, _))| rejected.contains(*key))
             .map(|(index, _)| index)
@@ -417,16 +450,6 @@ impl Catalog {
             section.index -= removed_before;
         }
         (catalog, removed_errors)
-    }
-
-    pub fn unrecognized(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.rows().entries.iter().flat_map(|(name, entry)| {
-            entry
-                .model
-                .iter()
-                .flat_map(|model| &model.unrecognized)
-                .map(move |key| (name.as_str(), key.as_str()))
-        })
     }
 
     pub fn lookup(&self, key: &str) -> Option<ModelMatch<'_>> {
@@ -515,7 +538,6 @@ impl CatalogView for Catalog {
 }
 
 struct RowRead {
-    model: Option<Model>,
     aliases: Option<Vec<String>>,
     alias_of: Option<String>,
     problems: Vec<Error>,
@@ -529,27 +551,83 @@ fn read_row(fields: &Fields) -> RowRead {
             .filter(|key| *key != "alias_of")
             .map(|key| Error::from_key(key, Repr::AliasRowField));
         return RowRead {
-            model: None,
             aliases: None,
             alias_of: Some(target),
             problems: wire.problems.into_iter().chain(other_fields).collect(),
         };
     }
     let aliases = wire.attributes.aliases.clone();
-    let timezone_error = unknown_timezone(&wire);
-    let (model, problems) = match Model::try_from(wire) {
-        Ok(model) => (Some(model), timezone_error.into_iter().collect()),
-        Err(mut errors) => {
-            errors.extend(timezone_error);
-            (None, errors)
-        }
-    };
+    let timezone_error = validate_timezone(&wire).err();
+    let problems = Model::try_from(wire)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(timezone_error)
+        .collect();
     RowRead {
-        model,
         aliases,
         alias_of: None,
         problems,
     }
+}
+
+fn read_trusted_row(fields: &Fields) -> RowRead {
+    let read = |key: &str| fields.get(key).filter(|value| !value.is_null());
+    RowRead {
+        aliases: read("aliases").and_then(|value| Vec::<String>::deserialize(value).ok()),
+        alias_of: read("alias_of").and_then(|value| String::deserialize(value).ok()),
+        problems: Vec::new(),
+    }
+}
+
+fn billed_in_rust(provider: &str, model: &str) -> bool {
+    match provider {
+        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" => true,
+        "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
+        _ => provider.starts_with("vertex_ai"),
+    }
+}
+
+fn unbilled_web_search_tool_prices(model: &str, fields: &Fields) -> Vec<Error> {
+    let Some(provider) = fields
+        .get("litellm_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| billed_in_rust(provider, model))
+    else {
+        return Vec::new();
+    };
+    let row = pointer_for_key(model);
+    let is_set = |price: Option<&Value>| price.is_some_and(|price| !price.is_null());
+    let on_row = is_set(fields.get(WEB_SEARCH_TOOL_PRICE))
+        .then(|| pointer_child(&row, WEB_SEARCH_TOOL_PRICE));
+    let scheduled = fields
+        .get("scheduled_pricing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, change)| is_set(change.get(WEB_SEARCH_TOOL_PRICE)))
+        .map(|(index, _)| {
+            pointer_child(
+                &pointer_child(
+                    &pointer_child(&row, "scheduled_pricing"),
+                    &index.to_string(),
+                ),
+                WEB_SEARCH_TOOL_PRICE,
+            )
+        });
+    on_row
+        .into_iter()
+        .chain(scheduled)
+        .map(|path| {
+            Error::new(
+                path,
+                Repr::UnbilledPrice {
+                    provider: provider.to_owned(),
+                },
+            )
+        })
+        .collect()
 }
 
 fn text_after_byte_order_mark(body: &[u8]) -> Option<Cow<'_, str>> {
@@ -561,16 +639,24 @@ fn is_section(key: &str) -> bool {
     key == SAMPLE_SPEC || key == FALLBACK_GENERALIZATIONS
 }
 
-fn unknown_timezone(wire: &EntryWire) -> Option<Error> {
-    let zone = wire.off_peak.as_ref()?.weekday_timezone.as_deref()?.trim();
-    (!zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err()).then(|| {
-        Error::from_path(
+fn validate_timezone(wire: &EntryWire) -> Result<(), Error> {
+    let Some(zone) = wire
+        .off_peak
+        .as_ref()
+        .and_then(|off_peak| off_peak.weekday_timezone.as_deref())
+        .map(str::trim)
+    else {
+        return Ok(());
+    };
+    if !zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err() {
+        return Err(Error::from_path(
             "off_peak_pricing.weekday_timezone",
             Repr::UnknownTimezone {
                 zone: zone.to_owned(),
             },
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -600,6 +686,46 @@ mod tests {
     #[case::escaped_unread_key_on_invalid_row(
         format!(r#"{{{RULES},"open/router~v1":{{"typo/cost~":1}}}}"#),
         vec![("/open~1router~0v1/litellm_provider", "missing_provider"), ("/open~1router~0v1/typo~1cost~0", "unread_field")]
+    )]
+    #[case::web_search_tool_price_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_an_azure_ai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"azure_ai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_converse_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_converse","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_vertex_partner_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"vertex_ai-anthropic_models","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_scheduled_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","input_cost_per_token":1e-6}},{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}]}}}}"#),
+        vec![("/m/scheduled_pricing/1/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_removed_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":null,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":null}}]}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_an_openai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_claude_row(
+        format!(r#"{{{RULES},"anthropic.Claude-m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/anthropic.Claude-m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_row_without_claude(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
     )]
     #[case::no_rules(
         r#"{"m":{"litellm_provider":"test"}}"#.to_owned(),
@@ -637,7 +763,7 @@ mod tests {
         assert_eq!(rejected.len(), 1);
         assert!(catalog.lookup("bad").is_none());
         let good = catalog.lookup("good").unwrap();
-        assert!(good.entry.model().is_some());
+        assert!(Model::from_fields(good.entry.fields()).is_ok());
         assert_eq!(
             good.entry.field("custom_metadata"),
             Some(&Value::Bool(true))
@@ -651,6 +777,32 @@ mod tests {
             Catalog::problems(body)
                 .iter()
                 .any(|problem| problem.kind() == crate::ErrorKind::NoFallbackRules)
+        );
+    }
+
+    #[rstest]
+    #[case::nothing_set(None, None, Ok(IntegrityLimits::DEFAULT))]
+    #[case::only_the_count(Some(7), None, Ok(IntegrityLimits::new(7, 0.5).unwrap()))]
+    #[case::only_the_ratio(None, Some(0.25), Ok(IntegrityLimits::new(50, 0.25).unwrap()))]
+    #[case::both(Some(7), Some(0.25), Ok(IntegrityLimits::new(7, 0.25).unwrap()))]
+    #[case::a_ratio_above_one(Some(7), Some(1.5), Err(1.5))]
+    #[case::a_negative_ratio(None, Some(-0.1), Err(-0.1))]
+    fn limits_an_operator_set_go_over_the_defaults(
+        #[case] min_model_count: Option<usize>,
+        #[case] min_reference_ratio: Option<f64>,
+        #[case] limits: Result<IntegrityLimits, f64>,
+    ) {
+        assert_eq!(
+            IntegrityLimits::over_default(min_model_count, min_reference_ratio),
+            limits
+        );
+    }
+
+    #[rstest]
+    fn the_default_limits_are_fifty_models_and_half_the_bundled_count() {
+        assert_eq!(
+            IntegrityLimits::DEFAULT,
+            IntegrityLimits::new(50, 0.5).unwrap()
         );
     }
 }

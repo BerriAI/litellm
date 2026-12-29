@@ -174,11 +174,11 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         model: str,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate Azure environment and set up authentication headers
         """
-        api_key = api_key or litellm.api_key or litellm.openai_key or get_secret_str("ELEVENLABS_API_KEY")
+        api_key = api_key or litellm.api_key or get_secret_str("ELEVENLABS_API_KEY")
 
         if api_key is None:
             raise ValueError("ElevenLabs API key is required. Set ELEVENLABS_API_KEY environment variable.")

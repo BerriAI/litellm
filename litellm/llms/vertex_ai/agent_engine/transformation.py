@@ -82,7 +82,7 @@ class VertexAgentEngineConfig(BaseConfig, VertexBase):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """Map OpenAI params to Agent Engine params."""
         # Map 'user' to 'user_id' for session management
         if "user" in non_default_params:
@@ -241,7 +241,7 @@ class VertexAgentEngineConfig(BaseConfig, VertexBase):
         litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """Validate environment and set up authentication headers."""
         auth_headers: Final = self._get_auth_headers(optional_params, litellm_params)
         headers.update(auth_headers)
@@ -268,9 +268,10 @@ class VertexAgentEngineConfig(BaseConfig, VertexBase):
     def _calculate_usage(self, model: str, messages: list[AllMessageValues], content: str) -> Usage | None:
         """Calculate token usage using LiteLLM's token counter."""
         try:
+            from litellm.litellm_core_utils.token_counter import without_input_audio
             from litellm.utils import token_counter
 
-            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=messages)
+            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=without_input_audio(messages))
             completion_tokens: Final = token_counter(model="gpt-3.5-turbo", text=content, count_response_tokens=True)
             total_tokens: Final = prompt_tokens + completion_tokens
 

@@ -25,9 +25,6 @@ class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):
     def custom_llm_provider(self) -> str | None:
         return "azure_ai"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
         return requested_api_version(headers)
 
@@ -40,7 +37,7 @@ class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):
         litellm_params: dict[str, object] | GenericLiteLLMParams | None,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> tuple[dict, str | None]:
+    ) -> tuple[dict[str, str], str | None]:
         """
         Validate environment and set up Azure authentication headers for /v1/messages endpoint.
         Azure Anthropic uses x-api-key header (not api-key).
@@ -110,7 +107,7 @@ class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):
         anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],
-    ) -> dict:
+    ) -> dict[str, object]:
         anthropic_messages_request: Final = super().transform_anthropic_messages_request(
             model=model,
             messages=messages,

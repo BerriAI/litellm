@@ -1,8 +1,8 @@
 import asyncio
 import json
 import queue
-from collections.abc import Awaitable, Callable
-from types import NoneType
+from collections.abc import Awaitable, Callable, Sequence
+from types import NoneType, SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
@@ -741,6 +741,19 @@ async def test_a_model_router_keeps_the_namespace_of_custom_tool_history():
     assert (sent_call["type"], sent_call["namespace"], sent_call["name"]) == ("function_call", "editor", "apply_patch")
 
 
+class _EarlierBridgedTurn:
+    async def query_raw(self, query: str, request_ids: Sequence[str]) -> list[dict[str, object]]:
+        return [
+            {
+                "request_id": request_ids[0],
+                "call_type": "aresponses",
+                "session_id": "earlier-session",
+                "proxy_server_request": {"input": "What is the first step?"},
+                "response": _chat_completion_payload("FW-GLM-5.3-Flash"),
+            }
+        ]
+
+
 @pytest.mark.asyncio
 @respx.mock
 @pytest.mark.parametrize(
@@ -752,24 +765,25 @@ async def test_a_model_router_keeps_the_namespace_of_custom_tool_history():
     ],
 )
 async def test_only_a_model_router_follow_up_to_a_bridged_turn_stays_on_the_bridge(model, earlier_response_id, bridged):
-    chat_route: Final = respx.post(url__regex=r".*/chat/completions(\?.*)?$").mock(
+    respx.post(url__regex=r".*/chat/completions(\?.*)?$").mock(
         return_value=httpx.Response(200, json=_chat_completion_payload("FW-GLM-5.3-Flash"))
     )
-    responses_route: Final = respx.post(url__regex=r".*/openai/v1/responses(\?.*)?$").mock(
+    respx.post(url__regex=r".*/openai/v1/responses(\?.*)?$").mock(
         return_value=httpx.Response(200, json=_responses_payload("FW-GLM-5.3-Flash"))
     )
 
-    await litellm.aresponses(
-        model=model,
-        input="And the next step?",
-        previous_response_id=ResponsesAPIRequestUtils._build_responses_api_response_id(
-            custom_llm_provider="azure_ai", model_id=None, response_id=earlier_response_id
-        ),
-        api_base=FOUNDRY_PROJECT_BASE,
-        api_key="fake-key",
-    )
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=_EarlierBridgedTurn())):
+        await litellm.aresponses(
+            model=model,
+            input="And the next step?",
+            previous_response_id=ResponsesAPIRequestUtils._build_responses_api_response_id(
+                custom_llm_provider="azure_ai", model_id=None, response_id=earlier_response_id
+            ),
+            api_base=FOUNDRY_PROJECT_BASE,
+            api_key="fake-key",
+        )
 
-    assert (chat_route.called, responses_route.called) == (bridged, not bridged)
+    assert [call.request.url.path.endswith("/chat/completions") for call in respx.calls] == [bridged]
 
 
 @pytest.mark.parametrize(
@@ -1518,6 +1532,38 @@ async def test_aresponses_mints_the_service_principal_token_for_the_project_scop
 
     mock_entra_id.assert_called_once_with(
         tenant_id="tenant", client_id="client", client_secret="secret", scope=expected_scope
+    )
+    assert route.calls.last.request.headers["Authorization"] == "Bearer agent-sp-token"
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "env_scope",
+    ["https://cognitiveservices.azure.com/.default", "https://cognitiveservices.azure.us/.default"],
+)
+async def test_aresponses_ignores_a_server_azure_openai_scope_for_an_agents_own_login(monkeypatch, env_scope):
+    monkeypatch.setenv("AZURE_SCOPE", env_scope)
+    monkeypatch.setenv("AZURE_AI_API_KEY", "server-key")
+    route = respx.post(url__regex=r".*/openai/v1/responses(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=_responses_payload("gpt-4.1"))
+    )
+
+    with (
+        patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mock_entra_id
+    ):  # test-quality-ok: stubs the Entra token fetch to assert the scope requested for the agent's own app
+        mock_entra_id.return_value = lambda: "agent-sp-token"
+        await litellm.aresponses(
+            model="azure_ai/agents/support-agent",
+            input="What is 2+2?",
+            api_base=FOUNDRY_PROJECT_BASE,
+            tenant_id="tenant",
+            client_id="client",
+            client_secret="secret",
+        )
+
+    mock_entra_id.assert_called_once_with(
+        tenant_id="tenant", client_id="client", client_secret="secret", scope=AZURE_AI_AGENTS_SCOPE
     )
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-sp-token"
 

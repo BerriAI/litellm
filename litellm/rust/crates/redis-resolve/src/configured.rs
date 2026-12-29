@@ -196,8 +196,8 @@ impl ConfiguredRedis {
 
     /// `_merge_redis_kwargs` in `litellm/_redis.py`: the kwargs over their `REDIS_*` values with every
     /// `get_secret` fallback filled.
-    pub(crate) fn merged(&self, secrets: &SecretSnapshot) -> Result<Kwargs, Error> {
-        layers::merged(self, secrets)
+    pub(crate) fn merge_redis_kwargs(&self, secrets: &SecretSnapshot) -> Result<Kwargs, Error> {
+        layers::merge_redis_kwargs(self, secrets)
     }
 
     /// The environment is only for what Python reads straight from `os.environ`, `REDIS_USERNAME` for Azure.
@@ -210,7 +210,7 @@ impl ConfiguredRedis {
             .environment_name()
             .and_then(|name| environment.get(&name));
         crate::interpret(
-            &self.merged(secrets)?,
+            &self.merge_redis_kwargs(secrets)?,
             self.credential_provider,
             username.as_deref(),
         )
