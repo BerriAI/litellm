@@ -15,7 +15,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -65,8 +65,7 @@ def _replayed_reasoning_details(message: object) -> object:
     if fields is None or fields.get("role") != "assistant" or fields.get("reasoning_details") is not None:
         return None
     nested: Final = as_str_mapping(fields.get("provider_specific_fields"))
-    details: Final = None if nested is None else nested.get("reasoning_details")
-    return details if isinstance(details, list) else None
+    return None if nested is None else as_object_list(nested.get("reasoning_details"))
 
 
 def _with_reasoning_details_on_the_wire(message: AllMessageValues) -> AllMessageValues:

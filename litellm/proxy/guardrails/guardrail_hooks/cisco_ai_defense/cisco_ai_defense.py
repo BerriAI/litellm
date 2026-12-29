@@ -38,7 +38,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -2177,7 +2177,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     @classmethod
     def _readable_reasoning_texts(cls, details: object) -> Iterator[str]:
-        for detail in details if isinstance(details, list) else ():
+        for detail in as_object_list(details) or ():
             for key in ("text", "summary"):
                 value = cls._field(detail, key)
                 if isinstance(value, str) and value:
