@@ -250,7 +250,7 @@ def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict
         OPTIONAL_PresidioPIIMasking,
     )
 
-    guardrail_name = f"test_presidio_concurrent_calls_{expected}"
+    guardrail_name: Final = f"test_presidio_concurrent_calls_{expected}"
     InMemoryGuardrailHandler().initialize_guardrail(
         guardrail={
             "guardrail_name": guardrail_name,
@@ -264,7 +264,7 @@ def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict
         }
     )
 
-    initialized = [
+    initialized: Final = [
         callback
         for callback in litellm.callbacks
         if isinstance(callback, OPTIONAL_PresidioPIIMasking) and callback.guardrail_name == guardrail_name
