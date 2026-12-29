@@ -1,9 +1,7 @@
 import asyncio
-import json
 import re
 import zlib
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import chain, groupby
@@ -14,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationEr
 from typing_extensions import assert_never
 
 from litellm import constants
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.repositories.chunked_in import find_many_in
@@ -36,6 +34,11 @@ from litellm.repositories.daily_activity_sql import (
     build_user_page_sql,
 )
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import (
+    RepeatableReadConnection,
+    RepeatableReadTransaction,
+    repeatable_read_transaction,
+)
 from litellm.types.repositories.daily_activity import (
     AggregatedRows,
     CustomerTeamRollupRow,
@@ -111,7 +114,7 @@ class _DailyActivityDatabase(Protocol):
 
 class DailyActivityDatabase(Protocol):
     @property
-    def read_db(self) -> "_ReadConnection": ...
+    def read_db(self) -> RepeatableReadConnection: ...
 
     @property
     def db(self) -> _DailyActivityDatabase: ...
@@ -314,59 +317,6 @@ class PackedDailyRollups(Generic[_ReportRow]):
         return tuple(chain.from_iterable(chunks))
 
 
-class _ReadTransaction(Protocol):
-    async def query_raw(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]] | None: ...
-
-    async def execute_raw(self, query: str, /, *args: object) -> int: ...
-
-
-class _ReadEngine(Protocol):
-    async def start_transaction(self, *, content: str) -> str: ...
-
-    async def commit_transaction(self, tx_id: str) -> None: ...
-
-    async def rollback_transaction(self, tx_id: str) -> None: ...
-
-
-class _EngineTransaction(_ReadTransaction, Protocol):
-    _tx_id: str | None
-
-    @property
-    def _engine(self) -> _ReadEngine: ...
-
-
-class _ReadConnection(Protocol):
-    def _copy(self) -> _EngineTransaction: ...
-
-
-@asynccontextmanager
-async def _repeatable_read_transaction(
-    database: _ReadConnection, *, max_wait: timedelta, timeout: timedelta
-) -> AsyncGenerator[_ReadTransaction]:
-    """Prisma's `tx()` cannot set an isolation level, and in pgbouncer mode no later statement can either."""
-    transaction: Final = database._copy()  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
-    engine: Final = transaction._engine  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
-    transaction_id: Final = await engine.start_transaction(
-        content=json.dumps(
-            {
-                "timeout": int(timeout.total_seconds() * 1000),
-                "max_wait": int(max_wait.total_seconds() * 1000),
-                "isolation_level": "RepeatableRead",
-            }
-        )
-    )
-    transaction._tx_id = transaction_id  # pyright: ignore[reportPrivateUsage]  # Prisma's tx() takes no isolation level
-    try:
-        yield transaction
-    except BaseException:
-        try:
-            await engine.rollback_transaction(transaction_id)
-        except Exception as rollback_error:  # noqa: BLE001  # the report's own failure is the one to raise
-            verbose_proxy_logger.warning("Daily activity report rollback failed: %s", rollback_error)
-        raise
-    await engine.commit_transaction(transaction_id)
-
-
 @dataclass(frozen=True, slots=True)
 class _PackedPage:
     day: str | None
@@ -385,7 +335,7 @@ def _pack_page(day: str | None, rows: tuple[_CursorRow, ...]) -> _PackedPage:
 
 
 async def _read_rollup_pages(
-    transaction: _ReadTransaction, query: SqlQuery, with_entity_ids: bool
+    transaction: RepeatableReadTransaction, query: SqlQuery, with_entity_ids: bool
 ) -> AsyncIterator[_PackedPage]:
     from litellm.proxy.db.db_span import db_span
     from litellm.proxy.db.prisma_query_span import sql_relation
@@ -409,7 +359,7 @@ async def _read_rollup_pages(
 
 
 async def _pack_rollups(
-    transaction: _ReadTransaction,
+    transaction: RepeatableReadTransaction,
     query: SqlQuery,
     adapter: TypeAdapter[tuple[_ReportRow, ...]],
     *,
@@ -441,7 +391,7 @@ class DailyActivityRepository:
         from litellm.proxy.db.prisma_query_span import sql_relation
 
         first_line: Final = query.sql.lstrip().splitlines()[0].lstrip("(").strip()
-        verbose_proxy_logger.debug("DailyActivityRepository query: %s", first_line)
+        verbose_db_logger.debug("DailyActivityRepository query: %s", first_line)
         async with db_span("daily_activity_query", sql_relation(query.sql)):
             result: Sequence[Mapping[str, object]] | None = await self._prisma_client.db.query_raw(
                 query.sql, *query.params
@@ -458,7 +408,7 @@ class DailyActivityRepository:
         from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with _repeatable_read_transaction(
+        async with repeatable_read_transaction(
             self._prisma_client.read_db,
             max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
             timeout=timedelta(minutes=5),
@@ -494,7 +444,7 @@ class DailyActivityRepository:
                     raise
                 async with db_span("daily_activity_transaction", None):
                     await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
-                verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
+                verbose_db_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
                 return DailyReportSnapshot(groups, entities, None)
 
     async def aggregated(
@@ -619,7 +569,7 @@ class DailyActivityRepository:
         try:
             return await find_many_in(self._prisma_client.db.litellm_deletedverificationtoken, "token", values)
         except Exception as exc:
-            verbose_proxy_logger.warning("Could not read deleted verification token metadata: %s", exc)
+            verbose_db_logger.warning("Could not read deleted verification token metadata: %s", exc)
             return ()
 
     async def key_metadata(

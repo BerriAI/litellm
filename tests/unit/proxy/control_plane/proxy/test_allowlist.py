@@ -181,6 +181,8 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_category() -> None:
         ("GET", "/audit"),
         ("GET", "/spend/logs"),
         ("GET", "/router/settings"),
+        ("GET", "/fallback/provider/model"),
+        ("DELETE", "/fallback/provider/model"),
         ("GET", "/v1/mcp/server"),
         ("GET", "/v1/mcp/server/server-id"),
         ("GET", "/health/readiness"),
@@ -273,6 +275,8 @@ def test_auto_router_preflight_allows_only_exact_posts(path: str) -> None:
         ("POST", "/user/password/change", "per-user credentials"),
         ("GET", "/scim/v2/Users", "SCIM"),
         ("GET", "/lens/login", "Lens"),
+        ("GET", "/fallback/login", "auth bootstrap"),
+        ("PATCH", "/router/settings", "dataplane config"),
         ("GET", "/", "UI assets"),
     ],
 )

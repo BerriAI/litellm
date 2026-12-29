@@ -1347,7 +1347,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1438,7 +1438,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1521,7 +1521,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
@@ -1733,7 +1733,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1803,7 +1803,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1878,7 +1878,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1940,7 +1940,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
 
             def __init__(self, name):
@@ -2330,7 +2330,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
+import { useWatch } from "react-hook-form";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { uiHref } from "@/utils/uiHref";
@@ -9,16 +10,13 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { ErrorState } from "@/components/shared/ErrorState";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { fetchClient } from "@/lib/http/api";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { CustomerBudgetDialog, CustomerBudgetForm } from "../../customers/_components/CustomerBudgetDialog";
 import { CustomerBudgetEditor } from "../../customers/_components/CustomerLimitsFields";
-import { useCustomerBudgetForm } from "../../customers/_components/useCustomerBudgetForm";
-import {
-  budgetSelectionFields,
-  budgetSelectionValue,
-  changeBudgetSelection,
-} from "../../customers/_components/customerBudgetForm";
+import { useCustomerBudgetSave } from "../../customers/_components/useCustomerBudgetSave";
+import { changeBudgetSelection } from "../../customers/_components/customerBudgetForm";
 import type { BudgetGroups } from "../../customers/_components/customerBudgetGroupsPlan";
 import { customerOrganizationsCall } from "../../customers/_components/customerOrganizations";
 import useAuthorized from "../../hooks/useAuthorized";
@@ -27,6 +25,8 @@ import { useManagedApps } from "./useManagedApps";
 import { invalidateAppBudgets } from "./appApi";
 import type { App, AppResource } from "./appForms";
 import type { AppGroup, AppGroupOrganization } from "./appGroupApi";
+import { appGroupBudgetDraft } from "./appGroupBudgetMapper";
+import { createAppGroupBudgetSchema, type AppGroupBudgetDraft } from "./appGroupBudgetSchema";
 
 export type GroupBudgetTarget =
   | { kind: "group"; group?: AppGroup }
@@ -99,73 +99,57 @@ function GroupBudgetForm({
   const { t } = useTranslation();
   const { accessToken, userId } = useAuthorized();
   const queryClient = useQueryClient();
-  const entity = target.kind === "group" ? target.group : target.organization;
   const organizations = useQuery({
     queryKey: ["customer-organizations", userId],
     queryFn: ({ signal }) => customerOrganizationsCall(accessToken!, signal),
     enabled: target.kind === "organization" && Boolean(accessToken),
   });
-  const form = useCustomerBudgetForm(
-    {
-      initial: {
-        name: target.group?.name ?? "",
-        appResources: apps
-          .filter((app) => target.group && app.app_group_id === target.group.app_group_id)
-          .map((app) => app.resource_id),
-        description: target.group?.description ?? "",
-        organization: target.kind === "organization" ? target.organization?.customer_org_id ?? "" : "",
-        ...budgetSelectionFields(entity, profiles, defaultBudgetId),
-      },
-      parse: (fields) => {
-        if (target.kind === "group" && !fields.name.trim()) return { ok: false, error: t("apps.groups.nameRequired") };
-        if (target.kind === "organization" && !fields.organization)
-          return { ok: false, error: t("apps.groups.customerRequired") };
-        const budget = budgetSelectionValue(fields, entity?.budget);
-        if (!budget.ok) return { ok: false, error: t(budget.error) };
-        return {
-          ok: true,
-          value: {
-            name: fields.name.trim(),
-            selectedApps: resources
-              .filter((resource) => fields.appResources.includes(resource.resource_id))
-              .map(({ resource_type, resource_id }) => ({ resource_type, resource_id })),
-            description: fields.description || null,
-            organization: fields.organization,
-            selection: budget.value,
-          },
-        };
-      },
-      write: async ({ name, description, organization, selection, selectedApps }) => {
-        if (target.kind === "organization") {
-          await fetchClient.PUT("/management/v1/app_groups/{app_group_id}/customer_organizations/{customer_org_id}", {
-            params: { path: { app_group_id: target.group.app_group_id, customer_org_id: organization } },
-            body: selection,
-          });
-        } else if (target.group) {
-          await fetchClient.PATCH("/management/v1/app_groups/{app_group_id}", {
-            params: { path: { app_group_id: target.group.app_group_id } },
-            body: { name, description, apps: selectedApps, ...selection },
-          });
-        } else {
-          await fetchClient.POST("/management/v1/app_groups", {
-            body: { name, description, apps: selectedApps, ...selection },
-          });
-        }
-        await invalidateAppBudgets(queryClient);
-        onClose();
-      },
-    },
-    onPendingChange,
-  );
+  const schema = createAppGroupBudgetSchema(target, resources, t);
+  const form = useZodForm(schema, {
+    defaultValues: { draft: appGroupBudgetDraft(target, apps, profiles, defaultBudgetId) },
+  });
+  const fields = useWatch({ control: form.control, name: "draft" });
+  const { pending, error, setError, run } = useCustomerBudgetSave(onPendingChange);
+  const update = <K extends keyof AppGroupBudgetDraft>(key: K, value: AppGroupBudgetDraft[K]) => {
+    form.setValue("draft", { ...form.getValues("draft"), [key]: value });
+    setError(null);
+  };
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (pending) return;
+    const parsed = schema.safeParse({ draft: fields });
+    if (!parsed.success) return setError(parsed.error.issues[0].message);
+    const { name, description, organization, selection, selectedApps } = parsed.data;
+    await run(async () => {
+      if (target.kind === "organization") {
+        await fetchClient.PUT("/management/v1/app_groups/{app_group_id}/customer_organizations/{customer_org_id}", {
+          params: { path: { app_group_id: target.group.app_group_id, customer_org_id: organization } },
+          body: selection,
+        });
+      } else if (target.group) {
+        await fetchClient.PATCH("/management/v1/app_groups/{app_group_id}", {
+          params: { path: { app_group_id: target.group.app_group_id } },
+          body: { name, description, apps: selectedApps, ...selection },
+        });
+      } else {
+        await fetchClient.POST("/management/v1/app_groups", {
+          body: { name, description, apps: selectedApps, ...selection },
+        });
+      }
+      await invalidateAppBudgets(queryClient);
+      onClose();
+    });
+  };
   const changeSource = (source: string | null) => {
     if (!source) return;
-    form.setFields((current) => ({ ...current, ...changeBudgetSelection(current, source, profiles) }));
+    const current = form.getValues("draft");
+    form.setValue("draft", { ...current, ...changeBudgetSelection(current, source, profiles) });
   };
   return (
     <CustomerBudgetForm
-      pending={form.pending}
-      error={form.error}
-      onSubmit={form.save}
+      pending={pending}
+      error={error}
+      onSubmit={save}
       onClose={onClose}
       label={t("apps.groups.budgetSettings")}
     >
@@ -177,8 +161,8 @@ function GroupBudgetForm({
               id="app-group-name"
               required
               maxLength={255}
-              value={form.fields.name}
-              onChange={(event) => form.update("name", event.target.value)}
+              value={fields.name}
+              onChange={(event) => update("name", event.target.value)}
             />
           </Field>
           <Field>
@@ -186,9 +170,9 @@ function GroupBudgetForm({
             <MultiSelect
               id="app-group-apps"
               placeholder={t("apps.groups.selectApps")}
-              value={form.fields.appResources}
-              onValueChange={(value) => form.update("appResources", value)}
-              disabled={form.pending}
+              value={fields.appResources}
+              onValueChange={(value) => update("appResources", value)}
+              disabled={pending}
               options={resources.map((resource) => ({
                 value: resource.resource_id,
                 label: resource.alias,
@@ -201,8 +185,8 @@ function GroupBudgetForm({
             <FieldLabel htmlFor="app-group-description">{t("apps.groups.description")}</FieldLabel>
             <Input
               id="app-group-description"
-              value={form.fields.description}
-              onChange={(event) => form.update("description", event.target.value)}
+              value={fields.description}
+              onChange={(event) => update("description", event.target.value)}
             />
           </Field>
         </>
@@ -212,8 +196,8 @@ function GroupBudgetForm({
           <SearchSelect
             id="app-group-customer"
             className="w-full"
-            value={form.fields.organization || undefined}
-            onValueChange={(value) => form.update("organization", value ?? "")}
+            value={fields.organization || undefined}
+            onValueChange={(value) => update("organization", value ?? "")}
             disabled={Boolean(target.organization) || organizations.isPending}
             options={(organizations.data ?? []).map((org) => ({
               value: org.customer_org_id,
@@ -233,16 +217,16 @@ function GroupBudgetForm({
         title={t("apps.groups.sharedBudget")}
         description={t("apps.groups.capHint")}
         budget={{
-          fields: form.fields.budget,
-          onChange: (value) => form.update("budget", value),
-          disabled: form.pending,
+          fields: fields.budget,
+          onChange: (value) => update("budget", value),
+          disabled: pending,
         }}
         source={{
           profiles,
-          value: form.fields.budgetSource,
+          value: fields.budgetSource,
           onChange: changeSource,
           title: t("apps.source"),
-          disabled: form.pending,
+          disabled: pending,
           inheritedOption: { label: t("customerPortal.createDialog.noLimit"), summary: t("apps.noAdditionalLimits") },
         }}
       />

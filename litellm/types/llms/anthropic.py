@@ -102,6 +102,9 @@ class AnthropicHostedTools(TypedDict, total=False):  # for bash_tool and text_ed
     input_examples: list[dict[str, object]] | None
 
 
+CONTAINER_UPLOAD_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
+
+
 class AnthropicCodeExecutionTool(TypedDict, total=False):
     type: Required[str]
     name: Required[Literal["code_execution"]]
@@ -350,11 +353,6 @@ class AnthropicContentParamSourceText(TypedDict):
     data: ReadOnly[str]
 
 
-class AnthropicContentParamSourceContent(TypedDict):
-    type: ReadOnly[Literal["content"]]
-    content: ReadOnly[str | Sequence["AnthropicMessagesTextParam | AnthropicMessagesImageParam"]]
-
-
 class AnthropicMessagesContainerUploadParam(TypedDict, total=False):
     type: Required[Literal["container_upload"]]
     file_id: str
@@ -366,6 +364,11 @@ class AnthropicMessagesImageParam(TypedDict, total=False):
     source: Required[AnthropicContentParamSource | AnthropicContentParamSourceFileId | AnthropicContentParamSourceUrl]
     cache_control: dict | ChatCompletionCachedContent | None
     prompt_cache_breakpoint: ReadOnly[PromptCacheBreakpoint]
+
+
+class AnthropicContentParamSourceContent(TypedDict):
+    type: ReadOnly[Literal["content"]]
+    content: ReadOnly[str | Sequence[AnthropicMessagesTextParam | AnthropicMessagesImageParam]]
 
 
 class CitationsObject(TypedDict):
