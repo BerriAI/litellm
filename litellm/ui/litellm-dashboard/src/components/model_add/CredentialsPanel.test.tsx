@@ -3,11 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  CredentialItem,
-  credentialCreateCall,
-  credentialUpdateCall,
-} from "@/components/networking";
+import { CredentialItem, credentialCreateCall, credentialUpdateCall } from "@/components/networking";
 import { toast } from "@/lib/toast";
 
 import CredentialsPanel from "./CredentialsPanel";
