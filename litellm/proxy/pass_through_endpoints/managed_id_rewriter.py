@@ -277,6 +277,8 @@ def _managed_id_matches_provider(unified_id: str, provider: str) -> bool:
 #   /azure/openai/files           -> /files  (_canonical_path then prepends /v1/)
 #   /azure_ai/openai/files        -> /files
 _PASSTHROUGH_PREFIX_RE: Final = re.compile(r"^/(?:azure(?:_ai)?/)?openai(?:_passthrough)?(?=/|$)")
+_AZURE_API_BASE_RELATIVE_RESPONSES_RE: Final = re.compile(r"^/azure(?:_ai)?(?:/v1)?(?=/responses(?:/|$))")
+_REPEATED_SLASHES_RE: Final = re.compile(r"/{2,}")
 
 
 def _canonical_path(route: str) -> str:
@@ -288,12 +290,15 @@ def _canonical_path(route: str) -> str:
       /openai/v1/files               -> /v1/files
       /azure/openai/files            -> /v1/files   (Azure omits /v1/)
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
+      /azure/responses               -> /v1/responses   (api_base already ends in /openai or /openai/v1)
+      /openai_passthrough/v1//responses -> /v1/responses
     """
-    stripped = _PASSTHROUGH_PREFIX_RE.sub("", route) or "/"
-    # Azure API paths don't include /v1/ — add it so they match the map keys.
-    if not stripped.startswith("/v1/") and stripped != "/":
-        stripped = "/v1" + stripped
-    return stripped
+    collapsed: Final = _REPEATED_SLASHES_RE.sub("/", route)
+    stripped: Final = (
+        _AZURE_API_BASE_RELATIVE_RESPONSES_RE.sub("", _PASSTHROUGH_PREFIX_RE.sub("", collapsed, count=1), count=1)
+        or "/"
+    )
+    return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +641,12 @@ async def _mint_or_reuse_file(
     return managed_id
 
 
+def _stored_object_snapshot(file_purpose: str, body_snapshot: Mapping[str, JsonValue]) -> str:
+    return json.dumps(
+        {key: value for key, value in body_snapshot.items() if file_purpose != "response" or key != "output"}
+    )
+
+
 async def _mint_or_reuse_object(
     raw_id: str,
     provider: str,
@@ -657,6 +668,7 @@ async def _mint_or_reuse_object(
     # This mirrors the pattern in container_endpoints/ownership.py which uses
     # f"{purpose}:{provider}:{raw_id}" for the same reason.
     namespaced_model_object_id: Final = f"passthrough:{provider}:{raw_id}"
+    stored_snapshot: Final = _stored_object_snapshot(file_purpose, body_snapshot)
 
     async def _reuse_existing(existing: ManagedObjectRow, refresh_snapshot: bool) -> str:
         """Resolve an already-persisted namespaced row: enforce the access
@@ -690,7 +702,7 @@ async def _mint_or_reuse_object(
                 await _object_table(prisma_client).update(
                     where={"unified_object_id": existing.unified_object_id},
                     data={
-                        "file_object": json.dumps(body_snapshot),
+                        "file_object": stored_snapshot,
                         "updated_by": user_api_key_dict.user_id,
                     },
                 )
@@ -728,7 +740,7 @@ async def _mint_or_reuse_object(
             data={
                 "create": {
                     "unified_object_id": managed_id,
-                    "file_object": json.dumps(body_snapshot),
+                    "file_object": stored_snapshot,
                     "model_object_id": namespaced_model_object_id,
                     "file_purpose": file_purpose,
                     "created_by": resolve_resource_owner_id(user_api_key_dict),

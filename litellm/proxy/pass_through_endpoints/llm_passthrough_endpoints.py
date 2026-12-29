@@ -3254,14 +3254,6 @@ async def _relay_azure_body_model_group(
     return await _open_azure_router_relay(llm_router, model, endpoint, request, request_body, user_api_key_dict)
 
 
-_AZURE_API_PATH_PREFIX: Final = re.compile(r"^(?:openai/)?(?:v1/)?")
-
-
-def _azure_relay_managed_id_route(endpoint: str, model: str) -> str:
-    api_path: Final = _AZURE_API_PATH_PREFIX.sub("", strip_leading_model_segment(endpoint, (model,)), count=1)
-    return f"/azure/openai/v1/{api_path}"
-
-
 async def _open_azure_router_relay(
     llm_router: litellm.Router,
     model: str,
@@ -3274,7 +3266,7 @@ async def _open_azure_router_relay(
     managed_ids: Final = _router_relay_managed_ids(
         LlmProviders.AZURE.value,
         request.method,
-        _azure_relay_managed_id_route(endpoint, model),
+        f"/azure/{strip_leading_model_segment(endpoint, (model,))}",
         user_api_key_dict,
     )
     relayed_endpoint, relayed_body = (

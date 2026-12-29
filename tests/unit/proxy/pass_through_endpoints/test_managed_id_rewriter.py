@@ -676,6 +676,90 @@ class TestRewriteResponseIds:
         assert decode(result["id"]).raw_provider_id == "resp_abc"  # type: ignore[union-attr]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "method", "route"),
+        [
+            ("azure", "POST", "/azure/responses"),
+            ("azure", "POST", "/azure/v1/responses"),
+            ("azure", "POST", "/azure_ai/responses"),
+            ("azure", "GET", "/azure/responses/resp_abc"),
+            ("openai", "POST", "/openai_passthrough/v1//responses"),
+            ("openai", "POST", "/openai//responses"),
+        ],
+    )
+    async def test_a_response_on_any_route_form_its_upstream_serves_gets_an_owned_id(self, provider, method, route):
+        pc = _prisma_client_passthrough_managed()
+
+        result = await rewrite_response_ids(
+            provider=provider,
+            method=method,
+            route=route,
+            body={"id": "resp_abc", "object": "response"},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=pc,
+            managed_files_hook=_managed_files_hook(),
+        )
+
+        payload = decode(result["id"])
+        assert payload is not None and payload.raw_provider_id == "resp_abc"
+        created = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+        assert (created["model_object_id"], created["created_by"]) == (f"passthrough:{provider}:resp_abc", "user-1")
+
+    @pytest.mark.asyncio
+    async def test_a_stored_response_row_keeps_the_response_metadata_but_not_the_model_output(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {
+            "id": "resp_abc",
+            "object": "response",
+            "model": "gpt-5.6",
+            "background": True,
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "the private answer"}]}],
+        }
+
+        await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/responses",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=pc,
+            managed_files_hook=_managed_files_hook(),
+        )
+
+        stored = json.loads(pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]["file_object"])
+        assert stored == {"id": "resp_abc", "object": "response", "model": "gpt-5.6", "background": True}
+
+    @pytest.mark.asyncio
+    async def test_a_read_refreshes_a_stored_response_row_without_the_model_output(self):
+        pc = _prisma_client_passthrough_managed()
+        existing = MagicMock()
+        existing.created_by = "user-1"
+        existing.team_id = "team-1"
+        existing.unified_object_id = encode("openai", "user-1", "resp_abc")
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=existing)
+        body = {
+            "id": "resp_abc",
+            "object": "response",
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "the private answer"}]}],
+        }
+
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="GET",
+            route="/openai/v1/responses/resp_abc",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=pc,
+            managed_files_hook=_managed_files_hook(),
+        )
+
+        assert result["id"] == existing.unified_object_id
+        assert result["output"] == body["output"]
+        refreshed = json.loads(pc.db.litellm_managedobjecttable.update.await_args.kwargs["data"]["file_object"])
+        assert refreshed == {"id": "resp_abc", "object": "response", "status": "completed"}
+
+    @pytest.mark.asyncio
     async def test_azure_response_create_mints_id(self):
         pc = _prisma_client_passthrough_managed()
         hook = _managed_files_hook()
