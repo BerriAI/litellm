@@ -70,6 +70,20 @@ def test_sku_identity_and_details_require_provider_and_model(provider: str | Non
     assert json.loads(details) == {"ModelId": model}
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "expected_sku"),
+    [
+        ("openai", "openai/model-a", "openai/model-a"),
+        ("openrouter", "openrouter/openai/model-a", "openrouter/openai/model-a"),
+        ("openrouter", "openai/model-a", "openrouter/openai/model-a"),
+        ("openai", "openai-compatible/model-a", "openai/openai-compatible/model-a"),
+    ],
+)
+def test_sku_identity_names_the_provider_once(provider: str, model: str, expected_sku: str) -> None:
+    result: Final = _transform([_base_row(custom_llm_provider=provider, model=model)])
+    assert result.select("SkuId", "SkuPriceId").row(0) == (expected_sku, f"{expected_sku}/requests")
+
+
 def test_sku_identity_is_independent_of_account_date_and_price() -> None:
     result: Final = _transform(
         [

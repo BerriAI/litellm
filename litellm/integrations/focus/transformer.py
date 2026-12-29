@@ -123,7 +123,11 @@ class FocusTransformer:
         none_dec: Final = pl.lit(None, dtype=pl.Decimal(18, 6))
         spend: Final = dec(pl.col("spend").fill_null(0.0))
         requests: Final = dec(pl.col("api_requests").cast(pl.Int64).cast(pl.Float64).fill_null(0.0))
-        sku_id: Final = pl.concat_str(string_col("custom_llm_provider"), string_col("model"), separator="/")
+        sku_id: Final = (
+            string_col("custom_llm_provider")
+            + "/"
+            + string_col("model").str.strip_prefix(string_col("custom_llm_provider") + "/")
+        )
 
         return periods.select(
             spend.alias("BilledCost"),
@@ -175,7 +179,7 @@ class FocusTransformer:
             pl.lit("Generative AI").alias("ServiceSubcategory"),
             string_col("model_group").alias("ServiceName"),
             sku_id.alias("SkuId"),
-            pl.concat_str(sku_id, pl.lit("requests"), separator="/").alias("SkuPriceId"),
+            (sku_id + "/requests").alias("SkuPriceId"),
             pl.struct("custom_llm_provider", "model")
             .map_elements(_sku_price_details, return_dtype=pl.String)
             .alias("SkuPriceDetails"),
