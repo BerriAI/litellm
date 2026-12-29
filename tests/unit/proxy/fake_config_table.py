@@ -167,3 +167,22 @@ class FirstSaveHangs:
             await self.let_first_save_finish.wait()
         async with self._replica.tx() as transaction:
             yield transaction
+
+
+class _TransactionThatExpiresWaitingForTheLock:
+    async def query_raw(self, query: str, section_name: str) -> list[dict[str, int]]:
+        from prisma.errors import TransactionExpiredError
+
+        raise TransactionExpiredError("Transaction already closed: the timeout for this transaction was 5000 ms")
+
+
+class SectionLockHeldByAnotherProxy:
+    def __init__(self, rows: ConfigRows) -> None:
+        self._replica: Final = ReplicaPrisma(rows)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._replica, name)
+
+    @contextlib.asynccontextmanager
+    async def tx(self) -> AsyncIterator[_TransactionThatExpiresWaitingForTheLock]:
+        yield _TransactionThatExpiresWaitingForTheLock()

@@ -81,7 +81,13 @@ from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
-from tests.unit.proxy.fake_config_table import ConfigRows, FirstSaveHangs, ReplicaPrisma, section_locked_transactions
+from tests.unit.proxy.fake_config_table import (
+    ConfigRows,
+    FirstSaveHangs,
+    ReplicaPrisma,
+    SectionLockHeldByAnotherProxy,
+    section_locked_transactions,
+)
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -10843,6 +10849,20 @@ async def test_a_config_update_queued_behind_a_stuck_save_answers_a_retryable_50
 
     assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
     assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 3}
+
+
+@pytest.mark.asyncio
+async def test_a_config_update_that_times_out_behind_another_proxys_save_answers_a_retryable_503(monkeypatch):
+    from litellm.proxy._types import ProxyException
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}})
+    _serve_config_updates_from(monkeypatch, SectionLockHeldByAnotherProxy(rows))
+
+    with pytest.raises(ProxyException) as busy:
+        await _send_config_update({"num_retries": 4})
+
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
+    assert rows.stored("litellm_settings") == {"drop_params": True}
 
 
 @pytest.mark.asyncio

@@ -6305,6 +6305,28 @@ class _ConfigParamUpsert(TypedDict):
     update: ReadOnly[_ConfigParamUpdate]
 
 
+def _section_busy(reason: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"{reason}, so this one was not saved. Retry it",
+        headers={"Retry-After": "1"},
+    )
+
+
+async def _rewrite_unless_expired(
+    prisma_client: PrismaClient,
+    *,
+    section_name: str,
+    rewrite: Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]],
+) -> _SectionRewrite | None:
+    from prisma.errors import TransactionExpiredError
+
+    try:
+        return await _rewrite_config_section(prisma_client, section_name=section_name, rewrite=rewrite)
+    except TransactionExpiredError:
+        return None
+
+
 async def _rewrite_config_section(
     prisma_client: PrismaClient,
     *,
@@ -7054,15 +7076,16 @@ class ProxyConfig:
         try:
             await asyncio.wait_for(section_lock.acquire(), _SECTION_SAVE_QUEUE_SECONDS)
         except asyncio.TimeoutError as busy:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Other saves to {section_name} are still running on this proxy, so this one was not saved. Retry it",
-                headers={"Retry-After": "1"},
-            ) from busy
+            raise _section_busy(f"Other saves to {section_name} are still running on this proxy") from busy
         try:
-            return await _rewrite_config_section(prisma_client, section_name=section_name, rewrite=rewrite)
+            section_rewrite: Final = await _rewrite_unless_expired(
+                prisma_client, section_name=section_name, rewrite=rewrite
+            )
         finally:
             section_lock.release()
+        if section_rewrite is None:
+            raise _section_busy(f"Saving {section_name} timed out behind other saves")
+        return section_rewrite
 
     async def _upsert_changed_config_section(
         self,
