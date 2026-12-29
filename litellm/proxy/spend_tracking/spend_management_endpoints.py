@@ -2986,28 +2986,6 @@ async def ui_view_spend_logs(
         sql_params: Final[list[object]] = [organization_ids] if organization_ids is not None else []
         p = len(sql_params) + 1
 
-        # Date range. Wrap the param side with `AT TIME ZONE 'UTC'` so comparison
-        # against the plain `timestamp` column does not depend on the DB session
-        # timezone (see #22529). Absent for a request_id-only lookup (see above).
-        if start_date_obj is not None and end_date_obj is not None and not search_owns_window:
-            sql_conditions.append(f"\"startTime\" >= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(start_date_obj)
-            p += 1
-            sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(end_date_obj)
-            p += 1
-
-        if search is not None and start_date_obj is not None and end_date_obj is not None:
-            search_condition: Final = _build_spend_log_search_condition(
-                search=search,
-                start_date=start_date_obj,
-                end_date=end_date_obj,
-                next_param_index=p,
-            )
-            sql_conditions.append(search_condition.sql)
-            sql_params.extend(search_condition.params)
-            p += len(search_condition.params)  # rebind-ok: advances the file's shared $N placeholder counter
-
         # Equality filters - read effective values from where_conditions (post-authorization)
         for sql_col, wc_key in [
             ("team_id", "team_id"),
@@ -3044,6 +3022,28 @@ async def ui_view_spend_logs(
             sql_conditions.append(session_condition.sql)
             sql_params.extend(session_condition.params)
             p += 1
+
+        # Date range. Wrap the param side with `AT TIME ZONE 'UTC'` so comparison
+        # against the plain `timestamp` column does not depend on the DB session
+        # timezone (see #22529). Absent for a request_id-only lookup (see above).
+        if start_date_obj is not None and end_date_obj is not None and not search_owns_window:
+            sql_conditions.append(f"\"startTime\" >= (${p}::timestamptz AT TIME ZONE 'UTC')")
+            sql_params.append(start_date_obj)
+            p += 1
+            sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
+            sql_params.append(end_date_obj)
+            p += 1
+
+        if search is not None and start_date_obj is not None and end_date_obj is not None:
+            search_condition: Final = _build_spend_log_search_condition(
+                search=search,
+                start_date=start_date_obj,
+                end_date=end_date_obj,
+                next_param_index=p,
+            )
+            sql_conditions.append(search_condition.sql)
+            sql_params.extend(search_condition.params)
+            p += len(search_condition.params)  # rebind-ok: advances the file's shared $N placeholder counter
 
         scope_api_keys: Final = (
             await _scope_api_keys(
