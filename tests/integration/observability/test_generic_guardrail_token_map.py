@@ -25,6 +25,8 @@ NAME_FRAGMENT: Final = "Acting"
 EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
+TOKEN_MAP_PARTLY_MASKED: Final = "token-map-partly-masked"
+TOKEN_MAP_DOMAINS: Final = "token-map-domains"
 TOKEN_MAP_REPLICAS: Final = "token-map-replicas"
 TOKEN_MAP_QUOTED_TRUE: Final = "token-map-quoted-true"
 TOKEN_MAP_CHECKS_REPLY: Final = "token-map-checks-reply"
@@ -96,7 +98,8 @@ TOOLS: Final[list[JsonValue]] = [
 _CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
 _JSON: Final = TypeAdapter(dict[str, JsonValue])
 _EMAILS: Final = re.compile(r"[\w.]+@[\w.]+\w")
-_PLACEHOLDERS: Final = re.compile(r"<(?:EMAIL|NAME)_\d+>")
+_DOMAINS: Final = re.compile(r"(?<=@)[\w.]+\w")
+_PLACEHOLDERS: Final = re.compile(r"<(?:EMAIL|NAME)_\d+>|\w\*{3}@\[DOMAIN_\d+\]")
 _MARKERS: Final = re.compile(r"ref-[0-9a-f]{32}")
 _SPEND_ROWS: Final = (
     'SELECT request_id, messages, response, proxy_server_request, metadata FROM "LiteLLM_SpendLogs" '
@@ -122,6 +125,18 @@ def _unfinished(text: str, placeholder: str) -> int:
     return next((size for size in sizes if placeholder.startswith(text[-size:])), 0)
 
 
+def _found_by(kind: object, text: str) -> dict[str, str]:
+    match kind:
+        case "names":
+            return _numbered([NAME] if NAME in text else [], "NAME")
+        case "partly_masked":
+            return {f"{email[0]}***@{email.partition('@')[2]}": email for email in _EMAILS.findall(text)}
+        case "domains":
+            return {f"[DOMAIN_{number}]": domain for number, domain in enumerate(_DOMAINS.findall(text), start=1)}
+        case _:
+            return _numbered(_EMAILS.findall(text), "EMAIL")
+
+
 def _pii_service(request: Request) -> Reply:
     body: Final = _JSON.validate_json(request.body)
     params: Final = object_value(body.get("additional_provider_specific_params") or {})
@@ -142,12 +157,7 @@ def _pii_service(request: Request) -> Reply:
                 {"action": "GUARDRAIL_INTERVENED", "texts": rewritten, "stream_holdback_chars": holdback}
             ).encode()
         )
-    joined: Final = "\n".join(texts)
-    token_map: Final = (
-        _numbered([NAME] if NAME in joined else [], "NAME")
-        if params.get("kind") == "names"
-        else _numbered(_EMAILS.findall(joined), "EMAIL")
-    )
+    token_map: Final = _found_by(params.get("kind"), "\n".join(texts))
     malformed: Final[dict[str, JsonValue]] = {placeholder: [value] for placeholder, value in token_map.items()}
     returned_map: Final[dict[str, JsonValue]] = {
         "none": {},
@@ -422,6 +432,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
+                        _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
+                        _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
                         _guardrail(TOKEN_MAP_REPLICAS, pii.url),
                         _guardrail(TOKEN_MAP_REPLICAS, f"{pii.url}/replica"),
                         _guardrail(
@@ -621,6 +633,27 @@ def test_an_agent_tool_call_carries_the_real_values_as_valid_json(rig: Rig, stre
     assert served.text == f"Writing to {EMAIL} and {NAME}."
     assert "_1>" not in served.raw
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL, NAME_FRAGMENT)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_value_is_restored_when_a_second_guardrail_masks_part_of_the_placeholder_of_the_first(
+    rig: Rig, stream: bool
+) -> None:
+    _ = rig.provider.drain()
+
+    served: Final = _chat(
+        rig,
+        _marker(),
+        f"Look up {EMAIL}",
+        [TOKEN_MAP_PARTLY_MASKED, TOKEN_MAP_DOMAINS],
+        stream=stream,
+        tools=TOOLS,
+    )
+
+    assert served.status == 200, served.raw
+    assert (served.text, json.loads(served.arguments)) == (f"Writing to {EMAIL}.", {"who": [EMAIL]})
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and "j***@[DOMAIN_1]" in sent[0] and "example.com" not in sent[0], sent
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

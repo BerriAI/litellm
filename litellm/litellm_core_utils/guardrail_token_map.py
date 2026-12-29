@@ -6,6 +6,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple
@@ -54,9 +55,15 @@ class _Lookup:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class TokenMap:
+    """One lookup per guardrail answer, the last answer first, since a guardrail can mask part of a placeholder that
+    an earlier one wrote."""
+
     values: Mapping[str, str]
-    in_text: _Lookup
-    in_json: _Lookup
+    in_text: tuple[_Lookup, ...]
+    in_json: tuple[_Lookup, ...]
+
+
+_NOTHING_TO_RESTORE: Final = TokenMap(values=MappingProxyType({}), in_text=(), in_json=())
 
 
 def _lookup_of(values: Mapping[str, str]) -> _Lookup:
@@ -93,21 +100,19 @@ def _spelled(values: Mapping[str, str], spellings: Callable[[str], tuple[str, ..
     return dict(chain.from_iterable(zip(spelled, values.values(), strict=True) for spelled in each_spelling))
 
 
-def token_map_of(values: Mapping[str, str]) -> TokenMap:
+def token_map_of(values: Mapping[str, str], earlier: TokenMap = _NOTHING_TO_RESTORE) -> TokenMap:
     json_values: Final = {placeholder: _inside_json(value) for placeholder, value in values.items()}
+    restored: Final = {placeholder: restored_text(value, earlier).text for placeholder, value in values.items()}
     return TokenMap(
-        values=MappingProxyType(dict(values)),
-        in_text=_lookup_of(_spelled(values, _text_spellings)),
-        in_json=_lookup_of(_spelled(json_values, _json_spellings)),
+        values=MappingProxyType({**earlier.values, **restored}),
+        in_text=(_lookup_of(_spelled(values, _text_spellings)), *earlier.in_text),
+        in_json=(_lookup_of(_spelled(json_values, _json_spellings)), *earlier.in_json),
     )
 
 
 def _overlaps(placeholders: _Lookup, others: Iterable[str]) -> bool:
     found: Final = ((placeholders.pattern.search(other), other) for other in others)
     return any(match is not None and match.group() != other for match, other in found)
-
-
-_NOTHING_TO_RESTORE: Final = token_map_of({})
 
 
 class RestoredText(NamedTuple):
@@ -122,22 +127,29 @@ def _could_grow_into_a_placeholder(ending: str, ordered: tuple[str, ...]) -> boo
     return following < len(ordered) and ordered[following].startswith(ending)
 
 
-def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> RestoredText:
-    """``text`` with every placeholder replaced by its value, the longest placeholder winning where two start
-    at the same place. With ``as_json`` both are read and written as the inside of a JSON string."""
-    lookup: Final = token_map.in_json if as_json else token_map.in_text
+def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredText:
+    text: Final = so_far.text
+    settled: Final = len(text) - so_far.unsettled
 
     def value(match: re.Match[str]) -> str:
         return lookup.values[match.group()]
 
-    window: Final = range(max(0, len(text) - lookup.longest + 1), len(text))
-    growing: Final = next((at for at in window if _could_grow_into_a_placeholder(text[at:], lookup.ordered)), None)
-    if growing is None:
+    window: Final = range(max(0, settled - lookup.longest + 1), settled)
+    starts: Final = (at for at in window if _could_grow_into_a_placeholder(text[at:settled], lookup.ordered))
+    growing: Final = next(starts, settled)
+    if growing == len(text):
         return RestoredText(lookup.pattern.sub(value, text), 0)
     matches: Final = lookup.pattern.finditer(text)
     cut: Final = next((match.start() for match in matches if match.start() < growing < match.end()), growing)
     ending: Final = lookup.pattern.sub(value, text[cut:])
     return RestoredText(lookup.pattern.sub(value, text[:cut]) + ending, len(ending))
+
+
+def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> RestoredText:
+    """``text`` with every placeholder replaced by its value, the longest placeholder winning where two start
+    at the same place. With ``as_json`` both are read and written as the inside of a JSON string."""
+    lookups: Final = token_map.in_json if as_json else token_map.in_text
+    return reduce(_with_one_answer_undone, lookups, RestoredText(text, 0))
 
 
 def _json_held_in(json_string: str) -> str | None:
@@ -189,13 +201,16 @@ class GuardrailTokenMaps:
             return INVALID_TOKEN_MAP
         if guardrail_name not in self._returned:
             return UNRESTORABLE_TOKEN_MAP if values else values
-        added: Final = {placeholder: restored_text(value, self.restoring).text for placeholder, value in values.items()}
-        if any(self.restoring.values.get(placeholder, value) != value for placeholder, value in added.items()):
+        held: Final = self.restoring.values
+        if any(
+            held.get(placeholder, value) not in (value, restored_text(value, self.restoring).text)
+            for placeholder, value in values.items()
+        ):
             return CONFLICTING_TOKEN_MAP
-        kept: Final = {**self._returned[guardrail_name], **added}
+        kept: Final = {**self._returned[guardrail_name], **values}
         if len(kept) > MAX_TOKEN_MAP_ENTRIES:
             return INVALID_TOKEN_MAP
-        others: Final = tuple(held for name, held in self._returned.items() if held and name != guardrail_name)
+        others: Final = tuple(other for name, other in self._returned.items() if other and name != guardrail_name)
         ours: Final = _lookup_of(kept)
         if any(_overlaps(ours, other) or _overlaps(_lookup_of(other), kept) for other in others):
             return CONFLICTING_TOKEN_MAP
@@ -205,8 +220,11 @@ class GuardrailTokenMaps:
         if guardrail_name not in self._returned:
             return
         self._returned = MappingProxyType({**self._returned, guardrail_name: token_map})
-        held: Final = tuple(each.items() for each in self._returned.values() if each)
-        self.restoring = token_map_of(dict(chain.from_iterable(held))) if held else _NOTHING_TO_RESTORE
+        held: Final = self.restoring.values
+        if token_map.keys() <= held.keys():
+            return
+        left_to_earlier_answers: Final = {placeholder: placeholder for placeholder in token_map if placeholder in held}
+        self.restoring = token_map_of({**token_map, **left_to_earlier_answers}, self.restoring)
 
     def drop(self) -> None:
         self._returned = MappingProxyType(dict.fromkeys(self._returned, _NOTHING_TO_RESTORE.values))

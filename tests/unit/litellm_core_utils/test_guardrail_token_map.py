@@ -302,6 +302,75 @@ def test_a_value_that_holds_an_earlier_guardrails_placeholder_is_kept_restored()
     assert _values(token_maps) == {"<EMAIL_1>": EMAIL, "<CONTACT_1>": f"Jane Doe, {EMAIL}"}
 
 
+PARTLY_MASKED: Final = "j***@example.com"
+MASKED_AGAIN: Final = MappingProxyType(
+    {
+        "inside_the_placeholder": ({"[DOMAIN_1]": "example.com"}, "Mail j***@[DOMAIN_1] now"),
+        "over_the_end_of_the_placeholder": ({"[PLACE_1]": "example.com now"}, "Mail j***@[PLACE_1]"),
+        "over_the_start_of_the_placeholder": ({"[START_1]": "Mail j***"}, "[START_1]@example.com now"),
+        "around_the_placeholder": ({"[LINE_1]": "Mail j***@example.com"}, "[LINE_1] now"),
+    }
+)
+
+
+def _masked_twice(second_answer: dict[str, str]) -> GuardrailTokenMaps:
+    token_maps: Final = _open_for("emails", "places")
+    assert _park(token_maps, "emails", {PARTLY_MASKED: EMAIL}) is None
+    assert _park(token_maps, "places", second_answer) is None
+    return token_maps
+
+
+@pytest.mark.parametrize(("second_answer", "written"), MASKED_AGAIN.values(), ids=MASKED_AGAIN)
+def test_a_placeholder_another_guardrail_masked_in_part_is_restored(
+    second_answer: dict[str, str], written: str
+) -> None:
+    token_map: Final = _masked_twice(second_answer).restoring
+    assert restored_text(written, token_map) == (f"Mail {EMAIL} now", 0)
+    arguments: Final = restored_json(json.dumps({"note": written, "body": json.dumps([written])}), token_map)
+    assert json.loads(arguments) == {"note": f"Mail {EMAIL} now", "body": json.dumps([f"Mail {EMAIL} now"])}
+
+
+@pytest.mark.parametrize(("second_answer", "written"), MASKED_AGAIN.values(), ids=MASKED_AGAIN)
+def test_a_stream_never_takes_back_text_around_a_placeholder_that_was_masked_twice(
+    second_answer: dict[str, str], written: str
+) -> None:
+    text: Final = f"{written}, j***@{written} and {PARTLY_MASKED}."
+    token_map: Final = _masked_twice(second_answer).restoring
+    whole: Final = restored_text(text, token_map).text
+    sent: Final = _streamed(text, token_map)
+    assert all(later.startswith(earlier) for earlier, later in zip(sent, sent[1:], strict=False))
+    assert sent[-1] == whole
+
+
+def test_a_guardrail_asked_again_still_restores_what_another_one_masked_in_between() -> None:
+    token_maps: Final = _masked_twice({"[DOMAIN_1]": "example.com"})
+    assert _park(token_maps, "emails", {"[LINE_1]": "cc j***@[DOMAIN_1]"}) is None
+    assert restored_text("j***@[DOMAIN_1], [LINE_1]", token_maps.restoring).text == f"{EMAIL}, cc {EMAIL}"
+
+
+def test_a_guardrail_that_masked_the_placeholder_of_another_one_can_return_the_same_map_again() -> None:
+    around_the_placeholder: Final = {"[LINE_1]": f"Mail {PARTLY_MASKED}"}
+    token_maps: Final = _masked_twice(around_the_placeholder)
+    assert _park(token_maps, "places", around_the_placeholder) is None
+    assert restored_text("[LINE_1] now", token_maps.restoring).text == f"Mail {EMAIL} now"
+
+
+@pytest.mark.parametrize(("first", "second"), [("PHONE_1", "PHONE_10"), ("PHONE_10", "PHONE_1")])
+def test_the_longer_placeholder_wins_whichever_answer_of_a_guardrail_it_came_in(first: str, second: str) -> None:
+    token_maps: Final = _open_for("mobile")
+    assert _park(token_maps, "mobile", {first: f"number {first[6:]}"}) is None
+    assert _park(token_maps, "mobile", {second: f"number {second[6:]}"}) is None
+    assert restored_text("PHONE_10 or PHONE_1.", token_maps.restoring).text == "number 10 or number 1."
+
+
+def test_a_value_that_contains_its_own_placeholder_is_restored_once_however_often_it_is_returned() -> None:
+    token_maps: Final = _open_for("cards", "names")
+    assert _park(token_maps, "cards", {"1111": "4111 1111"}) is None
+    assert _park(token_maps, "names", {"[NAME_1]": "Jane"}) is None
+    assert _park(token_maps, "cards", {"1111": "4111 1111", "2222": "4222 2222"}) is None
+    assert restored_text("[NAME_1] has 1111 and 2222", token_maps.restoring).text == "Jane has 4111 1111 and 4222 2222"
+
+
 def test_no_refusal_repeats_what_the_token_map_held() -> None:
     token_maps: Final = _open_for("pii")
     refusals: Final = (
