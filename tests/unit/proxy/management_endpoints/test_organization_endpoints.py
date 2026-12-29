@@ -2586,20 +2586,33 @@ class _OrgMemberTables:
         return membership
 
     async def _memberships(self, where: dict[str, object]) -> list[LiteLLM_OrganizationMembershipTable]:
-        wanted: Final = cast(dict[str, list[str]], where["user_id"])["in"]
         return [
-            row for row in self.memberships if row.user_id in wanted and row.organization_id == where["organization_id"]
+            row
+            for row in self.memberships
+            if all(
+                getattr(row, field) in cast(dict[str, list[str]], wanted)["in"]
+                if isinstance(wanted, dict)
+                else getattr(row, field) == wanted
+                for field, wanted in where.items()
+            )
         ]
 
-    async def join(self, *user_ids: str) -> None:
+    async def join(self, *user_ids: str, organization_id: str = "org-1", user_role: str = "internal_user") -> None:
         for user_id in user_ids:
             await self._create_membership(
-                {"user_id": user_id, "organization_id": "org-1", "user_role": "internal_user"}
+                {"user_id": user_id, "organization_id": organization_id, "user_role": user_role}
             )
 
     async def _membership(self, where: dict[str, dict[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
-        user_id: Final = where["user_id_organization_id"]["user_id"]
-        return next((membership for membership in self.memberships if membership.user_id == user_id), None)
+        key: Final = where["user_id_organization_id"]
+        return next(
+            (
+                membership
+                for membership in self.memberships
+                if (membership.user_id, membership.organization_id) == (key["user_id"], key["organization_id"])
+            ),
+            None,
+        )
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         user: Final = LiteLLM_UserTable.model_validate(data)
@@ -2841,6 +2854,41 @@ async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_
         *((user_id, "org_admin") for user_id in added),
     ]
     assert len(tables.budgets) == (0 if max_budget is None else len(added))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_list", [False, True], ids=["one member", "list"])
+@pytest.mark.parametrize("budget", [{}, {"max_budget_in_organization": 7.0}], ids=["no budget", "budget"])
+@pytest.mark.parametrize("already_in", [True, False], ids=["already in the organization", "only in another one"])
+async def test_strict_org_admin_is_refused_another_organizations_user_only_when_they_are_not_a_member_yet(
+    monkeypatch: pytest.MonkeyPatch, as_list: bool, budget: dict[str, float], already_in: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"), LiteLLM_UserTable(user_id="admin")))
+    await tables.join("admin", user_role="org_admin")
+    await tables.join("u1", organization_id="org-2")
+    if already_in:
+        await tables.join("u1")
+    before: Final = tables.memberships
+    member: Final = {"role": "org_admin", "user_id": "u1"}
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            caller_role=LitellmUserRoles.INTERNAL_USER,
+            member=[member] if as_list else member,
+            **budget,
+        )
+
+    if already_in:
+        _assert_already_in_organization(exc_info.value)
+    else:
+        assert exc_info.value.code == "403"
+        assert "organization you do not administer" in exc_info.value.message
+    assert (tables.memberships, tables.budgets) == (before, ())
 
 
 @pytest.mark.asyncio

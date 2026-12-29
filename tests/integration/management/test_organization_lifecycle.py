@@ -901,6 +901,25 @@ def test_strict_refused_organization_member_list_adds_nobody(
 
 
 @_STRICT_GROUP
+def test_strict_org_admin_adding_a_member_again_who_is_also_in_another_org_gets_the_already_member_400(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        joined: Final = _add_members(gateway, actors.org_a, {"user_id": actors.member_of_org_b, "role": "internal_user"})
+        assert joined.status_code == 200, joined.text
+        before: Final = _membership_details(actors.org_a)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/organization/member_add",
+            {"organization_id": actors.org_a, "member": {"role": "org_admin", "user_id": actors.member_of_org_b}},
+            key=actors.org_admin_a_key,
+        )
+        _assert_already_member(response)
+        assert _membership_details(actors.org_a) == before
+
+
+@_STRICT_GROUP
 def test_strict_team_add_naming_one_new_email_twice_adds_one_user(
     gateway: Gateway, strict_membership_gateway: Gateway
 ) -> None:

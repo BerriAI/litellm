@@ -1879,6 +1879,11 @@ def cross_organization_add_refusal(user_id: str, organization_id: str) -> HTTPEx
     )
 
 
+def _organizations_pulled_from(user_organization_ids: frozenset[str], organization_id: str) -> frozenset[str]:
+    """Organizations an add to ``organization_id`` pulls the user from, none for a user who is already in it"""
+    return frozenset() if organization_id in user_organization_ids else user_organization_ids
+
+
 async def refuse_members_of_unadministered_organizations(
     user_ids: Sequence[str],
     organization_id: str,
@@ -1890,22 +1895,20 @@ async def refuse_members_of_unadministered_organizations(
         _table(OrganizationMembershipRepository(prisma_client, use_writer=True)), "user_id", user_ids
     )
     for user_id in user_ids:
-        other_org_ids = frozenset(
-            row.organization_id
-            for row in memberships
-            if row.user_id == user_id and row.organization_id != organization_id
+        other_org_ids = _organizations_pulled_from(
+            frozenset(row.organization_id for row in memberships if row.user_id == user_id), organization_id
         )
         if other_org_ids and not (other_org_ids & caller_org_admin_scope):
             raise cross_organization_add_refusal(user_id, organization_id)
 
 
 async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, organization_id: str) -> frozenset[str]:
-    """Organization ids the user already belongs to besides ``organization_id``, read from the writer."""
+    """Organization ids an add to ``organization_id`` pulls the user from, read from the writer."""
     memberships: Final = await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
         where={"user_id": user_id}
     )
-    return frozenset(
-        membership.organization_id for membership in memberships if membership.organization_id != organization_id
+    return _organizations_pulled_from(
+        frozenset(membership.organization_id for membership in memberships), organization_id
     )
 
 
