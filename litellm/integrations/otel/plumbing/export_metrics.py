@@ -1,0 +1,245 @@
+"""Counters for what every span exporter delivered, failed to send, and dropped.
+
+The OpenTelemetry SDK reports a failed export only as a log line and a full queue only as a warning, so trace loss
+is invisible to an operator's alerting. These counters are written twice, as OpenTelemetry instruments on the
+``litellm`` meter and as prometheus-client collectors in the default registry, which is what ``/metrics`` serves.
+
+The SDK's own internal metrics (``OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED``) are not reused. They label every series
+with a per-instance component name and the exporter's host, so each key or team destination would mint its own
+series, they carry no backend name, and they never reach ``/metrics``.
+"""
+
+import weakref
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+
+from opentelemetry import metrics
+from opentelemetry.metrics import Counter as OtelCounter
+from opentelemetry.metrics import Meter
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
+
+from litellm._version import version as litellm_version
+
+if TYPE_CHECKING:
+    from prometheus_client import CollectorRegistry
+    from prometheus_client import Counter as PrometheusCounter
+
+ExportScope: TypeAlias = Literal["operator", "tenant"]
+DropReason: TypeAlias = Literal["export_failed", "queue_full", "forward_failed", "pending_cap"]
+_LossFinalizer: TypeAlias = "weakref.finalize[[int], ReadableSpan]"
+
+_DESTINATION_LABELS: Final = ("destination", "scope")
+_DROP_LABELS: Final = (*_DESTINATION_LABELS, "reason")
+_EXPORTED_HELP: Final = "Spans an OTel v2 exporter delivered to its destination"
+_FAILURES_HELP: Final = "Export calls an OTel v2 exporter gave up on, each losing its batch of spans"
+_DROPPED_HELP: Final = (
+    "Spans OTel v2 never delivered: export_failed lost them with a failed batch, queue_full overflowed the "
+    "exporter's queue, forward_failed never reached a key or team exporter, and pending_cap was sampled out "
+    "early because too many spans were waiting on their request's outcome"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ExportTarget:
+    """What a counter is labeled with: the backend (``arize``, ``langfuse_otel``, ``otel``) and whether the
+    operator or a key or team configured it. Never the endpoint or a credential, which grow with the tenants."""
+
+    destination: str
+    scope: ExportScope
+
+
+class SpanExportRecorder(Protocol):
+    def exported(self, target: ExportTarget, spans: int) -> None: ...
+
+    def export_failed(self, target: ExportTarget, spans: int) -> None: ...
+
+    def dropped(self, target: ExportTarget, reason: DropReason, spans: int) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _OtelCounters:
+    exported: OtelCounter
+    failures: OtelCounter
+    dropped: OtelCounter
+
+
+@dataclass(frozen=True, slots=True)
+class _PrometheusCounters:
+    exported: "PrometheusCounter"
+    failures: "PrometheusCounter"
+    dropped: "PrometheusCounter"
+
+
+def prometheus_export_counters(registry: "CollectorRegistry | None" = None) -> _PrometheusCounters | None:
+    """The three collectors in ``registry`` (the default one when omitted), or ``None`` without prometheus-client."""
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PrometheusCounter
+    except ImportError:
+        return None
+    target: Final = REGISTRY if registry is None else registry
+    return _PrometheusCounters(
+        exported=PrometheusCounter(
+            "litellm_otel_spans_exported", _EXPORTED_HELP, labelnames=_DESTINATION_LABELS, registry=target
+        ),
+        failures=PrometheusCounter(
+            "litellm_otel_span_export_failures", _FAILURES_HELP, labelnames=_DESTINATION_LABELS, registry=target
+        ),
+        dropped=PrometheusCounter(
+            "litellm_otel_spans_dropped", _DROPPED_HELP, labelnames=_DROP_LABELS, registry=target
+        ),
+    )
+
+
+def _labels(target: ExportTarget) -> Mapping[str, str]:
+    return {"destination": target.destination, "scope": target.scope}
+
+
+class SpanExportMetrics:
+    def __init__(self, meter: Meter, prometheus: _PrometheusCounters | None) -> None:
+        self._prometheus: Final = prometheus
+        self._otel: Final = _OtelCounters(
+            exported=meter.create_counter("litellm.otel.spans.exported", unit="{span}", description=_EXPORTED_HELP),
+            failures=meter.create_counter(
+                "litellm.otel.span.export.failures", unit="{export}", description=_FAILURES_HELP
+            ),
+            dropped=meter.create_counter("litellm.otel.spans.dropped", unit="{span}", description=_DROPPED_HELP),
+        )
+
+    def exported(self, target: ExportTarget, spans: int) -> None:
+        labels: Final = _labels(target)
+        self._otel.exported.add(spans, labels)
+        if self._prometheus is not None:
+            self._prometheus.exported.labels(**labels).inc(spans)
+
+    def export_failed(self, target: ExportTarget, spans: int) -> None:
+        labels: Final = _labels(target)
+        self._otel.failures.add(1, labels)
+        if self._prometheus is not None:
+            self._prometheus.failures.labels(**labels).inc()
+        self.dropped(target, "export_failed", spans)
+
+    def dropped(self, target: ExportTarget, reason: DropReason, spans: int) -> None:
+        labels: Final = {**_labels(target), "reason": reason}
+        self._otel.dropped.add(spans, labels)
+        if self._prometheus is not None:
+            self._prometheus.dropped.labels(**labels).inc(spans)
+
+
+@lru_cache(maxsize=1)
+def process_span_export_metrics() -> SpanExportMetrics:
+    """The one recorder of this process. Its instruments come from the global meter provider, which forwards to
+    the provider OTel v2 publishes even when that happens after the first exporter is built."""
+    return SpanExportMetrics(metrics.get_meter("litellm", litellm_version), prometheus_export_counters())
+
+
+class _CountingExporter(SpanExporter):
+    def __init__(
+        self,
+        inner: SpanExporter,
+        recorder: SpanExportRecorder,
+        target: ExportTarget,
+        on_handed: Callable[[Sequence[ReadableSpan]], None] | None = None,
+    ) -> None:
+        self._inner: Final = inner
+        self._recorder: Final = recorder
+        self._target: Final = target
+        self._on_handed: Final = on_handed
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        if self._on_handed is not None:
+            self._on_handed(spans)
+        try:
+            result: Final = self._inner.export(spans)
+        except Exception:
+            self._recorder.export_failed(self._target, len(spans))
+            raise
+        if result is SpanExportResult.SUCCESS:
+            self._recorder.exported(self._target, len(spans))
+        else:
+            self._recorder.export_failed(self._target, len(spans))
+        return result
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)
+
+
+class _CountedBatchProcessor(BatchSpanProcessor):
+    """A batch processor that counts its exports and the spans its queue dropped.
+
+    The SDK's queue discards its oldest span when a new one arrives at a full queue, and says so only in a log
+    line. A span handed to the queue therefore either reaches the exporter or is released without having been
+    exported, so each one carries a finalizer that the exporter disarms. A finalizer can run in the middle of
+    any other call, so it only notes the loss, and the count is recorded by the next call that is not one.
+
+    ``span_exporter`` stays the destination's own exporter, as on any batch processor.
+    """
+
+    def __init__(self, exporter: SpanExporter, recorder: SpanExportRecorder, target: ExportTarget) -> None:
+        self._loss_recorder: Final = recorder
+        self._loss_target: Final = target
+        self._awaiting_export: Final[dict[int, _LossFinalizer]] = {}  # mutable-ok: only the spans in the queue
+        self._lost_spans: Final[deque[int]] = deque()  # mutable-ok: finalizers append, the next call drains
+        self._shut_down = False
+        self._destination_exporter: Final = exporter
+        super().__init__(_CountingExporter(exporter, recorder, target, self._handed_to_exporter))
+
+    @property
+    def span_exporter(self) -> SpanExporter:
+        return self._destination_exporter
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if not self._shut_down and span.context is not None and span.context.trace_flags.sampled:
+            loss: Final = weakref.finalize(span, self._note_lost, id(span))
+            loss.atexit = False
+            self._awaiting_export[id(span)] = loss
+        super().on_end(span)
+        self._record_lost()
+
+    def shutdown(self) -> None:
+        self._shut_down = True
+        super().shutdown()
+        self._record_lost()
+
+    def force_flush(self, timeout_millis: int | None = None) -> bool:
+        flushed: Final = super().force_flush(timeout_millis)
+        self._record_lost()
+        return flushed
+
+    def _handed_to_exporter(self, spans: Sequence[ReadableSpan]) -> None:
+        for span in spans:
+            loss = self._awaiting_export.pop(id(span), None)
+            if loss is not None:
+                loss.detach()
+        self._record_lost()
+
+    def _note_lost(self, key: int) -> None:
+        self._awaiting_export.pop(key, None)
+        self._lost_spans.append(key)
+
+    def _next_lost(self) -> int | None:
+        try:
+            return self._lost_spans.popleft()
+        except IndexError:
+            return None
+
+    def _record_lost(self) -> None:
+        lost: Final = sum(1 for _ in iter(self._next_lost, None))
+        if lost:
+            self._loss_recorder.dropped(self._loss_target, "queue_full", lost)
+
+
+def counted_processor(
+    exporter: SpanExporter, use_simple: bool, recorder: SpanExportRecorder, target: ExportTarget
+) -> SpanProcessor:
+    """The Simple or Batch processor for ``exporter``, reporting its exports and losses to ``recorder``."""
+    if use_simple:
+        return SimpleSpanProcessor(_CountingExporter(exporter, recorder, target))
+    return _CountedBatchProcessor(exporter, recorder, target)

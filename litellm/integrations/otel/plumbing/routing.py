@@ -294,6 +294,7 @@ class TenantTracerCache:
             self._routed_config(credential_headers, project_headers, endpoint, service_name),
             strip_message_content=not self._config.capture_span_content,
             console_default=self._console_default,
+            export_scope="tenant",
         )
         self._providers[cache_key] = built
         return built
