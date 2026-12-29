@@ -69,6 +69,14 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
     router: Final = litellm.Router(
         model_list=[
             {"model_name": _MODEL, "litellm_params": {**params, **origin}},
+            {"model_name": "cooling", "model_info": {"id": "cold"}, "litellm_params": {**params, **origin}},
+            {"model_name": "paused", "model_info": {"blocked": True}, "litellm_params": {**params, **origin}},
+            {"model_name": "paused", "litellm_params": {**params, **origin, "vertex_project": "other"}},
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": f"gemini/{_MODEL}", "use_in_pass_through": True, "weight": 1},
+            },
+            {"model_name": "mixed", "litellm_params": {**params, **origin, "weight": 0}},
             {"model_name": "named-model", "litellm_params": {**params, "litellm_credential_name": "named"}},
             {"model_name": "rotating", "litellm_params": {**params, "litellm_credential_name": "rotating"}},
             {
@@ -93,6 +101,7 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
             {"model_name": "shared", "litellm_params": {**params, **origin}},
         ]
     )
+    router.health().cooldowns.add_deployment_to_cooldown("cold", ValueError("busy"), 429, 600)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     client: Final = TestClient(proxy_server.app)
     try:
@@ -644,3 +653,21 @@ def test_same_model_continuation_stays_at_origin_after_the_named_credential_chan
     request: Final = respx_mock.calls.last.request
     assert request.url == _UPSTREAM
     assert json.loads(request.content) == {"model": _MODEL, "previous_interaction_id": _RAW}
+
+
+@pytest.mark.parametrize(("model", "continued"), [("cooling", False), ("cooling", True), ("paused", True)])
+def test_unavailable_vertex_deployment_is_not_forwarded(
+    proxy: TestClient, respx_mock: respx.MockRouter, model: str, continued: bool
+) -> None:
+    previous: Final = {"previous_interaction_id": _create(proxy, respx_mock)} if continued else {}
+    respx_mock.reset()
+    respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
+    result: Final = proxy.post(_SHORT, json={"model": model, **previous})
+    assert result.status_code == 429, result.text
+    if model == "cooling":
+        assert 0 < int(result.headers["retry-after"]) <= 600
+    assert not respx_mock.calls
+
+
+def test_mixed_group_selects_only_vertex(proxy: TestClient, respx_mock: respx.MockRouter) -> None:
+    _create(proxy, respx_mock, model="mixed")

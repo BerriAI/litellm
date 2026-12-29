@@ -13,6 +13,7 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -4010,6 +4011,13 @@ async def _resolve_interactions_input_routing(
         codec,
         team_id,
     )
+    if isinstance(route, (RouterRateLimitError, litellm.RateLimitError)):
+        retry: Final = route.cooldown_time if isinstance(route, RouterRateLimitError) else 0
+        raise HTTPException(
+            status_code=429,
+            detail="No Vertex deployment is available. Please retry later.",
+            headers={"Retry-After": str(math.ceil(retry))} if retry > 0 else None,
+        )
     if isinstance(route, InvalidInteractionId):
         raise HTTPException(status_code=400, detail=route.detail)
     _set_vertex_deployment_metadata(request, route.deployment)

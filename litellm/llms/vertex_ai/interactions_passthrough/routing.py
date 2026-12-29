@@ -5,12 +5,12 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 import litellm
-from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec, InvalidInteractionId
 from litellm.types.passthrough_endpoints.vertex_ai import VertexDeploymentMetadata, VertexPassThroughCredentials
+from litellm.types.router import RouterRateLimitError
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -85,34 +85,39 @@ def _vertex_deployment(row: Mapping[str, object]) -> _Deployment | None:
     return _Deployment(upstream, credentials, VertexDeploymentMetadata.from_row(row))
 
 
-async def _select_deployment(model: str, router: Router, call_id: str, team_id: str | None) -> _Deployment | None:
-    try:
-        deployment: Final = await router.select(
-            model, {"litellm_call_id": call_id, "metadata": {"user_api_key_team_id": team_id}}, kind="pass_through"
-        )
-    except Exception as error:  # noqa: BLE001  # a model outside the router can still use the URL credentials
-        verbose_proxy_logger.debug(
-            "Vertex interactions deployment lookup failed for %s: %s", model, type(error).__name__
-        )
-        return None
-    row: Final = as_str_mapping(deployment)
-    return _vertex_deployment(row) if row else None
+def _deployment_id(row: Mapping[str, object]) -> str | None:
+    info: Final = as_str_mapping(row.get("model_info")) or {}
+    value: Final = info.get("id")
+    return value if isinstance(value, str) else None
 
 
-def _pinned_deployment(route: InteractionRoute, model: str, router: Router, team_id: str | None) -> _Deployment | None:
+async def _select_deployment(
+    route: InteractionRoute, model: str, router: Router, call_id: str, team_id: str | None
+) -> _Deployment | RouterRateLimitError | litellm.RateLimitError | None:
     registry: Final = router.registry()
-    deployments: Final = registry.deployments(
-        model, source="routable", request={"metadata": {"user_api_key_team_id": team_id}}, call_type="pass_through"
-    )
-    candidates: Final = tuple(
-        target
+    request: Final = {"litellm_call_id": call_id, "metadata": {"user_api_key_team_id": team_id}}
+    deployments: Final = registry.deployments(model, source="routable", request=request, call_type="pass_through")
+    candidates: Final = {
+        _deployment_id(row): target
         for row in deployments
         if registry.includes(row, team_id=team_id) and (target := _vertex_deployment(row)) is not None
+    }
+    eligible: Final = {
+        key: target
+        for key, target in candidates.items()
+        if route.accepts_credentials(target.credentials.vertex_project, target.credentials.vertex_location)
+    }
+    if not eligible:
+        return next(iter(candidates.values())) if len({target.model for target in candidates.values()}) == 1 else None
+    excluded: Final = tuple(
+        key for row in deployments if (key := _deployment_id(row)) is not None and key not in eligible
     )
-    for candidate in candidates:
-        if route.accepts_credentials(candidate.credentials.vertex_project, candidate.credentials.vertex_location):
-            return candidate
-    return candidates[0] if len({candidate.model for candidate in candidates}) == 1 else None
+    try:
+        selected: Final = await router.select(model, request, kind="pass_through", pass_through_excluded_ids=excluded)
+    except (RouterRateLimitError, litellm.RateLimitError) as error:
+        return error
+    row: Final = as_str_mapping(selected)
+    return eligible.get(_deployment_id(row)) if row else None
 
 
 async def resolve_interaction_route(
@@ -124,7 +129,7 @@ async def resolve_interaction_route(
     call_id: str,
     codec: InteractionIdCodec,
     team_id: str | None = None,
-) -> InteractionRoute | InvalidInteractionId:
+) -> InteractionRoute | InvalidInteractionId | RouterRateLimitError | litellm.RateLimitError:
     item: Final = get_vertex_interaction_id_from_url(endpoint)
     previous: Final = body.get("previous_interaction_id") if body is not None else None
     value: Final = item if item is not None else previous
@@ -152,11 +157,9 @@ async def resolve_interaction_route(
     model: Final = forwarded.get("model")
     if not isinstance(model, str) or not model or llm_router is None:
         return route
-    deployment: Final = (
-        _pinned_deployment(route, model, llm_router, team_id)
-        if pinned
-        else await _select_deployment(model, llm_router, call_id, team_id)
-    )
+    deployment: Final = await _select_deployment(route, model, llm_router, call_id, team_id)
+    if isinstance(deployment, (RouterRateLimitError, litellm.RateLimitError)):
+        return deployment
     if deployment is None:
         return route
     credentials: Final = deployment.credentials
