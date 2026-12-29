@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
     is_blank_credential,
+    is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
@@ -849,6 +850,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "allow_legacy_cloud_file_ids",
     "sagemaker_base_url",
     "deployment_url",
+    "gigachat_auth_url",
     # NVIDIA Riva fields consumed by the audio-transcription handler
     # via ``optional_params``. Banned for the same reason as the
     # provider-specific entries above: a caller-supplied value retargets
@@ -1394,6 +1396,75 @@ def _reject_url_valued_fallback_target(value: str) -> None:
         )
 
 
+_OWN_GIGACHAT_CREDENTIALS: Final[tuple[str, ...]] = ("api_key", "gigachat_access_token")
+
+
+def _sends_own_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+def _sets_unusable_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(key in params and not is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+_GigachatLevel: TypeAlias = tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]
+
+
+def _with_nested_gigachat_levels(
+    level: Mapping[str, object], inherited: tuple[Mapping[str, object], ...]
+) -> Iterator[_GigachatLevel]:
+    sources: Final = (level, *inherited)
+    yield level, sources
+    yield from ((nested, (nested, *sources)) for nested in _nested_configs(level))
+
+
+def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    if user_config is None:
+        return
+    defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
+    if defaults is not None:
+        yield from _with_nested_gigachat_levels(defaults, ())
+    inherited: Final = () if defaults is None else (defaults,)
+    for target in _iter_user_config_fallback_targets(user_config):
+        yield from _with_nested_gigachat_levels(target, inherited)
+    entries: Final = _mappings_in(user_config.get("model_list"))
+    deployments: Final = (_coerce_metadata_to_dict(entry.get("litellm_params")) for entry in entries)
+    for params in (deployment for deployment in deployments if deployment is not None):
+        yield from _with_nested_gigachat_levels(params, inherited)
+
+
+def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    yield from _with_nested_gigachat_levels(request_body, ())
+    fallback_targets: Final = iter_request_fallback_targets(request_body)
+    for target in (target for target in fallback_targets if isinstance(target, Mapping)):
+        yield from _with_nested_gigachat_levels(target, ())
+    yield from _user_config_gigachat_levels(request_body)
+
+
+def _sets_gigachat_auth_url(params: Mapping[str, object]) -> bool:
+    return not is_blank_credential(params.get("gigachat_auth_url"))
+
+
+def _leaves_gigachat_auth_url_without_own_credential(level: _GigachatLevel) -> bool:
+    params, sources = level
+    return _sets_gigachat_auth_url(params) and not any(map(_sends_own_gigachat_credential, sources))
+
+
+def _reject_gigachat_auth_url_without_own_credential(request_body: Mapping[str, object]) -> None:
+    levels: Final = tuple(_gigachat_levels(request_body))
+    if not any(_sets_gigachat_auth_url(params) for params, _ in levels):
+        return
+    if any(_sets_unusable_gigachat_credential(params) for params, _ in levels) or any(
+        map(_leaves_gigachat_auth_url_without_own_credential, levels)
+    ):
+        raise ValueError(
+            "Rejected Request: a request that sets gigachat_auth_url must also send its own api_key or "
+            "gigachat_access_token, and every api_key or gigachat_access_token it sets must be a non-empty string, "
+            "so the model's own GigaChat credentials are never sent to a token URL the request chose."
+        )
+
+
 def is_request_body_safe(
     request_body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1564,6 +1635,7 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
 
 
