@@ -65,12 +65,12 @@ When running multiple workers or replicas, configure Redis in `router_settings` 
 Install from the official OCI Helm chart, referencing a Kubernetes Secret for `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, `DATABASE_URL`, and provider keys:
 
 ```bash
-helm upgrade --install litellm oci://ghcr.io/berriai/litellm-helm \
+helm upgrade --install litellm oci://ghcr.io/berriai/litellm/chart/litellm \
   --namespace litellm --create-namespace \
   -f values.yaml
 ```
 
-Set `proxy_config` in `values.yaml` (or mount a ConfigMap), configure `livenessProbe` on `/health/liveliness` and `readinessProbe` on `/health/readiness`, and run Prisma migrations via a pre-upgrade Job or init container rather than racing across replicas.
+Set `gateway.config.proxy_config` in `values.yaml` (or mount a ConfigMap), configure `livenessProbe` on `/health/liveliness` and `readinessProbe` on `/health/readiness`, and run Prisma migrations via a pre-upgrade Job or init container rather than racing across replicas.
 
 ## Virtual Keys, Budgets, and Verification
 
