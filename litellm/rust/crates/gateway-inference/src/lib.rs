@@ -9,6 +9,7 @@ mod caching;
 pub mod call_controls;
 mod checked;
 pub mod client_headers;
+mod default_caching;
 mod deployment_slots;
 mod error;
 mod group_usage;
@@ -49,6 +50,7 @@ use litellm_secrets::source::SecretSource;
 
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
+pub use default_caching::DefaultCaching;
 pub use deployment_slots::SlotsTaken;
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
@@ -73,6 +75,8 @@ pub struct Gateway<H> {
     pricing: Arc<pricing::CostMapPricing>,
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
+    /// The breakpoints a messages call gets when neither its deployment nor its client sets any.
+    default_caching: Option<DefaultCaching>,
     pub messages: MessagesRoute,
     pub ocr: OcrRoute,
     pub router: litellm_router_core::Router,
@@ -97,6 +101,13 @@ pub struct Gateway<H> {
 impl<H: Host> Gateway<H> {
     pub fn with_body_check(self, body_check: BodyCheck) -> Self {
         Self { body_check, ..self }
+    }
+
+    pub fn with_default_caching(self, default_caching: Option<DefaultCaching>) -> Self {
+        Self {
+            default_caching,
+            ..self
+        }
     }
 
     pub fn with_use_x_forwarded_for(self, use_x_forwarded_for: bool) -> Self {
@@ -239,6 +250,7 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
+            default_caching: None,
             messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
             cost_map,

@@ -9,7 +9,7 @@ use litellm_python_compat::{
 };
 use litellm_secret_value::SecretValue;
 use serde::{Deserialize, Deserializer, de::Error as _};
-use serde_with::{Map, serde_as};
+use serde_with::{DeserializeAs, Map, serde_as};
 use veil::Redact;
 
 use crate::{
@@ -42,6 +42,12 @@ fn cost_discounts<'de, D: Deserializer<'de>>(
             _ => None,
         })
         .collect())
+}
+
+fn is_true_once_written<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    IsTrue::deserialize_as(deserializer).map(Some)
 }
 
 fn user_header_mappings<'de, D: serde::Deserializer<'de>>(
@@ -453,7 +459,9 @@ pub struct LiteLlmSettings {
     #[serde_as(as = "LaxBool")]
     pub include_cost_in_streaming_usage: Option<bool>,
     pub modify_params: Option<IsTrueFlag>,
-    #[serde_as(as = "LaxBool")]
+    /// On only for `true`, as the proxy reads it. Text such as `"true"` turns it off, and so does
+    /// `null`.
+    #[serde(deserialize_with = "is_true_once_written")]
     pub enable_anthropic_prompt_caching: Option<bool>,
     /// `bool(value)`, as Python's `litellm.reasoning_auto_summary or ...` reads the setting.
     #[serde_as(as = "Truthy")]

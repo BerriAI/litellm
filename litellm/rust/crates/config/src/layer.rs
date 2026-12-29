@@ -5,8 +5,10 @@
 //! One rule for every such key: the config's own value first, then `LITELLM_<KEY>`, then the
 //! default. `general_settings.proxy_config_reload_interval_seconds` follows it with
 //! `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS`, the name the proxy reads. A flag is read by the one
-//! flag rule, `lax_bool`, whichever of the two wrote it, and leaves this crate as a `bool`. Three
-//! keys are read as the proxy reads them instead. `reasoning_auto_summary` is on when the config's
+//! flag rule, `lax_bool`, whichever of the two wrote it, and leaves this crate as a `bool`. Four
+//! keys are read as the proxy reads them instead. `enable_anthropic_prompt_caching` is on for a
+//! config value that is `true` itself or, under a config that leaves it unset, a variable that is
+//! `true` in any case. `reasoning_auto_summary` is on when the config's
 //! value is truthy or its variable is `true` in any case, even under a config that sets it to
 //! `false`. `request_timeout` is read from `REQUEST_TIMEOUT`, the name the proxy reads it by, as
 //! `float()` reads its text, and only from the process's own environment, since the proxy reads it
@@ -32,6 +34,8 @@ use url::Url;
 
 use crate::{Config, GeneralSettings, IsTrueFlag, LiteLlmSettings, Spelled};
 
+const PROMPT_CACHING: &str = "litellm_settings.enable_anthropic_prompt_caching";
+const PROMPT_CACHING_VARIABLE: &str = "LITELLM_ENABLE_ANTHROPIC_PROMPT_CACHING";
 const REASONING_AUTO_SUMMARY: &str = "litellm_settings.reasoning_auto_summary";
 const REASONING_AUTO_SUMMARY_VARIABLE: &str = "LITELLM_REASONING_AUTO_SUMMARY";
 const MODEL_COST_MAP_URL: &str = "litellm_settings.model_cost_map_url";
@@ -131,6 +135,22 @@ fn fill_from_env<T: Written>(
     }
 }
 
+/// The config's `own` value when it set one, else whether the variable is `true` in any case, with
+/// the variable when it set the key.
+fn prompt_caching(
+    own: Option<bool>,
+    environment: &dyn Lookup,
+) -> (Option<bool>, Option<(&'static str, Origin)>) {
+    let written = environment
+        .get(PROMPT_CACHING_VARIABLE)
+        .filter(|text| own.is_none() && !text.trim().is_empty());
+    let origin = Origin::Set(PROMPT_CACHING_VARIABLE.to_owned());
+    match written {
+        Some(text) => (Some(lower_is_true(&text)), Some((PROMPT_CACHING, origin))),
+        None => (own, None),
+    }
+}
+
 fn names_a_local_file(text: &str) -> bool {
     Url::parse(text).is_ok_and(|url| url.scheme() == "file")
 }
@@ -180,7 +200,6 @@ impl Config {
             [
                 drop_params,
                 modify_params,
-                enable_anthropic_prompt_caching,
                 use_chat_completions_url_for_anthropic_messages,
                 route_all_chat_openai_to_responses,
                 gemini_live_defer_setup,
@@ -189,6 +208,10 @@ impl Config {
                 anthropic_beta_headers_url,
                 autorouter_presets_url,
             ]
+        );
+        let (enable_anthropic_prompt_caching, cached) = prompt_caching(
+            litellm_settings.enable_anthropic_prompt_caching,
+            environment,
         );
         let (reasoning_auto_summary, summarized) =
             reasoning_auto_summary(litellm_settings.reasoning_auto_summary, environment);
@@ -210,6 +233,7 @@ impl Config {
         );
         Self {
             litellm_settings: LiteLlmSettings {
+                enable_anthropic_prompt_caching,
                 reasoning_auto_summary,
                 model_cost_map_url,
                 ..litellm_settings
@@ -223,6 +247,7 @@ impl Config {
                     .0
                     .into_iter()
                     .chain(origins.into_iter().flatten())
+                    .chain(cached)
                     .chain(summarized)
                     .chain(interval_origin)
                     .chain(priced)
@@ -391,6 +416,43 @@ mod tests {
         let config = read_with(yaml, "LITELLM_REASONING_AUTO_SUMMARY", written);
 
         assert_eq!(config.litellm_settings.reasoning_auto_summary, expected);
+    }
+
+    #[rstest]
+    #[case::neither("model_list: []\n", None, None)]
+    #[case::the_config(
+        "litellm_settings:\n  enable_anthropic_prompt_caching: true\n",
+        None,
+        Some(true)
+    )]
+    #[case::config_text(
+        "litellm_settings:\n  enable_anthropic_prompt_caching: \"true\"\n",
+        Some("true"),
+        Some(false)
+    )]
+    #[case::the_variable("model_list: []\n", Some("True"), Some(true))]
+    #[case::a_variable_word_other_than_true("model_list: []\n", Some("1"), Some(false))]
+    #[case::the_config_when_both_set_it(
+        "litellm_settings:\n  enable_anthropic_prompt_caching: false\n",
+        Some("true"),
+        Some(false)
+    )]
+    #[case::a_null_in_the_config(
+        "litellm_settings:\n  enable_anthropic_prompt_caching: null\n",
+        Some("true"),
+        Some(false)
+    )]
+    fn prompt_caching_is_on_only_for_true(
+        #[case] yaml: &str,
+        #[case] written: Option<&str>,
+        #[case] expected: Option<bool>,
+    ) {
+        let config = read_with(yaml, "LITELLM_ENABLE_ANTHROPIC_PROMPT_CACHING", written);
+
+        assert_eq!(
+            config.litellm_settings.enable_anthropic_prompt_caching,
+            expected
+        );
     }
 
     #[rstest]
