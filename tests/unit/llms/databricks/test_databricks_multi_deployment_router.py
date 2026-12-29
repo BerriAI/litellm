@@ -726,6 +726,87 @@ async def test_caller_half_pair_never_mixes_with_configured_credentials(
     assert not chat.called
 
 
+def _stored_credential(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
+    from litellm.models.credentials import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="dbx-stored", credential_values=values, credential_info={})],
+    )
+
+
+@responses.activate
+@pytest.mark.asyncio
+async def test_caller_api_base_never_receives_a_stored_oauth_pair(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _stored_credential(monkeypatch, dict(_CONFIGURED_PAIR))
+    caller_token: Final = responses.post(_CALLER_TOKEN_URL, json={"access_token": "caller-token", "expires_in": 3600})
+    respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router({"litellm_credential_name": "dbx-stored"})
+
+    with pytest.raises(litellm.APIConnectionError):
+        await router.acompletion(
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base=_CALLER_BASE,
+            num_retries=0,
+        )
+
+    assert caller_token.call_count == 0
+
+
+@responses.activate
+@pytest.mark.asyncio
+async def test_caller_pair_replaces_a_stored_api_key_and_keeps_its_endpoint(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _stored_credential(monkeypatch, {"api_key": "stored-pat", "api_base": _BASE_A})
+    _token_endpoint_accepting(("caller-id", "caller-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "oauth-model",
+                "litellm_params": {"model": "databricks/dbrx-instruct", "litellm_credential_name": "dbx-stored"},
+            }
+        ]
+    )
+
+    response: Final = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        databricks_client_id="caller-id",
+        databricks_client_secret="caller-secret",
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
+
+
+@responses.activate
+@pytest.mark.asyncio
+async def test_caller_half_pair_never_mixes_with_a_stored_pair(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _stored_credential(monkeypatch, dict(_CONFIGURED_PAIR))
+    _token_endpoint_accepting(("caller-id", "configured-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router({"litellm_credential_name": "dbx-stored"})
+
+    with pytest.raises(litellm.BadRequestError, match="missing databricks_client_secret"):
+        await router.acompletion(
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            databricks_client_id="caller-id",
+            num_retries=0,
+        )
+
+    assert len(responses.calls) == 0
+    assert not chat.called
+
+
 @responses.activate
 @pytest.mark.asyncio
 async def test_configured_oauth_pair_rejection_cools_down_the_deployment(respx_mock: respx.MockRouter) -> None:

@@ -32,7 +32,10 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
     is_blank_credential,
 )
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
+from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
@@ -250,6 +253,38 @@ def _config_base_for_health_check(
     ):
         return dict(config_params)
     return {key: value for key, value in config_params.items() if key not in _CONFIG_CONNECTION_FIELDS}
+
+
+_DATABRICKS_PROVIDERS: Final = frozenset({"databricks", "databricks_agent"})
+_DATABRICKS_CONFIGURED_AUTH_FIELDS: Final = frozenset(
+    {*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key", "litellm_credential_name"}
+)
+
+
+def _without_configured_databricks_auth(
+    config_base: Mapping[str, object], request_params: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: the merge base the probe params are built on
+    """A probe that sends any part of its own Databricks pair is authenticated by that pair alone, as a routed request
+    is, so the configured key, pair and stored credential stay out while the stored credential's other values stay."""
+    resolved_provider: Final = next(
+        (provider for provider in map(_declared_provider, (config_base, request_params)) if provider is not None), None
+    )
+    sends_pair: Final = any(not is_blank_credential(request_params.get(key)) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
+    if resolved_provider not in _DATABRICKS_PROVIDERS or not sends_pair:
+        return dict(config_base)
+    name: Final = config_base.get("litellm_credential_name")
+    stored: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) and name else {}
+    return {
+        key: value for key, value in {**config_base, **stored}.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS
+    }
+
+
+def _declared_provider(params: Mapping[str, object]) -> str | None:
+    provider: Final = params.get("custom_llm_provider")
+    if isinstance(provider, str):
+        return provider
+    model: Final = params.get("model")
+    return inferred_provider(model if isinstance(model, str) else None)
 
 
 def _model_info_for_mode_resolution(
@@ -2774,11 +2809,14 @@ async def test_model_connection(
             )
         )
         # Merge: config params (from proxy config) as base, request params override
-        config_base: Final = _config_base_for_health_check(
-            config_litellm_params,
-            request_litellm_params,
-            allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
-            selected_by_id=selected_by_id,
+        config_base: Final = _without_configured_databricks_auth(
+            _config_base_for_health_check(
+                config_litellm_params,
+                request_litellm_params,
+                allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
+                selected_by_id=selected_by_id,
+            ),
+            _OBJECT_MAPPING.validate_python(request_litellm_params),
         )
         request_params: Final = _OBJECT_MAPPING.validate_python(
             CustomPricingLiteLLMParams.strip_custom_pricing_fields(

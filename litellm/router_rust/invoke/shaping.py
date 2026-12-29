@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS, SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
@@ -549,19 +550,22 @@ def _clientside_deployment(
 
 
 _DATABRICKS_PROVIDERS: Final = frozenset({LlmProviders.DATABRICKS.value, LlmProviders.DATABRICKS_AGENT.value})
+_NO_OVERRIDES: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _configured_databricks_auth_a_caller_overrides(
     deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
-) -> tuple[str, ...]:
-    """The configured Databricks credentials to blank on this call: the pair when the caller chose the endpoint,
-    and the pair's missing half plus the configured ``api_key`` when the caller sent a pair of its own."""
+) -> Mapping[str, object]:
+    """The request values that keep configured Databricks credentials off this call: the configured pair is blanked
+    when the caller chose the endpoint, and the pair's missing half and the configured ``api_key`` are blanked when
+    the caller sent a pair of its own. A stored credential holding any of them is not loaded for the call, keeping its
+    other values only when the caller kept the configured endpoint."""
+    if deployment_provider(deployment_params) not in _DATABRICKS_PROVIDERS:
+        return _NO_OVERRIDES
     caller_base: Final = any(kwargs.get(key) not in (None, "") for key in ("api_base", "base_url"))
-    caller_pair: Final = deployment_provider(deployment_params) in _DATABRICKS_PROVIDERS and any(
-        _sent_by_caller(key, defaults, kwargs) for key in DATABRICKS_OAUTH_KWARGS_KEYS
-    )
+    caller_pair: Final = any(_sent_by_caller(key, defaults, kwargs) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     if not (caller_base or caller_pair):
-        return ()
+        return _NO_OVERRIDES
     pair: Final = tuple(
         key
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
@@ -572,7 +576,22 @@ def _configured_databricks_auth_a_caller_overrides(
         and "api_key" not in kwargs
         and configures_credential("api_key", kwargs, deployment_params, defaults)
     )
-    return (*pair, "api_key") if replaces_key else pair
+    blanked: Final = (*pair, "api_key") if replaces_key else pair
+    stored: Final = _named_credential_values(deployment_params, defaults, kwargs)
+    if stored.keys().isdisjoint(blanked):
+        return MappingProxyType(dict.fromkeys(blanked, ""))
+    kept: Final = (
+        {} if caller_base else {key: value for key, value in stored.items() if key not in blanked and key != "api_key"}
+    )
+    return MappingProxyType({**kept, **dict.fromkeys(blanked, ""), "litellm_credential_name": ""})
+
+
+def _named_credential_values(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    names: Final = tuple(source.get("litellm_credential_name") for source in (kwargs, deployment_params, defaults))
+    name: Final = next((name for name in names if isinstance(name, str) and name.strip()), None)
+    return CredentialAccessor.get_credential_values(name) if name is not None else _NO_OVERRIDES
 
 
 def _sent_by_caller(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
@@ -583,7 +602,7 @@ def _configured_not_sent(
     key: str, deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> bool:
     if key not in kwargs:
-        return bool(deployment_params.get(key) or defaults.get(key))
+        return configures_credential(key, kwargs, deployment_params, defaults)
     return bool(defaults.get(key)) and kwargs.get(key) == defaults.get(key)
 
 
@@ -882,8 +901,7 @@ def update_kwargs_with_deployment(
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
-    for key in _configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs):
-        kwargs[key] = ""  # rebind-ok: the request kwargs are shaped in place, so configured credentials stay home
+    kwargs.update(_configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs))
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it
