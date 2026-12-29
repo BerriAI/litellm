@@ -3,23 +3,16 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import AgentPoliciesView from "./AgentPoliciesView";
+import * as api from "./agentPolicyApi";
 
-const mockReplace = vi.fn();
-const mockSearchParams = new URLSearchParams();
+const mockSearchParams = { current: new URLSearchParams() };
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ replace: mockReplace }),
-  useSearchParams: () => mockSearchParams,
+  useSearchParams: () => mockSearchParams.current,
 }));
 
-const mockAuthState = {
-  accessToken: "test-token",
-  userRole: "Admin",
-  isViewOnly: false,
-};
-
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => mockAuthState,
+  default: () => ({ accessToken: "test-token", userRole: "Admin" }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
@@ -27,22 +20,9 @@ vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
 }));
 
 vi.mock("@/components/networking", () => ({
-  getProxyBaseUrl: () => "http://localhost:4000",
   teamListCall: vi
     .fn()
-    .mockResolvedValue([{ team_id: "team-payments", team_alias: "Payments", organization_id: "org-fintech" }]),
-}));
-
-const mockListAgentPolicies = vi.fn();
-const mockUpsertAgentPolicy = vi.fn();
-const mockDeleteAgentPolicy = vi.fn();
-const mockFetchEffectiveAgentPolicy = vi.fn();
-
-vi.mock("./agentPolicyApi", () => ({
-  listAgentPolicies: (...args: unknown[]) => mockListAgentPolicies(...args),
-  upsertAgentPolicy: (...args: unknown[]) => mockUpsertAgentPolicy(...args),
-  deleteAgentPolicy: (...args: unknown[]) => mockDeleteAgentPolicy(...args),
-  fetchEffectiveAgentPolicy: (...args: unknown[]) => mockFetchEffectiveAgentPolicy(...args),
+    .mockResolvedValue([{ team_id: "team-platform", team_alias: "Platform Eng", organization_id: "org-1" }]),
 }));
 
 vi.mock("@/lib/toast", () => ({
@@ -55,90 +35,135 @@ vi.mock("@/lib/toast", () => ({
 describe("AgentPoliciesView", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAuthState.userRole = "Admin";
-    mockAuthState.isViewOnly = false;
-
-    const storedPolicy = {
-      policy_id: "pol-global",
-      scope_type: "global",
-      scope_id: "",
-      config: {
-        claude_code: {
-          permissions: { disableBypassPermissionsMode: "disable" },
-        },
-      },
-      locked_keys: ["claude_code.permissions.disableBypassPermissionsMode"],
-    };
-    mockListAgentPolicies.mockResolvedValue([storedPolicy]);
-
-    const upsertResult = {
-      policy_id: "pol-global",
-      scope_type: "global",
-      scope_id: "",
-      config: {},
-      locked_keys: [],
-    };
-    mockUpsertAgentPolicy.mockResolvedValue(upsertResult);
-
-    const effectiveResult = {
-      layers_applied: ["global"],
-      effective_config: {
-        claude_code: {
-          permissions: { disableBypassPermissionsMode: "disable" },
-        },
-      },
-      provenance: {
-        "claude_code.permissions.disableBypassPermissionsMode": {
-          set_by: "global",
-          locked_by: "global",
-        },
-      },
-      locked_keys: ["claude_code.permissions.disableBypassPermissionsMode"],
-      harness_output: {
-        permissions: { disableBypassPermissionsMode: "disable" },
-      },
-    };
-    mockFetchEffectiveAgentPolicy.mockResolvedValue(effectiveResult);
+    mockSearchParams.current = new URLSearchParams();
   });
 
-  it("loads stored policies, toggles MCP governance, preserves multiline input, and saves via PUT /agent_policies", async () => {
-    render(<AgentPoliciesView />);
-
-    expect(await screen.findByText("global")).toBeInTheDocument();
-
-    const mcpToggle = screen.getByRole("switch", { name: /Block local MCPs/i });
-    fireEvent.click(mcpToggle);
-
-    const deniedToolsInput = screen.getByRole("textbox", { name: /Denied Tool Rules/i });
-    fireEvent.change(deniedToolsInput, { target: { value: "Bash(rm -rf:*)\n" } });
-    expect(deniedToolsInput).toHaveValue("Bash(rm -rf:*)\n");
-
-    const saveButton = screen.getByRole("button", { name: "Save Policy" });
-    fireEvent.click(saveButton);
-
-    const expectedPayload = expect.objectContaining({
+  it("renders import-first empty state when no policies exist and legacy global is active", async () => {
+    vi.spyOn(api, "listAgentPolicies").mockResolvedValue([]);
+    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+      effective_config: { claude_code: { allowManagedMcpServersOnly: true } },
+      provenance: { "claude_code.allowManagedMcpServersOnly": { set_by: "legacy_global", locked_by: null } },
+      layers_applied: ["legacy_global"],
+      locked_keys: [],
+    });
+    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue({
+      policy_id: "p1",
       scope_type: "global",
       scope_id: "",
-      config: expect.objectContaining({
-        claude_code: expect.objectContaining({
-          allowManagedMcpServersOnly: true,
-          allowedMcpServers: [],
-        }),
-      }),
+      config: { claude_code: { allowManagedMcpServersOnly: true } },
+      locked_keys: [],
     });
+
+    render(<AgentPoliciesView embedded />);
+
+    const importBtn = await screen.findByRole("button", { name: /Import existing global Claude Code settings/i });
+    fireEvent.click(importBtn);
 
     await waitFor(() => {
-      expect(mockUpsertAgentPolicy).toHaveBeenCalledWith("test-token", expectedPayload);
+      expect(upsertSpy).toHaveBeenCalledWith(
+        "test-token",
+        expect.objectContaining({
+          scope_type: "global",
+          scope_id: "",
+          config: { claude_code: { allowManagedMcpServersOnly: true } },
+        }),
+      );
     });
   });
 
-  it("disables edit controls for read-only proxy admins", async () => {
-    mockAuthState.isViewOnly = true;
-    render(<AgentPoliciesView />);
+  it("renders plain-language rule summaries with inline exceptions and supports in-place editing", async () => {
+    vi.spyOn(api, "listAgentPolicies").mockResolvedValue([
+      {
+        policy_id: "p-global",
+        scope_type: "global",
+        scope_id: "",
+        config: {
+          claude_code: {
+            allowManagedMcpServersOnly: true,
+            hooks: { PreToolUse: [] },
+          },
+        },
+        locked_keys: [],
+      },
+      {
+        policy_id: "p-team",
+        scope_type: "team",
+        scope_id: "team-platform",
+        config: {
+          claude_code: {
+            allowManagedMcpServersOnly: false,
+          },
+        },
+        locked_keys: [],
+      },
+    ]);
+    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+      effective_config: { claude_code: { allowManagedMcpServersOnly: true } },
+      provenance: {},
+      layers_applied: ["global"],
+      locked_keys: [],
+    });
+    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue({
+      policy_id: "p-global",
+      scope_type: "global",
+      scope_id: "",
+      config: { claude_code: { allowManagedMcpServersOnly: true, hooks: { PreToolUse: [] } } },
+      locked_keys: ["claude_code.allowManagedMcpServersOnly"],
+    });
 
-    expect(await screen.findByText("global")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Save Policy" })).not.toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: /Block local MCPs/i })).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByRole("textbox", { name: /Denied Tool Rules/i })).toBeDisabled();
+    render(<AgentPoliciesView embedded />);
+
+    expect(await screen.findByText("Only MCP servers on the LiteLLM gateway.")).toBeInTheDocument();
+    expect(screen.getByText("Except Platform Eng allows local MCP servers")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Additional custom keys in Native config/i })).toBeInTheDocument();
+
+    const editButtons = screen.getAllByRole("button", { name: "Edit" });
+    fireEvent.click(editButtons[0]);
+
+    const saveButton = await screen.findByRole("button", { name: "Save rule" });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledWith(
+        "test-token",
+        expect.objectContaining({
+          scope_type: "global",
+          config: expect.objectContaining({
+            claude_code: expect.objectContaining({
+              allowManagedMcpServersOnly: true,
+              hooks: { PreToolUse: [] },
+            }),
+          }),
+        }),
+      );
+    });
+  });
+
+  it("activates View as team automatically when deep-linked with team_id", async () => {
+    mockSearchParams.current = new URLSearchParams("tab=coding-agents&team_id=team-platform");
+    vi.spyOn(api, "listAgentPolicies").mockResolvedValue([
+      {
+        policy_id: "p-global",
+        scope_type: "global",
+        scope_id: "",
+        config: { claude_code: { allowManagedMcpServersOnly: true } },
+        locked_keys: [],
+      },
+    ]);
+    const effectiveSpy = vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+      effective_config: { claude_code: { allowManagedMcpServersOnly: false } },
+      provenance: { "claude_code.allowManagedMcpServersOnly": { set_by: "team", locked_by: null } },
+      layers_applied: ["global", "team"],
+      locked_keys: [],
+    });
+
+    render(<AgentPoliciesView embedded />);
+
+    expect(await screen.findByText(/Showing effective policy for/i)).toBeInTheDocument();
+    expect(screen.getByText("Team exception")).toBeInTheDocument();
+    expect(effectiveSpy).toHaveBeenCalledWith(
+      "test-token",
+      expect.objectContaining({ team_id: "team-platform", harness: "claude_code" }),
+    );
   });
 });

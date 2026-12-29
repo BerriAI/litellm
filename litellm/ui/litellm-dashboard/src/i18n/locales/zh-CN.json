@@ -5427,7 +5427,8 @@
         "templates": "模板",
         "policies": "策略",
         "attachments": "关联项",
-        "simulator": "策略模拟器"
+        "simulator": "策略模拟器",
+        "codingAgents": "编码代理"
       },
       "dismissAlert": "忽略 {{title}}",
       "aboutPolicies": {
@@ -23172,9 +23173,52 @@
       "storedPolicies": "已保存策略："
     },
     "tabs": {
+      "policies": "策略",
       "guided": "引导式治理控制",
-      "native": "原生配置（JSON）",
+      "native": "原生配置",
       "effective": "生效策略与来源"
+    },
+    "import": {
+      "title": "配置编程代理策略",
+      "description": "统一定义公司默认规则，并按组织或团队添加例外，无需手动编写每个团队的 JSON。",
+      "importLegacy": "导入现有全局 Claude Code 设置",
+      "importJson": "导入 Claude Code JSON",
+      "startFromScratch": "从空白开始",
+      "importAsDefault": "导入为全员默认",
+      "cancel": "取消",
+      "invalidJson": "请粘贴有效的 Claude Code managed_settings.json 对象。"
+    },
+    "rules": {
+      "viewAs": "预览视角",
+      "viewAsLabel": "按团队预览",
+      "everyoneOption": "全员（全部规则）",
+      "resolving": "解析中...",
+      "customKeysLink": "在原生配置中查看其他自定义字段",
+      "effectiveBanner": "正在显示 {{team}} 的生效策略（层级：{{layers}}，版本 {{revision}}）。",
+      "noLayers": "无",
+      "edit": "编辑",
+      "close": "收起",
+      "addPolicy": "添加策略",
+      "defaultForEveryone": "全员默认",
+      "lockForTeams": "锁定以禁止团队覆盖",
+      "enabled": "已启用",
+      "disabled": "已禁用",
+      "exceptionsTitle": "按团队或组织设置例外",
+      "additiveTitle": "按团队或组织追加项",
+      "additiveHint": "列表会跨层级合并，团队配置仅追加到全局列表，无法移除全局项。",
+      "lockedHint": "已在全局锁定，解除锁定后方可添加团队或组织例外。",
+      "removeException": "移除 {{label}} 例外",
+      "addException": "添加例外",
+      "appliesTo": "适用代理：",
+      "saveRule": "保存规则",
+      "cancel": "取消",
+      "harnessLabel": "客户端",
+      "scopeLabel": "范围",
+      "teamIdLabel": "团队 ID",
+      "refreshPreview": "刷新生效预览",
+      "saveNative": "保存原生配置",
+      "deleteScope": "删除该范围策略",
+      "emptyDash": "—"
     },
     "mcp": {
       "title": "MCP 治理",

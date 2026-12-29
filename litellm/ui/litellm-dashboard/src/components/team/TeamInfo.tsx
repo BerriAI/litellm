@@ -3063,7 +3063,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         </div>
         {canViewAgentPolicies && (
           <Link
-            href={`${uiHref("agent-policies")}?scope=team&scope_id=${encodeURIComponent(info.team_id)}`}
+            href={`${uiHref("policies")}?tab=coding-agents&team_id=${encodeURIComponent(info.team_id)}`}
             className={buttonVariants({ variant: "outline", size: "sm" })}
           >
             <ShieldCheck className="mr-1.5 h-4 w-4" />
