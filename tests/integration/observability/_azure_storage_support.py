@@ -93,8 +93,8 @@ class RecordingDataLakeSink:
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
     held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
     token instead of SharedKey. Each step named in `throttled` (`file`, `append` or `flush`) is answered 429 once,
-    which neither the SDK nor the REST path retries by itself, and `file-reply-lost` makes one file and then drops
-    the connection instead of answering. A file that was made and not flushed yet reads as empty."""
+    which neither the SDK nor the REST path retries by itself, and `file-made-then-500` makes one file and then
+    answers 500, as the service does when it times out after the create. A file that was made and not flushed yet reads as empty."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
@@ -200,9 +200,13 @@ class RecordingDataLakeSink:
                 )
             self.pending[path] = bytearray()
             self.etags[path] = f'"0x{self.attempt_count:X}"'
-            if "file-reply-lost" in self.throttled:
-                self.throttled.remove("file-reply-lost")
-                return Reply(drop_connection=True)
+            if "file-made-then-500" in self.throttled:
+                self.throttled.remove("file-made-then-500")
+                return Reply(
+                    status=500,
+                    headers={"x-ms-error-code": "OperationTimedOut"},
+                    body=b'{"error":{"code":"OperationTimedOut","message":"Operation could not be completed in time."}}',
+                )
             return Reply(status=201, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
         assert request.method == "PATCH", request.method
         if query.get("action") == "append":

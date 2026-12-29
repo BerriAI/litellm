@@ -586,30 +586,32 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def _etag_of_the_file_if_empty(self, attempt: AzureStorageLogQueueItem) -> str | None:
         """Storage refused a retry because the file is not what the failed try left. A create whose reply was lost
         leaves an empty file, and the next retry may replace exactly that one. A file that holds a log, or that
-        cannot be read, is left alone and the retry is dropped"""
+        cannot be read within the time a retry gets, is left alone and the retry is dropped"""
         file_path: Final = self._file_path_of(attempt)
         try:
-            if self.azure_storage_account_key:
-                service_client: Final = await self.get_service_client()
-                properties: Final = await (
-                    service_client.get_file_system_client(file_system=self.azure_storage_file_system)
-                    .get_file_client(file_path)
-                    .get_file_properties()
-                )
-                return properties.etag if properties.size == 0 else None
-            async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
-            response: Final = await async_client.get(
-                self._upload_url(file_path, attempt.cold_storage_path),
-                headers={
-                    "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
-                    "Authorization": f"Bearer {self.azure_auth_token}",
-                },
+            return await asyncio.wait_for(
+                self._etag_if_empty(file_path, attempt.cold_storage_path), _RETRY_TIME_LIMIT_SECONDS
             )
-            _ = response.raise_for_status()
-            return None if response.content else dict(response.headers).get("etag")
         except Exception as e:  # noqa: BLE001  # an unreadable file is treated as one that holds another log
             verbose_logger.warning("AzureBlobStorageLogger: could not read %s before a retry: %r", file_path, e)
             return None
+
+    async def _etag_if_empty(self, file_path: str, cold_storage_path: str | None) -> str | None:
+        if self.azure_storage_account_key:
+            service_client: Final = await self.get_service_client()
+            properties: Final = await (
+                service_client.get_file_system_client(file_system=self.azure_storage_file_system)
+                .get_file_client(file_path)
+                .get_file_properties()
+            )
+            return properties.etag if properties.size == 0 else None
+        async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
+        response: Final = await async_client.get(
+            self._upload_url(file_path, cold_storage_path),
+            headers={"x-ms-version": AZURE_STORAGE_MSFT_VERSION, "Authorization": f"Bearer {self.azure_auth_token}"},
+        )
+        _ = response.raise_for_status()
+        return None if response.content else dict(response.headers).get("etag")
 
     def _upload_url(self, file_path: str, cold_storage_path: str | None) -> str:
         if cold_storage_path or self.use_team_prefix or self.use_key_prefix:

@@ -947,6 +947,8 @@ class _DataLakeOverSdk:
         self.reply_never_comes: Final[list[str]] = []
         self.pending: Final[dict[str, bytes]] = {}
         self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
+        self.hangs: Final = asyncio.Event()
+        self.answers = True
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
@@ -1013,6 +1015,8 @@ class _SdkFile:
         return self.files[self.file_path]
 
     async def get_file_properties(self) -> SimpleNamespace:
+        if not self.store.answers:
+            await self.store.hangs.wait()
         if self.file_path.rsplit("/", 1)[-1] in self.store.unreadable:
             raise PermissionError(self.file_path)
         return SimpleNamespace(etag=self.store.etags[self.file_path], size=len(self.files[self.file_path]))
@@ -1523,14 +1527,40 @@ async def test_log_whose_create_reply_was_lost_is_written_into_the_empty_file_th
 
 
 @pytest.mark.asyncio
-async def test_retry_refused_over_a_file_it_cannot_read_leaves_the_file_alone_and_is_dropped(data_lake):
+async def test_retry_that_finds_another_workers_upload_in_progress_does_not_replace_it(data_lake):
+    """The other worker has made the file and not written to it yet, so the retry finds it empty. By the next retry
+    that upload has finished, the file is no longer the one that was read, and the older log is dropped"""
+    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    data_lake.busy_once.append("call-1.json")
+    worker.log_queue.append(older)
+    await worker.flush_queue()
+    other_worker.log_queue.append(newer)
+    data_lake.before_append_once.append(worker.flush_queue)
+
+    await other_worker.flush_queue()
+    for _ in range(3):
+        await asyncio.sleep(0.01)
+        await worker.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert worker.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["refused", "never answered"])
+async def test_retry_refused_over_a_file_it_cannot_read_leaves_the_file_alone_and_is_dropped(
+    data_lake, monkeypatch, read: str
+):
+    monkeypatch.setattr(azure_storage_module, "_RETRY_TIME_LIMIT_SECONDS", 0.05)
     logger: Final = _logger_holding_a_token()
     data_lake.create_reply_lost_once.append("chatcmpl-1.json")
-    data_lake.unreadable.append("chatcmpl-1.json")
+    data_lake.unreadable.extend(["chatcmpl-1.json"] * (read == "refused"))
+    data_lake.answers = read == "refused"
     logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
 
     await logger.flush_queue()
-    await logger.flush_queue()
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
 
     assert len(data_lake.created) == 2
     assert logger.log_queue == []

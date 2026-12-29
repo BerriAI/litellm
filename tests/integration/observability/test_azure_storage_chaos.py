@@ -309,7 +309,7 @@ def retry_rig(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathF
             )
 
 
-@pytest.mark.parametrize("step", ("file", "append", "flush", "file-reply-lost"))
+@pytest.mark.parametrize("step", ("file", "append", "flush", "file-made-then-500"))
 def test_log_whose_upload_fails_once_is_uploaded_once_by_a_later_flush_with_the_rest_of_its_batch(
     retry_rig: RetryRig, step: str
 ) -> None:
