@@ -1526,7 +1526,9 @@ _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "st
     ("sent_params", "kept"),
     [
         ({}, True),
-        ({"response_mime_type": "application/json"}, True),
+        ({"response_mime_type": "application/json"}, False),
+        ({"response_mime_type": "text/plain"}, True),
+        ({"extra_body": {"generationConfig": {"responseMimeType": "application/json"}}}, False),
         ({"response_schema": _ANSWER_SCHEMA, "response_mime_type": "application/json"}, False),
         ({"extra_body": {"generationConfig": {"responseSchema": _ANSWER_SCHEMA}}}, False),
         ({"extra_body": {"generation_config": {"response_json_schema": _ANSWER_SCHEMA}}}, False),
@@ -1543,13 +1545,15 @@ _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "st
     ids=[
         "no-schema",
         "json-mime-type-only",
+        "text-mime-type",
+        "extra-body-json-mime-type",
         "top-level-response-schema",
         "extra-body-response-schema",
         "extra-body-snake-case-response-json-schema",
         "extra-body-response-schema-with-mode-none",
     ],
 )
-def test_a_response_schema_the_map_step_did_not_see_counts_every_tool_toward_the_enum_budget(
+def test_a_json_output_the_map_step_did_not_see_counts_every_tool_toward_the_enum_budget(
     sent_params: dict[str, object], kept: bool
 ) -> None:
     model: Final = "gemini-3.8-flash"

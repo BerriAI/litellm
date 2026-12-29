@@ -1129,10 +1129,11 @@ def _response_format_schemas(response_format: Mapping[str, object]) -> tuple[obj
             return ()
 
 
-def _sends_response_schema(response_format: object) -> bool:
+def _asks_for_json(response_format: object) -> bool:
     fields: Final = as_str_mapping(response_format)
-    return fields is not None and any(
-        isinstance(schema, dict) and schema != {} for schema in _response_format_schemas(fields)
+    return fields is not None and (
+        fields.get("type") == "json_object"
+        or any(isinstance(schema, dict) and schema != {} for schema in _response_format_schemas(fields))
     )
 
 
@@ -1143,7 +1144,7 @@ def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[
     ]
     return gemini_constrained_declarations_view(
         _tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
-        _sends_response_schema(request_params.get("response_format")),
+        _asks_for_json(request_params.get("response_format")),
     )
 
 

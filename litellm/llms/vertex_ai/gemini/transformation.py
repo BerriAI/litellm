@@ -1769,7 +1769,7 @@ def _settled_tool_fields(
                     cast(JsonValue, kept_tools),  # cast-ok: LiteLLM built these tools as JSON request data
                     cast(JsonValue, tool_choice),  # cast-ok: the built tool config is JSON request data
                     caller_tool_config,
-                    sends_response_schema(optional_params) or _caller_sends_response_schema(extra_body),
+                    asks_for_json(optional_params) or _caller_asks_for_json(extra_body),
                     model,
                     custom_llm_provider,
                 ),
@@ -1804,38 +1804,40 @@ def _picks_functions(tool_config: JsonValue) -> bool:
 
 
 _RESPONSE_SCHEMA_KEYS: Final = frozenset(("response_schema", "response_json_schema"))
+_RESPONSE_MIME_TYPE_KEYS: Final = frozenset(("response_mime_type",))
 
 
-def sends_response_schema(params: Mapping[str, object]) -> bool:
+def asks_for_json(params: Mapping[str, object]) -> bool:
     return any(
-        value is not None and _get_equivalent_key(key, _RESPONSE_SCHEMA_KEYS) is not None
+        (value is not None and _get_equivalent_key(key, _RESPONSE_SCHEMA_KEYS) is not None)
+        or (value == "application/json" and _get_equivalent_key(key, _RESPONSE_MIME_TYPE_KEYS) is not None)
         for key, value in params.items()
     )
 
 
-def _caller_sends_response_schema(extra_body: object) -> bool:
+def _caller_asks_for_json(extra_body: object) -> bool:
     caller_fields: Final = as_str_mapping(extra_body)
     caller_generation_config: Final = (
         None
         if caller_fields is None
         else as_str_mapping(caller_fields.get("generationConfig", caller_fields.get("generation_config")))
     )
-    return caller_generation_config is not None and sends_response_schema(caller_generation_config)
+    return caller_generation_config is not None and asks_for_json(caller_generation_config)
 
 
 def tools_fit_for_the_sent_request(
     tools: JsonValue,
     built_tool_config: JsonValue | None,
     caller_tool_config: JsonValue | None,
-    response_schema_sent: bool,
+    json_output: bool,
     model: str,
     custom_llm_provider: str | None = None,
 ) -> JsonValue:
     caller_picks_functions: Final = _picks_functions(caller_tool_config)
-    if not caller_picks_functions and not response_schema_sent:
+    if not caller_picks_functions and not json_output:
         return tools
     tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
-    budgeted_part: Final = gemini_constrained_declarations_view(tool_config, response_schema_sent)
+    budgeted_part: Final = gemini_constrained_declarations_view(tool_config, json_output)
     return with_integer_enums_that_fit(
         lambda send_integer_enums: with_forced_bare_root_unions_on_parameters(
             tools if send_integer_enums else without_integer_enums_in_parameters(tools),

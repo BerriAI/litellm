@@ -28,7 +28,7 @@ from litellm.llms.opencode.common_utils import (
 )
 from litellm.llms.vertex_ai.gemini.transformation import (
     _get_equivalent_key,  # pyright: ignore[reportPrivateUsage]  # shared Gemini key matcher
-    sends_response_schema,
+    asks_for_json,
     tools_fit_for_the_sent_request,
 )
 from litellm.secret_managers.main import get_secret_str
@@ -571,7 +571,7 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
                 _JSON.validate_python(tools),
                 _JSON.validate_python(request.get("toolConfig")),
                 _JSON.validate_python(merged.get("toolConfig", merged.get("tool_config"))),
-                sends_response_schema(nested),
+                asks_for_json(nested),
                 model,
                 self._route,
             )

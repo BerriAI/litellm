@@ -1014,7 +1014,7 @@ def _allowed_function_names(function_calling_config: Mapping[str, JsonValue]) ->
             return frozenset()
 
 
-def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, sends_response_schema: bool) -> JsonValue:
+def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, asks_for_json: bool) -> JsonValue:
     declarations: Final = list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
     function_calling_config: Final = _function_calling_config(tool_config)
     mode: Final = function_calling_config.get("mode")
@@ -1029,15 +1029,13 @@ def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, se
         case "NONE":
             return []
         case None | "AUTO" | "VALIDATED":
-            return declarations if sends_response_schema else []
+            return declarations if asks_for_json else []
         case _:
             return declarations
 
 
-def gemini_constrained_declarations_view(
-    tool_config: JsonValue, sends_response_schema: bool
-) -> Callable[[object], JsonValue]:
-    return lambda tools: gemini_constrained_declarations(whole_part(tools), tool_config, sends_response_schema)
+def gemini_constrained_declarations_view(tool_config: JsonValue, asks_for_json: bool) -> Callable[[object], JsonValue]:
+    return lambda tools: gemini_constrained_declarations(whole_part(tools), tool_config, asks_for_json)
 
 
 def _without_integer_enums(schema: JsonValue, depth: int = 0) -> JsonValue:

@@ -3632,7 +3632,7 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
 
 
 @pytest.mark.parametrize(
-    ("tool_config", "sends_response_schema", "constrained_names"),
+    ("tool_config", "asks_for_json", "constrained_names"),
     [
         (None, False, ()),
         (None, True, ("lookup", "weather")),
@@ -3669,7 +3669,7 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
     ],
 )
 def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(
-    tool_config: JsonValue, sends_response_schema: bool, constrained_names: tuple[str, ...]
+    tool_config: JsonValue, asks_for_json: bool, constrained_names: tuple[str, ...]
 ) -> None:
     tools: Final[JsonValue] = [
         {"function_declarations": [_LOOKUP_DECLARATION]},
@@ -3677,7 +3677,7 @@ def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(
         {"functionDeclarations": [_WEATHER_DECLARATION]},
     ]
 
-    constrained: Final = gemini_constrained_declarations(tools, tool_config, sends_response_schema)
+    constrained: Final = gemini_constrained_declarations(tools, tool_config, asks_for_json)
 
     by_name: Final = {"lookup": _LOOKUP_DECLARATION, "weather": _WEATHER_DECLARATION}
     assert constrained == [by_name[name] for name in constrained_names]

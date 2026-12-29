@@ -5219,7 +5219,7 @@ _ANSWER_SCHEMA_FORMAT: Final = {
         ({"tool_choice": {"type": "function", "function": {"name": "set_level"}}}, True),
         ({"tool_choice": {"type": "function", "function": {"name": "pick_region"}}}, False),
         ({"response_format": _ANSWER_SCHEMA_FORMAT}, False),
-        ({"response_format": {"type": "json_object"}}, True),
+        ({"response_format": {"type": "json_object"}}, False),
     ],
     ids=[
         "no-tool-choice",

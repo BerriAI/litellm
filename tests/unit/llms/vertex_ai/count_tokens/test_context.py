@@ -268,7 +268,7 @@ def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
         ({"tool_choice": "required"}, True),
         ({"tool_choice": {"type": "function", "function": {"name": "open_record"}}}, True),
         ({"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}}, True),
-        ({"response_format": {"type": "json_object"}}, False),
+        ({"response_format": {"type": "json_object"}}, True),
     ),
     ids=("no-tool-choice", "required", "named", "json-schema-response", "json-object-response"),
 )
