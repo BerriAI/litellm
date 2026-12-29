@@ -434,6 +434,7 @@ def _relayed_openai_error(original_exception: object) -> Mapping[str, object] | 
 
 _ERROR_CODE_ATTRIBUTE: Final = "code"
 _ERROR_PARAM_ATTRIBUTE: Final = "param"
+_UPSTREAM_STATUS_BODY_LIMIT: Final = 500
 
 
 def _carry_provider_body(source: object, mapped: Exception) -> None:
@@ -518,9 +519,14 @@ def _map_openai_exception(
         if isinstance(original_exception, openai.APIStatusError) and isinstance(original_exception.body, str)
         else ""
     )
+    shown_upstream_status_body: Final = (
+        f"{upstream_status_body[:_UPSTREAM_STATUS_BODY_LIMIT]}...(truncated)"
+        if len(upstream_status_body) > _UPSTREAM_STATUS_BODY_LIMIT
+        else upstream_status_body
+    )
     provider_message: Final = (
-        f"{raw_provider_message} - {upstream_status_body}"
-        if upstream_status_body and upstream_status_body not in str(raw_provider_message)
+        f"{raw_provider_message} - {shown_upstream_status_body}"
+        if shown_upstream_status_body and shown_upstream_status_body not in str(raw_provider_message)
         else raw_provider_message
     )
     normalized_message: Final = (
