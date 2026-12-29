@@ -1938,3 +1938,24 @@ async def test_execute_search_reshapes_a_rich_query_for_the_fallback_provider(mo
     assert (primary_call["query"], primary_call["objective"]) == (["litellm", "ai gateway"], "learn what litellm is")
     assert fallback_call["query"] == "what is litellm"
     assert "objective" not in fallback_call
+
+
+@pytest.mark.asyncio
+async def test_execute_search_falls_back_through_the_catch_all_router_fallback_entry(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(
+        search_tools=[_search_tool("search-a", "tavily"), _search_tool("search-b", "exa_ai")],
+        fallbacks=[{"some-model": ["search-a"]}, {"*": ["search-b"]}],
+    )
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a")
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+        "what is litellm", kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-b")}}
+    )
+
+    assert [call.kwargs["api_key"] for call in mock_asearch.await_args_list] == ["key-of-search-a", "key-of-search-b"]

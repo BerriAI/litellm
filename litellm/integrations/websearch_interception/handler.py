@@ -341,10 +341,12 @@ _FALLBACK_TARGETS: Final = TypeAdapter(tuple[object, ...])
 
 
 def _router_fallback_targets(fallbacks: Sequence[object] | None, group: str) -> tuple[object, ...]:
-    entries: Final = (
+    """The targets listed for ``group``, else the catch-all ``*`` entry's, as the router resolves a fallback chain."""
+    entries: Final = tuple(
         _STR_KEYED_MAPPING.validate_python(entry) for entry in fallbacks or () if isinstance(entry, Mapping)
     )
-    targets: Final = next((entry[group] for entry in entries if group in entry), None)
+    named: Final = next((entry[group] for entry in entries if group in entry), None)
+    targets: Final = named if named is not None else next((entry["*"] for entry in entries if "*" in entry), None)
     return _FALLBACK_TARGETS.validate_python(targets) if isinstance(targets, (list, tuple)) else ()
 
 

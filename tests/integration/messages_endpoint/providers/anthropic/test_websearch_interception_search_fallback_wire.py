@@ -50,14 +50,14 @@ class _Rig:
         )
 
 
+def _content_blocks(body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for message in body["messages"]:
+        if isinstance(message["content"], list):
+            yield from message["content"]
+
+
 def _tool_results(body: Mapping[str, object]) -> list[object]:
-    return [
-        block["content"]
-        for message in body["messages"]
-        if isinstance(message["content"], list)
-        for block in message["content"]
-        if block["type"] == "tool_result"
-    ]
+    return [block["content"] for block in _content_blocks(body) if block["type"] == "tool_result"]
 
 
 def _model_reply(body: Mapping[str, object], tool_input: Mapping[str, object], seen_results: list[object]) -> Reply:
