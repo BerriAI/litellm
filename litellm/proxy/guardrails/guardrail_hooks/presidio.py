@@ -12,7 +12,6 @@ import asyncio
 import copy
 import json
 import re
-import ssl
 import sys
 import threading
 from bisect import bisect_left, bisect_right
@@ -81,7 +80,6 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     with_speech_style,
 )
-from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
 from litellm.proxy.guardrails.anthropic_sse import (
@@ -575,13 +573,8 @@ async def _pooled_response(
 
 
 def _new_connection_session() -> aiohttp.ClientSession:
-    """A session that opens a new connection for every request and closes it afterwards."""
-    ssl_config: Final = get_ssl_configuration()
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(
-            force_close=True, ssl=ssl_config if isinstance(ssl_config, (bool, ssl.SSLContext)) else True
-        )
-    )
+    """A session that opens a new connection for every request and closes it afterwards, with the shared session's TLS defaults."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(force_close=True))
 
 
 @asynccontextmanager
