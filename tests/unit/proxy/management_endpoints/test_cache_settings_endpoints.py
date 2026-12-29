@@ -1623,6 +1623,25 @@ def test_added_port_that_redirects_environment_host_drops_stored_password(
     assert "password" not in merged
 
 
+@pytest.mark.usefixtures("no_redis_env")
+@pytest.mark.parametrize("url", [{}, {"url": _REDACTED_VALUE}], ids=["omitted", "redacted"])
+@pytest.mark.parametrize(("port", "expected"), [("6390", "saved-secret"), ("6399", None)])
+def test_saved_url_with_host_only_keeps_password_for_the_same_port(
+    url: Mapping[str, object], port: str, expected: str | None
+) -> None:
+    saved: Final = {
+        "type": "redis",
+        "url": "redis://node-redis:6390/0",
+        "host": "node-redis",
+        "port": "6390",
+        "password": "saved-secret",
+    }
+
+    merged: Final = _merge_over_saved({"type": "redis", "host": "node-redis", "port": port, **url}, saved)
+
+    assert merged.get("password") == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),

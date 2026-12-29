@@ -198,11 +198,16 @@ def _target_repr(value: object) -> str:
 _DEFAULT_REDIS_PORT: Final[str] = "6379"
 
 
+def _names_discrete_target(settings: Mapping[str, object]) -> bool:
+    return any(_has_connection_target(settings.get(key)) for key in ("host", "redis_startup_nodes", "sentinel_nodes"))
+
+
 def _port_selects_target(incoming: Mapping[str, object], overlaid_saved: Mapping[str, object]) -> bool:
     """Whether the connection dials host:port, so changing the port can redirect a stored secret.
 
     Cluster, sentinel, and url connections ignore the port, and without a host
-    there is nothing to dial. A cleared url falls back to the environment host.
+    there is nothing to dial. A url that the caller clears or replaces with a
+    discrete target is not kept, so the host and port are dialed again.
     """
     if _has_connection_target(overlaid_saved.get("redis_startup_nodes")):
         return False
@@ -210,9 +215,11 @@ def _port_selects_target(incoming: Mapping[str, object], overlaid_saved: Mapping
         overlaid_saved.get("service_name")
     ):
         return False
-    keeps_url: Final = _has_connection_target(overlaid_saved.get("url")) and incoming.get(
-        "url", _REDACTED_VALUE
-    ) not in (None, "")
+    keeps_url: Final = (
+        _has_connection_target(overlaid_saved.get("url"))
+        and incoming.get("url", _REDACTED_VALUE) not in (None, "")
+        and not _names_discrete_target(incoming)
+    )
     return _has_connection_target(overlaid_saved.get("host")) and not keeps_url
 
 
@@ -237,11 +244,7 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     omitted url means "keep the stored url" (same target) and only a different
     supplied url blocks reuse.
     """
-    saved_has_discrete_target: Final = (
-        _has_connection_target(saved.get("host"))
-        or _has_connection_target(saved.get("redis_startup_nodes"))
-        or _has_connection_target(saved.get("sentinel_nodes"))
-    )
+    saved_has_discrete_target: Final = _names_discrete_target(saved)
     overlaid_saved: Final = _overlay_environment(saved)
     if saved_has_discrete_target and not _has_connection_target(saved.get("url")):
         overlaid_saved.pop("url", None)
@@ -294,11 +297,7 @@ def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object
     than restored, otherwise url-precedence would resurrect it and discard the
     submitted host/port.
     """
-    switching_to_discrete_target: Final = (
-        _has_connection_target(incoming.get("host"))
-        or _has_connection_target(incoming.get("redis_startup_nodes"))
-        or _has_connection_target(incoming.get("sentinel_nodes"))
-    )
+    switching_to_discrete_target: Final = _names_discrete_target(incoming)
     reuse_saved_secret: Final = _saved_secret_is_reusable(incoming, saved)
     merged: Final = dict(incoming)
     for field in _CACHE_SENSITIVE_FIELDS:
