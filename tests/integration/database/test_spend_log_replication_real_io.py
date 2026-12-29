@@ -17,7 +17,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES, ensure_request_log_indexes
 from psycopg import Connection, Transaction, sql
@@ -471,6 +471,23 @@ async def test_replayed_stream_spend_blocks_an_otherwise_under_budget_key_once(
         with pytest.raises(BudgetExceededError):
             await virtual_key_max_budget_check(key, logging)
         assert await read_replica_budget_spend(fleet_prisma, f"spend:key:{key.token}") == 4.0
+
+
+@pytest.mark.usefixtures("fleet_prisma")
+@pytest.mark.parametrize("setting", ("disable_spend_logs", "disable_error_logs"))
+async def test_budgeted_key_is_refused_while_its_region_keeps_no_spend_logs_to_publish(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    key: Final = UserAPIKeyAuth(token="a" * 64, spend=1.0, max_budget=10.0)
+    logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    await virtual_key_max_budget_check(key, logging)
+
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", setting == "disable_spend_logs")
+    monkeypatch.setattr(proxy_server, "general_settings", {setting: True})
+    with pytest.raises(HTTPException) as refusal:
+        await virtual_key_max_budget_check(key, logging)
+    assert refusal.value.status_code == 503
+    assert await proxy_server.get_current_spend(f"spend:key:{key.token}", 1.0) == 1.0
 
 
 @pytest.mark.usefixtures("fleet_prisma")

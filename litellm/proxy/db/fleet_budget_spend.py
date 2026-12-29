@@ -82,7 +82,9 @@ async def read_replica_budget_spend(
     window_entity_type: str | None = None,
     window_entity_id: str | None = None,
     window_start: datetime | None = None,
-) -> float:
+    local_spend_logs_kept: bool = True,
+) -> float | None:
+    """None when peers can never count this region's charges, because it writes no spend log rows to publish."""
     scope_and_id: Final = counter_key.partition(":")[2].partition(":")
     use_window_scope: Final = window_entity_type is not None and window_entity_id is not None
     scope: Final = _WINDOW_SCOPES.get(window_entity_type or "", "") if use_window_scope else scope_and_id[0]
@@ -90,6 +92,8 @@ async def read_replica_budget_spend(
     column: Final = _SCOPE_COLUMNS.get(scope)
     if column is None or not entity_id or not await fleet_budget_replication_started(writer, postgres_sqlstate):
         return 0.0
+    if not local_spend_logs_kept:
+        return None
     return await _read_replica_budget_spend(writer, column, entity_id, window_start)
 
 
