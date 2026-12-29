@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { chooseSelectOption, fireEvent, renderWithProviders, screen, waitFor } from "../../tests/test-utils";
 import { ApiError } from "@/lib/http/client";
-import AddPassThroughEndpoint from "./add_pass_through";
+import AddPassThroughEndpoint from "./AddPassThroughEndpoint";
 
 const apiPost = vi.fn();
 
@@ -92,7 +92,7 @@ const reopenedPayload = {
   show_in_model_hub: false,
 };
 
-describe("add_pass_through submit payload", () => {
+describe("AddPassThroughEndpoint submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiPost.mockResolvedValue({ endpoints: [{ id: "generated-id", path: "/bria" }] });

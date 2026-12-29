@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { deletePassThroughEndpointsCall, getPassThroughEndpointsCall } from "../networking";
-import AddPassThroughEndpoint from "../add_pass_through";
+import AddPassThroughEndpoint from "../AddPassThroughEndpoint";
 import PassThroughInfoView from "../pass_through_info";
 import { toast } from "@/lib/toast";
 import { PassThroughEndpointsTable } from "./PassThroughEndpointsTable";

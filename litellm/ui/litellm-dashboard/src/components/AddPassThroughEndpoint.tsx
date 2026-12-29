@@ -7,7 +7,10 @@ import { type FieldPath, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 
-import { useCreatePassThroughEndpoint } from "@/app/(dashboard)/hooks/passThrough/useCreatePassThroughEndpoint";
+import {
+  type CreatePassThroughEndpointRequest,
+  useCreatePassThroughEndpoint,
+} from "@/app/(dashboard)/hooks/passThrough/useCreatePassThroughEndpoint";
 import NumericalInput from "./shared/numerical_input";
 import KeyValueInput, { type KeyValuePair } from "./key_value_input";
 import QueryParamInput from "./query_param_input";
@@ -164,7 +167,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
     async (values: PassThroughFormValues) => {
       form.clearErrors("root.serverError");
       try {
-        const formValues = {
+        const formValues: CreatePassThroughEndpointRequest = {
           path: values.path,
           target: values.target,
           methods: values.methods,
