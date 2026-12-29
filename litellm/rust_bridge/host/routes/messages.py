@@ -4,9 +4,7 @@ import asyncio
 import datetime
 import functools
 import inspect
-import json
 import os
-import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
@@ -38,7 +36,6 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     only,
     proxy_request_headers,
-    require_attributes,
     stream_cost_injection_requested,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import is_aws_credential_error, with_deployment_debug_info
@@ -101,6 +98,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropi
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    BedrockError,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -634,8 +632,7 @@ def unrequested_stream(
 
 _UPSTREAM_ARGS: Final = TypeAdapter(tuple[int, str])
 _UPSTREAM_HEADERS: Final = TypeAdapter(list[tuple[str, str]])
-_INVOCATION_METRICS: Final = "amazon-bedrock-invocationMetrics"
-_CHUNK_JSON: Final = TypeAdapter(object)
+BEDROCK_ERROR: Final = BedrockError
 _BODY_CUT: Final = TypeAdapter(tuple[int, int | None, bool])
 _ERROR_CLASS: TypeAlias = Callable[..., Exception]
 _GOOGLE_LOGIN_FAILURE: Final = TypeAdapter(tuple[str, str])
@@ -978,7 +975,7 @@ def log_resolved_call(request: Mapping[str, object], request_provider: str, mode
     )
 
 
-def _with_deployment_debug_info(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception:
+def with_debug_info(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception:
     logger: Final = request.get("litellm_logging_obj")
     if not isinstance(logger, LiteLLMLoggingObj):
         return error
@@ -1006,64 +1003,6 @@ def _raised_like_python(error: _RaisedT, request_provider: str) -> _RaisedT:
     return error if request_provider in _MAIN_NATIVE_ERROR_PROVIDERS else _raised(error)
 
 
-class _ChunkPayload(typing.Protocol):
-    def pop(self, key: str, default: Mapping[str, object], /) -> object: ...
-
-
-def _chunk_parser_failure(text: str) -> Exception:
-    try:
-        require_attributes(_CHUNK_JSON.validate_python(json.loads(text)), _ChunkPayload, "pop").pop(
-            _INVOCATION_METRICS, {}
-        )
-    except Exception as error:  # noqa: BLE001  # the chunk parser's own failure is what Python raised
-        return error
-    return ValueError(text)
-
-
-def _json_failure(text: str) -> Exception:
-    try:
-        json.loads(text)
-    except json.JSONDecodeError as error:
-        return error
-    return ValueError(text)
-
-
-def bedrock_stream_raise(kind: str, arguments: Sequence[object]) -> Exception:
-    """The exception Python's Bedrock stream decoder raised unmapped for a body it could not parse."""
-    from botocore import eventstream
-
-    raises: Final[Mapping[str, Callable[..., Exception]]] = {
-        "ChecksumMismatch": eventstream.ChecksumMismatch,
-        "InvalidHeadersLength": eventstream.InvalidHeadersLength,
-        "InvalidPayloadLength": eventstream.InvalidPayloadLength,
-        "DuplicateHeader": eventstream.DuplicateHeader,
-        "InvalidJson": _json_failure,
-        "NotAnObject": _chunk_parser_failure,
-    }
-    return _raise_with(raises[kind], arguments)
-
-
-def _raise_with(factory: Callable[..., Exception], arguments: Sequence[object]) -> Exception:
-    return factory(*arguments)
-
-
-def stream_failure(error: BaseException, request: Mapping[str, object], request_provider: str) -> BaseException:
-    """Python's Bedrock Messages stream raises a failure after its head with the deployment's debug info."""
-    if request_provider in _MAIN_NATIVE_ERROR_PROVIDERS or not isinstance(error, Exception):
-        return error
-    return _with_deployment_debug_info(error, request, request_provider)
-
-
-def _bedrock_stream_error(error: Exception, request: Mapping[str, object]) -> Exception | None:
-    """Python's Bedrock stream decoder raises its `BedrockError` as built, unmapped."""
-    try:
-        status, text = _UPSTREAM_ARGS.validate_python(error.args)
-        headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
-    except ValidationError:
-        return None
-    return _config_error(status, text, headers, request, "bedrock")
-
-
 def map_failure(
     error: Exception,
     request: Mapping[str, object],
@@ -1071,19 +1010,15 @@ def map_failure(
     asynchronous: bool = False,
 ) -> Exception:
     """Raises what Python's Messages handler raises for the same failure."""
-    if request_provider == "bedrock" and getattr(error, "messages_stream_failure", False):
-        stream_error: Final = _bedrock_stream_error(error, request)
-        if stream_error is not None:
-            return stream_error
     if getattr(error, "messages_timeout", None) == "Body":
         # Python reads a stream's body outside its HTTP client's error mapping, so the transport's
         # own timeout reaches the caller unmapped.
-        return _with_deployment_debug_info(httpx.ReadTimeout(str(error)), request, request_provider)
+        return with_debug_info(httpx.ReadTimeout(str(error)), request, request_provider)
     body_cut: Final = getattr(error, "messages_body_cut", None)
     if body_cut is not None and request.get("stream") is True:
         # Python reads a stream's body outside its HTTP client's error mapping, so a body the
         # connection cut short reaches the caller as its transport raised it.
-        return _with_deployment_debug_info(_body_cut(*_BODY_CUT.validate_python(body_cut)), request, request_provider)
+        return with_debug_info(_body_cut(*_BODY_CUT.validate_python(body_cut)), request, request_provider)
     transport_timeout: Final = _TRANSPORT_TIMEOUTS.get(getattr(error, "messages_timeout", None))
     if transport_timeout is not None:
         # Python's `litellm.Timeout` is raised while handling httpx's own timeout, which the proxy's
@@ -1714,7 +1649,7 @@ def decoding_failure(message: str, request: Mapping[str, object], request_provid
         # keeps main's native route, which raises the decoding error bare.
         if request_provider in _MAIN_NATIVE_ERROR_PROVIDERS:
             return error
-        return _with_deployment_debug_info(error, request, request_provider)
+        return with_debug_info(error, request, request_provider)
     return map_transport_failure(error, request, request_provider)
 
 

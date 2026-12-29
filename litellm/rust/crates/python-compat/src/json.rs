@@ -134,6 +134,49 @@ pub fn type_name(value: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Why `json.loads(text)` raises `JSONDecodeError`: its `msg` as CPython 3.13 and later word it,
+/// and its `pos`, a code point index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message} (char {position})")]
+pub struct DecodeFault {
+    pub message: &'static str,
+    pub position: usize,
+}
+
+const EXPECTING_VALUE: &str = "Expecting value";
+const EXPECTING_PROPERTY_NAME: &str = "Expecting property name enclosed in double quotes";
+const EXPECTING_COMMA: &str = "Expecting ',' delimiter";
+const EXPECTING_COLON: &str = "Expecting ':' delimiter";
+const UNTERMINATED_STRING: &str = "Unterminated string starting at";
+const INVALID_CONTROL_CHARACTER: &str = "Invalid control character at";
+const INVALID_ESCAPE: &str = "Invalid \\escape";
+const INVALID_UNICODE_ESCAPE: &str = "Invalid \\uXXXX escape";
+const EXTRA_DATA: &str = "Extra data";
+const BYTE_ORDER_MARK: &str = "Unexpected UTF-8 BOM (decode using utf-8-sig)";
+const TRAILING_COMMA_IN_OBJECT: &str = "Illegal trailing comma before end of object";
+const TRAILING_COMMA_IN_ARRAY: &str = "Illegal trailing comma before end of array";
+
+impl DecodeFault {
+    /// The same fault as CPython 3.12 and earlier report it: a trailing comma is a missing
+    /// property name or value where the container closes.
+    pub fn before_python_3_13(self, text: &str) -> Self {
+        let message = match self.message {
+            TRAILING_COMMA_IN_OBJECT => EXPECTING_PROPERTY_NAME,
+            TRAILING_COMMA_IN_ARRAY => EXPECTING_VALUE,
+            _ => return self,
+        };
+        let blanks = text
+            .chars()
+            .skip(self.position + 1)
+            .take_while(|blank| matches!(blank, ' ' | '\t' | '\n' | '\r'))
+            .count();
+        Self {
+            message,
+            position: self.position + 1 + blanks,
+        }
+    }
+}
+
 /// `json.loads(text)`. Integers keep full precision, and a repeated key keeps its first position
 /// with its last value, as `dict(pairs)` does. An escape that leaves a lone surrogate fails, since
 /// a Rust `String` cannot hold one.
@@ -143,12 +186,19 @@ pub fn loads(text: &str) -> Result<Value, Error> {
         bytes: text.as_bytes(),
         pos: 0,
         depth: 0,
+        lone_surrogate: false,
     };
+    if text.starts_with('\u{feff}') {
+        return Err(decoder.fault(BYTE_ORDER_MARK, 0));
+    }
     decoder.skip_whitespace();
     let value = decoder.value()?;
     decoder.skip_whitespace();
     if decoder.pos != decoder.bytes.len() {
-        return Err(decoder.error());
+        return Err(decoder.fault(EXTRA_DATA, decoder.pos));
+    }
+    if decoder.lone_surrogate {
+        return Err(Error::LoneSurrogate);
     }
     Ok(value)
 }
@@ -159,11 +209,15 @@ struct Decoder<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    lone_surrogate: bool,
 }
 
 impl Decoder<'_> {
-    fn error(&self) -> Error {
-        Error::InvalidJson(self.pos)
+    fn fault(&self, message: &'static str, byte: usize) -> Error {
+        Error::InvalidJson(DecodeFault {
+            message,
+            position: self.text[..byte].chars().count(),
+        })
     }
 
     fn peek(&self) -> Option<u8> {
@@ -178,12 +232,23 @@ impl Decoder<'_> {
         found
     }
 
-    fn expect(&mut self, token: &str) -> Result<(), Error> {
+    fn expect(&mut self, token: &str, message: &'static str) -> Result<(), Error> {
         if self.eat(token) {
             Ok(())
         } else {
-            Err(self.error())
+            Err(self.fault(message, self.pos))
         }
+    }
+
+    /// Reads the comma between two items, which the container's `close` may not follow.
+    fn next_item(&mut self, close: u8, trailing_comma: &'static str) -> Result<(), Error> {
+        let comma = self.pos;
+        self.expect(",", EXPECTING_COMMA)?;
+        self.skip_whitespace();
+        if self.peek() == Some(close) {
+            return Err(self.fault(trailing_comma, comma));
+        }
+        Ok(())
     }
 
     fn skip_whitespace(&mut self) {
@@ -221,7 +286,7 @@ impl Decoder<'_> {
     }
 
     fn array(&mut self) -> Result<Value, Error> {
-        self.expect("[")?;
+        self.eat("[");
         self.skip_whitespace();
         let mut values = Vec::new();
         if self.eat("]") {
@@ -233,13 +298,12 @@ impl Decoder<'_> {
             if self.eat("]") {
                 return Ok(Value::List(values));
             }
-            self.expect(",")?;
-            self.skip_whitespace();
+            self.next_item(b']', TRAILING_COMMA_IN_ARRAY)?;
         }
     }
 
     fn object(&mut self) -> Result<Value, Error> {
-        self.expect("{")?;
+        self.eat("{");
         self.skip_whitespace();
         let mut entries = Vec::new();
         let mut positions = HashMap::<_, usize>::new();
@@ -248,11 +312,11 @@ impl Decoder<'_> {
         }
         loop {
             if self.peek() != Some(b'"') {
-                return Err(self.error());
+                return Err(self.fault(EXPECTING_PROPERTY_NAME, self.pos));
             }
             let key = self.string()?;
             self.skip_whitespace();
-            self.expect(":")?;
+            self.expect(":", EXPECTING_COLON)?;
             self.skip_whitespace();
             let value = self.value()?;
             match positions.entry(key) {
@@ -266,14 +330,14 @@ impl Decoder<'_> {
             if self.eat("}") {
                 return Ok(Value::Dict(entries));
             }
-            self.expect(",")?;
-            self.skip_whitespace();
+            self.next_item(b'}', TRAILING_COMMA_IN_OBJECT)?;
         }
     }
 
     /// `scanstring` with `strict=True`: control characters must be escaped.
     fn string(&mut self) -> Result<String, Error> {
-        self.expect("\"")?;
+        let begin = self.pos;
+        self.eat("\"");
         let mut out = String::new();
         loop {
             let start = self.pos;
@@ -291,14 +355,15 @@ impl Decoder<'_> {
                 }
                 Some(b'\\') => {
                     self.pos += 1;
-                    out.push(self.escape()?);
+                    out.push(self.escape(begin)?);
                 }
-                _ => return Err(self.error()),
+                Some(_) => return Err(self.fault(INVALID_CONTROL_CHARACTER, self.pos)),
+                None => return Err(self.fault(UNTERMINATED_STRING, begin)),
             }
         }
     }
 
-    fn escape(&mut self) -> Result<char, Error> {
+    fn escape(&mut self, begin: usize) -> Result<char, Error> {
         let escaped = match self.peek() {
             Some(b'"') => '"',
             Some(b'\\') => '\\',
@@ -312,36 +377,47 @@ impl Decoder<'_> {
                 self.pos += 1;
                 return self.unicode_escape();
             }
-            _ => return Err(self.error()),
+            Some(_) => return Err(self.fault(INVALID_ESCAPE, self.pos - 1)),
+            None => return Err(self.fault(UNTERMINATED_STRING, begin)),
         };
         self.pos += 1;
         Ok(escaped)
     }
 
-    /// `\uXXXX`, joining a high surrogate with the low one escaped right after it.
+    /// `\uXXXX`, joining a high surrogate with the low one escaped right after it. A lone one is
+    /// legal in Python, so it only fails the document once nothing else does.
     fn unicode_escape(&mut self) -> Result<char, Error> {
         let unit = self.hex4()?;
-        let code = if (0xd800..0xdc00).contains(&unit) {
-            self.expect("\\u")?;
-            let low = self.hex4()?;
-            if !(0xdc00..0xe000).contains(&low) {
-                return Err(self.error());
-            }
-            0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
-        } else {
-            unit
-        };
-        char::from_u32(code).ok_or_else(|| self.error())
+        if !(0xd800..0xdc00).contains(&unit) || !self.bytes[self.pos..].starts_with(b"\\u") {
+            return Ok(self.scalar(unit));
+        }
+        let second = self.pos;
+        self.pos += 2;
+        let low = self.hex4()?;
+        if (0xdc00..0xe000).contains(&low) {
+            return Ok(self.scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
+        }
+        self.pos = second;
+        Ok(self.scalar(unit))
+    }
+
+    fn scalar(&mut self, code: u32) -> char {
+        char::from_u32(code).unwrap_or_else(|| {
+            self.lone_surrogate = true;
+            char::REPLACEMENT_CHARACTER
+        })
     }
 
     fn hex4(&mut self) -> Result<u32, Error> {
-        let digits = self
+        let end = self.pos + 4;
+        let code = self
             .text
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or_else(|| self.error())?;
-        self.pos += 4;
-        u32::from_str_radix(digits, 16).map_err(|_| self.error())
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .ok_or_else(|| self.fault(INVALID_UNICODE_ESCAPE, self.pos - 1))?;
+        self.pos = end;
+        Ok(code)
     }
 
     /// `NUMBER_RE`: `(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][-+]?[0-9]+)?`, an `int` unless a
@@ -352,7 +428,7 @@ impl Decoder<'_> {
         match self.peek() {
             Some(b'0') => self.pos += 1,
             Some(b'1'..=b'9') => self.digits(),
-            _ => return Err(Error::InvalidJson(start)),
+            _ => return Err(self.fault(EXPECTING_VALUE, start)),
         }
         let integer_end = self.pos;
         if self.peek() == Some(b'.') && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
@@ -376,11 +452,11 @@ impl Decoder<'_> {
         if self.pos == integer_end {
             BigInt::from_str(text)
                 .map(Value::Int)
-                .map_err(|_| Error::InvalidJson(start))
+                .map_err(|_| self.fault(EXPECTING_VALUE, start))
         } else {
             f64::from_str(text)
                 .map(Value::Float)
-                .map_err(|_| Error::InvalidJson(start))
+                .map_err(|_| self.fault(EXPECTING_VALUE, start))
         }
     }
 
@@ -643,7 +719,9 @@ pub fn write_string(out: &mut impl Sink, text: &str) {
 mod tests {
     use rstest::rstest;
 
-    use super::{dumps, dumps_compact, dumps_len, dumps_serde, from_json, loads, type_name};
+    use super::{
+        DecodeFault, dumps, dumps_compact, dumps_len, dumps_serde, from_json, loads, type_name,
+    };
     use crate::{Error, Value, repr::repr};
 
     #[rstest]
@@ -736,31 +814,75 @@ mod tests {
         assert_eq!(repr(&loads(text).unwrap()), expected);
     }
 
-    // CPython 3.14 json.loads raises JSONDecodeError on each
+    // Expected values are the msg and pos of CPython 3.13's JSONDecodeError
     #[rstest]
-    #[case::lowercase_nan("nan")]
-    #[case::signed_nan("-NaN")]
-    #[case::plus_sign("+1")]
-    #[case::bare_minus("-")]
-    #[case::leading_zero("01")]
-    #[case::bare_point("1.")]
-    #[case::bare_exponent("1e")]
-    #[case::trailing_data("Infinity1")]
-    #[case::trailing_comma("[1,]")]
-    #[case::missing_comma("[1 2]")]
-    #[case::missing_colon(r#"{"a" 1}"#)]
-    #[case::unquoted_key("{1: 2}")]
-    #[case::raw_newline_in_string("\"a\nb\"")]
-    #[case::unknown_escape(r#""\x41""#)]
-    #[case::empty("")]
-    #[case::byte_order_mark("\u{feff}1")]
-    fn loads_rejects_what_python_rejects(#[case] text: &str) {
-        assert!(matches!(loads(text), Err(Error::InvalidJson(_))));
+    #[case::empty("", "Expecting value", 0)]
+    #[case::not_json("oops", "Expecting value", 0)]
+    #[case::missing_value("{\"type\": ", "Expecting value", 9)]
+    #[case::signed_nan("-NaN", "Expecting value", 0)]
+    #[case::leading_zero("01", "Extra data", 1)]
+    #[case::bare_point(" 1.", "Extra data", 2)]
+    #[case::byte_order_mark("\u{feff}1", "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0)]
+    #[case::two_documents("{\"a\": 1} {\"b\": 2}", "Extra data", 9)]
+    #[case::open_object("{", "Expecting property name enclosed in double quotes", 1)]
+    #[case::unquoted_key("{a: 1}", "Expecting property name enclosed in double quotes", 1)]
+    #[case::missing_colon("{\"é\" 1}", "Expecting ':' delimiter", 5)]
+    #[case::missing_comma("{\"a\": 1 \"b\": 2}", "Expecting ',' delimiter", 8)]
+    #[case::missing_comma_in_array("[1 2]", "Expecting ',' delimiter", 3)]
+    #[case::cut_after_value("{\"a\": 1", "Expecting ',' delimiter", 7)]
+    #[case::cut_after_comma("[1, ", "Expecting value", 4)]
+    #[case::trailing_comma_in_object(
+        "{\"é\": 1 , \n}",
+        "Illegal trailing comma before end of object",
+        8
+    )]
+    #[case::trailing_comma_in_array("[1,]", "Illegal trailing comma before end of array", 2)]
+    #[case::cut_string("{\"type\": \"mess", "Unterminated string starting at", 9)]
+    #[case::cut_escape("[\"\\", "Unterminated string starting at", 1)]
+    #[case::raw_newline("\"a\nb\"", "Invalid control character at", 2)]
+    #[case::unknown_escape("\"é\\x41\"", "Invalid \\escape", 2)]
+    #[case::short_unicode_escape("\"\\u12\"", "Invalid \\uXXXX escape", 2)]
+    #[case::cut_unicode_escape("\"\\u0041", "Unterminated string starting at", 0)]
+    #[case::signed_unicode_escape("\"\\u+123\"", "Invalid \\uXXXX escape", 2)]
+    #[case::broken_second_surrogate("\"\\ud83d\\uzz00\"", "Invalid \\uXXXX escape", 8)]
+    #[case::fault_after_a_lone_surrogate("[\"\\ud800\\u0041\", x]", "Expecting value", 17)]
+    fn loads_fails_as_python_does(
+        #[case] text: &str,
+        #[case] message: &'static str,
+        #[case] position: usize,
+    ) {
+        let Err(Error::InvalidJson(fault)) = loads(text) else {
+            panic!("{text:?} is not refused");
+        };
+        assert_eq!(fault, DecodeFault { message, position });
+    }
+
+    // Expected values are the msg and pos of CPython 3.12's JSONDecodeError
+    #[rstest]
+    #[case::object(
+        "{\"é\": 1 , \n}",
+        "Expecting property name enclosed in double quotes",
+        11
+    )]
+    #[case::array("[1,]", "Expecting value", 3)]
+    #[case::other_fault("[1 2]", "Expecting ',' delimiter", 3)]
+    fn a_trailing_comma_reads_as_a_missing_item_before_python_3_13(
+        #[case] text: &str,
+        #[case] message: &'static str,
+        #[case] position: usize,
+    ) {
+        let Err(Error::InvalidJson(fault)) = loads(text) else {
+            panic!("{text:?} is not refused");
+        };
+        assert_eq!(
+            fault.before_python_3_13(text),
+            DecodeFault { message, position }
+        );
     }
 
     #[rstest]
     fn a_lone_surrogate_is_a_known_limit() {
-        assert!(matches!(loads(r#""\ud800""#), Err(Error::InvalidJson(_))));
+        assert!(matches!(loads(r#""\ud800""#), Err(Error::LoneSurrogate)));
     }
 
     #[rstest]

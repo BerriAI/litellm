@@ -6,7 +6,8 @@ use parking_lot::Mutex;
 use bytes::Bytes;
 use litellm_host::protocol::Reply;
 use litellm_host_python::{
-    InvokeError, PythonBinding, effective_py_args, from_py, json_from_py, to_py,
+    InvokeError, PythonBinding, effective_py_args, from_py, json_decode_error, json_from_py,
+    json_loads, to_py,
 };
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
@@ -20,7 +21,7 @@ use litellm_llms::{
         CALLABLE_TOKEN_PROVIDER, CALLER_TOKEN_PROVIDER_PARAM, ENTRA_ID_PARAMS,
     },
     base_llm::messages::context::MessagesModelCapabilities,
-    bedrock::chat::invoke_handler::BedrockStreamRaise,
+    bedrock::chat::invoke_handler::BedrockChunkRaise,
     bedrock::messages::claude_platform::transformation::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
@@ -30,7 +31,7 @@ use litellm_llms_types::headers::ProviderSpecificHeaders;
 use litellm_router_types::LitellmParams;
 use litellm_secret_value::SecretValue;
 use pyo3::{
-    exceptions::{PyException, PyUnicodeEncodeError},
+    exceptions::{PyAttributeError, PyException, PyTypeError, PyUnicodeEncodeError, PyValueError},
     gc::{PyTraverseError, PyVisit},
     prelude::*,
     sync::PyOnceLock,
@@ -173,6 +174,44 @@ fn ascii_scoped_headers<'py>(
     ascii_entry(value.clone())
 }
 
+/// The exception Python's Bedrock stream decoder raises for an event payload it cannot read.
+fn bedrock_chunk_raise(py: Python<'_>, raise: &BedrockChunkRaise) -> PyResult<PyErr> {
+    match raise {
+        BedrockChunkRaise::InvalidJson { text, fault: None } => {
+            Ok(PyValueError::new_err(text.clone()))
+        }
+        BedrockChunkRaise::InvalidJson {
+            text,
+            fault: Some(fault),
+        } => {
+            let fault = if py.version_info() >= (3, 13) {
+                *fault
+            } else {
+                fault.before_python_3_13(text)
+            };
+            json_decode_error(py, fault.message, text, fault.position)
+        }
+        BedrockChunkRaise::NotAnObject { json } => {
+            let chunk = match json_loads(py, json.as_bytes()) {
+                Ok(chunk) => chunk.into_bound(py),
+                Err(unreadable) => return Ok(unreadable),
+            };
+            if chunk.is_instance_of::<PyList>() {
+                return Ok(PyTypeError::new_err(
+                    "pop expected at most 1 argument, got 2",
+                ));
+            }
+            let raised = PyAttributeError::new_err(format!(
+                "'{}' object has no attribute 'pop'",
+                chunk.get_type().name()?
+            ));
+            raised.value(py).setattr("name", "pop")?;
+            raised.value(py).setattr("obj", chunk)?;
+            Ok(raised)
+        }
+    }
+}
+
 fn json_messages(messages: &Bound<'_, PyAny>) -> PyResult<Value> {
     if messages.is_instance_of::<PyList>() || messages.is_instance_of::<PyTuple>() {
         return json_from_py(messages);
@@ -181,7 +220,6 @@ fn json_messages(messages: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 pub(super) const ROUTE_HOST_MODULE: &str = "litellm.rust_bridge.host.routes.messages";
-const MESSAGES_STREAM_FAILURE: &str = "messages_stream_failure";
 /// The model id a Mantle config hands the Bedrock invoke transform, which names it in its errors.
 const MESSAGES_PROVIDER_MODEL: &str = "messages_provider_model";
 /// The model a refusal names when it differs from the call's, as for a missing Claude Platform region.
@@ -1034,37 +1072,31 @@ impl MessagesPythonHost {
         }
     }
 
-    fn bedrock_stream_raise(&self, py: Python<'_>, raise: &BedrockStreamRaise) -> PyResult<PyErr> {
-        let (kind, arguments) = match raise {
-            BedrockStreamRaise::ChecksumMismatch {
-                expected,
-                calculated,
-            } => (
-                "ChecksumMismatch",
-                serde_json::json!([expected, calculated]),
-            ),
-            BedrockStreamRaise::InvalidHeadersLength(length) => {
-                ("InvalidHeadersLength", serde_json::json!([length]))
-            }
-            BedrockStreamRaise::InvalidPayloadLength(length) => {
-                ("InvalidPayloadLength", serde_json::json!([length]))
-            }
-            BedrockStreamRaise::DuplicateHeader(name) => {
-                ("DuplicateHeader", serde_json::json!([name]))
-            }
-            BedrockStreamRaise::InvalidJson(text) => ("InvalidJson", serde_json::json!([text])),
-            BedrockStreamRaise::NotAnObject(chunk) => ("NotAnObject", serde_json::json!([chunk])),
+    /// Python's Bedrock stream decoder raises its `BedrockError` as built, unmapped.
+    fn bedrock_stream_error(&self, py: Python<'_>, error: &Error) -> PyResult<Option<PyErr>> {
+        let Some((status, body)) = error.upstream_response() else {
+            return Ok(None);
         };
+        if !self.stream_opened || self.failure_provider(py) != "bedrock" {
+            return Ok(None);
+        }
+        let headers = PyDict::new(py);
+        for (name, value) in error.upstream_headers() {
+            headers.set_item(name.to_ascii_lowercase(), value)?;
+        }
         let raised = py
             .import(ROUTE_HOST_MODULE)?
-            .getattr("bedrock_stream_raise")?
-            .call1((kind, to_py(py, &arguments)?))?;
-        Ok(PyErr::from_value(raised))
+            .getattr("BEDROCK_ERROR")?
+            .call1((status, body, headers))?;
+        Ok(Some(PyErr::from_value(raised)))
     }
 
     fn mapped_error(&self, py: Python<'_>, error: Error) -> PyResult<PyErr> {
-        if let Some(raise) = litellm_error::find::<BedrockStreamRaise>(&error) {
-            return self.bedrock_stream_raise(py, raise);
+        if let Some(raise) = litellm_error::find::<BedrockChunkRaise>(&error) {
+            return bedrock_chunk_raise(py, raise);
+        }
+        if let Some(raised) = self.bedrock_stream_error(py, &error)? {
+            return Ok(raised);
         }
         if let Some((raised, raw)) = python_failure(py, &error) {
             return if raw {
@@ -1123,9 +1155,6 @@ impl MessagesPythonHost {
             Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth)) if is_missing_region(auth)
         );
         route_failure(py, error, RequestMarker::Messages, |rust| {
-            if self.stream_opened {
-                rust.value(py).setattr(MESSAGES_STREAM_FAILURE, true)?;
-            }
             if unresolved_provider {
                 // Python never resolved the provider, so its error names the model as requested.
                 let value = rust.value(py);
@@ -1382,17 +1411,17 @@ impl PythonBinding for MessagesPythonHost {
 
     fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<PyErr> {
         let mapped = self.mapped_error(py, error)?;
-        if !self.stream_opened {
+        if !self.stream_opened || !mapped.is_instance_of::<PyException>(py) {
+            return Ok(mapped);
+        }
+        let provider = self.failure_provider(py);
+        if provider == "anthropic" {
             return Ok(mapped);
         }
         let described = py
             .import(ROUTE_HOST_MODULE)?
-            .getattr("stream_failure")?
-            .call1((
-                mapped.value(py),
-                self.view.request(py)?,
-                self.failure_provider(py),
-            ))?;
+            .getattr("with_debug_info")?
+            .call1((mapped.value(py), self.view.request(py)?, provider))?;
         Ok(PyErr::from_value(described))
     }
 
