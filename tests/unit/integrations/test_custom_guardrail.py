@@ -4709,9 +4709,18 @@ class _NativeHooksWithApplyGuardrail(_UndecoratedGuardrail):
         return inputs
 
 
+class _NativeHooksReadingDecisionInput(_NativeHooksWithApplyGuardrail):
+    own_hooks_read_decision_input: ClassVar[bool] = True
+
+
 @pytest.mark.parametrize(
     ("guardrail_type", "call_type", "expected"),
     (
+        (_NativeHooksReadingDecisionInput, "adecisions", False),
+        (_NativeHooksReadingDecisionInput, "decisions", False),
+        (_NativeHooksReadingDecisionInput, "asystemone", True),
+        (_NativeHooksReadingDecisionInput, "aextraction", True),
+        (_NativeHooksReadingDecisionInput, "acompletion", False),
         (_UndecoratedGuardrail, "acompletion", True),
         (_UndecoratedGuardrail, "aextraction", True),
         (_NativeHooksWithApplyGuardrail, "acompletion", False),

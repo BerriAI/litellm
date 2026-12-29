@@ -2135,7 +2135,7 @@ class TestProxyWiring:
         assert restored.answers["email"].value == "alice@example.com"
 
     @pytest.mark.asyncio
-    async def test_decision_request_is_redacted_and_keeps_its_routing_tags(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_systemone_request_is_redacted_and_keeps_its_routing_tags(self, monkeypatch: pytest.MonkeyPatch):
         guardrail: Final = _guardrail()
         guardrail.async_handler.post = _pseudonymizing_shield("alice@example.com", "[EMAIL_1]")
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
@@ -2144,18 +2144,42 @@ class TestProxyWiring:
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
             data={
                 "model": "m",
-                "input": "Refund alice@example.com",
-                "questions": [{"type": "predicate", "instructions": "Is alice@example.com owed money?"}],
+                "state": {"ticket": "Refund alice@example.com"},
+                "questions": {"owed": {"type": "noul", "instructions": "Is alice@example.com owed money?"}},
                 "metadata": {"tags": ["prod"]},
+            },
+            call_type="asystemone",
+        )
+
+        assert (sent["state"], sent["questions"]["owed"]["instructions"]) == (
+            {"ticket": "Refund [EMAIL_1]"},
+            "Is [EMAIL_1] owed money?",
+        )
+        assert sent[get_metadata_variable_name_from_kwargs(sent)]["tags"] == ["prod"]
+
+    @pytest.mark.asyncio
+    async def test_decision_input_json_key_is_pseudonymized_by_the_proxy_hook(self, monkeypatch: pytest.MonkeyPatch):
+        guardrail: Final = _guardrail()
+        guardrail.async_handler.post = _pseudonymizing_shield("alice@example.com", "[EMAIL_1]")
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+        sent: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            data={
+                "model": "m",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_json", "data": {"alice@example.com": {"calls": 3}}}],
+                    }
+                ],
+                "questions": [{"type": "predicate", "instructions": "Did the customer call more than twice?"}],
+                "metadata": {},
             },
             call_type="adecisions",
         )
 
-        assert (sent["input"], sent["questions"][0]["instructions"]) == (
-            "Refund [EMAIL_1]",
-            "Is [EMAIL_1] owed money?",
-        )
-        assert sent[get_metadata_variable_name_from_kwargs(sent)]["tags"] == ["prod"]
+        assert sent["input"][0]["content"][0]["data"] == {"[EMAIL_1]": {"calls": 3}}
 
     def test_dashboard_config_model_is_exposed(self):
         """The guardrail garden reads the provider's fields from `get_config_model`."""

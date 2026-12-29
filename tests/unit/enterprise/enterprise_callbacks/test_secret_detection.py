@@ -2258,6 +2258,35 @@ async def test_proxy_pre_call_hook_redacts_a_systemone_secret_stored_under_a_jso
 
 
 @pytest.mark.asyncio
+async def test_proxy_pre_call_hook_redacts_a_decision_input_json_password_under_its_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
+    password: Final = "hunter2-" + "Zq9!xk"
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        data={
+            "model": "judge",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_json", "data": {"db_password": password, "ticket": "refund order 7"}}],
+                }
+            ],
+            "questions": [{"type": "predicate", "instructions": "Does the input hold a password?"}],
+            "metadata": {},
+        },
+        call_type="adecisions",
+    )
+
+    assert result["input"][0]["content"][0]["data"] == {"db_password": "[REDACTED]", "ticket": "refund order 7"}
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_without_texts_records_nothing():
     """No inputs means nothing was inspected, so no "allow" row is recorded.
     Empty strings count as no input: there is no content to inspect."""

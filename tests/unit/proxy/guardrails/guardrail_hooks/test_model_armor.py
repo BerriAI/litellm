@@ -5910,10 +5910,8 @@ class _RedactsPhoneNumbers(AsyncHTTPHandler):
         return httpx.Response(200, json=result, request=httpx.Request("POST", url))
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mask_request_content", (True, False))
-async def test_apply_guardrail_blocks_a_masking_finding(mask_request_content: bool) -> None:
-    guardrail: Final = ModelArmorGuardrail(
+def _phone_redacting_guardrail(mask_request_content: bool) -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
         template_id="test-template",
         project_id="test-project",
         location="us-central1",
@@ -5924,8 +5922,22 @@ async def test_apply_guardrail_blocks_a_masking_finding(mask_request_content: bo
         access_token_provider=_async_token_provider,
     )
 
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_masks_a_request_finding_when_request_masking_is_on() -> None:
+    guarded: Final = await _phone_redacting_guardrail(mask_request_content=True).apply_guardrail(
+        inputs={"texts": ["call me at 555-123-4567", "refund order 4411"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert guarded.get("texts") == ["call me at [REDACTED]", "refund order 4411"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_blocks_a_request_finding_when_request_masking_is_off() -> None:
     with pytest.raises(HTTPException) as exc_info:
-        await guardrail.apply_guardrail(
+        await _phone_redacting_guardrail(mask_request_content=False).apply_guardrail(
             inputs={"texts": ["call me at 555-123-4567", "refund order 4411"]},
             request_data={"metadata": {}},
             input_type="request",

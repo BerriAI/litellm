@@ -847,6 +847,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     # Keeps proxied traffic on async_pre_call_hook (the unified apply_guardrail
     # path never sees data["prompt"]).
     use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_read_decision_input: ClassVar[bool] = True
 
     def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
         self.user_defined_detect_secrets_config = detect_secrets_config

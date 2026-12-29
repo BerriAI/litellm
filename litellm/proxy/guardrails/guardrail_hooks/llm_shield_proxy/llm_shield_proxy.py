@@ -134,6 +134,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
     """
 
     use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_read_decision_input: ClassVar[bool] = True
 
     def __init__(
         self,
