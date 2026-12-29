@@ -94,6 +94,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object_from_cache,
     get_user_object,
     get_user_role,
+    is_agents_automation_stop_request,
     is_model_cost_zero,
     is_user_proxy_admin,
     is_valid_fallback_model,
@@ -4547,8 +4548,10 @@ async def _run_post_custom_auth_checks(
     # spend some other model accrued. The JWT and virtual-key paths already skip
     # every budget check for these; this path did not, so the same request could
     # be refused under custom auth and served under the other two.
-    skip_budget_checks: Final = is_video_retrieval_request(
-        route=route, http_method=RouteChecks.get_request_method(request)
+    http_method: Final = RouteChecks.get_request_method(request)
+    skip_budget_checks: Final = (
+        is_video_retrieval_request(route=route, http_method=http_method)
+        or is_agents_automation_stop_request(route=route, http_method=http_method)
     ) or (
         is_model_cost_zero(
             model=await budget_served_model(current_model, request_data, request, llm_router, valid_token),

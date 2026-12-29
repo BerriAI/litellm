@@ -8736,6 +8736,52 @@ async def test_exhausted_team_budget_spares_only_video_retrieval(method: str, ro
         assert await run() is True
 
 
+@pytest.mark.parametrize(
+    "method, route, expect_blocked",
+    [
+        ("DELETE", "/openai/v1/agents/automations/auto_6b32e521b930", False),
+        ("POST", "/openai/v1/agents/automations/auto_6b32e521b930/pause", False),
+        ("DELETE", "/openai_passthrough/v1/agents/automations/auto_6b32e521b930", False),
+        ("GET", "/openai/v1/agents/automations/auto_6b32e521b930", True),
+        ("POST", "/openai/v1/agents/automations/auto_6b32e521b930", True),
+        ("POST", "/openai/v1/agents/automations/auto_6b32e521b930/resume", True),
+        ("POST", "/openai/v1/agents/automations/auto_6b32e521b930/invocations", True),
+        ("DELETE", "/openai/v1/agents/automations/../responses", True),
+        ("POST", "/openai/v1/agents/automations/x/../../responses/pause", True),
+        ("POST", "/openai/v1/responses", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_exhausted_budget_still_lets_a_key_stop_its_agents_automation(
+    method: str, route: str, expect_blocked: bool
+) -> None:
+    from litellm.proxy.auth.auth_checks import common_checks
+
+    request: Final = MagicMock()
+    request.method = method
+
+    async def run() -> bool:
+        return await common_checks(
+            request_body={},
+            team_object=LiteLLM_TeamTable(team_id="test-team", spend=0.4, max_budget=0.3),
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=None,
+            proxy_logging_obj=AsyncMock(),
+            valid_token=UserAPIKeyAuth(token="test-token", team_id="test-team"),
+            request=request,
+        )
+
+    if expect_blocked:
+        with pytest.raises(litellm.BudgetExceededError):
+            await run()
+    else:
+        assert await run() is True
+
+
 @pytest.mark.parametrize("route", ["/health/services", "/auto_router/test_routing"])
 @pytest.mark.asyncio
 async def test_side_effectful_info_route_still_enforces_budget(route: str) -> None:
