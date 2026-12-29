@@ -377,13 +377,9 @@ class KubernetesPodDiscovery:
         if candidates is None:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
-        ips: Final = (
-            ranked
-            if session is None
-            else _retry_ordered_live_ips(ranked, retry, self._cooled_ips_sync(key, _deployment_id(mapping)))
-        )
+        cooled: Final = frozenset[str]() if session is None else self._cooled_ips_sync(key, _deployment_id(mapping))
         try:
-            reservation: Final = self.pod_sessions.reserve(str(key), session, ips, retry, attempt, redis)
+            reservation: Final = self.pod_sessions.reserve(str(key), session, ranked, retry, attempt, redis, cooled)
         except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
             verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], type(error).__name__)
             return resolved, None
@@ -407,19 +403,19 @@ class KubernetesPodDiscovery:
         if candidates is None:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
-        ips: Final = (
-            ranked
-            if session is None
-            else _retry_ordered_live_ips(ranked, retry, await self._async_cooled_ips(key, _deployment_id(mapping)))
+        cooled: Final = (
+            frozenset[str]() if session is None else await self._async_cooled_ips(key, _deployment_id(mapping))
         )
         pending: Final = (
-            asyncio.create_task(self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt, redis))
+            asyncio.create_task(
+                self.pod_sessions.async_reserve(str(key), session, ranked, retry, attempt, redis, cooled)
+            )
             if redis is not None
             else None
         )
         try:
             reservation: Final = (
-                await self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt)
+                await self.pod_sessions.async_reserve(str(key), session, ranked, retry, attempt, cooled=cooled)
                 if pending is None
                 else await asyncio.shield(pending)
             )
@@ -810,17 +806,6 @@ def _deployment_id(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = as_str_mapping(deployment.get("model_info"))
     deployment_id: Final = None if model_info is None else model_info.get("id")
     return deployment_id if isinstance(deployment_id, str) else None
-
-
-def _live_ips(ips: tuple[str, ...], cooled: frozenset[str]) -> tuple[str, ...]:
-    return tuple(ip for ip in ips if ip not in cooled) or ips
-
-
-def _retry_ordered_live_ips(ips: tuple[str, ...], retry: int, cooled: frozenset[str]) -> tuple[str, ...]:
-    """Live pods starting at the one this retry is due, so a session with no pin still reaches every pod as pods cool."""
-    live: Final = _live_ips(ips, cooled)
-    start: Final = live.index(_first_live_ip(ips, retry, cooled))
-    return live[start:] + live[:start]
 
 
 def _cooled_ips(pods: Mapping[str, str], active: "ActiveCooldowns") -> frozenset[str]:

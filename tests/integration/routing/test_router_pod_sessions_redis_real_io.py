@@ -10,7 +10,6 @@ import pytest_asyncio
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
 from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
-from litellm.router_utils.kubernetes_pod_discovery import _retry_ordered_live_ips
 from tests.integration._support.redis_process import OwnedRedis, owned_redis
 
 _PODS: Final = ("a", "b")
@@ -94,16 +93,45 @@ async def test_redis_retry_whose_pinned_pod_cooled_tries_the_untried_pod_even_wh
             await store.async_reserve(
                 "pool",
                 "session",
-                _retry_ordered_live_ips(ranked, retry, cooled),
+                ranked,
                 retry,
                 f"retry-{retry}",
                 (first_cache, second_cache)[retry % 2],
+                cooled,
             )
         ).ip
         for retry, cooled in enumerate(cooled_before_each_attempt)
     ]
 
     assert tried == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", ["a", "b", "c"])
+@pytest.mark.parametrize(
+    "cools", ["first", "second"], ids=["first failure cools its pod", "second failure cools its pod"]
+)
+async def test_redis_pinned_sessions_retries_try_all_three_pods_wherever_the_pin_sits(
+    caches: tuple[RedisCache, RedisCache], pinned: str, cools: str
+) -> None:
+    first_cache, second_cache = caches
+    store: Final = RouterPodSessionStore()
+    ranked: Final = ("a", "b", "c")
+    for busy, pod in enumerate(pod for pod in ranked if pod != pinned):
+        assert _reserved(store.reserve("pool", f"busy-{busy}", (pod,), 0, f"busy-{busy}", first_cache)).ip == pod
+    assert _reserved(store.reserve("pool", "session", ranked, 0, "earlier request", first_cache)).ip == pinned
+
+    first: Final = _reserved(await store.async_reserve("pool", "session", ranked, 0, "attempt", second_cache)).ip
+    cooled_after_first: Final = frozenset({first}) if cools == "first" else frozenset[str]()
+    second: Final = _reserved(
+        await store.async_reserve("pool", "session", ranked, 1, "retry-1", first_cache, cooled_after_first)
+    ).ip
+    cooled_after_second: Final = cooled_after_first if cools == "first" else frozenset({second})
+    third: Final = _reserved(
+        await store.async_reserve("pool", "session", ranked, 2, "retry-2", second_cache, cooled_after_second)
+    ).ip
+
+    assert (first, sorted((first, second, third))) == (pinned, ["a", "b", "c"])
 
 
 @pytest.mark.asyncio
