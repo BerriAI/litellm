@@ -531,6 +531,7 @@ from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
+    ProxyStampedCallbackVars,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
@@ -2010,7 +2011,7 @@ def stamped_callback_vars(
     return MappingProxyType(
         {
             **{name: value for name, value in callback_vars.items() if name not in S3_DESTINATION_CALLBACK_VARS},
-            TRUSTED_CALLBACK_VARS_FIELD: callback_vars,
+            TRUSTED_CALLBACK_VARS_FIELD: ProxyStampedCallbackVars(callback_vars),
         }
     )
 
