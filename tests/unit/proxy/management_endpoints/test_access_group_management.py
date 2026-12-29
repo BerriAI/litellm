@@ -2,6 +2,7 @@
 Test access group management endpoints
 """
 
+import json
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -13,9 +14,37 @@ import pytest
 
 
 from litellm import Router
+from litellm.proxy import proxy_server
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     ReconcileOutcome,
 )
+from litellm.repositories.model_repository import ModelRepository
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
+
+
+class _StoredModels:
+    """Answers the Rust model reads from the Prisma double a test gives the proxy, on the side the caller asked for,
+    so a test seeds one model table for the reads and for the transactions."""
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        client = proxy_server.prisma_client
+        table = ModelRepository(WriterPinnedClient(client.db) if prefer_writer else client).table
+        return [
+            json.dumps(proxy_model_row(row.model_id, row.model_name, model_info=row.model_info))
+            for row in await table.find_many()
+        ]
+
+    async def set_model_info(self, model_id: str, model_info: str) -> bool:
+        await proxy_server.prisma_client.db.litellm_proxymodeltable.update(
+            where={"model_id": model_id}, data={"model_info": model_info}
+        )
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _stored_models(monkeypatch):
+    install_rust_auth_stores(monkeypatch, RustAuthStores(proxy_model=_StoredModels()))
 
 
 @pytest.mark.asyncio
@@ -392,7 +421,7 @@ async def test_create_access_group_trusts_reload_snapshot_over_post_lock_fresh_r
 
 
 @pytest.mark.asyncio
-async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
+async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt(monkeypatch):
     """The model_info column can arrive as its JSON string; tagging must parse it rather
     than crash, and must refuse to rewrite a present-but-unreadable value."""
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
@@ -401,12 +430,12 @@ async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
 
     pair = await _tag_deployment_with_access_group(
         model_id="deploy-str",
         model_info='{"access_groups": ["existing"]}',
         access_group="new-group",
-        prisma_client=mock_prisma,
     )
     assert pair is not None
     assert pair[0] == "deploy-str"
@@ -417,7 +446,6 @@ async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
             model_id="deploy-corrupt",
             model_info="{not json",
             access_group="new-group",
-            prisma_client=mock_prisma,
         )
 
 

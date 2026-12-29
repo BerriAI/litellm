@@ -149,6 +149,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_tokens,
 )
 from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
+from litellm.models.model import StoredProxyModel
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -8791,7 +8792,7 @@ class ProxyConfig:
                     added_models += 1
         return added_models
 
-    def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
+    def add_deployments_and_refresh_model_info(self, db_models: "Sequence[_ProxyModelRow | StoredProxyModel]") -> int:
         added: Final = self._add_deployment(db_models=list(db_models))
         if added > 0:
             ProxyStartupEvent.schedule_model_info_refresh()
@@ -9672,7 +9673,7 @@ class ProxyConfig:
                 row for row in self.auto_router_db_catalog if row.model_id not in model_ids
             )
 
-    async def get_models_from_db(self, prisma_client: PrismaClient) -> Sequence[_ProxyModelRow] | None:
+    async def get_models_from_db(self, prisma_client: PrismaClient) -> Sequence[StoredProxyModel] | None:
         """
         Fetch all model deployments from the DB.
 
@@ -9689,9 +9690,7 @@ class ProxyConfig:
         replica so reader-only mode keeps loading DB-backed models.
         """
         try:
-            new_models: Final[Sequence[_ProxyModelRow]] = await ModelRepository(
-                WriterPinnedClient(prisma_client.db)
-            ).table.find_many()
+            new_models: Final = await ProxyModelRepository().find_all(prefer_writer=True)
             self.auto_router_db_catalog = build_auto_router_catalog(new_models)
             return new_models
         except Exception as e:
@@ -16439,6 +16438,7 @@ from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.table_repositories import (
     ConfigOverridesRepository,
     InvitationLinkRepository,

@@ -6,6 +6,7 @@ logs every lookup, and raises a row that is an exception. Threads porting more a
 another field of ``RustAuthStores``.
 """
 
+import inspect
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from litellm.rust_bridge._rust import (
     RustObjectPermissionRepository,
     RustOrganizationRepository,
     RustProjectRepository,
+    RustProxyModelRepository,
     RustSpendLogRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -353,6 +355,83 @@ _END_USER_RESTRICTIONS: Sequence[str] = (
     "default_model",
     "object_permission_id",
 )
+
+
+@dataclass
+class FakeProxyModelStore:
+    """``LiteLLM_ProxyModelTable`` rows. A read that does not prefer the writer sees ``replica`` when it is set.
+    ``error`` is raised by the next read.
+
+    A test that hands the proxy a Prisma double with a model table also sees each write there, as a ``create`` or an
+    ``update`` with the same columns, so that double's side effects still decide how the write ends."""
+
+    rows: list[Mapping[str, object]] = field(default_factory=list)
+    replica: list[Mapping[str, object]] | None = None
+    error: Exception | None = None
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        error, self.error = self.error, None
+        if error is not None:
+            raise error
+        return [
+            to_json(row).decode()
+            for row in (self.replica if self.replica is not None and not prefer_writer else self.rows)
+        ]
+
+    @staticmethod
+    async def _write_to_prisma_double(action: str, **arguments: object) -> None:
+        from litellm.proxy import proxy_server
+
+        table: Final = getattr(getattr(proxy_server.prisma_client, "db", None), "litellm_proxymodeltable", None)
+        outcome: Final = getattr(table, action, lambda **_: None)(**arguments)
+        if inspect.isawaitable(outcome):
+            await outcome
+
+    async def insert(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        litellm_params: str,
+        model_info: str,
+        blocked: bool,
+        written_by: str,
+    ) -> str | None:
+        columns: Final = {"model_id": model_id, "model_name": model_name, "blocked": blocked}
+        await self._write_to_prisma_double(
+            "create",
+            data={
+                **columns,
+                "litellm_params": litellm_params,
+                "model_info": model_info,
+                "created_by": written_by,
+                "updated_by": written_by,
+            },
+        )
+        if any(row["model_id"] == model_id for row in self.rows):
+            return None
+        row: Final = {
+            **proxy_model_row(model_id, created_by=written_by),
+            **columns,
+            "litellm_params": json.loads(litellm_params),
+            "model_info": json.loads(model_info),
+        }
+        self.rows.append(row)
+        return to_json(row).decode()
+
+    async def _update(self, model_id: str, data: Mapping[str, object]) -> str | None:
+        await self._write_to_prisma_double("update", where={"model_id": model_id}, data=data)
+        stored: Final = next((index for index, row in enumerate(self.rows) if row["model_id"] == model_id), None)
+        if stored is None:
+            return None
+        self.rows[stored] = {**self.rows[stored], **data}
+        return to_json(self.rows[stored]).decode()
+
+    async def set_blocked(self, model_id: str, *, blocked: bool, written_by: str) -> str | None:
+        return await self._update(model_id, {"blocked": blocked, "updated_by": written_by})
+
+    async def set_model_info(self, model_id: str, model_info: str) -> bool:
+        return await self._update(model_id, {"model_info": json.loads(model_info)}) is not None
 
 
 @dataclass
@@ -832,6 +911,26 @@ class FakeKeyOwnersStore:
         )
 
 
+def proxy_model_row(
+    model_id: str,
+    model_name: str = "gpt-4o",
+    litellm_params: object = None,
+    model_info: object = None,
+    created_by: str = "admin",
+) -> Mapping[str, object]:
+    return {
+        "model_id": model_id,
+        "model_name": model_name,
+        "litellm_params": litellm_params if litellm_params is not None else {"model": "openai/gpt-4o"},
+        "model_info": model_info,
+        "blocked": False,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "created_by": created_by,
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "updated_by": created_by,
+    }
+
+
 @dataclass
 class RustAuthStores:
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
@@ -848,6 +947,7 @@ class RustAuthStores:
     team_membership: FakeTeamMembershipStore = field(default_factory=FakeTeamMembershipStore)
     organization: FakeOrganizationStore = field(default_factory=FakeOrganizationStore)
     project: RustStoreRows = field(default_factory=RustStoreRows)
+    proxy_model: FakeProxyModelStore = field(default_factory=FakeProxyModelStore)
     tag: TagRows = field(default_factory=TagRows)
     access_group: RustStoreRows = field(default_factory=RustStoreRows)
     object_permission: RustStoreRows = field(default_factory=RustStoreRows)
@@ -869,6 +969,7 @@ class RustAuthStores:
             RustTeamMembershipRepository: self.team_membership,
             RustOrganizationRepository: self.organization,
             RustProjectRepository: FakeProjectStore(self.project),
+            RustProxyModelRepository: self.proxy_model,
             RustTagRepository: FakeTagStore(self.tag),
             RustAccessGroupRepository: FakeAccessGroupStore(self.access_group),
             RustObjectPermissionRepository: FakeObjectPermissionStore(self.object_permission),

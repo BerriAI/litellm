@@ -1,23 +1,29 @@
-//! Reads every `LiteLLM_ProxyModelTable` row, the model deployments added through the proxy's API.
+//! Reads and writes `LiteLLM_ProxyModelTable`, the model deployments added through the proxy's API.
 
 use chrono::NaiveDateTime;
-use sqlx::PgExecutor;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use sqlx::{PgExecutor, types::Json};
 
 use litellm_db::Error;
 
+use super::repository::NewProxyModel;
 use crate::RawJson;
 
 /// One `LiteLLM_ProxyModelTable` row. `litellm_params` and `model_info` are exactly as stored, so the
 /// deployment's credentials in `litellm_params` are still encrypted.
 #[macro_rules_attribute::apply(crate::db_row)]
+#[derive(Serialize)]
 pub struct ProxyModel {
     pub model_id: String,
     pub model_name: String,
     pub litellm_params: RawJson,
     pub model_info: Option<RawJson>,
     pub blocked: bool,
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
     pub created_at: NaiveDateTime,
     pub created_by: String,
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
     pub updated_at: NaiveDateTime,
     pub updated_by: String,
 }
@@ -33,16 +39,74 @@ pub(super) async fn find_proxy_models(
     )
 }
 
+/// The row `model` was stored as, or `None` when its id is taken.
+pub(super) async fn insert_proxy_model(
+    executor: impl PgExecutor<'_>,
+    model: &NewProxyModel,
+) -> Result<Option<ProxyModel>, Error> {
+    Ok(sqlx::query_file_as!(
+        ProxyModel,
+        "src/proxy_model/queries/insert_proxy_model.sql",
+        model.model_id,
+        model.model_name,
+        Json(&model.litellm_params) as _,
+        Json(&model.model_info) as _,
+        model.blocked,
+        model.written_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// The row after the write, or `None` when no row has that id.
+pub(super) async fn set_proxy_model_blocked(
+    executor: impl PgExecutor<'_>,
+    model_id: &str,
+    blocked: bool,
+    written_by: &str,
+) -> Result<Option<ProxyModel>, Error> {
+    Ok(sqlx::query_file_as!(
+        ProxyModel,
+        "src/proxy_model/queries/set_proxy_model_blocked.sql",
+        model_id,
+        blocked,
+        written_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Whether a row had that id. `updated_by` keeps naming the last writer of the deployment itself.
+pub(super) async fn set_proxy_model_info(
+    executor: impl PgExecutor<'_>,
+    model_id: &str,
+    model_info: &RawValue,
+) -> Result<bool, Error> {
+    let written = sqlx::query_file!(
+        "src/proxy_model/queries/set_proxy_model_info.sql",
+        model_id,
+        Json(model_info) as _
+    )
+    .execute(executor)
+    .await?;
+    Ok(written.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
 
     use chrono::NaiveDate;
     use rstest::rstest;
+    use serde_json::{json, value::RawValue};
     use sqlx::{PgPool, Postgres, Transaction};
 
-    use super::find_proxy_models;
-    use crate::test_support::database_pool;
+    use super::{
+        ProxyModel, find_proxy_models, insert_proxy_model, set_proxy_model_blocked,
+        set_proxy_model_info,
+    };
+    use crate::proxy_model::repository::NewProxyModel;
+    use crate::test_support::{database_pool, leave_utc};
 
     async fn clear_models(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
         #[expect(
@@ -142,6 +206,20 @@ mod tests {
                 "editor",
             ))
         );
+        assert_eq!(
+            found.last().map(serde_json::to_value).transpose()?,
+            Some(json!({
+                "model_id": "model-b",
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude", "litellm_credential_name": "shared"},
+                "model_info": null,
+                "blocked": true,
+                "created_at": "2026-11-03T00:00:00+00:00",
+                "created_by": "admin",
+                "updated_at": "2026-11-03T00:00:00+00:00",
+                "updated_by": "admin",
+            }))
+        );
         Ok(())
     }
 
@@ -156,6 +234,119 @@ mod tests {
         clear_models(&mut tx).await?;
 
         assert_eq!(find_proxy_models(&mut *tx).await?, vec![]);
+        Ok(())
+    }
+
+    fn new_model(model_name: &str) -> Result<NewProxyModel, serde_json::Error> {
+        Ok(NewProxyModel {
+            model_id: "model-new".to_owned(),
+            model_name: model_name.to_owned(),
+            litellm_params: RawValue::from_string(r#"{"model": "ciphertext"}"#.to_owned())?,
+            model_info: RawValue::from_string(r#"{"id": "model-new"}"#.to_owned())?,
+            blocked: false,
+            written_by: "admin".to_owned(),
+        })
+    }
+
+    fn stored(model: &ProxyModel) -> (&str, &str, Option<&str>, bool, &str, &str) {
+        (
+            model.model_name.as_str(),
+            model.litellm_params.get(),
+            model.model_info.as_ref().map(|info| info.get()),
+            model.blocked,
+            model.created_by.as_str(),
+            model.updated_by.as_str(),
+        )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn insert_answers_the_stored_row_and_leaves_a_taken_id_alone(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        leave_utc(&mut tx).await?;
+        clear_models(&mut tx).await?;
+
+        let created = insert_proxy_model(&mut *tx, &new_model("模型")?)
+            .await?
+            .ok_or("stored")?;
+        let taken = insert_proxy_model(&mut *tx, &new_model("other")?).await?;
+
+        assert_eq!(
+            stored(&created),
+            (
+                "模型",
+                r#"{"model": "ciphertext"}"#,
+                Some(r#"{"id": "model-new"}"#),
+                false,
+                "admin",
+                "admin"
+            )
+        );
+        assert_eq!(created.created_at, created.updated_at);
+        assert!((chrono::Utc::now().naive_utc() - created.created_at).num_minutes() < 5);
+        assert_eq!(taken, None);
+        assert_eq!(find_proxy_models(&mut *tx).await?, vec![created]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn updates_change_only_their_columns_and_say_when_no_row_has_the_id(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        leave_utc(&mut tx).await?;
+        clear_models(&mut tx).await?;
+        insert_models(&mut tx).await?;
+        let info = RawValue::from_string(r#"{"access_groups": ["prod"]}"#.to_owned())?;
+
+        let blocked = set_proxy_model_blocked(&mut *tx, "model-a", true, "blocker")
+            .await?
+            .ok_or("model-a is stored")?;
+        let informed = set_proxy_model_info(&mut *tx, "model-a", &info).await?;
+        let missing = (
+            set_proxy_model_blocked(&mut *tx, "absent", true, "blocker").await?,
+            set_proxy_model_info(&mut *tx, "absent", &info).await?,
+        );
+        let found = find_proxy_models(&mut *tx).await?;
+        let after = found
+            .iter()
+            .find(|model| model.model_id == "model-a")
+            .ok_or("model-a is stored")?;
+
+        let params = r#"{"model": "openai/gpt-5", "api_key": "encrypted-a"}"#;
+        assert_eq!(
+            stored(&blocked),
+            (
+                "gpt",
+                params,
+                Some(r#"{"team_id": "team-1"}"#),
+                true,
+                "admin",
+                "blocker"
+            )
+        );
+        assert!(informed);
+        assert_eq!(missing, (None, false));
+        assert_eq!(
+            stored(after),
+            (
+                "gpt",
+                params,
+                Some(r#"{"access_groups": ["prod"]}"#),
+                true,
+                "admin",
+                "blocker"
+            )
+        );
+        assert!((chrono::Utc::now().naive_utc() - after.updated_at).num_minutes() < 5);
+        assert!(after.created_at < after.updated_at);
         Ok(())
     }
 }
