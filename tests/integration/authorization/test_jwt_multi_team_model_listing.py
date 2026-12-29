@@ -1,7 +1,9 @@
 import json
+import os
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -11,15 +13,17 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from redis import Redis
 
-from tests.integration._support.client import Gateway, Scenario, gateway_from_environment
-from tests.integration._support.process import owned_proxy
+from tests.integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
+from tests.integration._support.process import OwnedState, owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = pytest.mark.timeout(300)
 
 KEY_ID: Final = "multi-team-listing-signing-key"
 TEAM_HEADER: Final = "x-litellm-team-id"
+INVALIDATION_CHANNEL: Final = "litellm_proxy.auth_cache_invalidation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,16 +33,9 @@ class _Team:
 
 
 @dataclass(frozen=True, slots=True)
-class _Rig:
+class _JwtProxy:
     proxy: Gateway
     signing_key: RSAPrivateKey
-    model: str
-    first: _Team
-    second: _Team
-    blocked: _Team
-    unknown_team_id: str
-    member_of_both: str
-    member_of_first: str
 
     def token(self, subject: str, groups: Sequence[str] | None) -> str:
         now: Final = int(time.time())
@@ -61,16 +58,27 @@ class _Rig:
         return frozenset(entry["id"] for entry in response.json()["data"])
 
 
+@dataclass(frozen=True, slots=True)
+class _Rig(_JwtProxy):
+    model: str
+    first: _Team
+    second: _Team
+    blocked: _Team
+    unknown_team_id: str
+    member_of_both: str
+    member_of_first: str
+
+
 def _team_with_alias(scenario: Scenario, team_id: str, model: str) -> _Team:
     alias: Final = f"{team_id}/{model}"
     scenario.team(team_id=team_id, models=[model], model_aliases={alias: model})
     return _Team(team_id, alias)
 
 
-@pytest.fixture(scope="module")
-def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
-    """Team ids sort first, second, blocked, unknown, so a token naming all of them authenticates as `first`."""
-    directory: Final = tmp_path_factory.mktemp("jwt-multi-team-listing")
+@contextmanager
+def _jwt_proxy(
+    base: Gateway, directory: Path, overrides: Mapping[str, str], state: OwnedState | None = None
+) -> Iterator[_JwtProxy]:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
 
@@ -92,11 +100,24 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     path: Final = directory / "jwt_multi_team_listing.yaml"
     path.write_text(yaml.safe_dump(config))
     with (
-        gateway_from_environment() as base,
         wire_server(jwks) as identity_provider,
-        owned_proxy(base, directory, {"JWT_PUBLIC_KEY_URL": identity_provider.url}, config=path) as proxy,
-        proxy.scenario() as scenario,
+        owned_proxy(
+            base, directory, {"JWT_PUBLIC_KEY_URL": identity_provider.url, **overrides}, config=path, state=state
+        ) as proxy,
     ):
+        yield _JwtProxy(proxy, signing_key)
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
+    """Team ids sort first, second, blocked, unknown, so a token naming all of them authenticates as `first`."""
+    directory: Final = tmp_path_factory.mktemp("jwt-multi-team-listing")
+    with (
+        gateway_from_environment() as base,
+        _jwt_proxy(base, directory, {}) as caller,
+        caller.proxy.scenario() as scenario,
+    ):
+        proxy: Final = caller.proxy
         model: Final = scenario.model()
         prefix: Final = f"listing-{uuid.uuid4().hex[:8]}"
         first: Final = _team_with_alias(scenario, f"{prefix}-1-first", model)
@@ -109,7 +130,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         )
         yield _Rig(
             proxy=proxy,
-            signing_key=signing_key,
+            signing_key=caller.signing_key,
             model=model,
             first=first,
             second=second,
@@ -187,3 +208,27 @@ def test_a_team_created_after_a_token_already_named_it_is_listed_at_once(rig: _R
 
     assert rig.first.alias in before and created.alias not in before, sorted(before)
     assert {rig.first.alias, created.alias} <= after, sorted(after)
+
+
+def test_a_team_created_on_another_proxy_is_listed_before_the_remembered_miss_expires(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with (
+        _jwt_proxy(gateway, tmp_path, {"DEFAULT_IN_MEMORY_TTL": "120"}, OwnedState.SHARED_WITH_WORKER) as caller,
+        Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache,
+        caller.proxy.scenario() as local,
+        gateway.scenario() as elsewhere,
+    ):
+        eventually(lambda: cache.pubsub_numsub(INVALIDATION_CHANNEL)[0][1], lambda count: count >= 2)
+        model: Final = local.model()
+        prefix: Final = f"listing-{uuid.uuid4().hex[:8]}"
+        first: Final = _team_with_alias(local, f"{prefix}-1-first", model)
+        later: Final = f"{prefix}-2-later"
+        token: Final = caller.token(local.member(first.team_id), [first.team_id, later])
+        before: Final = caller.listed(token)
+
+        created: Final = _team_with_alias(elsewhere, later, model)
+        after: Final = eventually(lambda: caller.listed(token), lambda listed: created.alias in listed)
+
+    assert first.alias in before and created.alias not in before, sorted(before)
+    assert {first.alias, created.alias} <= after, sorted(after)

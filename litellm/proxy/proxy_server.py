@@ -544,6 +544,7 @@ from litellm.proxy.auth.auth_checks import (
     get_user_object,
     log_db_metrics,
     personal_key_team_model_access_applies,
+    recheck_evicted_team,
 )
 from litellm.proxy.auth.auth_object_prefetch import AUTH_OBJECTS_TARGET
 from litellm.proxy.auth.auth_utils import (
@@ -10472,7 +10473,7 @@ class ProxyConfig:
                     jwks_cache.in_memory_cache,
                     ui_settings_cache.in_memory_cache,
                 ),
-                on_eviction=(user_api_key_cache.void_lease,),
+                on_eviction=(user_api_key_cache.void_lease, recheck_evicted_team),
             ),
         )
         if channel is None:

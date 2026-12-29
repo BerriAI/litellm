@@ -17155,6 +17155,8 @@ async def test_new_team_is_readable_at_once_after_its_id_was_looked_up_and_missi
     monkeypatch.setattr(auth_checks, "db_cache_expiry", 3600)
     _wire_new_team_prisma(mock_db_client)
     cache: Final = UserApiKeyCache()
+    invalidation, fake = channel()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
 
     async def create_the_team() -> None:
         rust_auth_stores.team.during_writer_read = None
@@ -17173,6 +17175,7 @@ async def test_new_team_is_readable_at_once_after_its_id_was_looked_up_and_missi
     rust_auth_stores.team.rows[team_id] = LiteLLM_TeamTable(team_id=team_id)
 
     assert (await auth_checks.get_team_object(team_id, mock_db_client, cache)).team_id == team_id
+    assert (f"team_id:{team_id}", None, None) in fake.published
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])

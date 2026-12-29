@@ -507,6 +507,7 @@ _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERS
 
 _TEAMS_SEEN_ON_THE_WRITER_MAX: Final = 10000
 _teams_seen_on_the_writer: Final = LimitedSizeOrderedDict(max_size=_TEAMS_SEEN_ON_THE_WRITER_MAX)
+_TEAM_CACHE_KEY_PREFIX: Final = "team_id:"
 
 
 class _TeamMembershipCacheMiss:
@@ -3112,6 +3113,16 @@ def forget_missing_team(team_id: str) -> None:
 def remember_created_team(team_id: str) -> None:
     _remember_the_writer_has_team(team_id)
     forget_missing_team(team_id)
+
+
+def recheck_evicted_team(cache_key: str) -> None:
+    if cache_key.startswith(_TEAM_CACHE_KEY_PREFIX):
+        remember_created_team(cache_key.removeprefix(_TEAM_CACHE_KEY_PREFIX))
+
+
+async def announce_created_team(team_id: str) -> None:
+    remember_created_team(team_id)
+    await publish_cache_invalidation(cache_key=AuthObject.team(team_id).key)
 
 
 def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
