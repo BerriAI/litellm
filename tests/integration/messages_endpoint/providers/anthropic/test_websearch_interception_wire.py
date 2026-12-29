@@ -234,7 +234,12 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                 "end_turn"
             ], response.text
             assert "litellm_web_search" not in response.text, response.text
-            assert [request.target for request in wire.drain()] == [INVOKE_TARGET, SEARCH_TARGET, INVOKE_TARGET, INVOKE_TARGET]
+            assert [request.target for request in wire.drain()] == [
+                INVOKE_TARGET,
+                SEARCH_TARGET,
+                INVOKE_TARGET,
+                INVOKE_TARGET,
+            ]
 
 
 import threading
