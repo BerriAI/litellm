@@ -101,6 +101,9 @@ pub(super) async fn lock_user_allowing_references(
 
 /// Adds the user with `role` to the organization `team_id` is in now, if it is in one. A user already there keeps
 /// their role and budget.
+///
+/// `ON CONFLICT` alone would wait for whoever last updated the member's row. The spend ledger updates it before the
+/// user row, which this transaction holds, so a row already there is left out instead of waited for.
 pub(super) async fn insert_organization_membership(
     executor: impl PgExecutor<'_>,
     user_id: &str,

@@ -443,6 +443,59 @@ def test_a_user_added_while_a_team_update_moves_the_team_joins_the_organization_
         assert (seeded.newcomer in _organization_members(gateway, seeded.organization)) is joined_before_the_move
 
 
+def _waits_for(gateway: Gateway, blocker: int) -> bool:
+    waiting: Final = gateway.rows(
+        "SELECT count(*)::text AS waiting FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (blocker,)
+    )
+    return string_value(waiting[0]["waiting"]) != "0"
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("route", ["scim", "jwt"])
+def test_a_team_add_finishes_while_a_members_organization_spend_is_still_being_saved(
+    identities: _Identities, route: str
+) -> None:
+    """The spend ledger updates organization memberships before user rows, which these writes have locked by the time
+    they add memberships, so one that waited here for a member's row would deadlock with it."""
+    gateway: Final = identities.gateway
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        seeded: Final = _org_team(scenario)
+        member: Final = seeded.org_admin_with_a_budget
+        model: Final = scenario.model()
+        gateway.post("/team/update", {"team_id": seeded.team, "models": [model]})
+        chat: Final[dict[str, JsonValue]] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "strict organization control"}],
+        }
+        token: Final = identities.token(member, seeded.team)
+
+        def add() -> httpx.Response:
+            if route == "scim":
+                return replace_group(gateway, seeded.team, (member,))
+            return gateway.request("POST", "/v1/chat/completions", chat, key=token)
+
+        with psycopg.connect(gateway.database_url) as ledger:
+            _ = ledger.execute(
+                'UPDATE "LiteLLM_OrganizationMembership" SET spend = spend + 1 '
+                "WHERE user_id = %s AND organization_id = %s",
+                (member, seeded.organization),
+            )
+            adding: Final = pool.submit(add)
+            _ = eventually(
+                lambda: adding.done() or _waits_for(gateway, ledger.info.backend_pid),
+                lambda settled: settled,
+                seconds=60,
+            )
+            finished_first: Final = adding.done()
+            ledger.rollback()
+
+        assert finished_first, "the add waited for the member's organization spend"
+        assert adding.result().status_code == 200, adding.result().text
+        assert _team_members(gateway, seeded.team) == frozenset((member,))
+        assert _organization_members(gateway, seeded.organization) == {member: ("org_admin", seeded.budget)}
+
+
 @pytest.mark.timeout(400)
 def test_an_ldap_sync_makes_the_members_it_adds_members_of_the_teams_organization(identities: _Identities) -> None:
     gateway: Final = identities.gateway
