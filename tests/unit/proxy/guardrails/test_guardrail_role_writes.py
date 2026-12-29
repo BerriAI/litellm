@@ -5,6 +5,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import ANY
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -58,6 +59,12 @@ def _as_stored(data: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _matches(stored: object, wanted: object) -> bool:
+    if isinstance(wanted, dict) and isinstance(stored, datetime):
+        return stored < wanted["lt"]
+    return stored == wanted
+
+
 class _Table:
     def __init__(self, *rows: _Row) -> None:
         self.rows: Final = {row.guardrail_id: row for row in rows}
@@ -73,7 +80,9 @@ class _Table:
 
     async def find_unique(self, where: dict[str, object]) -> _Row | None:
         self._fail("read")
-        return next((row for row in self.rows.values() if all(getattr(row, k) == v for k, v in where.items())), None)
+        return next(
+            (row for row in self.rows.values() if all(_matches(getattr(row, k), v) for k, v in where.items())), None
+        )
 
     async def create(self, data: dict[str, object]) -> _Row:
         self._fail("create")
@@ -133,6 +142,7 @@ def _client(
     return TestClient(app)
 
 
+REVIEW: Final = (Permission.GUARDRAIL_SUBMISSION_READ, Permission.GUARDRAIL_SUBMISSION_APPROVE)
 REQUESTS: Final = (
     ("POST", "/guardrails", NEW, "Admin access required to manage guardrails", Permission.GUARDRAIL_CREATE),
     ("DELETE", "/guardrails/one", None, "Admin access required to manage guardrails", Permission.GUARDRAIL_DELETE),
@@ -143,8 +153,20 @@ REQUESTS: Final = (
         "Admin access required to manage guardrails",
         Permission.GUARDRAIL_UPDATE,
     ),
-    ("POST", "/guardrails/submissions/waiting/approve", None, "Admin access required", Permission.GUARDRAIL_APPROVE),
-    ("POST", "/guardrails/submissions/waiting/reject", None, "Admin access required", Permission.GUARDRAIL_APPROVE),
+    (
+        "POST",
+        "/guardrails/submissions/waiting/approve",
+        None,
+        "Admin access required",
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
+    ),
+    (
+        "POST",
+        "/guardrails/submissions/waiting/reject",
+        None,
+        "Admin access required",
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
+    ),
 )
 
 
@@ -159,13 +181,26 @@ def test_each_route_opens_to_its_own_permission_and_no_other(
     for permission in Permission:
         table: Final = _rows()
         query: Final = {"expected_updated_at": SAVED.isoformat()} if "submissions" in path else None
-        response: Final = _client(monkeypatch, table, permission).request(method, path, json=body, params=query)
+        # a reviewer also needs to read the submission, which opens no write by itself
+        held: Final = {permission, Permission.GUARDRAIL_SUBMISSION_READ}
+        response: Final = _client(monkeypatch, table, *held).request(method, path, json=body, params=query)
         if permission == opens:
             assert response.status_code == 200, (permission, response.text)
             assert table.writes
         else:
             assert (permission, response.status_code, response.json()) == (permission, 403, {"detail": refusal})
             assert table.writes == []
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_deciding_a_submission_takes_reading_it_too(monkeypatch: pytest.MonkeyPatch, decision: str) -> None:
+    table: Final = _rows()
+    response: Final = _client(monkeypatch, table, Permission.GUARDRAIL_SUBMISSION_APPROVE).post(
+        f"/guardrails/submissions/waiting/{decision}", params={"expected_updated_at": SAVED.isoformat()}
+    )
+    assert response.status_code == 403
+    assert "Missing: guardrail.submission.read" in response.text
+    assert table.writes == []
 
 
 def test_replacing_a_guardrail_whole_stays_a_proxy_admins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,16 +374,35 @@ def test_a_role_holder_never_reads_why_a_guardrail_did_not_load(
 def test_nobody_reviews_what_could_be_their_own(monkeypatch: pytest.MonkeyPatch, caller: dict[str, object]) -> None:
     for decision in ("approve", "reject"):
         table: Final = _rows()
-        client: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE, **caller)
+        client: Final = _client(monkeypatch, table, *REVIEW, **caller)
         response: Final = client.post(
             f"/guardrails/submissions/waiting/{decision}", params={"expected_updated_at": SAVED.isoformat()}
         )
         assert (response.status_code, table.writes) == (403, [])
 
 
+@pytest.mark.parametrize("every_team, approved", [(False, 200), (True, 403)], ids=["own-team", "every-team"])
+def test_the_all_teams_setting_leaves_approval_to_a_proxy_admin(
+    monkeypatch: pytest.MonkeyPatch, every_team: bool, approved: int
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": every_team})
+    seen: Final = {"expected_updated_at": SAVED.isoformat()}
+    for decision, status in (("approve", approved), ("reject", 200)):
+        client: Final = _client(monkeypatch, _rows(), *REVIEW)
+        response: Final = client.post(f"/guardrails/submissions/waiting/{decision}", params=seen)
+        assert response.status_code == status, response.text
+
+
+def test_a_proxy_admin_approves_with_the_all_teams_setting_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": True})
+    client: Final = _client(monkeypatch, _rows(), role=LitellmUserRoles.PROXY_ADMIN)
+
+    assert client.post("/guardrails/submissions/waiting/approve").status_code == 200
+
+
 def test_a_role_reviews_team_submissions_only(monkeypatch: pytest.MonkeyPatch) -> None:
     table: Final = _Table(_row("waiting", REMOTE, status="pending_review", team_id=None))
-    response: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE).post(
+    response: Final = _client(monkeypatch, table, *REVIEW).post(
         "/guardrails/submissions/waiting/approve", params={"expected_updated_at": SAVED.isoformat()}
     )
     assert response.json() == {"detail": "Only team submissions can be reviewed by a role."}
@@ -364,9 +418,7 @@ def test_a_reviewer_decides_only_the_submission_they_saw(
     monkeypatch: pytest.MonkeyPatch, query: dict[str, str] | None
 ) -> None:
     table: Final = _rows()
-    response: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE).post(
-        "/guardrails/submissions/waiting/approve", params=query
-    )
+    response: Final = _client(monkeypatch, table, *REVIEW).post("/guardrails/submissions/waiting/approve", params=query)
     assert response.status_code == 409
     assert response.json() == {"detail": "This submission was changed or decided already. Reload it and try again."}
     assert table.writes == []
@@ -374,7 +426,7 @@ def test_a_reviewer_decides_only_the_submission_they_saw(
 
 def test_a_decision_is_saved_only_over_the_row_that_was_read(monkeypatch: pytest.MonkeyPatch) -> None:
     table: Final = _rows()
-    client: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE)
+    client: Final = _client(monkeypatch, table, *REVIEW)
     response: Final = client.post(
         "/guardrails/submissions/waiting/approve", params={"expected_updated_at": SAVED.isoformat()}
     )
@@ -386,7 +438,12 @@ def test_a_decision_is_saved_only_over_the_row_that_was_read(monkeypatch: pytest
 @pytest.mark.parametrize(
     "method, path, body, where",
     [
-        ("PATCH", "/guardrails/one", {"litellm_params": {"default_on": True}}, {"guardrail_id": "one"}),
+        (
+            "PATCH",
+            "/guardrails/one",
+            {"litellm_params": {"default_on": True}},
+            {"guardrail_id": "one", "updated_at": {"lt": ANY}},
+        ),
         ("POST", "/guardrails/submissions/waiting/approve", None, {"guardrail_id": "waiting"}),
         ("POST", "/guardrails/submissions/waiting/reject", None, {"guardrail_id": "waiting"}),
     ],

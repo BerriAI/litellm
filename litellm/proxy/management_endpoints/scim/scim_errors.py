@@ -197,7 +197,8 @@ class ScimRoute(APIRoute):
                 if is_user_create:
                     await _log_refused_create(request, answered)
                 raise answered from exc
-            response.headers["content-type"] = SCIM_CONTENT_TYPE
+            if "content-type" in response.headers:
+                response.headers["content-type"] = SCIM_CONTENT_TYPE
             return response
 
         return answer_errors_as_scim

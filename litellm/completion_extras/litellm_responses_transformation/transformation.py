@@ -5,6 +5,7 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 import hashlib
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import accumulate, chain, count
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypedDict, TypeVar, Union, cast
@@ -63,6 +64,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    REASONING_ORIGIN_PREFIX,
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
@@ -72,11 +74,13 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     without_persistent_reasoning_items,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, qualified_member_name
+from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.instructions_length import with_long_instructions_in_input
@@ -263,6 +267,9 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
 
 
 _LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
+_AZURE_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
+_AZURE_AUTH_EXTRA_BODY_PARAMS: Final = AZURE_ENTRA_LITELLM_PARAM_KEYS | frozenset({"azure_ad_token_provider"})
 _REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
 
 
@@ -320,6 +327,18 @@ def _served_provider(litellm_params: Mapping[str, object]) -> str | None:
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
 
 
+def _is_a_bedrock_turn_of_reasoning_alone(
+    status: object, output_items: Sequence[object], litellm_params: Mapping[str, object]
+) -> bool:
+    """Bedrock's OpenAI models can finish a turn with reasoning and no answer, which Converse returns as an
+    empty message, so the bridge returns the same instead of failing a request Converse serves."""
+    return (
+        _served_provider(litellm_params) == "bedrock"
+        and status == "completed"
+        and len(_reasoning_items_from_output_items(output_items)) == len(output_items)
+    )
+
+
 _HISTORY_REPLAY_PROVIDERS: Final = frozenset({"openai", "azure"})
 _SYSTEM_INPUT_PROVIDERS: Final = frozenset({"openai", "azure", "azure_ai", "bedrock_mantle"})
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
@@ -366,8 +385,50 @@ def _reads_prompt_cache_breakpoints(
 _PROVIDERS_CACHING_WITHOUT_BREAKPOINTS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
 
 
+def _mention_json(items: Sequence[object]) -> bool:
+    """Whether the text of these Responses input messages holds the word json_object requires."""
+    contents: Final = [mapping.get("content") for item in items if (mapping := as_str_mapping(item)) is not None]
+    parts: Final = list(chain.from_iterable(as_object_list(content) or [content] for content in contents))
+    texts: Final = [part if isinstance(part, str) else (as_str_mapping(part) or {}).get("text") for part in parts]
+    return any(isinstance(text, str) and "json" in text.lower() for text in texts)
+
+
 def _is_system(message: Mapping[str, object]) -> bool:
     return message.get("role") == "system"
+
+
+def _text_only(content: object) -> str | None:
+    blocks: Final = as_object_list(content)
+    if blocks is None:
+        return None
+    texts: Final = [
+        text
+        for block in blocks
+        if (mapping := as_str_mapping(block)) is not None
+        and mapping.get("type") == "text"
+        and isinstance(text := mapping.get("text"), str)
+    ]
+    return "\n".join(texts) if len(texts) == len(blocks) else None
+
+
+def _leading_system_text_as_strings(messages: Sequence["AllMessageValues"]) -> Sequence["AllMessageValues"]:
+    """The messages with each leading system message made of text blocks carrying that text as a string,
+    since only string system content is sent as ``instructions``."""
+    leading_system_count: Final = next(
+        (index for index, message in enumerate(messages) if not _is_system(message)), len(messages)
+    )
+    return [
+        *(_system_text_as_string(message) for message in messages[:leading_system_count]),
+        *messages[leading_system_count:],
+    ]
+
+
+def _system_text_as_string(message: "AllMessageValues") -> "AllMessageValues":
+    fields: Final = as_str_mapping(message)
+    text: Final = _text_only(fields.get("content")) if fields is not None else None
+    if fields is None or text is None:
+        return message
+    return cast("AllMessageValues", {**fields, "content": text})  # cast-ok: same message with string content
 
 
 def _is_system_string(message: Mapping[str, object]) -> bool:
@@ -459,6 +520,12 @@ def _is_replayed_as_reasoning(part: object, role: str) -> bool:
     return role == "assistant" and _is_thinking_part(part)
 
 
+def _is_reasoning_item_without_text(part: object) -> bool:
+    """A Responses API reasoning item replayed in message content, which has no content part to be sent as."""
+    fields: Final = as_str_mapping(part) or {}
+    return fields.get("type") == "reasoning" and not fields.get("text")
+
+
 def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
     content: Final = (as_str_mapping(msg) or {}).get("content")
     return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
@@ -548,6 +615,89 @@ def _reasoning_items_from_output_items(
         )
         if reasoning_item is not None
     )
+
+
+_REASONING_ORIGIN_PREFIX: Final = REASONING_ORIGIN_PREFIX
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningReplayTarget:
+    origin: str | None
+
+
+def reasoning_origin_for(provider: str | None, model: str) -> str | None:
+    if provider != "bedrock":
+        return None
+    from litellm.llms.bedrock.common_utils import get_bedrock_base_model
+
+    return f"{_REASONING_ORIGIN_PREFIX}bedrock/{get_bedrock_base_model(model)}:"
+
+
+def _tool_reference_as_text(part: object) -> object:
+    match part:
+        case {"type": "tool_reference", "tool_name": str() as tool_name}:
+            return {"type": "text", "text": tool_name}
+        case _:
+            return part
+
+
+def _tool_message_with_tool_references_as_text(msg: Mapping[str, object]) -> Mapping[str, object]:
+    content: Final = msg.get("content")
+    if msg.get("role") != "tool" or not isinstance(content, list):
+        return msg
+    parts: Final = cast("list[object]", content)  # cast-ok: isinstance leaves the part type unknown
+    return {**msg, "content": [_tool_reference_as_text(part) for part in parts]}
+
+
+def _tool_references_as_text(messages: Sequence["AllMessageValues"]) -> tuple["AllMessageValues", ...]:
+    return cast(  # cast-ok: each message keeps its fields, and only tool content parts change
+        'tuple["AllMessageValues", ...]', tuple(_tool_message_with_tool_references_as_text(msg) for msg in messages)
+    )
+
+
+def _with_reasoning_origin(output_items: Sequence[object], origin: str | None) -> Sequence[object]:
+    if origin is None:
+        return output_items
+    return tuple(_reasoning_output_item_with_origin(item, origin) for item in output_items)
+
+
+def _reasoning_output_item_with_origin(item: object, origin: str) -> object:
+    from openai.types.responses import ResponseReasoningItem
+
+    if isinstance(item, ResponseReasoningItem):
+        return (
+            item.model_copy(update={"encrypted_content": f"{origin}{item.encrypted_content}"})
+            if item.encrypted_content
+            else item
+        )
+    if not isinstance(item, dict):
+        return item
+    fields: Final = cast(dict[str, object], item)  # cast-ok: provider JSON item, keys forwarded verbatim
+    encrypted_content: Final = fields.get("encrypted_content")
+    if fields.get("type") != "reasoning" or not isinstance(encrypted_content, str) or not encrypted_content:
+        return fields
+    return {**fields, "encrypted_content": f"{origin}{encrypted_content}"}
+
+
+def _replayable_reasoning_item(
+    item: Mapping[str, object], target: ReasoningReplayTarget
+) -> Mapping[str, object] | None:
+    encrypted_content: Final = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str) or not encrypted_content:
+        return item
+    if target.origin is None:
+        return None if encrypted_content.startswith(_REASONING_ORIGIN_PREFIX) else item
+    if not encrypted_content.startswith(target.origin):
+        return None
+    return {**item, "encrypted_content": encrypted_content.removeprefix(target.origin)}
+
+
+def _replayable_items(
+    items: Sequence[Mapping[str, object]], target: ReasoningReplayTarget | None
+) -> Sequence[Mapping[str, object]]:
+    if target is None:
+        return items
+    return tuple(kept for item in items if (kept := _replayable_reasoning_item(item, target)) is not None)
 
 
 _TOOL_SEARCH_ITEM_TYPES: Final = frozenset({"tool_search_call", "tool_search_output"})
@@ -695,11 +845,23 @@ def _reasoning_ids(items: Sequence[Mapping[str, object]]) -> frozenset[str]:
     return frozenset(item_id for item_id in ids if isinstance(item_id, str))
 
 
-def _assistant_replay_items(msg: "AllMessageValues", replay_tool_search: bool) -> tuple[Mapping[str, object], ...]:
-    searched: Final = _tool_search_input_items(msg) if replay_tool_search else ()
-    searched_reasoning_ids: Final = _reasoning_ids(searched)
+def _assistant_replay_items(
+    msg: "AllMessageValues", replay_tool_search: bool, replay_to: ReasoningReplayTarget | None
+) -> tuple[Mapping[str, object], ...]:
+    stored_search: Final = _tool_search_input_items(msg) if replay_tool_search else ()
+    searched: Final = (
+        stored_search
+        if replay_to is None
+        else tuple(kept for item in stored_search if (kept := _replayable_reasoning_item(item, replay_to)) is not None)
+    )
+    searched_reasoning_ids: Final = _reasoning_ids(stored_search)
     reasoning: Final = (item for item in _reasoning_input_items(msg) if item.get("id") not in searched_reasoning_ids)
-    return (*searched, *reasoning)
+    replayable: Final = (
+        reasoning
+        if replay_to is None
+        else (kept for item in reasoning if (kept := _replayable_reasoning_item(item, replay_to)) is not None)
+    )
+    return (*searched, *replayable)
 
 
 def _as_chat_reasoning_items(
@@ -832,6 +994,7 @@ def _reasoning_done_thinking_blocks(
 def _reasoning_done_stream_chunk(
     chunk: _StreamEvent,
     summary_streamed_outputs: frozenset[int | None],
+    reasoning_origin: str | None = None,
 ) -> ModelResponseStream | None:
     event_type: Final = chunk.get("type")
     event_name: Final = (
@@ -843,9 +1006,14 @@ def _reasoning_done_stream_chunk(
     )
     if event_name != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
         return None
-    item: Final = as_str_mapping(chunk.get("item"))
-    if item is None or item.get("type") != "reasoning":
+    untagged_item: Final = as_str_mapping(chunk.get("item"))
+    if untagged_item is None or untagged_item.get("type") != "reasoning":
         return None
+    item: Final = (
+        untagged_item
+        if reasoning_origin is None
+        else as_str_mapping(_reasoning_output_item_with_origin(dict(untagged_item), reasoning_origin)) or untagged_item
+    )
     output_index: Final = _stream_output_index(chunk)
     signed_blocks: Final = _reasoning_done_thinking_blocks(item, output_index, output_index in summary_streamed_outputs)
     if not signed_blocks:
@@ -1419,7 +1587,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
     def convert_chat_completion_messages_to_responses_api(
         self,
-        messages: list["AllMessageValues"],
+        messages: Sequence["AllMessageValues"],
         *,
         drop_params: bool = False,
         target_trims_breakpoints: bool = True,
@@ -1428,6 +1596,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         preserve_system_instructions: bool = True,
         replay_tool_search: bool = False,
         include_namespace: bool = False,
+        replay_to: ReasoningReplayTarget | None = None,
         replay_openai_history: bool = False,
     ) -> tuple[list[object], str | None]:
         converted_input_items, instructions = self._convert_chat_completion_messages_to_responses_input(
@@ -1438,6 +1607,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             preserve_system_instructions=preserve_system_instructions,
             replay_tool_search=replay_tool_search,
             include_namespace=include_namespace,
+            replay_to=replay_to,
             replay_openai_history=replay_openai_history,
         )
         return (
@@ -1449,7 +1619,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
     def _convert_chat_completion_messages_to_responses_input(
         self,
-        messages: list["AllMessageValues"],
+        messages: Sequence["AllMessageValues"],
         *,
         drop_params: bool = False,
         target_trims_breakpoints: bool = True,
@@ -1457,6 +1627,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         preserve_system_instructions: bool = True,
         replay_tool_search: bool = False,
         include_namespace: bool = False,
+        replay_to: ReasoningReplayTarget | None = None,
         replay_openai_history: bool = False,
     ) -> tuple[list[object], str | None]:
         input_items: Final[list[object]] = []
@@ -1491,7 +1662,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             tool_call_id = msg.get("tool_call_id")
 
             if (replayed_turn := replayed_turns[index]) is not None:
-                input_items.extend(replayed_turn.items)
+                input_items.extend(_replayable_items(replayed_turn.items, replay_to))
             elif role == "system":
                 if preserve_system_instructions and isinstance(content, str) and index < leading_system_count:
                     if instructions:
@@ -1542,7 +1713,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         )
                     )
             elif role == "assistant" and tool_calls and isinstance(tool_calls, list):
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_to))
                 if content:
                     input_items.append(
                         {
@@ -1587,7 +1758,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         raise ValueError(f"tool call not supported: {tool_call}")
             elif content is not None:
                 if role == "assistant":
-                    input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                    input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_to))
                 input_items.append(
                     {
                         "type": "message",
@@ -1602,7 +1773,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     }
                 )
             elif role == "assistant":
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_to))
 
         return input_items, instructions
 
@@ -1755,14 +1926,22 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     llm_provider=_served_provider(litellm_params),
                 )
             verbose_logger.debug("Chat provider: dropping extra_body=%r under drop_params", sent_extra_body)
-        optional_params = self._extract_extra_body_params(optional_params)
+        optional_params = dict(self._extract_extra_body_params(optional_params))
         provider: Final = _served_provider(litellm_params)
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
-        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+        on_bedrock_responses: Final = (
             provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
         )
+        system_prompt_changed: Final = (
+            on_bedrock_responses
+            and litellm.BedrockOpenAIResponsesConfig.system_prompt_changed_since_last_turn(messages)
+        )
+        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+            on_bedrock_responses and not system_prompt_changed
+        )
+        source_messages: Final = list(_leading_system_text_as_strings(messages)) if system_prompt_changed else messages
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
@@ -1774,16 +1953,19 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             )
         )
         bridged_messages: Final = (
-            [AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message) for message in messages]
+            [
+                AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message)
+                for message in source_messages
+            ]
             if renames_cache_control
-            else messages
+            else source_messages
         )
         marked_a_system_string: Final = any(
             _is_system_string(message) and not _is_system_string(bridged)
-            for message, bridged in zip(messages, bridged_messages, strict=True)
+            for message, bridged in zip(source_messages, bridged_messages, strict=True)
         )
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
-            bridged_messages,
+            _tool_references_as_text(bridged_messages) if provider == "bedrock" else bridged_messages,
             drop_params=bool(litellm_params.get("drop_params") or litellm.drop_params),
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
@@ -1791,13 +1973,19 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             preserve_system_instructions=preserve_system_instructions or not supports_system_input,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
+            replay_to=ReasoningReplayTarget(origin=reasoning_origin_for(provider, model)),
             replay_openai_history=replays_responses_history(provider),
         )
         # Keep the system text in input instead of instructions when the Responses API needs it there.
         # It rejects an empty input, and json_object requires the word "json" in input, ignoring instructions.
         typed_optional_params: Final = cast("Mapping[str, object]", optional_params)  # cast-ok: untyped dict
+        # A changed Bedrock system prompt stays in instructions when the conversation already has the word.
         system_goes_in_input: Final = converted_instructions is not None and (
-            not converted_input_items or _payload_type(typed_optional_params.get("response_format")) == "json_object"
+            not converted_input_items
+            or (
+                _payload_type(typed_optional_params.get("response_format")) == "json_object"
+                and not (system_prompt_changed and _mention_json(converted_input_items))
+            )
         )
         target_input_items: Final = (
             _without_audio_input_parts(converted_input_items)
@@ -1860,6 +2048,25 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         verbose_logger.debug("Chat provider: Final request model=%s, input_items=%s", api_model, len(input_items))
 
         self._merge_responses_api_request_into_request_data(request_data, responses_api_request)
+
+        remaining_extra_body: Final = as_str_mapping(typed_optional_params.get("extra_body"))
+        existing_extra_body: Final = as_str_mapping(request_data.get("extra_body"))
+        if remaining_extra_body or existing_extra_body:
+            is_azure: Final = provider in _AZURE_PROVIDERS or (
+                provider is None and model.startswith(("azure/", "azure_ai/"))
+            )
+            blocked_extra_body_params: Final = _RESERVED_EXTRA_BODY_PARAMS | (
+                _AZURE_AUTH_EXTRA_BODY_PARAMS if is_azure else frozenset[str]()
+            )
+            merged_extra_body: Final = {
+                key: value
+                for key, value in {**(existing_extra_body or {}), **(remaining_extra_body or {})}.items()
+                if key not in blocked_extra_body_params
+            }
+            if merged_extra_body:
+                request_data["extra_body"] = merged_extra_body
+            else:
+                request_data.pop("extra_body", None)
 
         if headers:
             request_data["extra_headers"] = headers
@@ -2186,8 +2393,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 )
 
         # Convert response output to choices using the static helper
+        tagged_output_items: Final = _with_reasoning_origin(
+            output_items, reasoning_origin_for(_served_provider(litellm_params), model)
+        )
         choices: Final = self._convert_response_output_to_choices(
-            output_items=output_items,
+            output_items=tagged_output_items,
             handle_raw_dict_callback=self._handle_raw_dict_response_item,
             structured_output=is_structured_output_request(optional_params),
             replay_openai_history=replays_responses_history(_served_provider(litellm_params)),
@@ -2205,14 +2415,22 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     _served_provider(litellm_params),
                     started=True,
                 )
-            raise ValueError(f"Unknown items in responses API response: {output_items}")
+            if not _is_a_bedrock_turn_of_reasoning_alone(raw_response.status, tagged_output_items, litellm_params):
+                raise ValueError(f"Unknown items in responses API response: {output_items}")
+            choices.append(
+                self._build_empty_choice(
+                    tagged_output_items,
+                    "stop",
+                    keeps_raw_reasoning_text=serves_anthropic_messages(logging_obj),
+                )
+            )
 
         if response_is_incomplete:
             incomplete_finish_reason: Final = _map_incomplete_reason_to_finish_reason(incomplete_reason)
             if len(choices) == 0:
                 choices.append(
                     self._build_empty_choice(
-                        output_items,
+                        tagged_output_items,
                         incomplete_finish_reason,
                         keeps_raw_reasoning_text=serves_anthropic_messages(logging_obj),
                     )
@@ -2265,6 +2483,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         sync_stream: bool,
         json_mode: bool | None = False,
         structured_output: bool = False,
+        reasoning_origin: str | None = None,
         replays_openai_history: bool = False,
         streams_reasoning_signatures: bool = False,
     ) -> BaseModelResponseIterator:
@@ -2273,6 +2492,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             sync_stream,
             json_mode,
             structured_output=structured_output,
+            reasoning_origin=reasoning_origin,
             replays_openai_history=replays_openai_history,
             streams_reasoning_signatures=streams_reasoning_signatures,
         )
@@ -2347,7 +2567,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                elif (
+                    is_unrendered_block_without_text(item)
+                    or _is_replayed_as_reasoning(item, role)
+                    or _is_reasoning_item_without_text(item)
+                ):
                     verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
@@ -2480,18 +2704,24 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         return cast(list["ALL_RESPONSES_API_TOOL_PARAMS"], responses_tools)
 
-    def _extract_extra_body_params(self, optional_params: dict):
+    def _extract_extra_body_params(self, optional_params: Mapping[str, object]) -> Mapping[str, object]:
         """
         Extract extra_body from optional_params and separate supported Responses API params
         from unsupported ones. Supported params are moved to top-level optional_params,
         unsupported params remain in extra_body.
         """
         lifted: Final = _extra_body_params_to_lift(optional_params)
-        extra_body: Final = optional_params.pop("extra_body", None) or {}
-        for key in lifted:
-            extra_body.pop(key)
-        optional_params.update(lifted)
-        return optional_params
+        extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+        remaining: Final = {
+            key: value
+            for key, value in extra_body.items()
+            if key not in lifted and key not in _RESERVED_EXTRA_BODY_PARAMS
+        }
+        return {
+            **{key: value for key, value in optional_params.items() if key != "extra_body"},
+            **lifted,
+            **({"extra_body": remaining} if remaining else {}),
+        }
 
     def map_reasoning_effort(
         self, reasoning_effort: object, model: str | None = None, custom_llm_provider: str | None = None
@@ -2625,20 +2855,6 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         return result if result else None
 
-    def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
-        """Map responses API status to chat completion finish_reason"""
-        if not status:
-            return "stop"
-
-        status_mapping: Final = {
-            "completed": "stop",
-            "incomplete": "length",
-            "failed": "stop",
-            "cancelled": "stop",
-        }
-
-        return status_mapping.get(status, "stop")
-
 
 class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def __init__(
@@ -2647,10 +2863,13 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         sync_stream: bool,
         json_mode: bool | None = False,
         structured_output: bool = False,
+        reasoning_origin: str | None = None,
         replays_openai_history: bool = False,
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._reasoning_origin: Final = reasoning_origin
+        self._relayed_stream: Final = streaming_response
         self._usage_counts_filler: Final = (
             streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
         )
@@ -2667,6 +2886,18 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
         self._streamed_content_length: int = 0
         self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
+
+    async def aclose(self) -> None:
+        try:
+            await aclose_if_supported(self._relayed_stream)
+        finally:
+            await super().aclose()
+
+    def close(self) -> None:
+        try:
+            close_if_supported(self._relayed_stream)
+        finally:
+            super().close()
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2704,6 +2935,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def translate_responses_chunk_to_openai_stream(
         parsed_chunk: object,
         tool_call_index_map: dict[int, int] | None = None,  # mutable-ok: per-stream state, remapped in place
+        reasoning_origin: str | None = None,
         replays_openai_history: bool = False,
         structured_output: bool = False,
         item_phase: Phase | None = None,
@@ -2717,6 +2949,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         Args:
             parsed_chunk: Dict containing the Responses API event chunk
             tool_call_index_map: Per-stream output_index -> sequential tool_call index map
+            reasoning_origin: Origin tag stamped on streamed encrypted reasoning, so replays reach only that origin
             keeps_raw_reasoning_text: Keep a reasoning item's raw `reasoning_text`, which only Messages clients read
             replays_openai_history: Record the completed output's item sequence for the next turn
             structured_output: Only the first message item became content
@@ -2965,7 +3198,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             )
 
             terminal_reasoning_items_typed: Final = _as_chat_reasoning_items(
-                _reasoning_items_from_output_items(output_items, keeps_raw_text=keeps_raw_reasoning_text)
+                _reasoning_items_from_output_items(
+                    _with_reasoning_origin(output_items, reasoning_origin), keeps_raw_text=keeps_raw_reasoning_text
+                )
             )
             output_payload: Final = cast(object, output_items)  # cast-ok: untyped
             tool_search_fields: Final = _tool_search_provider_fields(
@@ -3039,7 +3274,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._remember_served_service_tier(event)
         self._remember_message_phase(event)
         reasoning_chunk: Final = (
-            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs)
+            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs, self._reasoning_origin)
             if self._streams_reasoning_signatures
             else None
         )
@@ -3059,6 +3294,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
                 event,
                 tool_call_index_map=self._tool_call_index_map,
+                reasoning_origin=self._reasoning_origin,
                 replays_openai_history=self._replays_openai_history,
                 structured_output=self._structured_output,
                 item_phase=self._item_phase(event),

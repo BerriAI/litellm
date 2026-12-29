@@ -565,7 +565,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .filter_deployments_by_callbacks(&ctx, healthy)
                 .await
                 .map_err(|failure| Error::Attempt {
-                    failure,
+                    failure: Box::new(failure),
                     raised_by: RaisedBy::CallbackFilter,
                 })?;
             healthy = filtered.kept;

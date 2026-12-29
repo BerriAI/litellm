@@ -144,6 +144,17 @@ def _openai_output_format(output_format: str) -> str:
     return output_format if names is None else names[0]
 
 
+def _is_empty_text_part(part: JsonValue) -> bool:
+    return isinstance(part, dict) and part.get("type") == "input_text" and part.get("text") == ""
+
+
+def _is_empty_user_text(item: JsonValue | None) -> bool:
+    if not isinstance(item, dict) or item.get("role", "user") != "user":
+        return False
+    content: Final = item.get("content")
+    return isinstance(content, list) and bool(content) and all(map(_is_empty_text_part, content))
+
+
 def _input_chunks(text: str) -> tuple[str, ...]:
     if len(text) <= _MAX_INPUT_CHARACTERS:
         return (text,)
@@ -379,6 +390,28 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def ends_sessions_with_normal_close(self) -> bool:
         return True
 
+    def _user_text_frames(self, event: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        item: Final = realtime_guarded_item(event)
+        if item is None and _is_empty_user_text(event.get("item")):
+            return ()
+        if not isinstance(item, RealtimeMessageText) or item.role != "user":
+            raise ElevenLabsProtocolError("Send a user message with input_text content")
+        chunks: Final = tuple(chain.from_iterable(_input_chunks(text) for text in item.texts))
+        inputs: Final = tuple(
+            {
+                "text": chunk,
+                "voice_id": self._voice,
+                **({"new_turn": True} if self._new_turn and index == 0 else {}),
+            }
+            for index, chunk in enumerate(chunks)
+        )
+        frames: Final = (
+            (inputs,)
+            if sum(len(chunk) for chunk in chunks) <= _MAX_INPUT_CHARACTERS
+            else tuple((part,) for part in inputs)
+        )
+        return (*self._setup(), *(json.dumps({"inputs": frame}) for frame in frames))
+
     def transform_realtime_request(
         self, message: str, model: str, session_configuration_request: str | None = None
     ) -> tuple[str, ...]:
@@ -393,24 +426,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 self._voice = voice
                 return (_registration(voice),) if self._registered else self._setup()
             case {"type": "conversation.item.create"}:
-                item: Final = realtime_guarded_item(event)
-                if not isinstance(item, RealtimeMessageText) or item.role != "user":
-                    raise ElevenLabsProtocolError("Send a user message with input_text content")
-                chunks: Final = tuple(chain.from_iterable(_input_chunks(text) for text in item.texts))
-                inputs: Final = tuple(
-                    {
-                        "text": chunk,
-                        "voice_id": self._voice,
-                        **({"new_turn": True} if self._new_turn and index == 0 else {}),
-                    }
-                    for index, chunk in enumerate(chunks)
-                )
-                frames: Final = (
-                    (inputs,)
-                    if sum(len(chunk) for chunk in chunks) <= _MAX_INPUT_CHARACTERS
-                    else tuple((part,) for part in inputs)
-                )
-                return (*self._setup(), *(json.dumps({"inputs": frame}) for frame in frames))
+                return self._user_text_frames(event)
             case {"type": "response.create"}:
                 refusal: Final = self._refused_settings(self._ignored_response_options(event.get("response")))
                 if refusal is not None:
