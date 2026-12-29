@@ -1819,6 +1819,75 @@ async def test_a_call_made_for_an_mcp_message_logs_for_its_sender_not_for_who_op
     assert written == (expected, "logs")
 
 
+def _message_logging(turned_off: str) -> dict[str, object]:
+    entry: Final = {"callback_name": "s3_v2", "callback_vars": {"turn_off_message_logging": turned_off}}
+    return {"logging": [entry]}
+
+
+async def _a_nested_calls_log(bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, **nested_kwargs: object) -> str:
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, {}))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "success_callback", ["s3_v2"])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    await litellm.acompletion(
+        model="gpt-4o", messages=[{"role": "user", "content": "the prompt"}], mock_response="the answer", **nested_kwargs
+    )
+    assert await _written_buckets(bucket, logs=1) == ("org-bucket",)
+    return bucket.puts()[0].body.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "nested", "proxy_wide", "logs_text"),
+    [
+        ({}, {}, False, True),
+        ({"metadata": _message_logging("False")}, {}, False, True),
+        ({"metadata": _message_logging("True")}, {}, False, False),
+        ({"team_metadata": _message_logging("True")}, {}, False, False),
+        ({"metadata": _message_logging("False"), "team_metadata": _message_logging("True")}, {}, False, True),
+        ({"metadata": _message_logging("True")}, {"turn_off_message_logging": False}, False, False),
+        ({"metadata": _message_logging("False")}, {"turn_off_message_logging": True}, False, False),
+        ({"metadata": _message_logging("False")}, {}, True, False),
+    ],
+    ids=[
+        "no setting",
+        "on for the key",
+        "off for the key",
+        "off for the team",
+        "on for the key and off for its team",
+        "off for the key and on for the call",
+        "on for the key and off for the call",
+        "on for the key and off proxy-wide",
+    ],
+)
+async def test_a_call_made_inside_an_orgs_request_follows_the_message_logging_setting_of_its_key_and_team(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Mapping[str, object],
+    nested: Mapping[str, object],
+    proxy_wide: bool,
+    logs_text: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", proxy_wide)
+    with _serving(_org_caller().model_copy(update=settings)):
+        written: Final = await _a_nested_calls_log(bucket, monkeypatch, **nested)
+    assert ("the prompt" in written, "the answer" in written) == (logs_text, logs_text)
+
+
+@pytest.mark.asyncio
+async def test_a_call_made_inside_an_orgs_request_succeeds_without_its_text_logged_when_the_team_settings_fail_to_load(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(team_id: str) -> object:
+        raise RuntimeError("secret manager unavailable")
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(proxy_server, "proxy_config", MagicMock(load_team_config=unavailable))
+    with _serving(_org_caller().model_copy(update={"team_id": "team-1"})):
+        written: Final = await _a_nested_calls_log(bucket, monkeypatch)
+    assert ("the prompt" in written, "the answer" in written) == (False, False)
+
+
 async def _buckets_of_a_nested_and_a_later_call(
     bucket: FakeBucket,
     monkeypatch: pytest.MonkeyPatch,

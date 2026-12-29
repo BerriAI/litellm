@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -34,6 +35,7 @@ UPSTREAM_FAILURE: Final = "upstream-failure"
 UPSTREAM_ABORT: Final = "upstream-abort"
 USE_A_TOOL: Final = "use-a-tool"
 MEET_THE_OTHERS: Final = "meet-the-others"
+ANSWER_WITH: Final = "answer-with-"
 CALLERS_WHO_MEET: Final = threading.Barrier(3, timeout=60)
 UNREACHABLE_BUCKET: Final = "unreachable-bucket"
 PROXY_KMS_KEY: Final = "arn:aws:kms:us-east-1:123456789012:key/proxy-wide"
@@ -99,6 +101,10 @@ class BucketSink:
     def logs_of(self, marker: str) -> tuple[StoredLog, ...]:
         with self.lock:
             return tuple(log for log in self.stored if marker in json.dumps(log.payload))
+
+    def logs_in(self, bucket: str) -> tuple[StoredLog, ...]:
+        with self.lock:
+            return tuple(log for log in self.stored if log.path.startswith(f"{bucket}/"))
 
     def buckets_of(self, marker: str) -> tuple[str, ...]:
         return tuple(log.path.split("/", 1)[0] for log in self.logs_of(marker))
@@ -187,6 +193,16 @@ def _tool_call(name: JsonValue, text: str, *, stream: bool) -> Reply:
     )
 
 
+def _answer(text: str) -> Reply:
+    """A chat completion that says ``text`` and, unlike ``surface_reply``, does not repeat the prompt in its id."""
+    choice: Final = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}
+    answer: Final = {"id": f"chatcmpl-{uuid.uuid4().hex}", "created": 1, "model": "gpt-4o-mini"}
+    usage: Final = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    return Reply(
+        body=json.dumps({**answer, "object": "chat.completion", "choices": [choice], "usage": usage}).encode()
+    )
+
+
 def _provider(request: Request) -> Reply:
     if UPSTREAM_FAILURE.encode() in request.body:
         return Reply(status=503, body=b'{"error": {"message": "synthetic upstream failure"}}')
@@ -199,6 +215,9 @@ def _provider(request: Request) -> Reply:
         return _tool_call(function["name"], request.body.decode(), stream=body.get("stream") is True)
     if tools is None and MEET_THE_OTHERS.encode() in request.body:
         _ = CALLERS_WHO_MEET.wait()
+    asked_for: Final = re.search(rf"{ANSWER_WITH}\w+", request.body.decode())
+    if asked_for is not None:
+        return _answer(asked_for.group())
     reply: Final = surface_reply(replace(request, body=json.dumps({**body, "messages": messages[-1:]}).encode()))
     return replace(reply, abort_after=1) if UPSTREAM_ABORT.encode() in request.body else reply
 
@@ -1157,6 +1176,43 @@ def test_calls_made_inside_simultaneous_requests_log_to_each_callers_own_bucket(
         for bucket in keys:
             assert {log.payload["model_group"] for log in logged(f"{marker}-{bucket}")} == {executor, advisor}
             assert rig.sink.buckets_of(f"{marker}-{bucket}") == (bucket, bucket)
+
+
+@pytest.mark.parametrize("set_on", ("key", "team"))
+def test_calls_made_while_serving_a_request_follow_the_callers_message_logging_setting(rig: Rig, set_on: str) -> None:
+    with rig.proxy.scenario() as scenario:
+        provider: Final[dict[str, JsonValue]] = {"api_base": rig.provider_url + "/v1", "api_key": "synthetic-key"}
+        executor: Final = scenario.model(model="hosted_vllm/gpt-4o-mini", **provider)
+        advisor: Final = scenario.model(model="hosted_vllm/gpt-4o-mini", **provider)
+        models: Final[list[JsonValue]] = [executor, advisor]
+
+        def logged(turned_off: str) -> frozenset[tuple[JsonValue, bool]]:
+            """The model of each call logged for one request, and if that log holds the prompt or the answer."""
+            marker: Final = _marker()
+            bucket: Final = f"bucket-{uuid.uuid4().hex}"
+            org: Final = scenario.organization(models=models, metadata={"logging": [_s3_entry(bucket)]})
+            setting: Final[dict[str, JsonValue]] = {
+                "callback_name": "s3_v2",
+                "callback_type": "success_and_failure",
+                "callback_vars": {"turn_off_message_logging": turned_off},
+            }
+            chosen: Final[dict[str, JsonValue]] = {"metadata": {"logging": [setting]}}
+            key: Final = (
+                scenario.key(organization_id=org, models=models, **chosen)
+                if set_on == "key"
+                else scenario.key(team_id=scenario.team(organization_id=org, models=models, **chosen), models=models)
+            )
+            text: Final = f"{marker} {USE_A_TOOL} {ANSWER_WITH}{marker}"
+            assert _advised(rig, executor, advisor, key, text) == 200
+            logs: Final = eventually(
+                lambda: rig.sink.logs_in(bucket),
+                lambda found: {log.payload["model_group"] for log in found} == {executor, advisor},
+                seconds=60,
+            )
+            return frozenset((log.payload["model_group"], marker in json.dumps(log.payload)) for log in logs)
+
+        assert logged("False") == {(executor, True), (advisor, True)}
+        assert logged("True") == {(executor, False), (advisor, False)}
 
 
 @pytest.mark.parametrize("stream", (False, True), ids=("unary", "stream"))

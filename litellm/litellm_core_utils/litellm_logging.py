@@ -1922,11 +1922,16 @@ class Logging(LiteLLMLoggingBaseClass):
         names: Final = (*(self.dynamic_success_callbacks or ()), *(self.dynamic_failure_callbacks or ()))
         if "s3_v2" in names and any(name in S3_DESTINATION_CALLBACK_VARS for name, _ in self._trusted_callback_vars):
             return
-        from litellm.proxy.litellm_pre_call_utils import org_s3_entry_for_nested_call
+        from litellm.proxy.litellm_pre_call_utils import caller_turned_off_message_logging, org_s3_entry_for_nested_call
 
         entry: Final = org_s3_entry_for_nested_call(request_auth, kwargs)
         if entry is None:
             return
+        if caller_turned_off_message_logging(request_auth):
+            self.standard_callback_dynamic_params = {
+                **self.standard_callback_dynamic_params,
+                "turn_off_message_logging": True,
+            }
         self._trusted_callback_vars = (*self._trusted_callback_vars, *entry.callback_vars.params().items())
         if entry.callback_type != "failure":
             self.dynamic_success_callbacks = self._with_dynamic_callback(self.dynamic_success_callbacks, "s3_v2")
