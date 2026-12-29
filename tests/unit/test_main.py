@@ -16434,6 +16434,24 @@ async def test_constant_retry_backs_off_on_a_429_that_sends_no_retry_after(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "num_retries", ["0", "bad", float("nan"), float("inf"), -1], ids=["string-zero", "word", "nan", "inf", "negative"]
+)
+async def test_a_num_retries_that_is_not_a_positive_count_keeps_the_provider_error_without_a_retry(
+    retry_upstream: respx.MockRouter, sync_mode: bool, num_retries: object
+):
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(
+        side_effect=[_provider_error(429, {"retry-after": "1"}), httpx.Response(200, json=_ANTHROPIC.ok_body)]
+    )
+
+    with patch("time.sleep"), patch("asyncio.sleep", new_callable=AsyncMock), pytest.raises(litellm.RateLimitError):
+        await _completion_with_retries_kwargs(sync_mode, _ANTHROPIC, num_retries=num_retries)
+
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
 async def test_completion_num_retries_still_retries_when_the_caller_sends_an_initial_exception_key(
     retry_upstream: respx.MockRouter, sync_mode: bool
 ):

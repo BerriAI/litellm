@@ -285,11 +285,11 @@ from litellm.utils import (
     get_secret,
     get_standard_openai_params,
     is_explicitly_disabled_factory,
+    is_transient_retry_error,
     mock_completion_streaming_obj,
     mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
     read_config_args,
-    should_retry,
     should_run_mock_completion,
     supports_httpx_timeout,
     supports_pdf_input,
@@ -6028,10 +6028,7 @@ def _build_retry_predicate(retry_policy: RetryPolicy | None) -> Callable[[BaseEx
         )
         if policy_retries is not None:
             return policy_retries > 0
-        status_code: Final[object] = getattr(e, "status_code", None)
-        if isinstance(status_code, int):
-            return should_retry(status_code)
-        return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError))
+        return is_transient_retry_error(e)
 
     return _predicate
 

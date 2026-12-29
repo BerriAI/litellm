@@ -18,6 +18,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -2194,6 +2195,28 @@ def _get_wrapper_num_retries(
     return retry_policy_num_retries, kwargs
 
 
+_RETRY_COUNT: Final = TypeAdapter(float)
+
+
+def _wrapper_retry_count(num_retries: object) -> int:
+    try:
+        count: Final = _RETRY_COUNT.validate_python(num_retries)
+    except ValidationError:
+        return 0
+    return math.ceil(count) if math.isfinite(count) and count > 0 else 0
+
+
+def is_transient_retry_error(error: BaseException) -> bool:
+    status_code: Final[object] = getattr(error, "status_code", None)
+    if isinstance(status_code, int):
+        return should_retry(status_code)
+    return isinstance(error, (openai.APITimeoutError, openai.APIConnectionError))
+
+
+def _wrapper_retries_first_error(error: Exception, kwargs: Mapping[str, object]) -> bool:
+    return _get_retry_policy_num_retries(kwargs, error) is not None or is_transient_retry_error(error)
+
+
 def _get_retry_policy_num_retries(kwargs: Mapping[str, object], exception: Exception) -> int | None:
     get_num_retries_from_retry_policy: Final[Callable[..., int | None]] = (
         litellm_utils.get_num_retries_from_retry_policy
@@ -2957,6 +2980,7 @@ def client(original_function):
                 num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                 if isinstance(num_retries, Exception):
                     raise num_retries
+                retry_count: Final = _wrapper_retry_count(num_retries)
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -2964,29 +2988,24 @@ def client(original_function):
                     e, context_window_fallback_dict, model, is_router_call=is_completion_litellm_router_call
                 )
                 if (
-                    num_retries
+                    retry_count
                     and not is_completion_litellm_router_call
                     and not context_window_fallback_applies
                     and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
                     and isinstance(e, (openai.APIError, openai.Timeout, openai.APIConnectionError))
+                    and _wrapper_retries_first_error(e, kwargs)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
-                    status_code: Final[object] = getattr(e, "status_code", None)
-                    if (
-                        _get_retry_policy_num_retries(kwargs, e) is not None
-                        or not isinstance(status_code, int)
-                        or should_retry(status_code)
-                    ):
-                        kwargs["num_retries"] = num_retries
-                        if importlib.util.find_spec("tenacity") is not None:
-                            from litellm.chat_completions.dispatch import completion as public_completion
+                    kwargs["num_retries"] = retry_count
+                    if importlib.util.find_spec("tenacity") is not None:
+                        from litellm.chat_completions.dispatch import completion as public_completion
 
-                            return litellm.completion_with_retries(
-                                *args,
-                                original_function=public_completion,
-                                **{**kwargs, "_initial_exception": e},
-                            )
-                        verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
+                        return litellm.completion_with_retries(
+                            *args,
+                            original_function=public_completion,
+                            **{**kwargs, "_initial_exception": e},
+                        )
+                    verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
                 if context_window_fallback_applies:
                     fallback_model: Final = subscript(context_window_fallback_dict, model)
                     fallback_kwargs: Final = _with_retry_policy_spent(kwargs)
@@ -3313,17 +3332,18 @@ def client(original_function):
             wrapper_num_retries, kwargs = _get_wrapper_num_retries(
                 kwargs=kwargs, exception=e, reads_global=reads_global
             )
-            num_retries: Final = None if isinstance(wrapper_num_retries, Exception) else wrapper_num_retries
+            num_retries: Final = (
+                0 if isinstance(wrapper_num_retries, Exception) else _wrapper_retry_count(wrapper_num_retries)
+            )
             is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
             retries_apply: Final = (
                 call_type == CallTypes.acompletion.value
-                and bool(num_retries)
+                and num_retries > 0
                 and not is_acompletion_litellm_router_call
                 and not isinstance(e, ImportError)
                 and not is_agentic_followup_failure(e)
                 and not is_resent_failure(e)
             )
-            status_code: Final[object] = getattr(e, "status_code", None)
             context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
             context_window_fallback_applies: Final = (
                 call_type == CallTypes.acompletion.value
@@ -3335,11 +3355,7 @@ def client(original_function):
             acompletion_retried: Final = (
                 retries_apply
                 and not context_window_fallback_applies
-                and (
-                    _get_retry_policy_num_retries(kwargs, e) is not None
-                    or not isinstance(status_code, int)
-                    or should_retry(status_code)
-                )
+                and _wrapper_retries_first_error(e, kwargs)
                 and isinstance(e, (openai.APIError, openai.APITimeoutError, openai.APIConnectionError))
             )
             if acompletion_retried and importlib.util.find_spec("tenacity") is None:
