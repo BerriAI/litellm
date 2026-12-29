@@ -299,8 +299,10 @@ def _server_span_context(kind: SpanKind, context: Context | None) -> Context | N
 
 
 def _remember_ignored_caller(kind: SpanKind, context: Context | None, span: Span) -> None:
+    if kind is not SpanKind.SERVER or not span.get_span_context().is_valid:
+        return
     caller: Final = get_current_span(context).get_span_context()
-    if kind is SpanKind.SERVER and caller.is_valid and ignores_context_propagation():
+    if caller.is_valid and ignores_context_propagation():
         _ignored_caller_traces[span] = caller.trace_id
 
 

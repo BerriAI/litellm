@@ -528,6 +528,31 @@ def test_a_proxy_ignoring_context_propagation_starts_only_its_server_spans_in_a_
     assert (f"{span.get_span_context().trace_id:032x}" == OTHER_HEX) is not detached
 
 
+@pytest.mark.parametrize("start", ["start_span", "start_as_current_span"])
+def test_a_proxy_ignoring_context_propagation_keeps_no_callers_trace_when_tracing_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    caller: Final = trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(int(OTHER_HEX, 16), 0x00F067AA0BA902B7, is_remote=True, trace_flags=trace.TraceFlags(1))
+        )
+    )
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(trace.NoOpTracerProvider()).get_tracer("arrival-timed")
+
+    if start == "start_span":
+        span = tracer.start_span("span", context=caller, kind=SpanKind.SERVER)
+    else:
+        with tracer.start_as_current_span("span", context=caller, kind=SpanKind.SERVER) as span:
+            pass
+
+    assert not span.get_span_context().is_valid
+    assert named_trace.ignored_caller_trace_id(span) is None
+    assert named_trace.ignored_caller_trace_id(trace.INVALID_SPAN) is None
+
+
 @pytest.mark.parametrize("setting, recorded", [("true", True), ("false", False)])
 def test_a_proxy_ignoring_context_propagation_records_a_request_whose_caller_did_not_sample_it(
     monkeypatch: pytest.MonkeyPatch, setting: str, recorded: bool
