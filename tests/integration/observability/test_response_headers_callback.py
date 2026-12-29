@@ -86,9 +86,30 @@ def test_a_success_keeps_its_own_framing_when_a_callback_returns_unsafe_headers(
 
 
 @pytest.mark.parametrize("surface", STREAMING_SURFACES)
-def test_a_stream_keeps_only_its_own_cache_control_when_a_callback_returns_one(
+def test_a_stream_keeps_only_its_own_buffering_headers_when_a_callback_returns_them(
     headers_proxy: Gateway, surface: str
 ) -> None:
-    response: Final = _call(headers_proxy, "proxy-owned", surface, "success", stream=True)
+    response: Final = _call(headers_proxy, "stream-owned", surface, "success", stream=True)
     assert response.status_code == 200, response.text
     assert response.headers.get_list("cache-control") == ["no-cache"]
+    assert response.headers.get_list("x-accel-buffering") == ["no"]
+
+
+@pytest.mark.parametrize(
+    ("surface", "outcome", "stream", "status"),
+    [
+        ("chat", "success", False, 200),
+        ("chat", "success", True, 200),
+        ("messages", "success", True, 200),
+        ("responses", "success", True, 200),
+        ("speech", "success", False, 200),
+        ("chat", "failure", False, 400),
+        ("responses", "failure", False, 400),
+    ],
+)
+def test_a_callback_replaces_a_header_the_proxy_set_in_another_spelling(
+    headers_proxy: Gateway, surface: str, outcome: str, stream: bool, status: int
+) -> None:
+    response: Final = _call(headers_proxy, "proxy-named", surface, outcome, stream)
+    assert response.status_code == status, response.text
+    assert response.headers.get_list("x-litellm-call-id") == ["from-callback"]

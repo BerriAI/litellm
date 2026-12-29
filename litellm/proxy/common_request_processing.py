@@ -2494,8 +2494,8 @@ async def create_response(
 
 _TTFT_KEEPALIVE_HEADERS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
+        "cache-control": "no-cache",
+        "x-accel-buffering": "no",
     }
 )
 
@@ -6258,7 +6258,7 @@ class ProxyBaseLLMRequestProcessing:
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
         safe_headers: Final = (
-            {**relayed_headers, **proxy_set_headers}
+            {**under_caller_headers(relayed_headers, callback_headers), **proxy_set_headers}
             if isinstance(failure, ProxyException)
             else under_caller_headers(relayed_headers, proxy_set_headers)
         )

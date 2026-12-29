@@ -6621,9 +6621,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
         assert "x-api-key" not in proxy_exc.headers
 
-    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
-        raised: Final = HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(
+        self, raised_as_proxy_exception: bool
+    ) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {"Retry-After": "3", "X-Request-Id": "raised"}
+        raised: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=raised_headers)
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=raised_headers)
         )
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
