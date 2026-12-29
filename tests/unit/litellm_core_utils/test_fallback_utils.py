@@ -1246,6 +1246,52 @@ async def test_fallback_repeating_the_prompt_id_with_its_own_selectors_renders_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_fallback_rendering_its_own_variables_gets_the_template_settings_an_unprefixed_manager_gives_it(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "echo.prompt").write_text(
+        f"---\nmax_tokens: {BRIEF_SETTINGS['max_tokens']}\n---\nSystem: Reply with exactly this word: {{{{ word }}}}\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+
+    async def send(**kwargs: object) -> None:
+        request: Final = {
+            "prompt_id": "echo",
+            "prompt_variables": {"word": "sky"},
+            "messages": [{"role": "user", "content": "Go."}],
+            "api_key": "openai-key",
+            "fallbacks": [
+                {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "prompt_id": "echo",
+                    "prompt_variables": {"word": "sea"},
+                    "api_key": "anthropic-key",
+                    "max_tokens": 64,
+                }
+            ],
+            **kwargs,
+        }
+        if asynchronous:
+            _ = await python_acompletion(**request)
+        else:
+            _ = python_completion(**request)
+
+    await send(model="openai/gpt-6.1-sol", callbacks=[DotpromptManager(prompt_directory=str(tmp_path))])
+    await send(model="dotprompt/openai/gpt-6.1-sol")
+
+    unprefixed_fallback, fallback = (json.loads(call.request.content) for call in anthropic_route.calls)
+    assert "this word: sea" in json.dumps(fallback)
+    assert fallback["max_tokens"] == unprefixed_fallback["max_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
 async def test_fallback_rendering_its_own_variables_keeps_its_own_model_and_key_over_the_templates(
     asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:

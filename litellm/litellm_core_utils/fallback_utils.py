@@ -260,10 +260,13 @@ def _with_its_own_rendering(
     integration: str,
     rendering: _OwnRendering,
     rendered: tuple[str, Sequence[AllMessageValues], Mapping[str, object]],
+    applies_template_settings: bool,
 ) -> Mapping[str, object]:
     _, messages, params = rendered
-    settings: Final = without(
-        params_the_prompt_hook_changed(rendering.hook_saw, params), *attempt.template_settings_left_behind
+    settings: Final = (
+        without(params_the_prompt_hook_changed(rendering.hook_saw, params), *attempt.template_settings_left_behind)
+        if applies_template_settings
+        else _NO_OVERRIDES
     )
     return {
         **attempt.kwargs,
@@ -291,7 +294,7 @@ def _attempt_kwargs(plan: _FallbackPlan, attempt: _FallbackAttempt) -> Mapping[s
         prompt_label=rendering.prompt_label,
         prompt_version=rendering.prompt_version,
     )
-    return _with_its_own_rendering(attempt, integration, rendering, rendered)
+    return _with_its_own_rendering(attempt, integration, rendering, rendered, applies_template_settings=False)
 
 
 async def _async_attempt_kwargs(plan: _FallbackPlan, attempt: _FallbackAttempt) -> Mapping[str, object]:
@@ -312,7 +315,7 @@ async def _async_attempt_kwargs(plan: _FallbackPlan, attempt: _FallbackAttempt) 
         prompt_label=rendering.prompt_label,
         prompt_version=rendering.prompt_version,
     )
-    return _with_its_own_rendering(attempt, integration, rendering, rendered)
+    return _with_its_own_rendering(attempt, integration, rendering, rendered, applies_template_settings=True)
 
 
 def _fallback_plan(
