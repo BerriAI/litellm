@@ -15,8 +15,10 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import JITTER
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import OpenAIFileObject
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 NATIVE_VERTEX_ROWS: Final = (
     b'{"request": {"contents": [{"role": "user", "parts": [{"text": "Who won the 2024 Tour de France?"}]}],'
@@ -44,6 +46,29 @@ def test_create_file_passthrough_is_rejected_outside_a_vertex_batch(custom_llm_p
 
     assert "vertex_ai" in str(exc_info.value)
     assert "batch" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "call_file_endpoint",
+    [
+        lambda provider: litellm.create_file(
+            file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch", custom_llm_provider=provider
+        ),
+        lambda provider: litellm.file_retrieve(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_delete(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_list(custom_llm_provider=provider),
+        lambda provider: litellm.file_content(file_id="file-1", custom_llm_provider=provider),
+    ],
+    ids=["create_file", "file_retrieve", "file_delete", "file_list", "file_content"],
+)
+def test_file_endpoints_reject_a_provider_outside_llm_providers_with_a_bad_request(
+    call_file_endpoint: Callable[[str], object],
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call_file_endpoint("unsupported_provider")
+
+    assert exc_info.value.status_code == 400
+    assert "unsupported_provider" in str(exc_info.value)
 
 
 def _gcs_upload_transport(uploads: list[httpx.Request]) -> httpx.MockTransport:
@@ -743,3 +768,204 @@ async def test_azure_file_reads_ignore_an_http_handler_passed_as_the_client(
 
     assert file_ids == ("file-abc123",)
     assert [call.request.headers["api-key"] for call in azure_route.calls] == ["litellm-built-client-key"]
+
+
+_PROVIDERS_WITH_A_FILES_ROUTE: Final = (
+    "anthropic, azure, bedrock, gemini, hosted_vllm, litellm_proxy, manus, mistral, openai, vertex_ai, xai"
+)
+_PROVIDERS_THAT_LIST_FILES: Final = "anthropic, azure, bedrock, hosted_vllm, litellm_proxy, manus, mistral, openai, xai"
+
+
+@pytest.mark.parametrize(
+    "operation, call, supported",
+    [
+        pytest.param(
+            "create_file",
+            lambda: litellm.create_file(
+                file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch", custom_llm_provider="cohere"
+            ),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="create_file",
+        ),
+        pytest.param(
+            "file_retrieve",
+            lambda: litellm.file_retrieve(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_retrieve",
+        ),
+        pytest.param(
+            "file_delete",
+            lambda: litellm.file_delete(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_delete",
+        ),
+        pytest.param(
+            "file_list",
+            lambda: litellm.file_list(custom_llm_provider="cohere"),
+            _PROVIDERS_THAT_LIST_FILES,
+            id="file_list",
+        ),
+        pytest.param(
+            "file_content",
+            lambda: litellm.file_content(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_content",
+        ),
+    ],
+)
+def test_unsupported_provider_error_names_every_provider_the_file_operation_routes(
+    operation: str, call: Callable[[], object], supported: str
+):
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call()
+
+    assert exc_info.value.message == (
+        f"litellm.BadRequestError: LiteLLM doesn't support cohere for '{operation}'. Supported providers: {supported}."
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_file_list_error_leaves_out_providers_whose_files_config_cannot_list(custom_llm_provider: str):
+    with pytest.raises(NotImplementedError, match="does not support file listing"):
+        litellm.file_list(custom_llm_provider=custom_llm_provider, api_key="unused", api_base="http://127.0.0.1:9")
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.file_list(custom_llm_provider="cohere")
+
+    assert custom_llm_provider not in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "expected_authorization"),
+    (("hosted_vllm", "Bearer vllm-own-key"), ("openai", "Bearer openai-canary")),
+)
+def test_create_file_sends_the_openai_key_only_to_openai(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, expected_authorization: str
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://files.unit-test/v1/files").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.create_file(
+            file=("f.jsonl", b"{}"),
+            purpose="batch",
+            custom_llm_provider=custom_llm_provider,
+            api_base="https://files.unit-test/v1",
+        )
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_streamed_file_content_never_sends_the_openai_key_to_hosted_vllm(monkeypatch: pytest.MonkeyPatch):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get("https://files.unit-test/v1/files/file-1/content").respond(200, content=b"{}")
+        litellm.file_content(
+            file_id="file-1", custom_llm_provider="hosted_vllm", api_base="https://files.unit-test/v1", stream=True
+        )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer vllm-own-key"
+
+
+@pytest.mark.parametrize(
+    ("hosted_vllm_api_base", "expected_host", "expected_authorization"),
+    (
+        ("https://vllm.unit-test/v1", "api.openai.com", "Bearer openai-canary"),
+        (None, "api.openai.com", "Bearer openai-canary"),
+    ),
+    ids=("a-chat-only-env-base-does-not-move-files", "the-openai-base-keeps-the-openai-key"),
+)
+def test_hosted_vllm_files_without_an_api_base_keep_the_openai_host_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_vllm_api_base: str | None,
+    expected_host: str,
+    expected_authorization: str,
+):
+    for attribute in ("api_key", "openai_key", "api_base"):
+        monkeypatch.setattr(litellm, attribute, None)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "HOSTED_VLLM_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+    if hosted_vllm_api_base is not None:
+        monkeypatch.setenv("HOSTED_VLLM_API_BASE", hosted_vllm_api_base)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get(url__regex=r".*/files/file-1$").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.file_retrieve(file_id="file-1", custom_llm_provider="hosted_vllm")
+
+    assert route.calls.last.request.url.host == expected_host
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+class _SecretManagerWithAnotherOpenAIKey(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__(secret_manager_name="unit-test")
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: dict | None = None, timeout: float | httpx.Timeout | None = None
+    ) -> str | None:
+        return self.sync_read_secret(secret_name, optional_params, timeout)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: dict | None = None, timeout: float | httpx.Timeout | None = None
+    ) -> str | None:
+        return "manager-canary"
+
+
+def test_openai_files_keep_the_environment_key_when_a_secret_manager_is_configured(monkeypatch: pytest.MonkeyPatch):
+    for attribute in ("api_key", "openai_key", "api_base"):
+        monkeypatch.setattr(litellm, attribute, None)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "secret_manager_client", _SecretManagerWithAnotherOpenAIKey())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get(url__regex=r".*/files/file-1$").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.file_retrieve(file_id="file-1", custom_llm_provider="openai")
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer openai-canary"

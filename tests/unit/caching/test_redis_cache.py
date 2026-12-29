@@ -871,19 +871,118 @@ async def test_circuit_breaker_covers_lua_script_execution():
     counted toward taking Redis out of the pool and kept paying a full socket timeout
     each, which is the traffic the outage hurts most.
     """
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
     from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 
-    cache = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_closed_port(), socket_timeout=0.5)
-    run_script = cache.async_register_script("return 1")
+    server = FakeServer()
+    server.connected = False
+    with patch("litellm._redis.get_redis_client", return_value=MagicMock()):
+        cache = await asyncio.to_thread(RedisCache, host=_redis_host_no_other_test_names(), port=6379)
+    async with FakeRedis(server=server) as client:
+        with patch.object(cache, "init_async_client", return_value=client):
+            run_script = cache.async_register_script("return 1")
+            for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+                with pytest.raises(RedisConnectionError):
+                    await run_script(keys=["lit4930"], args=[1])
 
+            with pytest.raises(RedisCircuitBreakerOpenError, match="circuit breaker is open"):
+                await run_script(keys=["lit4930"], args=[1])
+
+
+@pytest.mark.asyncio
+async def test_getrange_without_tripping_breaker_skips_redis_while_the_breaker_is_open():
+    from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+
+    cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_closed_port(), socket_timeout=0.5)
     for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
         with pytest.raises(RedisConnectionError):
-            await run_script(keys=["lit4930"], args=[1])
+            await cache.async_getrange("polling:1", 0, 11)
 
-    with pytest.raises(Exception, match="circuit breaker is open"):
-        await run_script(keys=["lit4930"], args=[1])
+    with patch.object(cache, "init_async_client", return_value=FakeRedis(server=FakeServer())):
+        with pytest.raises(RedisCircuitBreakerOpenError):
+            await cache.async_getrange_without_tripping_breaker("polling:1", 0, 11)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_still_probes_it_closed_once_redis_recovers():
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health(recovery_timeout=0.0)
+
+    async def answers() -> str:
+        return "in_progress"
+
+    for _ in range(_THRESHOLD):
+        health.breaker.record_failure(False)
+    assert health.breaker.state == "open"
+
+    assert await _run_without_tripping_breaker(health, "op", answers) == "in_progress"
+    assert health.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_clears_the_failure_streak_when_it_succeeds():
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health()
+
+    async def answers() -> str:
+        return "in_progress"
+
+    for _ in range(_THRESHOLD - 1):
+        health.breaker.record_failure(False)
+    assert await _run_without_tripping_breaker(health, "op", answers) == "in_progress"
+    health.breaker.record_failure(False)
+
+    assert health.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_trip_the_breaker_does_not_open_it_by_failing():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    health: Final = _health()
+
+    async def redis_is_down() -> str:
+        raise RedisConnectionError("redis unreachable")
+
+    for _ in range(_THRESHOLD + 1):
+        with pytest.raises(RedisConnectionError):
+            await _run_without_tripping_breaker(health, "op", redis_is_down)
+
+    assert health.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_after_another_caller_opened_the_breaker_delays_the_recovery_probe():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import _run_without_tripping_breaker
+
+    recovery_timeout: Final = 0.5
+    health: Final = _health(recovery_timeout=recovery_timeout)
+    in_flight: Final = asyncio.Event()
+    breaker_opened: Final = asyncio.Event()
+
+    async def fails_after_the_breaker_opened() -> str:
+        in_flight.set()
+        await asyncio.wait_for(breaker_opened.wait(), timeout=5)
+        await asyncio.sleep(recovery_timeout * 0.8)
+        raise RedisConnectionError("redis unreachable")
+
+    call: Final = asyncio.create_task(_run_without_tripping_breaker(health, "op", fails_after_the_breaker_opened))
+    await asyncio.wait_for(in_flight.wait(), timeout=5)
+    for _ in range(_THRESHOLD):
+        health.breaker.record_failure(False)
+    breaker_opened.set()
+    with pytest.raises(RedisConnectionError):
+        await call
+
+    await asyncio.sleep(recovery_timeout * 0.5)
+    assert health.breaker.admit() is None
+    await asyncio.sleep(recovery_timeout * 0.8)
+    assert health.breaker.admit() is not None
 
 
 @pytest.mark.asyncio

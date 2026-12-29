@@ -40,9 +40,7 @@ class _AsyncTx:
         return False
 
 
-def _make_invite(
-    *, is_accepted: bool, expired: bool = False, claimed: bool = False
-) -> MagicMock:
+def _make_invite(*, is_accepted: bool, expired: bool = False, claimed: bool = False) -> MagicMock:
     now = litellm.utils.get_utc_datetime()
     invite = MagicMock()
     invite.id = "invite-abc"
@@ -330,9 +328,7 @@ async def test_claim_token_rejects_wrong_onboarding_session():
         user_id="user-123",
         password="NewP@ssw0rd123",
     )
-    request = _make_claim_request(
-        _make_onboarding_token(invitation_link="other-invite")
-    )
+    request = _make_claim_request(_make_onboarding_token(invitation_link="other-invite"))
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client", prisma),
@@ -458,7 +454,7 @@ async def test_claim_token_sets_accepted_at_after_password_written():
     # Password was written
     prisma.db.litellm_invitationlink.update_many.assert_called_once()
     reserve_kwargs = prisma.db.litellm_invitationlink.update_many.call_args.kwargs
-    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False}
+    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False, "expires_at": invite.expires_at}
     assert reserve_kwargs["data"]["is_accepted"] is True
     prisma.db.litellm_usertable.update.assert_called_once()
     call_kwargs = prisma.db.litellm_usertable.update.call_args
@@ -585,9 +581,7 @@ async def test_claim_token_rolls_back_invite_when_session_key_mint_fails():
     assert exc_info.value.status_code == 500
     assert "Failed to create onboarding session" in exc_info.value.detail["error"]
     assert prisma.db.litellm_invitationlink.update_many.call_count == 2
-    rollback_kwargs = prisma.db.litellm_invitationlink.update_many.call_args_list[
-        1
-    ].kwargs
+    rollback_kwargs = prisma.db.litellm_invitationlink.update_many.call_args_list[1].kwargs
     assert rollback_kwargs["where"] == {
         "id": "invite-abc",
         "is_accepted": True,
@@ -625,7 +619,9 @@ async def test_claim_token_rejects_short_password_before_consuming_invite():
     )
 
     with (
-        patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master-key"),  # test-quality-ok: same as above
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: same as above
     ):
@@ -645,9 +641,7 @@ async def test_claim_token_rejects_breached_password_before_consuming_invite(htt
     from litellm.proxy.proxy_server import claim_onboarding_link
 
     password = "P@ssword123456"
-    respx.get(_hibp_url_for(password)).mock(
-        return_value=httpx.Response(200, text=f"{_hibp_suffix_for(password)}:1387")
-    )
+    respx.get(_hibp_url_for(password)).mock(return_value=httpx.Response(200, text=f"{_hibp_suffix_for(password)}:1387"))
 
     invite = _make_invite(is_accepted=False)
     prisma = _make_prisma(invite, _make_user())
@@ -659,7 +653,9 @@ async def test_claim_token_rejects_breached_password_before_consuming_invite(htt
     )
 
     with (
-        patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master-key"),  # test-quality-ok: same as above
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: same as above
     ):
@@ -692,7 +688,9 @@ async def test_claim_token_fails_open_when_hibp_unreachable(httpx_transport):
     )
 
     with (
-        patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: claim_onboarding_link reads proxy_server module globals; no injection seam
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master-key"),  # test-quality-ok: same as above
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: same as above
         patch("litellm.proxy.proxy_server.premium_user", False),  # test-quality-ok: same as above
@@ -727,7 +725,9 @@ async def _invitation_error(monkeypatch: pytest.MonkeyPatch, endpoint: str, expi
     invite.expires_at = expires_at
     monkeypatch.setattr(proxy_server, "prisma_client", _make_prisma(invite))
     monkeypatch.setattr(proxy_server, "master_key", "master-key-a")
-    monkeypatch.setattr(litellm.utils, "get_utc_datetime", lambda: _CLOCK_NOW)  # test-quality-ok: controlled clock, the routes read it at call time
+    monkeypatch.setattr(
+        litellm.utils, "get_utc_datetime", lambda: _CLOCK_NOW
+    )  # test-quality-ok: controlled clock, the routes read it at call time
 
     call: Final = (
         proxy_server.onboarding(invite_link="invite-abc", request=MagicMock())
@@ -785,3 +785,43 @@ async def test_invitation_up_to_its_expiry_time_is_not_reported_expired(
     error: Final = await _invitation_error(monkeypatch, endpoint, _as_stored(_CLOCK_NOW + expires_in, stored))
 
     assert error == "Invitation link has already been used."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["get_token", "claim_token"])
+@pytest.mark.parametrize(
+    ("user_role", "forced_to_custom_key"),
+    [("proxy_admin", False), ("internal_user", True)],
+)
+async def test_invite_session_disables_personal_keys_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, user_role: str, forced_to_custom_key: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    user: Final = _make_user()
+    user.user_role = user_role
+    monkeypatch.setattr(proxy_server, "prisma_client", _make_prisma(_make_invite(is_accepted=False), user))
+    monkeypatch.setattr(proxy_server, "master_key", "sk-test-master-key")
+    monkeypatch.setattr(proxy_server, "general_settings", _POLICY_NO_BREACH_CHECK)
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+    monkeypatch.setattr(
+        proxy_server,
+        "generate_key_helper_fn",
+        AsyncMock(return_value={"token": "sk-generated-key", "user_id": "user-123"}),
+    )
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+
+    if endpoint == "get_token":
+        request: Final = MagicMock()
+        request.base_url = "http://localhost:4000/"
+        result = await proxy_server.onboarding(invite_link="invite-abc", request=request)
+    else:
+        result = await proxy_server.claim_onboarding_link(
+            data=InvitationClaim(invitation_link="invite-abc", user_id="user-123", password="NewP@ssw0rd123"),
+            request=_make_claim_request(_make_onboarding_token()),
+        )
+
+    session: Final = jwt.decode(result["token"], "sk-test-master-key", algorithms=["HS256"])
+    assert session["disabled_non_admin_personal_key_creation"] is forced_to_custom_key, session

@@ -2,7 +2,7 @@
 
 The columns track the newest generally available model in each OpenAI
 tier: Sol (flagship, GPT-6.2), Terra (balanced, GPT-6.1), Luna (fast,
-GPT-6) and Astra (GPT-6.2), a family OpenAI added with GPT-6. Claude
+GPT-6) and Astra (GPT-6.3), a family OpenAI added with GPT-6. Claude
 Code can drive all four through a LiteLLM proxy that translates the
 Anthropic Messages API to each provider's native shape. Four provider
 columns cover "OpenAI plus the big three clouds":

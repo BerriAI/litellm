@@ -11,6 +11,11 @@ litellm_cost_map_sync_*) always get the file checks and additionally may only to
 only add or update models, so a sync can never lower a pinned capability or edit the pins. Price sync pull requests
 (branches named litellm-providers/price-sync*) and pull requests a bot account opened (COST_MAP_GUARD_AUTHOR_TYPE is
 Bot) get the human checks and may not touch the pins file either.
+
+A pull request that adds an Anthropic, OpenAI or Gemini chat model must also list it in
+tests/e2e/model_launch/launch_models.json, or already find it listed on the base branch. Changing that file is what
+makes the e2e gate run the launch conversations on the pull request, so a new model cannot reach users before an agent
+has held a conversation on it.
 """
 
 from __future__ import annotations
@@ -34,6 +39,9 @@ PINS_PATHS: Final = (
     "scripts/ci_cd/cost_map_pins.json",
     "ci_cd/cost_map_pins.json",
 )
+LAUNCH_MODELS_PATH: Final = "tests/e2e/model_launch/launch_models.json"
+LAUNCH_PROVIDERS: Final = frozenset({"anthropic", "openai", "gemini"})
+LAUNCH_MODES: Final = frozenset({"chat", "responses"})
 GUARDED_PATHS: Final = (*COST_MAP_PATHS, BACKUP_PATH)
 CHECKED_PATHS: Final = (*GUARDED_PATHS, *PINS_PATHS)
 BOT_BRANCH_PREFIX: Final = "litellm_cost_map_sync_"
@@ -43,7 +51,7 @@ AUTHOR_TYPE_ENV: Final = "COST_MAP_GUARD_AUTHOR_TYPE"
 BOT_AUTHOR_TYPE: Final = "Bot"
 MERGE_CONFLICT_EXIT_CODE: Final = 1
 SPECIAL_ROOT_KEYS: Final = frozenset({"sample_spec", "fallback_generalizations"})
-EVALUATION_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType({})
+DECISIONS_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType({})
 
 CostMap = dict[str, object]
 _MISSING: Final = object()
@@ -54,6 +62,7 @@ class Snapshot:
     cost_map: str
     backup: str
     pins: str
+    launch_models: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,30 +87,38 @@ def _parse_object(text: str, path: str) -> CostMap | str:
     return parsed if isinstance(parsed, dict) else f"{path} must be a JSON object at the root"
 
 
-def _evaluation_output_price_failure(
-    key: str, entry: object, evaluation_output_price_sources: Mapping[str, str]
+def _decisions_output_price_failure(
+    key: str, entry: object, decisions_output_price_sources: Mapping[str, str]
 ) -> str | None:
-    if not isinstance(entry, dict) or entry.get("mode") not in ("evaluation", "decisions"):
+    if not isinstance(entry, dict) or entry.get("mode") != "decisions":
         return None
     output_cost: Final = entry.get("output_cost_per_token")
     if (
         not isinstance(output_cost, (int, float))
         or isinstance(output_cost, bool)
         or output_cost <= 0
-        or key in evaluation_output_price_sources
+        or key in decisions_output_price_sources
     ):
         return None
     return (
-        f"{key}: mode evaluation and decisions rows bill input only; output_cost_per_token must be 0 unless the vendor "
-        "prices output tokens for this model (add the source to EVALUATION_OUTPUT_PRICE_SOURCES)"
+        f"{key}: after merging into the base branch this row has mode decisions, which bills input only; "
+        "output_cost_per_token must be 0 unless the vendor prices output tokens for this model "
+        "(add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
     )
+
+
+def _merged_rows(merged: Snapshot | None) -> CostMap:
+    if merged is None:
+        return {}
+    merged_map: Final = _parse_object(merged.cost_map, COST_MAP_PATH)
+    return {} if isinstance(merged_map, str) else merged_map
 
 
 def _file_failures(
     head: Snapshot,
-    head_map: CostMap,
+    merged_rows: CostMap,
     *,
-    evaluation_output_price_sources: Mapping[str, str] = EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
     backup_failure: Final = (
         ()
@@ -112,13 +129,8 @@ def _file_failures(
         *backup_failure,
         *(
             failure
-            for key, entry in head_map.items()
-            if (
-                failure := _evaluation_output_price_failure(
-                    key, entry, evaluation_output_price_sources
-                )
-            )
-            is not None
+            for key, entry in merged_rows.items()
+            if (failure := _decisions_output_price_failure(key, entry, decisions_output_price_sources)) is not None
         ),
     )
 
@@ -229,6 +241,43 @@ def _merged_pin_failures(base: Snapshot, merged: Snapshot | None) -> tuple[str, 
     return pin_failures(merged.pins, merged_map)
 
 
+def _launch_model_names(launch_models: str) -> frozenset[str] | str:
+    parsed: Final = _parse_object(launch_models, LAUNCH_MODELS_PATH)
+    if isinstance(parsed, str):
+        return parsed
+    return frozenset(_filled(parsed.get("models"))) | frozenset(_filled(parsed.get("not_launched_here")))
+
+
+def _filled(section: object) -> tuple[str, ...]:
+    return tuple(name for name, value in section.items() if value) if isinstance(section, dict) else ()
+
+
+def _needs_launch(entry: Mapping[str, object]) -> bool:
+    return entry.get("litellm_provider") in LAUNCH_PROVIDERS and entry.get("mode") in LAUNCH_MODES
+
+
+def launch_failures(base: Snapshot, head_map: CostMap, merged: Snapshot | None) -> tuple[str, ...]:
+    if merged is None or not (merged.launch_models or base.launch_models):
+        return ()
+    if not merged.launch_models:
+        return (f"{LAUNCH_MODELS_PATH} is missing; restore it, new models are launch tested from it",)
+    base_map: Final = _parse_object(base.cost_map, COST_MAP_PATH)
+    if isinstance(base_map, str):
+        return (f"merge base: {base_map}",)
+    listed: Final = _launch_model_names(merged.launch_models)
+    if isinstance(listed, str):
+        return (listed,)
+    return tuple(
+        f"{key} is a new model that no launch test covers; add {name} to models in {LAUNCH_MODELS_PATH} with every "
+        "provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave neither "
+        "empty"
+        for key, entry in _entries(head_map).items()
+        if key not in base_map
+        and _needs_launch(entry)
+        and (name := key.removeprefix(f"{entry['litellm_provider']}/")) not in listed
+    )
+
+
 def guard_failures(
     base: Snapshot,
     head: Snapshot,
@@ -236,7 +285,7 @@ def guard_failures(
     changed_files: Sequence[str],
     bot: bool,
     *,
-    evaluation_output_price_sources: Mapping[str, str] = EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
     if not bot and not touches_cost_map(changed_files):
         return ()
@@ -245,9 +294,12 @@ def guard_failures(
         return (head_map,)
     return (
         *_file_failures(
-            head, head_map, evaluation_output_price_sources=evaluation_output_price_sources
+            head,
+            _merged_rows(merged),
+            decisions_output_price_sources=decisions_output_price_sources,
         ),
         *_merged_pin_failures(base, merged),
+        *launch_failures(base, head_map, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),
     )
 
@@ -262,6 +314,7 @@ def snapshot(revision: str, *, read_git: Callable[[str, str], str | None] = _git
         next((text for path in COST_MAP_PATHS if (text := read_git("show", f"{revision}:{path}")) is not None), ""),
         read_git("show", f"{revision}:{BACKUP_PATH}") or "",
         next((text for path in PINS_PATHS if (text := read_git("show", f"{revision}:{path}")) is not None), ""),
+        read_git("show", f"{revision}:{LAUNCH_MODELS_PATH}") or "",
     )
 
 

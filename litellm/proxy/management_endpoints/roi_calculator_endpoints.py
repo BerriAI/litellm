@@ -11,9 +11,6 @@ from typing import (
 )
 
 import httpx
-from apscheduler.schedulers.asyncio import (  # pyright: ignore[reportMissingTypeStubs]  # no upstream stubs
-    AsyncIOScheduler,
-)
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from starlette.types import Receive, Scope, Send
@@ -630,49 +627,6 @@ def _next_update(settings: ROISettings, status: ROISyncStatus, report: ROIReport
         parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
     )
     return utc_anchor + timedelta(minutes=settings.update_interval_minutes)
-
-
-def register_scheduled_sync(scheduler: AsyncIOScheduler) -> None:
-    scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler exposes untyped scheduling parameters
-        run_scheduled_sync,
-        "interval",
-        seconds=30,
-        id="roi_calculator_refresh",
-        max_instances=1,
-        replace_existing=True,
-    )
-
-
-async def run_scheduled_sync() -> None:
-    from litellm.proxy.management_endpoints.roi_observed_endpoints import run_observed_schedule
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        return
-    repository: Final = ConfigRepository(prisma_client, use_writer=True)
-    settings: Final = await load_settings(repository)
-    if settings.report_mode == "observed":
-        await run_observed_schedule()
-        return
-    if not settings.update_interval_minutes or not _public_settings(settings).ready:
-        return
-    store: Final = SyncStore(prisma_client)
-    status: Final = await store.status() or _SYNC_MANAGER.status
-    report: Final = await _load_report(repository, settings)
-    next_update: Final = _next_update(settings, status, report)
-    if next_update is None or next_update > datetime.now(timezone.utc):
-        return
-    await _SYNC_MANAGER.start(
-        settings,
-        repository,
-        spend_reader(repository),
-        _completion_caller(settings),
-        estimator_models=_router_estimator_models(settings.estimator_model),
-        coordinator=store,
-        scheduled_interval=settings.update_interval_minutes,
-        branch_spend_reader=branch_spend_reader(repository, settings),
-        gateway_user_reader=gateway_user_reader(repository),
-    )
 
 
 @router.post("/roi-calculator/connections/test", tags=_ROI_TAGS)
