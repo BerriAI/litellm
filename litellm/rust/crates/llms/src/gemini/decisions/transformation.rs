@@ -16,7 +16,7 @@ use litellm_python_compat::pydantic::ValidatedU64;
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
     api_key_header_environment, is_remote, parse_systemone_response, read_decisions_response,
-    systemone_keys,
+    systemone_body, systemone_keys,
 };
 
 const PDF_MEDIA_TYPE: &str = "application/pdf";
@@ -140,6 +140,15 @@ impl BaseDecisionsConfig for GeminiDecisionsConfig {
             .zip(request.questions.iter().map(question))
             .collect();
         Ok(json!({"model": model, "input": parts, "questions": questions}))
+    }
+
+    /// The System One form of the request, as Python logs it
+    fn logged_request(
+        &self,
+        model: &str,
+        request: &DecisionsIRRequest,
+    ) -> Result<Value, UnsupportedDecisionsRequest> {
+        Ok(systemone_body(model, request))
     }
 
     fn parse_response(

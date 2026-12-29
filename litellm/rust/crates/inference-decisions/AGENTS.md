@@ -1,7 +1,7 @@
 - Shared base and layering rules: [`../inference/AGENTS.md`](../inference/AGENTS.md)
 - This crate owns Decisions call orchestration, the port of `litellm/decisions/call.py`. Wire types belong in `litellm-llms-types/src/formats/decisions`, transformations in `llms/src/base_llm/decisions` and `llms/src/<provider>/decisions`
-- `DecisionsRoute::execute` returns the completed response directly. Decisions never streams, and there is no hosted route machine or response cache yet
+- `DecisionsRoute::execute` returns the completed response directly. `DecisionsRoute::machine` runs the same call for a host that steps it, as the Python bridge does. Decisions never streams, and there is no response cache yet
 - Refusals before the send are `DecisionsRefusal`s in `llms/src/base_llm/decisions/error.rs`. A provider not ported yet is a `Decline`, so the gateway can forward the request to Python
 - The model catalog's answers (decisions mode, box, audio, video and PDF support) come in on the request, so this crate reads no catalog. `serves` takes the decisions mode because Python refuses a Vertex model that is no decisions model
 - `vertex.rs` signs a Vertex AI call in through the gateway's `VertexLoginService` once the request is checked, so a refused call mints no token
-- A call with no key may need a credential only Python makes, which its config's `host_credential` names: OpenAI's workload identity key, Databricks OAuth, Azure Entra ID headers, an AgentCore runtime's SigV4. Such a call is a `Decline`, except that OpenAI's is refused for its missing key
+- A call with no key may need a credential only Python makes, which its config's `host_credential` names: OpenAI's workload identity key, Databricks OAuth, Azure Entra ID headers, an AgentCore runtime's SigV4. A route with `HostCredentials`, as the bridge's is, asks its host for it. Without one the call is a `Decline`, except that OpenAI's is refused for its missing key

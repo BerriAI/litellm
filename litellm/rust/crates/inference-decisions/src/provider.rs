@@ -137,6 +137,7 @@ mod tests {
 
     use std::{collections::BTreeSet, sync::Mutex};
 
+    use futures_util::FutureExt;
     use litellm_cost::candidates::CostProvider;
     use litellm_env::Lookup;
     use rstest::rstest;
@@ -174,7 +175,9 @@ mod tests {
                 })),
             )
         };
-        let _ = prepare::prepare(call, provider, model.to_owned(), secrets);
+        let _ = prepare::prepare(call, provider, model.to_owned(), secrets, None)
+            .now_or_never()
+            .expect("nothing to wait for without a host");
         read.into_inner().unwrap()
     }
 

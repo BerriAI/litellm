@@ -2,13 +2,13 @@
 //! URLs for a provider that takes only inline ones
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt};
 use indexmap::IndexSet;
 use litellm_error::Source;
-use litellm_http::media::{DownloadPolicy, MediaFetcher};
+use litellm_http::media::{DownloadPolicy, DownloadedMedia, MediaFetcher};
 use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, ImageFetchFault},
     transformation::{
@@ -25,17 +25,24 @@ use crate::{
     validate::{BASE64_MARKER, is_padded_base64},
 };
 
-const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_ATTEMPTS: usize = 3;
+const GENERIC_CONTENT_TYPES: [&str; 2] = ["application/octet-stream", "binary/octet-stream"];
 const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 const CONCURRENT_DOWNLOADS: usize = 4;
 
 pub(crate) async fn checked(
     call: PreparedCall,
     fetcher: &MediaFetcher,
+    max_download_bytes: u64,
 ) -> Result<PreparedCall, Error> {
+    let downloads = Downloads {
+        fetcher,
+        max_bytes: max_download_bytes,
+        timeout: call.timeout.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT),
+    };
     let call = checked_count(checked_encoding(checked_types(call)?)?)?;
-    let call = checked_types(inlined(call, fetcher).await?)?;
+    let call = checked_types(inlined(call, &downloads).await?)?;
     checked_sizes(call)
 }
 
@@ -178,7 +185,7 @@ fn decoded_base64_bytes(data: &str) -> usize {
     data.trim_end_matches('=').len() * 3 / 4
 }
 
-async fn inlined(mut call: PreparedCall, fetcher: &MediaFetcher) -> Result<PreparedCall, Error> {
+async fn inlined(mut call: PreparedCall, downloads: &Downloads<'_>) -> Result<PreparedCall, Error> {
     if !call.config.inlines_remote_images() {
         return Ok(call);
     }
@@ -186,12 +193,13 @@ async fn inlined(mut call: PreparedCall, fetcher: &MediaFetcher) -> Result<Prepa
     if urls.is_empty() {
         return Ok(call);
     }
+    call.logged_body = Some(call.logged_body()?);
     let data_urls = match remaining_image_bytes(&call)? {
-        Some(remaining) => budgeted_data_urls(fetcher, urls, remaining).await?,
+        Some(remaining) => budgeted_data_urls(downloads, urls, remaining).await?,
         None => {
             futures_util::stream::iter(urls)
                 .map(|url| async move {
-                    let data = data_url(fetcher, &url, MAX_DOWNLOAD_BYTES).await?;
+                    let data = downloads.data_url(&url, downloads.max_bytes).await?;
                     Ok::<_, Error>((url, data))
                 })
                 .buffered(CONCURRENT_DOWNLOADS)
@@ -205,13 +213,15 @@ async fn inlined(mut call: PreparedCall, fetcher: &MediaFetcher) -> Result<Prepa
 
 /// The images fetched one after another, each within what the ones before it left of `remaining`
 async fn budgeted_data_urls(
-    fetcher: &MediaFetcher,
+    downloads: &Downloads<'_>,
     urls: Vec<String>,
     mut remaining: u64,
 ) -> Result<HashMap<String, String>, Error> {
     let mut data_urls = HashMap::new();
     for url in urls {
-        let data = data_url(fetcher, &url, remaining.min(MAX_DOWNLOAD_BYTES)).await?;
+        let data = downloads
+            .data_url(&url, remaining.min(downloads.max_bytes))
+            .await?;
         let fetched = decoded_bytes(InputImage::Url(&data)) as u64;
         remaining = remaining.saturating_sub(fetched);
         data_urls.insert(url, data);
@@ -219,32 +229,29 @@ async fn budgeted_data_urls(
     Ok(data_urls)
 }
 
-async fn data_url(fetcher: &MediaFetcher, url: &str, max_bytes: u64) -> Result<String, Error> {
-    let parsed = Url::parse(url).map_err(|error| {
-        unfetchable(
-            ImageFetchFault::Rejected,
-            url.split(['?', '#']).next().unwrap_or_default().to_owned(),
-            Some(Source::new(error)),
-        )
-    })?;
-    let location = format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        &parsed[Position::BeforeHost..Position::AfterPort],
-        parsed.path()
-    );
-    let path = parsed.path().to_owned();
-    let downloaded = fetcher
-        .fetch(
-            parsed,
-            DownloadPolicy {
-                timeout: DOWNLOAD_TIMEOUT,
-                max_bytes,
-                max_redirects: MAX_DOWNLOAD_REDIRECTS,
-            },
-        )
-        .await
-        .map_err(|error| {
+/// How a call fetches its remote images: `timeout` covers every attempt at one image
+struct Downloads<'a> {
+    fetcher: &'a MediaFetcher,
+    max_bytes: u64,
+    timeout: Duration,
+}
+
+impl Downloads<'_> {
+    async fn data_url(&self, url: &str, max_bytes: u64) -> Result<String, Error> {
+        let parsed = Url::parse(url).map_err(|error| {
+            unfetchable(
+                ImageFetchFault::Rejected,
+                url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+                Some(Source::new(error)),
+            )
+        })?;
+        let location = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            &parsed[Position::BeforeHost..Position::AfterPort],
+            parsed.path()
+        );
+        let downloaded = self.fetched(&parsed, max_bytes).await.map_err(|error| {
             let fault = match error.download_status() {
                 Some(status) => ImageFetchFault::Status(status),
                 None if error.is_rejected_media() => ImageFetchFault::Rejected,
@@ -252,12 +259,36 @@ async fn data_url(fetcher: &MediaFetcher, url: &str, max_bytes: u64) -> Result<S
             };
             unfetchable(fault, location.clone(), Some(Source::new(error)))
         })?;
-    let content_type = image_content_type(&path, &downloaded.content_type, &downloaded.bytes)
-        .ok_or_else(|| unfetchable(ImageFetchFault::Unread, location, None))?;
-    Ok(format!(
-        "data:{content_type}{BASE64_MARKER}{}",
-        STANDARD.encode(&downloaded.bytes)
-    ))
+        let content_type =
+            image_content_type(parsed.path(), &downloaded.content_type, &downloaded.bytes)
+                .ok_or_else(|| unfetchable(ImageFetchFault::Unread, location, None))?;
+        Ok(format!(
+            "data:{content_type}{BASE64_MARKER}{}",
+            STANDARD.encode(&downloaded.bytes)
+        ))
+    }
+
+    async fn fetched(
+        &self,
+        url: &Url,
+        max_bytes: u64,
+    ) -> Result<DownloadedMedia, litellm_http::Error> {
+        let started = Instant::now();
+        let mut attempt = 1;
+        loop {
+            let policy = DownloadPolicy {
+                timeout: self.timeout.saturating_sub(started.elapsed()),
+                max_bytes,
+                max_redirects: MAX_DOWNLOAD_REDIRECTS,
+            };
+            match self.fetcher.fetch(url.clone(), policy).await {
+                Err(error) if error.is_unreachable_media() && attempt < DOWNLOAD_ATTEMPTS => {
+                    attempt += 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
 }
 
 fn unfetchable(fault: ImageFetchFault, location: String, cause: Option<Source>) -> Error {
@@ -268,10 +299,11 @@ fn unfetchable(fault: ImageFetchFault, location: String, cause: Option<Source>) 
     })
 }
 
-/// The server's image type, else the URL path's extension, else the bytes' signature
+/// The type the server names, else the URL path's image extension, else the bytes' signature
 fn image_content_type(path: &str, header: &str, bytes: &[u8]) -> Option<String> {
-    if header.starts_with("image/") {
-        return Some(header.to_owned());
+    let header = header.to_ascii_lowercase();
+    if !GENERIC_CONTENT_TYPES.contains(&header.as_str()) {
+        return Some(header);
     }
     mime_guess::from_path(path)
         .first()
@@ -501,7 +533,9 @@ mod tests {
         b"\xFF\xD8\xFF\xE0",
         Some("image/jpeg")
     )]
-    #[case::not_an_image("/x.txt", "text/plain", b"hello", None)]
+    #[case::page_at_an_image_path("/x.png", "Text/HTML", b"<html>", Some("text/html"))]
+    #[case::generic("/x.webp", "binary/octet-stream", b"", Some("image/webp"))]
+    #[case::unknown("/x.txt", "application/octet-stream", b"hello", None)]
     fn a_fetched_image_type_comes_from_header_then_path_then_bytes(
         #[case] path: &str,
         #[case] header: &str,
