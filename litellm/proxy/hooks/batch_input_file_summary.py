@@ -3,6 +3,7 @@ import contextvars
 import functools
 import io
 import json
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVarTuple, Unpack
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import (
     batch_row_counter,
     estimate_batch_entry_tokens,
@@ -36,6 +38,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _BATCH_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OUTPUT_CAP_FIELDS: Final = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 MAX_BATCH_ROW_MODELS: Final = 1000
+MAX_BATCH_ROW_MODEL_CHARS: Final = 512
 _UPLOAD_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-upload-count")
 _BATCH_CREATE_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-create-count")
 
@@ -49,10 +52,18 @@ async def _run_on(pool: ThreadPoolExecutor, count: Callable[[Unpack[_Args]], _R]
     )
 
 
-async def run_upload_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
+async def run_upload_count(count: Callable[[Unpack[_Args]], _R | None], *args: Unpack[_Args]) -> _R | None:
     """Count an uploaded batch file off the default executor, whose threads every completion call waits for, and off
-    the batch-create threads, so a batch create never queues behind a large upload."""
-    return await _run_on(_UPLOAD_COUNTER, count, *args)
+    the batch-create threads, so a batch create never queues behind a large upload.
+
+    The file has already reached the provider, so a count that fails leaves it uncounted, held to the size estimate or
+    a read at batch create, instead of failing an upload the provider kept.
+    """
+    try:
+        return await _run_on(_UPLOAD_COUNTER, count, *args)
+    except Exception as e:  # noqa: BLE001  # a failed count must not fail an upload the provider already stored
+        verbose_proxy_logger.warning("Could not count the uploaded batch file, so it is left uncounted: %s", e)
+        return None
 
 
 async def run_batch_create_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
@@ -165,6 +176,8 @@ def _counted_row(raw_line: bytes, count_row: Callable[[Mapping[str, object]], in
 def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally] | None:
     tallies: Final[dict[str | None, _Tally]] = {}  # mutable-ok: one accumulator keeps the count linear in rows
     for row in rows:
+        if row.row_model is not None and len(row.row_model) > MAX_BATCH_ROW_MODEL_CHARS:
+            return None
         tallies[row.row_model] = tallies.get(row.row_model, _Tally()).plus(row)
         if len(tallies) - (None in tallies) > MAX_BATCH_ROW_MODELS:
             return None
@@ -282,7 +295,7 @@ def _upload_size(file: FileTypes) -> int:
     content: Final = file[1] if isinstance(file, tuple) else file
     if isinstance(content, (bytes, bytearray)):
         return len(content)
-    if not isinstance(content, io.IOBase):
+    if not isinstance(content, (io.IOBase, tempfile.SpooledTemporaryFile)):
         return 0
     size: Final = content.seek(0, io.SEEK_END)
     content.seek(0)
@@ -313,6 +326,6 @@ def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary | N
     if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
         return None
     content: Final = file[1] if isinstance(file, tuple) else file
-    if isinstance(content, io.IOBase):
+    if isinstance(content, (io.IOBase, tempfile.SpooledTemporaryFile)):
         content.seek(0)
     return summarize_batch_input(extract_file_data(file)["content"], BatchInputFormat.OPENAI)

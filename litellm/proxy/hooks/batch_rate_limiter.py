@@ -65,6 +65,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     resolve_batch_enqueued_token_scopes,
 )
 from litellm.proxy.hooks.batch_input_file_summary import (
+    MAX_BATCH_ROW_MODEL_CHARS,
     MAX_BATCH_ROW_MODELS,
     UploadReadability,
     copy_readabilities,
@@ -198,8 +199,9 @@ def _usage_of(
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Batch input file {file_id} names more than {MAX_BATCH_ROW_MODELS} different models, so LiteLLM "
-                "did not create the batch. Split its rows into files that each name fewer models."
+                f"Batch input file {file_id} names more than {MAX_BATCH_ROW_MODELS} different models, or a model "
+                f"name longer than {MAX_BATCH_ROW_MODEL_CHARS} characters, so LiteLLM did not create the batch. Split "
+                "its rows into files that each name fewer models."
             ),
         )
     named: Final = tuple(

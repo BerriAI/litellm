@@ -13,6 +13,7 @@ from litellm.models.managed_files import BatchInputRowGroup
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
     _COUNT_AT_UPLOAD_MAX_BYTES,
+    MAX_BATCH_ROW_MODEL_CHARS,
     MAX_BATCH_ROW_MODELS,
     copy_readabilities,
     deployment_model_counted_at_upload,
@@ -296,3 +297,38 @@ async def test_a_batch_create_count_does_not_queue_behind_upload_counts():
     finally:
         release.set()
         await asyncio.gather(*uploads)
+
+
+def _row_naming(model: str) -> bytes:
+    return json.dumps(
+        {
+            "custom_id": "0",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        }
+    ).encode()
+
+
+def test_a_model_name_up_to_the_length_cap_is_counted_and_a_longer_one_is_over_the_cap():
+    at_cap: Final = summarize_batch_input(_row_naming("m" * MAX_BATCH_ROW_MODEL_CHARS), BatchInputFormat.OPENAI)
+    over_cap: Final = summarize_batch_input(
+        _row_naming("m" * (MAX_BATCH_ROW_MODEL_CHARS + 1)), BatchInputFormat.OPENAI
+    )
+
+    assert not at_cap.too_many_row_models
+    assert [group.request_count for group in at_cap.row_groups] == [1]
+    assert over_cap.too_many_row_models
+    assert over_cap.row_groups == ()
+
+
+@pytest.mark.asyncio
+async def test_an_upload_count_that_fails_leaves_the_file_uncounted_instead_of_failing_the_upload():
+    class HandleTheCounterCannotRead:
+        pass
+
+    counted: Final = await run_upload_count(
+        summarize_uploaded_batch_input, ("rows.jsonl", HandleTheCounterCannotRead(), "application/jsonl")
+    )
+
+    assert counted is None

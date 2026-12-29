@@ -1,6 +1,7 @@
 import io
 import mimetypes
 import re
+import tempfile
 from collections.abc import Mapping
 from itertools import chain
 from os import PathLike
@@ -475,7 +476,7 @@ def extract_file_data(file_data: FileTypes) -> ExtractedFileData:
             filename = Path(file_content).name
         with open(file_content, "rb") as f:
             content = f.read()
-    elif isinstance(file_content, io.IOBase):
+    elif isinstance(file_content, (io.IOBase, tempfile.SpooledTemporaryFile)):
         # If it's a file-like object
         # Try to get filename from file handle if not already set
         if not filename and hasattr(file_content, "name"):
