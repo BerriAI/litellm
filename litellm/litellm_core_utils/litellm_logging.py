@@ -506,12 +506,12 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
+_LOGGING_OWNED_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit", "provider_response_model"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
 
-def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
+def _without_logging_owned_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_FIELDS}
 
 
 _UNSERIALIZABLE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
@@ -2228,9 +2228,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                **_without_logging_owned_fields(_LITELLM_PARAMS.validate_python(optional_params)),
                 "call_type": str(self.call_type),
-                **_without_logging_owned_billing_fields(additional_params),
+                **_without_logging_owned_fields(additional_params),
             }
         )
         self._copy_logged_provider_to_litellm_params(logged_provider)

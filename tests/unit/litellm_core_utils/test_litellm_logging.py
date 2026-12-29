@@ -884,6 +884,18 @@ def test_a_translated_or_cached_messages_reply_records_the_model_the_provider_na
     assert logging_obj.model_call_details["provider_response_model"] == "llama-3"
 
 
+@pytest.mark.parametrize("sent_as", ["optional_params", "additional_params"])
+def test_a_request_cannot_name_the_provider_response_model(logging_obj: LitellmLogging, sent_as: str) -> None:
+    sent: Final = {"provider_response_model": "sent-by-client", "temperature": 1}
+    logging_obj.update_environment_variables(
+        litellm_params={},
+        optional_params=sent if sent_as == "optional_params" else {},
+        **(sent if sent_as == "additional_params" else {}),
+    )
+    assert logging_obj.model_call_details["temperature"] == 1
+    assert "provider_response_model" not in logging_obj.model_call_details
+
+
 def test_a_messages_reply_whose_provider_named_no_model_records_the_deployment_model(
     logging_obj: LitellmLogging,
 ) -> None:
