@@ -8129,10 +8129,13 @@ async def test_cache_write_lifetimes_from_openai_reach_usage_and_cost(
     ),
     ids=("openai", "translated"),
 )
+@pytest.mark.parametrize(("api", "request_kwargs"), _PREDICATE_REQUESTS, ids=_PREDICATE_REQUEST_IDS)
 async def test_a_dropped_stream_still_logs_a_billed_success(
     model: str,
     url: str,
     response_body: Mapping[str, object],
+    api: str,
+    request_kwargs: Mapping[str, object],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8140,11 +8143,10 @@ async def test_a_dropped_stream_still_logs_a_billed_success(
     monkeypatch.setattr(litellm, "callbacks", [recording_logger])
     respx_mock.post(url).respond(json=response_body)
 
-    await litellm.adecisions(
+    await getattr(litellm, f"a{api}")(
         model=model,
         api_key="caller-key",
-        input="review",
-        questions=_PREDICATE_QUESTIONS,
+        **request_kwargs,
         stream=True,
         drop_params=True,
     )
