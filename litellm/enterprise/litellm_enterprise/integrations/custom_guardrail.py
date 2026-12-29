@@ -87,7 +87,6 @@ class EnterpriseCustomGuardrailHelper:
                 return event_type.value == matched_mode
             return True
 
-        # No tag decided: fall back to default mode(s)
         if event_hook.default is not None:
             if event_type is not None:
                 default_list = (
