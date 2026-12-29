@@ -3811,7 +3811,6 @@ class DBSpendUpdateWriter:
             return
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        user_id: Final = payload["user"] or ""
         daily_transaction_key: Final = safe_dumps(
             (
                 payload["team_id"],
@@ -3821,11 +3820,10 @@ class DBSpendUpdateWriter:
                 payload["custom_llm_provider"],
                 base_daily_transaction.get("mcp_namespaced_tool_name"),
                 endpoint_str,
-                user_id,
             )
         )
         daily_transaction: Final = DailyTeamSpendTransaction(
-            team_id=payload["team_id"], **base_daily_transaction, user_id=user_id
+            team_id=payload["team_id"], **base_daily_transaction, user_id=payload["user"] or ""
         )
         await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
@@ -3981,6 +3979,6 @@ class DBSpendUpdateWriter:
             daily_transaction = DailyTagSpendTransaction(
                 tag=tag, **base_daily_transaction, request_id=payload["request_id"], user_id=user_id
             )
-            daily_transaction_key = json.dumps((*conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction), user_id))
+            daily_transaction_key = json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction))
 
             await self.daily_tag_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
