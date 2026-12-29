@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, TypeVar, overload
 
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
@@ -94,6 +94,9 @@ class MCPToolResult(TypedDict):
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
     pass
+
+
+_V = TypeVar("_V")
 
 
 def _registered_mcp_servers() -> Collection[MCPServer]:
@@ -192,6 +195,7 @@ class _LabelScope:
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+_STR_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _listed_allowed_tools(tool: Mapping[str, object]) -> frozenset[str] | None:
@@ -1714,6 +1718,33 @@ class LiteLLM_Proxy_MCP_Handler:
         return initial_params
 
     _prepare_initial_call_params = prepare_initial_call_params
+
+    @staticmethod
+    def round_cache_controls(params: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+        """A keyed request's rounds skip the response cache, so only the client's own call reads and writes its key."""
+        if params.get("cache_key") is None:
+            return MappingProxyType({})
+        caller_cache: Final = params.get("cache")
+        return MappingProxyType(
+            {
+                "cache": {
+                    **(_STR_OBJECT_MAPPING.validate_python(caller_cache) if isinstance(caller_cache, Mapping) else {}),
+                    "no-cache": True,
+                    "no-store": True,
+                }
+            }
+        )
+
+    @staticmethod
+    def gateway_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | Mapping[str, object]]:
+        if params.get("cache_key") is None:
+            return params
+        return MappingProxyType(
+            {
+                **{key: value for key, value in params.items() if key != "cache_key"},
+                **LiteLLM_Proxy_MCP_Handler.round_cache_controls(params),
+            }
+        )
 
     @staticmethod
     def prepare_follow_up_call_params(
