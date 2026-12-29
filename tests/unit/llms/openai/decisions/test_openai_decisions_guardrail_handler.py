@@ -224,6 +224,98 @@ async def test_openai_format_messages_and_questions_are_scanned_and_rewritten() 
     }
 
 
+_CONVERSATION_INPUT: Final = (
+    {"role": "user", "content": "Where is order 4411?"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "output_text", "text": "Checking order 4411"},
+            {"type": "refusal", "refusal": "I cannot share the address on order 4411"},
+        ],
+    },
+    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"order": "4411"}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": "Order 4411 shipped"},
+    {"type": "custom_tool_call", "call_id": "call_2", "name": "track", "input": "track 4411"},
+    {
+        "type": "custom_tool_call_output",
+        "call_id": "call_2",
+        "output": [{"type": "input_text", "text": "Parcel 4411 is in transit"}],
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_assistant_and_tool_items_are_scanned_and_masked_on_a_decision_request() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+
+    result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/decisions"),
+        cache=DualCache(),
+        data={
+            "model": "decider",
+            "input": copy.deepcopy(list(_CONVERSATION_INPUT)),
+            "questions": [{"type": "predicate", "name": "shipped", "instructions": "Has it shipped?"}],
+            "guardrail_to_apply": guardrail,
+        },
+        call_type="adecisions",
+    )
+
+    assert guardrail.seen_texts == (
+        "Where is order 4411?",
+        "Checking order 4411",
+        "I cannot share the address on order 4411",
+        '{"order": "4411"}',
+        "Order 4411 shipped",
+        "track 4411",
+        "Parcel 4411 is in transit",
+        "Has it shipped?",
+        "shipped",
+    )
+    assert isinstance(result, dict)
+    assert result["input"] == [
+        {"role": "user", "content": "Where is order [MASKED]?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Checking order [MASKED]"},
+                {"type": "refusal", "refusal": "I cannot share the address on order [MASKED]"},
+            ],
+        },
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"order": "[MASKED]"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": "Order [MASKED] shipped"},
+        {"type": "custom_tool_call", "call_id": "call_2", "name": "track", "input": "track [MASKED]"},
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_2",
+            "output": [{"type": "input_text", "text": "Parcel [MASKED] is in transit"}],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
+    guardrail: Final = _RecordingGuardrail()
+    image: Final = "https://images.example.com/parcel.png"
+
+    await DecisionsHandler().process_input_messages(
+        {
+            "model": "decider",
+            "input": [
+                {"role": "user", "content": "Is the parcel damaged?"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "input_image", "image_url": image}],
+                },
+            ],
+            "questions": [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}],
+        },
+        guardrail,
+    )
+
+    assert guardrail.seen_images == (image,)
+
+
 @pytest.mark.parametrize(
     "request_body",
     (

@@ -293,6 +293,11 @@ def _part_text(part: Mapping[str, object]) -> str | None:
     return None
 
 
+def _refusal_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+    refusal: Final = part.get("refusal") if part.get("type") == "refusal" else None
+    return (refusal,) if isinstance(refusal, str) and refusal else ()
+
+
 def _is_json_part(part: Mapping[str, object]) -> bool:
     return part.get("type") == "input_json" and "data" in part
 
@@ -320,6 +325,7 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
             text = _part_text(fields)
             if text is not None:
                 yield text
+            yield from _refusal_texts(fields)
             style = speech_style(fields)
             if style is not None:
                 yield style
@@ -357,6 +363,8 @@ def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:
                 messages.append({"role": item.get("role") or "user", "content": item["content"]})
             elif item.get("type") in _OUTPUT_ITEM_TYPES and "output" in item:
                 messages.append({"role": item.get("role") or "tool", "content": item["output"]})
+            elif (call := _call_item(item)) is not None and (payload_texts := _call_payload_texts(call[1])):
+                messages.append({"role": item.get("role") or "assistant", "content": list(payload_texts)})
     return messages
 
 
@@ -390,6 +398,18 @@ def _call_item(item: object) -> tuple[str, object] | None:
     fields: Final = _text_object(item)
     field: Final = _CALL_ITEM_FIELDS.get(str(fields.get("type"))) if fields is not None else None
     return (field, fields.get(field)) if fields is not None and field is not None and field in fields else None
+
+
+def _call_payload_texts(payload: object) -> tuple[str, ...]:
+    if is_str_keyed_dict(payload):
+        return tuple(iter_tool_json_text(payload))
+    if not isinstance(payload, str) or not payload:
+        return ()
+    try:
+        parsed: Final = _tool_arguments(payload)
+    except (ValueError, RecursionError):
+        return (payload,)
+    return tuple(iter_tool_json_text(parsed)) if isinstance(parsed, (dict, list)) else (payload,)
 
 
 def walk_user_text(
@@ -450,11 +470,17 @@ def walk_user_text(
         if skip_tool_message and part.get("type") == "tool_result":
             return part
         text: Final = _part_text(part)
+        refusals: Final = _refusal_texts(part)
         style: Final = speech_style(part)
-        with_text: Final = {**part, **({"text": visit(text)} if text is not None else {})}
+        with_text: Final = {
+            **part,
+            **({"text": visit(text)} if text is not None else {}),
+            **{"refusal": visit(refusal) for refusal in refusals},
+        }
         rewritten: Final = with_text if style is None else part_with_speech_style(with_text, visit(style))
         if text is not None:
             visited += 1  # rebind-ok: tally each existing text field alongside the native payload
+        visited += len(refusals)  # rebind-ok: tally an assistant refusal part's text
         if style is not None:
             visited += 1  # rebind-ok: tally each speech style alongside its text
         if native and part.get("type") == "tool_result" and "content" in part:

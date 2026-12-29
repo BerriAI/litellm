@@ -12,6 +12,7 @@ inspection by the relevant guardrail hook:
   not just ``choices[0]``.
 """
 
+import json
 import sys
 from types import SimpleNamespace
 from typing import Any, Dict, Final
@@ -719,6 +720,53 @@ async def test_secret_detection_redacts_responses_api_input(user_api_key):
     assert "[REDACTED]" in data["input"]
 
 
+def _tool_turn(arguments_text: str, tool_input: str, refusal: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Where is my parcel?"},
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "lookup",
+            "arguments": json.dumps({"query": arguments_text}),
+        },
+        {"type": "custom_tool_call", "call_id": "call_2", "name": "track", "input": tool_input},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": refusal}]},
+    ]
+
+
+_TOOL_TURN_REQUESTS: Final = (
+    ("adecisions", {"model": "decider", "questions": [{"type": "predicate", "name": "late", "instructions": "Late?"}]}),
+    ("aresponses", {"model": "gpt-5"}),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "request_body"), _TOOL_TURN_REQUESTS, ids=("decisions", "responses"))
+async def test_secret_detection_redacts_tool_call_arguments_custom_tool_input_and_refusals(
+    user_api_key: UserAPIKeyAuth, call_type: CallTypesLiteral, request_body: dict[str, object]
+):
+    from litellm_enterprise.enterprise_callbacks.secret_detection import (
+        _ENTERPRISE_SecretDetection,
+    )
+
+    secret: Final = "AKIA" + "IOSFODNN7EXAMPLE"
+    data: Final = {
+        **request_body,
+        "input": _tool_turn(f"key {secret}", f"use {secret}", f"I will not repeat {secret}"),
+        "metadata": {},
+    }
+
+    await _ENTERPRISE_SecretDetection().async_pre_call_hook(
+        user_api_key_dict=user_api_key, cache=DualCache(), data=data, call_type=call_type
+    )
+
+    assert secret not in json.dumps(data["input"])
+    assert data["input"][3] == {
+        "role": "assistant",
+        "content": [{"type": "refusal", "refusal": "I will not repeat [REDACTED]"}],
+    }
+
+
 # ── OpenAI Moderation ─────────────────────────────────────────────────────────
 
 
@@ -861,6 +909,51 @@ async def test_openai_moderation_error_raising(monkeypatch, respx_mock):
         )
     assert "Violated content safety policy" in str(exc_info.value)
     assert moderation_route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "request_body"), _TOOL_TURN_REQUESTS, ids=("decisions", "responses"))
+async def test_openai_moderation_reads_tool_call_arguments_custom_tool_input_and_refusals(
+    monkeypatch, respx_mock, user_api_key: UserAPIKeyAuth, call_type: CallTypesLiteral, request_body: dict[str, object]
+):
+    from litellm.enterprise.enterprise_hooks.openai_moderation import (
+        ENTERPRISE_OpenAI_Moderation,
+    )
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(litellm, "openai_moderations_model_name", "omni-moderation-latest")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "omni-moderation-latest",
+                    "litellm_params": {"model": "omni-moderation-latest", "api_key": "fake-key"},
+                }
+            ]
+        ),
+    )
+    moderation_route: Final = respx_mock.post("https://api.openai.com/v1/moderations").respond(
+        200,
+        json={
+            "id": "modr-1",
+            "model": "omni-moderation-latest",
+            "results": [{"flagged": False, "categories": {}, "category_scores": {}}],
+        },
+    )
+
+    await ENTERPRISE_OpenAI_Moderation().async_moderation_hook(
+        data={**request_body, "input": _tool_turn("lookup order 4411", "track parcel 7", "cannot share the address")},
+        user_api_key_dict=user_api_key,
+        call_type=call_type,
+    )
+
+    moderated: Final = json.loads(moderation_route.calls[0].request.content)["input"]
+    assert "lookup order 4411" in moderated
+    assert "track parcel 7" in moderated
+    assert "cannot share the address" in moderated
 
 
 # ── Google Text Moderation ────────────────────────────────────────────────────

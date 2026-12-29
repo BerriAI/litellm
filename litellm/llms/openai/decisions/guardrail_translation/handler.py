@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
@@ -20,6 +21,7 @@ from litellm.proxy.mcp_server.utils import (
     json_unrewritable_labels,
     with_json_string_leaves,
 )
+from litellm.types.decisions import decision_input_item_kind
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -32,6 +34,14 @@ _SCANNED_REQUEST_FIELDS: Final = ("state", "input", "questions")
 _FREE_FORM_QUESTION_FIELDS: Final = ("instructions", "criteria")
 _OPTION_LIST_QUESTION_FIELDS: Final = ("choices", "levels")
 _IMAGE_SUBTYPE_BY_ASSET_FORMAT: Final[Mapping[str, str]] = {"jpg": "jpeg"}
+_ITEM_TEXT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "function_call": "arguments",
+        "function_call_output": "output",
+        "custom_tool_call": "input",
+        "custom_tool_call_output": "output",
+    }
+)
 
 
 def _blocked(reason: str) -> HTTPException:
@@ -64,21 +74,27 @@ def _free_form_scan(value: object, path: JSONLeafPath) -> _Scan:
 
 def _part_scan(part: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(part) or {}
-    text: Final = entries.get("text")
+    field: Final = "refusal" if entries.get("type") == "refusal" else "text"
+    text: Final = entries.get(field)
     return _merged(
         (
-            _Scan(leaves=(((*path, "text"), text),)) if isinstance(text, str) and text else _Scan(),
+            _Scan(leaves=(((*path, field), text),)) if isinstance(text, str) and text else _Scan(),
             _free_form_scan(entries.get("data"), (*path, "data")),
         )
     )
 
 
+def _item_text_field(item: object) -> str:
+    return _ITEM_TEXT_FIELDS.get(decision_input_item_kind(item), "content")
+
+
 def _message_scan(message: object, path: JSONLeafPath) -> _Scan:
-    content: Final = (as_str_mapping(message) or {}).get("content")
+    field: Final = _item_text_field(message)
+    content: Final = (as_str_mapping(message) or {}).get(field)
     if isinstance(content, str):
-        return _Scan(leaves=(((*path, "content"), content),)) if content else _Scan()
+        return _Scan(leaves=(((*path, field), content),)) if content else _Scan()
     return _merged(
-        tuple(_part_scan(part, (*path, "content", index)) for index, part in enumerate(as_object_list(content) or ()))
+        tuple(_part_scan(part, (*path, field, index)) for index, part in enumerate(as_object_list(content) or ()))
     )
 
 
@@ -204,7 +220,7 @@ def _asset_url(asset: object) -> str | None:
 
 
 def _message_image_urls(message: object) -> tuple[object, ...]:
-    parts: Final = as_object_list((as_str_mapping(message) or {}).get("content")) or ()
+    parts: Final = as_object_list((as_str_mapping(message) or {}).get(_item_text_field(message))) or ()
     return tuple((as_str_mapping(part) or {}).get("image_url") for part in parts)
 
 
