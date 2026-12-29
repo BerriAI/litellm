@@ -56,6 +56,8 @@ struct ScriptedHost {
     pre_routes: Option<(&'static str, PreRouted)>,
     /// The name of every pick that asked the hook, in order.
     pre_routed_names: Mutex<Vec<String>>,
+    /// The model group each attempt is logged under (`AttemptShape::fallback_model_group`).
+    logged_groups: Mutex<Vec<Option<String>>>,
     /// The params each attempt carried, in the order the attempts ran.
     params_sent: Mutex<Vec<Option<Value>>>,
     /// What every pre-call check is answered with.
@@ -261,6 +263,9 @@ impl RouterHost for ScriptedHost {
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<Raised>> {
         let params = attempt.params.as_deref().cloned().map(Value::Object);
         self.params_sent.lock().push(params);
+        self.logged_groups
+            .lock()
+            .push(litellm_router_core::shape::AttemptShape::of(attempt).fallback_model_group);
         if let Some(failure) = self.first_failure.lock().take() {
             return Err(Self::raised(attempt, failure));
         }
@@ -2692,6 +2697,15 @@ async fn a_pre_routed_request_re_picked_in_its_tier_falls_back_under_the_name_it
         )
         .await
         .unwrap();
+    assert_eq!(
+        host.logged_groups
+            .lock()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some(logged_as)
+    );
     let hops: Vec<(String, String)> = host
         .events
         .lock()

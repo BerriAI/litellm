@@ -301,6 +301,9 @@ pub struct Attempt {
     pub deployment: Arc<Deployment>,
     /// The name this attempt resolved: the requested name, or the fallback target.
     pub name: String,
+    /// The name a fallback level's attempt is logged under when it is not `name`: the group a
+    /// session binding served the request as, for a re-pick that does not pre-route again.
+    pub logged_as: Option<String>,
     /// The model group being served, after fallbacks.
     pub model_group: String,
     /// The group a pre-routing hook selected for `name`, when it differs (the tier stamp the

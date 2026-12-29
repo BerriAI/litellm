@@ -169,6 +169,8 @@ struct Target {
     hook_pick: Option<HookPick>,
     /// The order tier a re-pick over one deployment's itpm picks from.
     re_pick_tier: Option<i64>,
+    /// The name the level's attempts are logged under when it is not `group`.
+    logged_as: Option<String>,
     last_resort: bool,
 }
 
@@ -587,6 +589,7 @@ impl<H: RouterHost> Call<'_, H> {
             served_as: None,
             hook_pick: None,
             re_pick_tier: None,
+            logged_as: None,
             last_resort: false,
         };
         let level = Level {
@@ -1095,6 +1098,7 @@ impl<H: RouterHost> Call<'_, H> {
                     served_as: None,
                     hook_pick,
                     re_pick_tier,
+                    logged_as: (served_as != group).then(|| served_as.clone()),
                     last_resort: false,
                 };
                 let parent = at;
@@ -1932,6 +1936,7 @@ impl<H: RouterHost> Call<'_, H> {
             request: request.clone(),
             deployment: deployment.clone(),
             name: target.group.clone(),
+            logged_as: target.logged_as.clone(),
             model_group: if defaulted {
                 target.group.clone()
             } else {
@@ -2236,6 +2241,7 @@ impl<H: RouterHost> Call<'_, H> {
             request: request.clone(),
             deployment,
             name: target.group.clone(),
+            logged_as: target.logged_as.clone(),
             model_group: target.group.clone(),
             routed: None,
             target_order: target.order,

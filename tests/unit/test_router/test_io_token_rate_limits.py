@@ -25,6 +25,7 @@ from starlette.websockets import WebSocket
 import litellm
 from litellm import Router
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION, TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -3604,6 +3605,60 @@ async def test_a_routed_image_too_big_for_its_deployment_asks_the_router_once_an
     assert answer.choices[0].message.content == served_by
     assert hook.calls - calls_before == 1
     assert turn["metadata"]["routing_decision"]["router_model_name"] == "smart"  # pyright: ignore[reportIndexIssue]  # the router stamps it
+
+
+class _LoggedModelGroups(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.groups: Final[list[object]] = []  # mutable-ok: what each success log named
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        self.groups.append(logged.get("model_group") if isinstance(logged, dict) else None)
+
+
+async def _logged_since(logged: _LoggedModelGroups, start: int) -> list[object]:
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    return logged.groups[start:]
+
+
+@pytest.mark.asyncio
+async def test_a_session_bound_subagent_re_picked_in_its_tier_is_logged_under_its_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    logged: Final = _LoggedModelGroups()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            _weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+            _weighted_deployment("plain", "plain", weight=1),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    router.complexity_routers = {"smart": (TaggedPreRoutingStrategy(tags=(), strategy=_RoutesEverythingTo("tiers")),)}
+    session_id: Final = uuid4().hex
+    _ = await router.acompletion(
+        model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
+    )
+    start: Final = len(await _logged_since(logged, 0))
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model="plain", messages=messages, **_claude_code_request(session_id, agent_id="agent-1")
+        )
+
+    assert answer.choices[0].message.content == "first-tier-roomy"
+    assert await _logged_since(logged, start) == ["smart"]
 
 
 @pytest.mark.asyncio

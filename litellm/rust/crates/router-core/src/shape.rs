@@ -11,7 +11,12 @@ impl AttemptShape {
     pub fn of(attempt: &Attempt) -> Self {
         let is_fallback = attempt.fallback_depth > 0;
         Self {
-            fallback_model_group: (attempt.fallback_level > 0).then(|| attempt.name.clone()),
+            fallback_model_group: (attempt.fallback_level > 0).then(|| {
+                attempt
+                    .logged_as
+                    .clone()
+                    .unwrap_or_else(|| attempt.name.clone())
+            }),
             is_fallback,
             drops_mock_timeout: is_fallback
                 && !attempt.deployment.raw_params.contains_key("mock_timeout"),
@@ -47,6 +52,7 @@ mod tests {
             request: Arc::default(),
             deployment: deployment(json!({"model": "openai/gpt-4o"})),
             name: "backup".to_owned(),
+            logged_as: None,
             model_group: "backup".to_owned(),
             routed: None,
             target_order: None,
