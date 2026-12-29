@@ -10,7 +10,7 @@ use litellm_core_utils::{call_arguments::CallArguments, url_utils::ApiUrl};
 use litellm_llms_types::serde_compat::FiniteF64;
 use litellm_python_compat::pydantic::ValidatedI64;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use tokio::time::Instant;
@@ -173,6 +173,8 @@ struct AzureDocumentIntelligenceAnalyzeResult {
     pub tables: Option<Vec<Map<String, Value>>>,
     #[serde(rename = "keyValuePairs")]
     pub key_value_pairs: Option<Vec<Map<String, Value>>>,
+    #[serde(default)]
+    pub documents: Vec<IgnoredAny>,
 }
 
 #[serde_as]
@@ -377,7 +379,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 response,
                 OcrSettings::default().document_intelligence_dpi,
-                &[],
+                &AnalyzeQuery::default(),
             )
         })
     }
@@ -404,7 +406,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 model,
                 decoded.data,
                 context.connection.settings.document_intelligence_dpi,
-                &requested_features(context.url),
+                &AnalyzeQuery::from_url(context.url),
             )?
         })
     }
@@ -700,51 +702,69 @@ fn build_request(document: OcrDocument) -> Result<DocumentIntelligenceRequest, E
     })
 }
 
-fn requested_features(url: &str) -> Vec<String> {
-    Url::parse(url)
-        .map(|url| {
-            url.query_pairs()
+#[derive(Default)]
+struct AnalyzeQuery {
+    features: Vec<String>,
+    sends_query_fields: bool,
+}
+
+impl AnalyzeQuery {
+    fn from_url(url: &str) -> Self {
+        let pairs = Url::parse(url)
+            .map(|url| {
+                url.query_pairs()
+                    .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            features: pairs
+                .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case(FEATURES_PARAM))
                 .flat_map(|(_, features)| {
-                    features
-                        .split(',')
-                        .map(|feature| feature.trim().to_owned())
-                        .collect::<Vec<_>>()
+                    features.split(',').map(|feature| feature.trim().to_owned())
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+                .collect(),
+            sends_query_fields: pairs.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(QUERY_FIELDS_PARAM) && !value.trim().is_empty()
+            }),
+        }
+    }
+
+    fn requests(&self, feature: &str) -> bool {
+        self.features
+            .iter()
+            .any(|requested| requested.eq_ignore_ascii_case(feature))
+    }
 }
 
 fn usage_info(
     model: &str,
     pages_processed: i64,
-    features: &[String],
+    documents: i64,
+    query: &AnalyzeQuery,
 ) -> Result<OcrUsageInfo, Error> {
-    let requested = |name: &str| {
-        features
-            .iter()
-            .any(|feature| feature.eq_ignore_ascii_case(name))
-    };
     let add_ons = PAGE_PRICED_ADD_ON_FEATURES
         .into_iter()
-        .filter(|name| requested(name))
+        .filter(|name| query.requests(name))
         .count();
     let add_on_pages = i64::try_from(add_ons)
         .ok()
         .and_then(|add_ons| pages_processed.checked_mul(add_ons))
         .ok_or(Error::NumericRange("pages"))?;
+    let query_fields_pages = match (
+        query.requests(QUERY_FIELDS_FEATURE),
+        model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID),
+    ) {
+        (false, _) => 0,
+        (true, true) => pages_processed,
+        (true, false) if query.sends_query_fields => documents,
+        (true, false) => 0,
+    };
     Ok(OcrUsageInfo {
         pages_processed: Some(pages_processed),
         pages_processed_add_on: (add_on_pages > 0).then_some(add_on_pages),
-        pages_processed_query_fields: (pages_processed > 0 && requested(QUERY_FIELDS_FEATURE))
-            .then(|| {
-                if model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID) {
-                    pages_processed
-                } else {
-                    1
-                }
-            }),
+        pages_processed_query_fields: (query_fields_pages > 0).then_some(query_fields_pages),
         ..Default::default()
     })
 }
@@ -753,7 +773,7 @@ fn transform_completed_response(
     model: &str,
     response: AzureDocumentIntelligenceOperation,
     dpi: i64,
-    features: &[String],
+    query: &AnalyzeQuery,
 ) -> Result<LiteLLMOcrResponse, Error> {
     if response.status != Some(OperationStatus::Succeeded) {
         return Err(Error::OperationStatus(
@@ -764,6 +784,8 @@ fn transform_completed_response(
         ));
     }
     let result = response.analyze_result.unwrap_or_default();
+    let documents =
+        i64::try_from(result.documents.len()).map_err(|_| Error::NumericRange("documents"))?;
     let code_unit_width = result
         .string_index_type
         .as_deref()
@@ -798,7 +820,7 @@ fn transform_completed_response(
         content: result.content,
         tables: result.tables,
         key_value_pairs: result.key_value_pairs,
-        usage_info: Some(usage_info(model, pages_processed, features)?),
+        usage_info: Some(usage_info(model, pages_processed, documents, query)?),
         extra_fields: result
             .string_index_type
             .filter(|unit| unit != <&str>::from(StringIndexType::TextElements))
