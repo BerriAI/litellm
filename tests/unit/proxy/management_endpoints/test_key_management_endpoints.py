@@ -178,6 +178,7 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     JWTMappingRow,
 )
 from tests.unit.proxy.rust_auth_stores import (
+    FakeKeyLookupStore,
     FakeTeamStore,
     JwtMapping,
     RustAuthStores,
@@ -2069,6 +2070,7 @@ def _key_generation_prisma_client(
 @pytest.mark.parametrize("rejection", ("project_binding", "persistence", "alias_conflict"))
 async def test_rejected_key_generation_deletes_created_budget_and_default_permission(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
     rejection: str,
 ) -> None:
     prisma_client, budget_table, object_permission_table = _key_generation_prisma_client(
@@ -2077,8 +2079,8 @@ async def test_rejected_key_generation_deletes_created_budget_and_default_permis
     if rejection == "persistence":
         prisma_client.insert_data.side_effect = KeyPersistenceError(status_code=409, detail="Key was retired")
     if rejection == "alias_conflict":
-        prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-            return_value=LiteLLM_VerificationToken(token="existing-token", key_alias="lens-models-race")
+        rust_auth_stores.key_lookup.keys.append(
+            LiteLLM_VerificationToken(token="existing-token", key_alias="lens-models-race")
         )
     monkeypatch.setattr(litellm, "key_generation_settings", None)
     monkeypatch.setattr(
@@ -3551,9 +3553,6 @@ async def test_update_key_by_alias_only(monkeypatch):
     mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
         return_value=[key_in_db]
     )
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=None
-    )
     mock_prisma_client.update_data = AsyncMock(
         return_value={"data": {"max_budget": 50.0}}
     )
@@ -3602,7 +3601,6 @@ async def test_update_key_changed_alias_must_match_key_alias_pattern(monkeypatch
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key_in_db)
     mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key_in_db])
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {"max_budget": 50.0}})
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
     user_api_key_dict = UserAPIKeyAuth(
@@ -3723,9 +3721,6 @@ async def test_update_key_with_key_and_alias_selects_by_key(monkeypatch):
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=key_in_db
-    )
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=None
     )
     mock_prisma_client.update_data = AsyncMock(
         return_value={"data": {"key_alias": "new-name"}}
@@ -4059,9 +4054,6 @@ async def test_check_team_key_limits_no_existing_keys():
     """
     # Mock prisma client
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[]
-    )
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4091,35 +4083,32 @@ async def test_check_team_key_limits_no_existing_keys():
         prisma_client=mock_prisma_client,
     )
 
-    # Verify database was queried
-    mock_prisma_client.db.litellm_verificationtoken.find_many.assert_called_once_with(
-        where={"team_id": "test-team-123"}
-    )
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_with_existing_keys_within_bounds():
+async def test_check_team_key_limits_with_existing_keys_within_bounds(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when team has existing keys but total allocation
     is still within team limits.
     """
     # Create mock existing keys
-    existing_key1 = MagicMock()
+    existing_key1 = LiteLLM_VerificationToken(team_id="test-team-456")
     existing_key1.tpm_limit = 3000
     existing_key1.rpm_limit = 200
+    existing_key1.metadata = {}
 
-    existing_key2 = MagicMock()
+    existing_key2 = LiteLLM_VerificationToken(team_id="test-team-456")
     existing_key2.tpm_limit = 2000
     existing_key2.rpm_limit = 300
+    existing_key2.metadata = {}
 
-    existing_key3 = MagicMock()
+    existing_key3 = LiteLLM_VerificationToken(team_id="test-team-456")
     existing_key3.tpm_limit = None  # Should be ignored in calculation
     existing_key3.rpm_limit = None  # Should be ignored in calculation
+    existing_key3.metadata = {}
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key1, existing_key2, existing_key3]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key1, existing_key2, existing_key3])
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4138,37 +4127,44 @@ async def test_check_team_key_limits_with_existing_keys_within_bounds():
     data = GenerateKeyRequest(
         tpm_limit=4000,
         rpm_limit=400,
+        tpm_limit_type="guaranteed_throughput",
+        rpm_limit_type="guaranteed_throughput",
     )
 
-    # Should not raise any exception
     await _check_team_key_limits(
         team_table=team_table,
         data=data,
         prisma_client=mock_prisma_client,
     )
 
+    with pytest.raises(HTTPException) as refused:
+        await _check_team_key_limits(
+            team_table=team_table,
+            data=data.model_copy(update={"tpm_limit": 5001}),
+            prisma_client=mock_prisma_client,
+        )
+    assert refused.value.status_code == 400
+
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_tpm_overallocation():
+async def test_check_team_key_limits_tpm_overallocation(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when new key would cause TPM overallocation.
     Should raise HTTPException with appropriate error message.
     """
     # Create mock existing keys with high TPM usage
-    existing_key1 = MagicMock()
+    existing_key1 = LiteLLM_VerificationToken(team_id="test-team-789")
     existing_key1.tpm_limit = 6000
     existing_key1.rpm_limit = 100
     existing_key1.metadata = {}
 
-    existing_key2 = MagicMock()
+    existing_key2 = LiteLLM_VerificationToken(team_id="test-team-789")
     existing_key2.tpm_limit = 3000
     existing_key2.rpm_limit = 200
     existing_key2.metadata = {}
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key1, existing_key2]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key1, existing_key2])
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4206,26 +4202,24 @@ async def test_check_team_key_limits_tpm_overallocation():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_rpm_overallocation():
+async def test_check_team_key_limits_rpm_overallocation(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when new key would cause RPM overallocation.
     Should raise HTTPException with appropriate error message.
     """
     # Create mock existing keys with high RPM usage
-    existing_key1 = MagicMock()
+    existing_key1 = LiteLLM_VerificationToken(team_id="test-team-101")
     existing_key1.tpm_limit = 1000
     existing_key1.rpm_limit = 600
     existing_key1.metadata = {}
 
-    existing_key2 = MagicMock()
+    existing_key2 = LiteLLM_VerificationToken(team_id="test-team-101")
     existing_key2.tpm_limit = 2000
     existing_key2.rpm_limit = 300
     existing_key2.metadata = {}
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key1, existing_key2]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key1, existing_key2])
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4263,7 +4257,7 @@ async def test_check_team_key_limits_rpm_overallocation():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_on_update_excludes_self():
+async def test_check_team_key_limits_on_update_excludes_self(rust_auth_stores: RustAuthStores):
     """
     Test that _check_team_key_limits excludes the key being updated from the
     allocated totals. Without this, the key's current limits would be
@@ -4273,23 +4267,21 @@ async def test_check_team_key_limits_on_update_excludes_self():
 
     # The key being updated is returned by find_many with its current limits.
     # In the DB, token is stored as a SHA-256 hash of the raw key.
-    self_key = MagicMock()
+    self_key = LiteLLM_VerificationToken(team_id="test-team-self")
     self_key.token = _ht("sk-self-team-key")
     self_key.tpm_limit = 6000
     self_key.rpm_limit = 600
     self_key.metadata = {}
 
     # Another key in the team
-    other_key = MagicMock()
+    other_key = LiteLLM_VerificationToken(team_id="test-team-self")
     other_key.token = _ht("sk-other-team-key")
     other_key.tpm_limit = 3000
     other_key.rpm_limit = 300
     other_key.metadata = {}
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[self_key, other_key]
-    )
+    rust_auth_stores.key_lookup.keys.extend([self_key, other_key])
 
     team_table = LiteLLM_TeamTableCachedObj(
         team_id="test-team-self",
@@ -4322,20 +4314,18 @@ async def test_check_team_key_limits_on_update_excludes_self():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_no_team_limits():
+async def test_check_team_key_limits_no_team_limits(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when team has no TPM/RPM limits set.
     Should allow any key limits since there are no team constraints.
     """
     # Create mock existing keys
-    existing_key = MagicMock()
+    existing_key = LiteLLM_VerificationToken(team_id="test-team-202")
     existing_key.tpm_limit = 5000
     existing_key.rpm_limit = 500
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key])
 
     # Create team table with no limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4365,20 +4355,18 @@ async def test_check_team_key_limits_no_team_limits():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_no_key_limits():
+async def test_check_team_key_limits_no_key_limits(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when new key has no TPM/RPM limits.
     Should not raise any exceptions since no limits are being allocated.
     """
     # Create mock existing keys
-    existing_key = MagicMock()
+    existing_key = LiteLLM_VerificationToken(team_id="test-team-303")
     existing_key.tpm_limit = 8000
     existing_key.rpm_limit = 800
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key])
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4408,7 +4396,7 @@ async def test_check_team_key_limits_no_key_limits():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_mixed_scenarios():
+async def test_check_team_key_limits_mixed_scenarios(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits with mixed scenarios:
     - Some existing keys have limits, others don't
@@ -4416,22 +4404,20 @@ async def test_check_team_key_limits_mixed_scenarios():
     - Team has only one type of limit
     """
     # Create mock existing keys with mixed limits
-    existing_key1 = MagicMock()
+    existing_key1 = LiteLLM_VerificationToken(team_id="test-team-404")
     existing_key1.tpm_limit = 3000
     existing_key1.rpm_limit = None  # No RPM limit
 
-    existing_key2 = MagicMock()
+    existing_key2 = LiteLLM_VerificationToken(team_id="test-team-404")
     existing_key2.tpm_limit = None  # No TPM limit
     existing_key2.rpm_limit = 400
 
-    existing_key3 = MagicMock()
+    existing_key3 = LiteLLM_VerificationToken(team_id="test-team-404")
     existing_key3.tpm_limit = 2000
     existing_key3.rpm_limit = 300
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key1, existing_key2, existing_key3]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key1, existing_key2, existing_key3])
 
     # Create team table with only TPM limit
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4461,20 +4447,18 @@ async def test_check_team_key_limits_mixed_scenarios():
 
 
 @pytest.mark.asyncio
-async def test_check_team_key_limits_exact_boundary():
+async def test_check_team_key_limits_exact_boundary(rust_auth_stores: RustAuthStores):
     """
     Test _check_team_key_limits when allocation exactly matches team limits.
     Should allow the allocation (boundary case).
     """
     # Create mock existing keys
-    existing_key = MagicMock()
+    existing_key = LiteLLM_VerificationToken(team_id="test-team-505")
     existing_key.tpm_limit = 7000
     existing_key.rpm_limit = 700
 
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[existing_key]
-    )
+    rust_auth_stores.key_lookup.keys.extend([existing_key])
 
     # Create team table with limits
     team_table = LiteLLM_TeamTableCachedObj(
@@ -4892,14 +4876,15 @@ def test_a_key_io_limit_the_team_can_fit_is_accepted(limit: str):  # test-qualit
     ("limit_type", "refused"), [("guaranteed_throughput", True), (None, False)], ids=["guaranteed", "default"]
 )
 async def test_only_a_guaranteed_throughput_key_has_its_io_limits_checked_against_the_team(
-    limit_type: Literal["guaranteed_throughput"] | None, refused: bool
+    limit_type: Literal["guaranteed_throughput"] | None, refused: bool, rust_auth_stores: RustAuthStores
 ):
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[_io_team_key("model_otpm_limit", 700)]
+    team_table: Final = _io_team_table("model_otpm_limit")
+    rust_auth_stores.key_lookup.keys.append(
+        _io_team_key("model_otpm_limit", 700).model_copy(update={"team_id": team_table.team_id})
     )
     check: Final = _check_team_key_limits(
-        team_table=_io_team_table("model_otpm_limit"),
+        team_table=team_table,
         data=GenerateKeyRequest(tpm_limit_type=limit_type, metadata={"model_otpm_limit": {"gpt-4": 400}}),
         prisma_client=prisma_client,
     )
@@ -14695,7 +14680,6 @@ def _policy_existing_team_key() -> LiteLLM_VerificationToken:
 def _setup_update_key_fn_policy_mocks(monkeypatch, existing_key: LiteLLM_VerificationToken) -> AsyncMock:
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key)
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {"max_budget": 50.0, "team_id": "team-a"}})
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
     monkeypatch.setattr(
@@ -21965,9 +21949,6 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=key_in_db
     )
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=None
-    )
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     raw_mock = _access_group_table_mocks(
         monkeypatch, mock_prisma_client, access_groups
@@ -22049,9 +22030,6 @@ async def test_update_key_leaves_access_groups_alone_when_field_is_unset(monkeyp
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=key_in_db
-    )
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=None
     )
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     raw_mock = _access_group_table_mocks(
@@ -22351,9 +22329,6 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=key_in_db
     )
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=None
-    )
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
     mock_prisma_client.db.query_raw = AsyncMock(
@@ -22421,7 +22396,6 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
 
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key_in_db)
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     raw_mock = _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
@@ -23758,9 +23732,8 @@ async def test_key_generation_duplicate_alias_error_precedes_project_ownership(
         _OWNED_PROJECT, [], team_id=_OWNERSHIP_PROJECT_TEAM
     )
     mock_prisma_client: Final = _configure_key_endpoints(monkeypatch, user_api_key_cache)
-    mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(
-        return_value=LiteLLM_VerificationToken(token="existing-token", key_alias=key_alias)
-    )
+    existing: Final = LiteLLM_VerificationToken(token="existing-token", key_alias=key_alias)
+    install_rust_auth_stores(monkeypatch, RustAuthStores(key_lookup=FakeKeyLookupStore(keys=[existing])))
     monkeypatch.setattr(litellm, "default_key_generate_params", None)
 
     with pytest.raises(ProxyException) as error:
@@ -26341,7 +26314,6 @@ async def test_restricted_caller_cannot_widen_scope_on_key_mutation_routes(
     )
     prisma: Final = AsyncMock()
     prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing)
-    prisma.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
