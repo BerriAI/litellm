@@ -2,8 +2,14 @@ import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import { isDecisionEntry } from "@/lib/decisionModels";
 
-const threshold = z.number().min(0).max(1);
-const positiveInteger = z.number().int().positive();
+const threshold = z
+  .number({ error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") })
+  .min(0, { error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") })
+  .max(1, { error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") });
+const positiveInteger = z
+  .number({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") })
+  .int({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") })
+  .positive({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") });
 const modelName = z
   .string()
   .trim()

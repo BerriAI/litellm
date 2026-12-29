@@ -1,13 +1,13 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useState } from "react";
 import { CircleHelp, Info, Plug } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import { useWatch } from "react-hook-form";
+import { type FieldPath, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 
-import { createPassThroughEndpoint } from "./networking";
+import { useCreatePassThroughEndpoint } from "@/app/(dashboard)/hooks/passThrough/useCreatePassThroughEndpoint";
 import NumericalInput from "./shared/numerical_input";
 import KeyValueInput, { type KeyValuePair } from "./key_value_input";
 import QueryParamInput from "./query_param_input";
@@ -17,15 +17,18 @@ import { toast } from "@/lib/toast";
 import PassThroughSecuritySection from "./common_components/PassThroughSecuritySection";
 import PassThroughGuardrailsSection from "./common_components/PassThroughGuardrailsSection";
 import { FormField } from "@/components/shared/form/FormField";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormSubmitButton } from "@/components/shared/form/FormSubmitButton";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Card } from "@/components/ui/card";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
 import i18n from "@/i18n/i18n";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -40,7 +43,7 @@ const passThroughFormSchema = z.object({
   path: z
     .string()
     .min(1, { error: () => i18n.t("addPassThrough.validation.pathRequired") })
-    .regex(/^\//, { error: () => i18n.t("addPassThrough.validation.pathRequired") }),
+    .regex(/^\//, { error: () => i18n.t("addPassThrough.validation.pathMustStartWithSlash") }),
   target: z
     .string()
     .min(1, { error: () => i18n.t("addPassThrough.validation.targetRequired") })
@@ -50,13 +53,47 @@ const passThroughFormSchema = z.object({
   headers: keyValuePairsSchema,
   default_query_params: keyValuePairsSchema.optional(),
   auth: z.boolean(),
-  timeout: z.string().optional(),
-  cost_per_request: z.string().optional(),
+  timeout: z
+    .string()
+    .optional()
+    .refine(
+      (val) => {
+        if (val === undefined || val === "") return true;
+        const parsed = Number(val);
+        return Number.isFinite(parsed) && parsed > 0;
+      },
+      { error: () => i18n.t("addPassThrough.validation.timeoutInvalid") },
+    ),
+  cost_per_request: z
+    .string()
+    .optional()
+    .refine(
+      (val) => {
+        if (val === undefined || val === "") return true;
+        const parsed = Number(val);
+        return Number.isFinite(parsed) && parsed >= 0;
+      },
+      { error: () => i18n.t("addPassThrough.validation.costInvalid") },
+    ),
   display_name: z.string().optional(),
   show_in_model_hub: z.boolean().optional(),
 });
 
 type PassThroughFormValues = z.output<typeof passThroughFormSchema>;
+
+const PASS_THROUGH_SERVER_FIELD_MAP: Readonly<Record<string, FieldPath<PassThroughFormValues>>> = {
+  path: "path",
+  target: "target",
+  methods: "methods",
+  include_subpath: "include_subpath",
+  headers: "headers",
+  default_query_params: "default_query_params",
+  auth: "auth",
+  timeout: "timeout",
+  cost_per_request: "cost_per_request",
+  display_name: "display_name",
+  show_in_model_hub: "show_in_model_hub",
+};
 
 const emptyFormValues = {
   path: "",
@@ -105,9 +142,12 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
 }) => {
   const { t } = useTranslation();
   const [isModalVisible, setIsModalVisible] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
   const [guardrails, setGuardrails] = useState<GuardrailSettings>({});
-  const form = useZodForm(passThroughFormSchema, { defaultValues: emptyFormValues });
+  const form = useZodForm(passThroughFormSchema, {
+    defaultValues: emptyFormValues,
+    mode: "onTouched",
+  });
+  const createEndpoint = useCreatePassThroughEndpoint(accessToken);
 
   const pathValue = useWatch({ control: form.control, name: "path" });
   const targetValue = useWatch({ control: form.control, name: "target" });
@@ -120,39 +160,45 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
     setIsModalVisible(false);
   };
 
-  const addPassThrough = async (values: PassThroughFormValues) => {
-    setIsLoading(true);
-    try {
-      const formValues = {
-        path: values.path,
-        target: values.target,
-        methods: values.methods,
-        include_subpath: values.include_subpath,
-        headers: toRecord(values.headers),
-        default_query_params: optionalRecord(values.default_query_params),
-        auth: values.auth,
-        timeout: values.timeout,
-        cost_per_request: values.cost_per_request,
-        display_name: optionalText(values.display_name ?? ""),
-        show_in_model_hub: values.show_in_model_hub ?? false,
-        ...(Object.keys(guardrails).length > 0 ? { guardrails } : {}),
-      };
+  const addPassThrough = useCallback(
+    async (values: PassThroughFormValues) => {
+      form.clearErrors("root.serverError");
+      try {
+        const formValues = {
+          path: values.path,
+          target: values.target,
+          methods: values.methods,
+          include_subpath: values.include_subpath,
+          headers: toRecord(values.headers),
+          default_query_params: optionalRecord(values.default_query_params),
+          auth: values.auth,
+          timeout: values.timeout,
+          cost_per_request: values.cost_per_request,
+          display_name: optionalText(values.display_name ?? ""),
+          show_in_model_hub: values.show_in_model_hub ?? false,
+          ...(Object.keys(guardrails).length > 0 ? { guardrails } : {}),
+        };
 
-      const response = await createPassThroughEndpoint(accessToken, formValues);
-      const createdEndpoint = response.endpoints[0];
+        const response = await createEndpoint.mutateAsync(formValues);
+        const createdEndpoint = response.endpoints[0];
 
-      setPassThroughItems([...passThroughItems, createdEndpoint]);
+        setPassThroughItems((prev) => [...prev, createdEndpoint]);
 
-      toast.success(t("addPassThrough.toasts.created"));
-      form.reset(emptyFormValues);
-      setGuardrails({});
-      setIsModalVisible(false);
-    } catch (error) {
-      toast.fromError(t("addPassThrough.toasts.createFailed", { error: String(error) }));
-    } finally {
-      setIsLoading(false);
-    }
-  };
+        toast.success(t("addPassThrough.toasts.created"));
+        form.reset(emptyFormValues);
+        setGuardrails({});
+        setIsModalVisible(false);
+      } catch (error) {
+        applyServerErrors(error, form, {
+          fieldMap: PASS_THROUGH_SERVER_FIELD_MAP,
+          fallbackMessage: t("addPassThrough.toasts.createFailed", { error: "" }).replace(/[:：]\s*$/, ""),
+        });
+      }
+    },
+    [createEndpoint, form, guardrails, setPassThroughItems, t],
+  );
+
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, addPassThrough);
 
   return (
     <TooltipProvider>
@@ -175,7 +221,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                 <AlertDescription>{t("addPassThrough.intro.description")}</AlertDescription>
               </Alert>
 
-              <form onSubmit={form.handleSubmit(addPassThrough)} className="space-y-6">
+              <form onSubmit={onSubmit} noValidate className="space-y-6">
                 <Card className="block p-5">
                   <h3 className="mb-2 text-lg font-semibold text-foreground">{t("addPassThrough.route.title")}</h3>
                   <p className="mb-5 text-sm text-muted-foreground">{t("addPassThrough.route.description")}</p>
@@ -186,6 +232,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                       name="path"
                       label={t("addPassThrough.route.pathPrefix")}
                       description={t("addPassThrough.route.pathPrefixExample")}
+                      required
                     >
                       {({ value, onChange, ...field }) => (
                         <Input
@@ -205,6 +252,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                       name="target"
                       label={t("addPassThrough.route.targetUrl")}
                       description={t("addPassThrough.route.targetUrlExample")}
+                      required
                     >
                       {({ value, ...field }) => (
                         <Input {...field} placeholder="https://engine.prod.bria-api.com" value={value ?? ""} />
@@ -327,7 +375,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                     )}
                     description={t("addPassThrough.performance.timeoutDescription")}
                   >
-                    {({ value, onChange, ref: _ref, ...field }) => (
+                    {({ value, onChange, ...field }) => (
                       <NumericalInput
                         {...field}
                         min={1}
@@ -391,7 +439,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                     label={labelWithHint(t("addPassThrough.billing.costLabel"), t("addPassThrough.billing.costHint"))}
                     description={t("addPassThrough.billing.costDescription")}
                   >
-                    {({ value, onChange, ref: _ref, ...field }) => (
+                    {({ value, onChange, ...field }) => (
                       <NumericalInput
                         {...field}
                         min={0}
@@ -406,14 +454,18 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                   </FormField>
                 </Card>
 
+                <FormErrorAlert message={form.formState.errors.root?.serverError?.message} />
+
                 <div className="flex items-center justify-end space-x-3 border-t border-border pt-6">
                   <Button type="button" variant="outline" onClick={handleCancel}>
                     {t("addPassThrough.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isLoading} aria-busy={isLoading}>
-                    {isLoading && <UiLoadingSpinner className="size-4" />}
-                    {isLoading ? t("addPassThrough.creating") : t("addPassThrough.submit")}
-                  </Button>
+                  <FormSubmitButton
+                    isSubmitting={isSubmitting}
+                    submittingLabel={t("addPassThrough.creating")}
+                  >
+                    {t("addPassThrough.submit")}
+                  </FormSubmitButton>
                 </div>
               </form>
             </div>
