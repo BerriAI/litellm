@@ -2764,7 +2764,6 @@ class _HeldCounter(LiteLLMBaseModel):
 
     counter_key: str | None = None
     reserved_cost: float | None = None
-    applied_adjustment: float | None = None
 
 
 class _SocketBudgetHold(LiteLLMBaseModel):
@@ -2777,7 +2776,8 @@ class _SocketBudgetHold(LiteLLMBaseModel):
 
 def _unsettled_hold(reservation: Mapping[str, object] | None, counter_key: str) -> float:
     """What the socket's admission still holds on ``counter_key``. The spend counter carries it until the socket's
-    first started turn settles it, and HTTP never counts a request's own hold against that request"""
+    first turn settles or releases it, which stamps it finalized, and HTTP never counts a request's own hold against
+    that request"""
     if not reservation:
         return 0.0
     try:
@@ -2789,7 +2789,7 @@ def _unsettled_hold(reservation: Mapping[str, object] | None, counter_key: str) 
     return sum(
         entry.reserved_cost if entry.reserved_cost is not None else hold.reserved_cost or 0.0
         for entry in hold.entries
-        if entry.counter_key == counter_key and entry.applied_adjustment is None
+        if entry.counter_key == counter_key
     )
 
 

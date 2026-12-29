@@ -3122,6 +3122,17 @@ async def _relay_that_records(released_while_open: list[object], released: Seque
     released_while_open.extend(released)
 
 
+def _socket_hold(reserved_cost: float, *entries: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "reserved_cost": reserved_cost,
+        "entries": list(entries),
+        "finalized": False,
+        "callback_bound": True,
+        "input_cost": 0.0,
+        "input_tokens": None,
+    }
+
+
 def _spend_log_row(write: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -4407,16 +4418,11 @@ class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize(
         ("counter_spend", "socket_reservation", "admitted"),
         [
-            (1.2, {"reserved_cost": 1.0, "entries": [{"counter_key": "end_user:eu-held"}]}, True),
-            (1.4, {"reserved_cost": 1.0, "entries": [{"counter_key": "end_user:eu-held", "reserved_cost": 0.6}]}, True),
-            (2.5, {"reserved_cost": 1.0, "entries": [{"counter_key": "end_user:eu-held"}]}, False),
-            (1.2, {"reserved_cost": 1.0, "finalized": True, "entries": [{"counter_key": "end_user:eu-held"}]}, False),
-            (
-                1.2,
-                {"reserved_cost": 1.0, "entries": [{"counter_key": "end_user:eu-held", "applied_adjustment": -0.9}]},
-                False,
-            ),
-            (1.2, {"reserved_cost": 1.0, "entries": [{"counter_key": "end_user:eu-other"}]}, False),
+            (1.2, _socket_hold(1.0, {"counter_key": "end_user:eu-held", "applied_adjustment": 0.0}), True),
+            (1.4, _socket_hold(1.0, {"counter_key": "end_user:eu-held", "reserved_cost": 0.6}), True),
+            (2.5, _socket_hold(1.0, {"counter_key": "end_user:eu-held", "applied_adjustment": 0.0}), False),
+            (1.2, {**_socket_hold(1.0, {"counter_key": "end_user:eu-held"}), "finalized": True}, False),
+            (1.2, _socket_hold(1.0, {"counter_key": "end_user:eu-other"}), False),
             (1.2, None, False),
         ],
     )
