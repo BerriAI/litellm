@@ -1,6 +1,13 @@
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
-import { skipToken, useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseQueryOptions,
+} from "@tanstack/react-query";
 import { OnChangeFn, PaginationState, RowSelectionState } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -35,21 +42,27 @@ const MAX_CONCURRENT_HEALTH_CHECKS = 10;
 const NO_STATUSES: HealthStatusMap = {};
 const STORED_CHECK_UNKNOWN = "";
 const HEALTH_STATUSES_KEY = ["modelHealthStatuses"];
+const HEALTH_STATUSES_QUERY = {
+  queryKey: HEALTH_STATUSES_KEY,
+  queryFn: skipToken,
+  gcTime: Infinity,
+  structuralSharing: false,
+} satisfies UseQueryOptions<HealthStatusMap>;
 const LIST_MODELS_KEY = ["modelHealthStatuses", "listModels"];
 
 const useModelHealthStatuses = () => {
   const queryClient = useQueryClient();
-  const { data = NO_STATUSES } = useQuery<HealthStatusMap>({
-    queryKey: HEALTH_STATUSES_KEY,
-    queryFn: skipToken,
-    gcTime: Infinity,
-  });
+  const { data = NO_STATUSES } = useQuery<HealthStatusMap>(HEALTH_STATUSES_QUERY);
   const setStatuses = useCallback(
     (update: (prev: HealthStatusMap) => HealthStatusMap) =>
       queryClient.setQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY, (prev) => update(prev ?? NO_STATUSES)),
     [queryClient],
   );
-  return [data, setStatuses] as const;
+  const getStatuses = useCallback(
+    () => queryClient.getQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY) ?? NO_STATUSES,
+    [queryClient],
+  );
+  return [data, setStatuses, getStatuses] as const;
 };
 
 const STATUS_TO_ERROR: Record<string, string> = {
@@ -169,6 +182,8 @@ const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
   replacedStoredCheck: current?.replacedStoredCheck ?? current?.lastCheck ?? STORED_CHECK_UNKNOWN,
 });
 
+const isAnyLoading = (statuses: HealthStatusMap): boolean => Object.values(statuses).some((status) => status.loading);
+
 const checkTime = (checkedAt: string): number => Date.parse(checkedAt) || 0;
 
 const knownStoredCheckTime = (current: HealthStatus): number =>
@@ -216,8 +231,13 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const [modelHealthStatuses, setModelHealthStatuses] = useModelHealthStatuses();
-  const { mutateAsync: listAllModels } = useMutation({ mutationKey: LIST_MODELS_KEY, mutationFn: fetchAllModelIds });
+  const queryClient = useQueryClient();
+  const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useModelHealthStatuses();
+  const { mutateAsync: listAllModels } = useMutation({
+    mutationKey: LIST_MODELS_KEY,
+    mutationFn: fetchAllModelIds,
+    networkMode: "always",
+  });
   const isListingModels = useIsMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [errorModalVisible, setErrorModalVisible] = useState(false);
@@ -268,10 +288,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             if (!rawCheck) return;
             const checkData = rawCheck as LatestHealthCheck;
 
-            // Key is model_id from the backend (guaranteed by DB schema)
-            const modelExists = modelData.data.some((m: any) => m.model_info?.id === modelId);
-            if (!modelExists) return;
-
             const fullError = checkData.error_message || undefined;
 
             healthStatusMap[modelId] = {
@@ -305,7 +321,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
-      if (!accessToken) return;
+      if (!accessToken || getModelHealthStatuses()[modelId]?.loading) return;
 
       setModelHealthStatuses((prev) => ({
         ...prev,
@@ -390,7 +406,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         }));
       }
     },
-    [accessToken, setModelHealthStatuses],
+    [accessToken, setModelHealthStatuses, getModelHealthStatuses],
   );
 
   const selectedModelIds = useMemo(
@@ -399,6 +415,9 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   );
 
   const runAllHealthChecks = async () => {
+    const isAlreadyListing = queryClient.isMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
+    if (isAlreadyListing || isAnyLoading(getModelHealthStatuses())) return;
+
     const hasSelection = selectedModelIds.length > 0;
     const modelsToCheck = hasSelection ? selectedModelIds : await listAllModels().catch(() => []);
 
@@ -564,7 +583,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   );
 
   const isPartialSelection = selectedModelIds.length > 0 && selectedModelIds.length < rowCount;
-  const anyCheckRunning = isListingModels || Object.values(modelHealthStatuses).some((status) => status.loading);
+  const anyCheckRunning = isListingModels || isAnyLoading(modelHealthStatuses);
 
   return (
     <div>

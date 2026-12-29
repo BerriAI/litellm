@@ -1,8 +1,8 @@
 /* @vitest-environment jsdom */
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PaginationState } from "@tanstack/react-table";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -300,6 +300,51 @@ describe("HealthCheckComponent", () => {
       });
     });
 
+    it.each([
+      ["the full run button", "run-health-checks", 2],
+      ["a row button", "run-health-check-btn", 1],
+    ])("checks each model once when %s is clicked twice at once", async (_name, testId, expectedChecks) => {
+      mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 });
+      const [button] = screen.getAllByTestId(testId);
+
+      await act(async () => {
+        fireEvent.click(button);
+        fireEvent.click(button);
+      });
+
+      await waitFor(() => expect(screen.getAllByTestId(testId)[0]).toBeDisabled());
+      expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledTimes(expectedChecks);
+    });
+
+    it("checks each selected model once when the run button is clicked twice at once", async () => {
+      mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 });
+      await userEvent.setup().click(screen.getByTestId("datatable-select-row-id-beta"));
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("run-health-checks"));
+        fireEvent.click(screen.getByTestId("run-health-checks"));
+      });
+
+      expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledTimes(1);
+    });
+
+    it("lets the model list request fail while the browser is offline instead of waiting", async () => {
+      const fetchAllModelIds = vi.fn().mockRejectedValue(new Error("offline"));
+      const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+      await renderHealthCheck(props);
+      onlineManager.setOnline(false);
+
+      try {
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+        expect(fetchAllModelIds).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
+      } finally {
+        onlineManager.setOnline(true);
+      }
+    });
+
     it("can be run again after the model list fails to load", async () => {
       const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(bothIds);
       const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
@@ -459,6 +504,24 @@ describe("HealthCheckComponent", () => {
       await act(async () => {
         await new Promise((r) => setTimeout(r, 20));
       });
+
+      expect(screen.getByText("unhealthy")).toBeInTheDocument();
+    });
+
+    it("keeps a failed check of a model on another page over its older stored one", async () => {
+      const queryClient = new QueryClient();
+      const props = { allModelsOnProxy: bothIds, rowCount: 2 };
+      mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": storedHealthy } });
+      mockIndividualModelHealthCheckCall.mockRejectedValue(new Error("network down"));
+      const firstPage = await renderHealthCheck(
+        { ...props, modelData: { data: [makeModel("id-alpha")] } },
+        queryClient,
+      );
+      await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+      await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
+      firstPage.unmount();
+
+      await renderHealthCheck({ ...props, modelData: { data: [makeModel("id-beta")] } }, queryClient);
 
       expect(screen.getByText("unhealthy")).toBeInTheDocument();
     });
