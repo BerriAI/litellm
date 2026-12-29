@@ -3784,8 +3784,15 @@ class _ReasoningEffortPromptManager(_InPlaceExtraBodyPromptManager):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
-async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effort(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+@pytest.mark.parametrize(
+    ("callers_effort", "sent_effort"), [(None, "low"), ("high", "high")], ids=["template_only", "caller_wins"]
+)
+async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effort_unless_the_caller_set_one(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    callers_effort: str | None,
+    sent_effort: str,
 ) -> None:
     route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
     prompt_manager: Final = _ReasoningEffortPromptManager()
@@ -3797,6 +3804,7 @@ async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effor
         "api_key": "<API_KEY>",
         "api_base": "https://mcp-rounds.example.com/v1",
         "prompt_id": "extra-body-template",
+        **({"reasoning_effort": callers_effort} if callers_effort is not None else {}),
     }
 
     with _echo_tool_served("PING"):
@@ -3806,8 +3814,69 @@ async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effor
             litellm.responses(**request)
 
     sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
-    assert [(body.get("reasoning") or {}).get("effort") for body in sent_bodies] == ["low", "low"]
+    assert [(body.get("reasoning") or {}).get("effort") for body in sent_bodies] == [sent_effort, sent_effort]
     assert prompt_manager.runs == ["render"]
+
+
+def _chat_model_that_calls_echo_once(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    answered: Final = any(message["role"] == "tool" for message in body["messages"])
+    message: Final = (
+        {"role": "assistant", "content": "ECHO:PING"}
+        if answered
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_echo",
+                    "type": "function",
+                    "function": {"name": body["tools"][0]["function"]["name"], "arguments": '{"value": "PING"}'},
+                }
+            ],
+        }
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": "chat-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if answered else "tool_calls"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_every_chat_bridged_gateway_mcp_round_sends_an_allowed_template_reasoning_effort(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post("https://llm.test/v1/chat/completions").mock(
+        side_effect=_chat_model_that_calls_echo_once
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_ReasoningEffortPromptManager()])
+    request: Final = {
+        "model": "custom_openai/fake",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://llm.test/v1",
+        "prompt_id": "extra-body-template",
+        "allowed_openai_params": ["reasoning_effort"],
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert [json.loads(call.request.content).get("reasoning_effort") for call in route.calls] == ["low", "low"]
 
 
 @pytest.mark.asyncio

@@ -792,7 +792,7 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
 _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY: Final = _RESPONSES_REQUEST_FIELDS.difference(
     ("tools", "tool_choice", "reasoning", "stream")
-).union(("reasoning_effort",))
+)
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
@@ -1020,6 +1020,15 @@ def _with_prompt_values(
     if prompt_values is None:
         raise TypeError(f"The prompt manager set an {field_name} that is not a JSON object")
     return {**(callers or {}), **prompt_values}
+
+
+def _template_reasoning_effort_for_tool_rounds(
+    prompt_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    template_effort: Final = prompt_params.get("reasoning_effort")
+    if template_effort is None or request_kwargs.get("reasoning_effort") is not None:
+        return MappingProxyType({})
+    return MappingProxyType({"reasoning_effort": template_effort})
 
 
 def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
@@ -1932,6 +1941,7 @@ def _responses_try_dispatch_mcp_gateway(
     extra_body: Mapping[str, object] | None,
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
+    allowed_openai_params: list[str] | None,
     kwargs: dict[str, object],
     _is_async: bool,
     skip_mcp_handler: bool,
@@ -1966,6 +1976,7 @@ def _responses_try_dispatch_mcp_gateway(
         "extra_query": extra_query,
         "extra_body": extra_body,
         "custom_llm_provider": custom_llm_provider,
+        **({"allowed_openai_params": allowed_openai_params} if allowed_openai_params is not None else {}),
         **kwargs,
     }
     if _is_async:
@@ -2186,6 +2197,7 @@ def responses(
         tool_round_kwargs: Final = {
             **{key: value for key, value in kwargs.items() if key != "prompt_id"},
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
+            **_template_reasoning_effort_for_tool_rounds(prompt_params, kwargs),
         }
         tool_round_reasoning: Final = cast(  # cast-ok: a prompt manager's reasoning arrives as a plain dict
             Reasoning | None, prompt_params.get("reasoning", reasoning)
@@ -2293,6 +2305,7 @@ def responses(
             extra_body=request_extra_body,
             timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
+            allowed_openai_params=allowed_openai_params,
             kwargs=tool_round_kwargs,
             _is_async=_is_async,
             skip_mcp_handler=bool(skip_mcp_handler),
