@@ -25,6 +25,7 @@ const teamColumns = (t: TFunction): ColumnDef<Team>[] => [
   {
     id: "team",
     header: t("modelsAndEndpoints.accessGroupUsageSheet.columns.team"),
+    size: 320,
     cell: ({ row: { original: team } }) => (
       <IdentityCell
         title={team.team_alias || team.team_id}
@@ -39,6 +40,7 @@ const keyColumns = (t: TFunction, teamAliases: ReadonlyMap<string, string>): Col
   {
     id: "key",
     header: t("modelsAndEndpoints.accessGroupUsageSheet.columns.key"),
+    size: 260,
     cell: ({ row: { original: key } }) => {
       const { tone, label, tooltip } = getKeyStatus(key, t);
       return (
@@ -54,6 +56,7 @@ const keyColumns = (t: TFunction, teamAliases: ReadonlyMap<string, string>): Col
   {
     id: "team",
     header: t("modelsAndEndpoints.accessGroupUsageSheet.columns.team"),
+    size: 170,
     cell: ({ row: { original: key } }) =>
       key.team_id ? (
         <IdentityCell title={teamAliases.get(key.team_id) || key.team_id} href={teamDetailHref(key.team_id)} />
@@ -64,12 +67,13 @@ const keyColumns = (t: TFunction, teamAliases: ReadonlyMap<string, string>): Col
   {
     id: "owner",
     header: t("modelsAndEndpoints.accessGroupUsageSheet.columns.owner"),
+    size: 170,
     cell: ({ row: { original: key } }) => (
       <UserPopoverCell
         userAlias={key.user?.user_alias ?? null}
         userEmail={key.user?.user_email ?? null}
         userId={key.user_id}
-        width={180}
+        width={170}
       />
     ),
   },
@@ -138,6 +142,7 @@ function AccessGroupUsage({ accessGroup, tab, onTabChange }: AccessGroupUsagePro
             pagination={teamPage}
             onPaginationChange={setTeamPage}
             rowCount={teamList?.total ?? 0}
+            enableColumnResizing
             size="compact"
           />
         </TabsContent>
@@ -155,6 +160,7 @@ function AccessGroupUsage({ accessGroup, tab, onTabChange }: AccessGroupUsagePro
             pagination={keyPage}
             onPaginationChange={setKeyPage}
             rowCount={keyList?.total_count ?? 0}
+            enableColumnResizing
             size="compact"
           />
         </TabsContent>
