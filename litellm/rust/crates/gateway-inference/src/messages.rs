@@ -60,21 +60,19 @@ pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "additional_drop_params"
 pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage";
 
 pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
-    if let Ok(JsonObject(body)) = &body {
+    let body = body.map(|JsonObject(mut body)| {
+        if let Some(Value::Object(metadata)) = body.get_mut("metadata") {
+            record::name_session(&call.headers, metadata);
+        }
         let max_base64_length = call.gateway.max_base64_length_for_logging;
         record::write(|entries| {
             entries
                 .logged_request
-                .record_request_body(body, max_base64_length)
+                .record_request_body(&body, max_base64_length)
         });
-        if let Some(Value::Object(metadata)) = body.get("metadata") {
-            record::name_session(&call.headers, metadata);
-        }
-    }
-    serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        MessagesAttempt::new(&call, body)
-    })
-    .await
+        body
+    });
+    serve::run(&call, body, |body| MessagesAttempt::new(&call, body)).await
 }
 
 /// Where a Messages stream names its model: the `message_start` event, the first one that is
