@@ -823,15 +823,12 @@ class _FakeTxContext:
         return False
 
 
-def _organization_table_at_write(
-    prisma: AsyncMock, metadata_when_read: Mapping[str, object] | None, metadata_at_write: Mapping[str, object] | None
-) -> SimpleNamespace:
-    """The organization table inside the transaction that writes, where the row may have changed since it was read."""
+def _locked_organization(
+    metadata_when_read: Mapping[str, object] | None, metadata_at_write: Mapping[str, object] | None
+) -> AsyncMock:
+    """The row lock of the transaction that writes, where the metadata may have changed since it was read."""
     current: Final = metadata_when_read if metadata_at_write is None else metadata_at_write
-    return SimpleNamespace(
-        find_unique=AsyncMock(return_value=SimpleNamespace(metadata=current)),
-        update=prisma.db.litellm_organizationtable.update,
-    )
+    return AsyncMock(return_value=[{"metadata": json.dumps(dict(current or {}))}])
 
 
 async def _run_update_organization_v2(
@@ -869,10 +866,8 @@ async def _run_update_organization_v2(
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock()
 
     tx = MagicMock()
-    tx.query_raw = AsyncMock()
-    tx.litellm_organizationtable = _organization_table_at_write(
-        mock_prisma_client, existing_metadata, metadata_at_write
-    )
+    tx.query_raw = _locked_organization(existing_metadata, metadata_at_write)
+    tx.litellm_organizationtable = mock_prisma_client.db.litellm_organizationtable
     tx.litellm_budgettable = mock_prisma_client.db.litellm_budgettable
     tx.litellm_objectpermissiontable.upsert = AsyncMock()
     mock_prisma_client.db.tx = MagicMock(return_value=_FakeTxContext(tx))
@@ -1214,10 +1209,8 @@ async def _run_legacy_update_organization(
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
     mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
     tx: Final = SimpleNamespace(
-        query_raw=AsyncMock(),
-        litellm_organizationtable=_organization_table_at_write(
-            mock_prisma_client, existing_metadata, metadata_at_write
-        ),
+        query_raw=_locked_organization(existing_metadata, metadata_at_write),
+        litellm_organizationtable=mock_prisma_client.db.litellm_organizationtable,
     )
     mock_prisma_client.db.tx = MagicMock(return_value=_FakeTxContext(tx))
 
@@ -3238,49 +3231,43 @@ async def test_an_org_admin_still_saves_metadata_that_leaves_the_s3_destination_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["legacy", "v2"])
-@pytest.mark.parametrize("logging_at_write", [[_OTHER_ORG_S3_ENTRY], []], ids=["changed", "removed"])
-async def test_an_org_admins_save_is_refused_when_the_destination_changed_after_it_was_checked(
-    monkeypatch: pytest.MonkeyPatch, route: str, logging_at_write: list[object]
-) -> None:
-    from litellm.proxy import proxy_server
-
-    with pytest.raises(HTTPException) as refused:
-        await _save_org_metadata(
-            monkeypatch,
-            route,
-            stored={"cost_center": "cc-1", "logging": [_ORG_S3_ENTRY]},
-            sent={"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]},
-            caller_role=LitellmUserRoles.INTERNAL_USER,
-            stored_at_write={"cost_center": "cc-1", "logging": logging_at_write},
-        )
-    assert refused.value.status_code == 409
-    proxy_server.prisma_client.db.litellm_organizationtable.update.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["legacy", "v2"])
 @pytest.mark.parametrize(
-    "caller_role, stored_at_write",
+    "caller_role, stored_at_write, saved",
     [
-        (LitellmUserRoles.INTERNAL_USER, {"cost_center": "cc-3", "logging": [_ORG_S3_ENTRY]}),
-        (LitellmUserRoles.PROXY_ADMIN, {"cost_center": "cc-1", "logging": [_OTHER_ORG_S3_ENTRY]}),
+        *(
+            (LitellmUserRoles.INTERNAL_USER, {"cost_center": "cc-1", **logging}, {"cost_center": "cc-2", **logging})
+            for logging in ({"logging": [_OTHER_ORG_S3_ENTRY]}, {"logging": []}, {})
+        ),
+        (
+            LitellmUserRoles.INTERNAL_USER,
+            {"cost_center": "cc-3", "logging": [_ORG_S3_ENTRY]},
+            {"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]},
+        ),
+        (
+            LitellmUserRoles.PROXY_ADMIN,
+            {"cost_center": "cc-1", "logging": [_OTHER_ORG_S3_ENTRY]},
+            {"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]},
+        ),
     ],
-    ids=["org-admin-after-another-edit", "proxy-admin-after-a-destination-change"],
+    ids=["changed", "emptied", "removed", "unchanged", "saved-by-a-proxy-admin"],
 )
-async def test_other_concurrent_org_saves_still_go_through(
-    monkeypatch: pytest.MonkeyPatch, route: str, caller_role: LitellmUserRoles, stored_at_write: dict[str, object]
+async def test_an_org_admins_save_keeps_the_destination_the_org_has_when_it_is_written(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    caller_role: LitellmUserRoles,
+    stored_at_write: dict[str, object],
+    saved: dict[str, object],
 ) -> None:
-    sent: Final = {"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]}
     prisma: Final = await _save_org_metadata(
         monkeypatch,
         route,
         stored={"cost_center": "cc-1", "logging": [_ORG_S3_ENTRY]},
-        sent=sent,
+        sent={"cost_center": "cc-2", "logging": [_ORG_S3_ENTRY]},
         caller_role=caller_role,
         stored_at_write=stored_at_write,
     )
     write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
-    assert json.loads(write["metadata"]) == sent
+    assert json.loads(write["metadata"]) == saved
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import json
 import math
 
 """
@@ -29,7 +30,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Json, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -229,8 +230,6 @@ class _BudgetTxClient(Protocol):
 
 
 class _OrganizationTxClient(Protocol):
-    async def find_unique(self, *, where: Mapping[str, object]) -> "PrismaOrganizationTable | None": ...
-
     async def update(
         self,
         *,
@@ -801,44 +800,62 @@ def _require_proxy_admin_for_s3_destination(caller: UserAPIKeyAuth, *, stored: o
     )
 
 
-_ORGANIZATION_ROW_LOCK_SQL: Final = (
-    'SELECT 1 AS locked FROM "LiteLLM_OrganizationTable" WHERE organization_id = $1 FOR NO KEY UPDATE'
+class _LockedOrganization(TypedDict):
+    metadata: ReadOnly[Json[object]]
+
+
+_LOCKED_ORGANIZATIONS: Final = TypeAdapter(tuple[_LockedOrganization, ...])
+_LOCK_ORGANIZATION_SQL: Final = (
+    'SELECT metadata::text AS metadata FROM "LiteLLM_OrganizationTable" WHERE organization_id = $1 FOR NO KEY UPDATE'
 )
 _ORGANIZATION_UPDATE_INCLUDE: Final = MappingProxyType({"members": True, "teams": True, "litellm_budget_table": True})
 
 
-async def _recheck_s3_destination_locked(tx: _TransactionTables, organization_id: str, saved: object) -> None:
-    """A save that may not change the destination was checked against a row read before `tx`, so a proxy admin may
-    have changed it since. The row stays locked until `tx` ends."""
-    await tx.query_raw(_ORGANIZATION_ROW_LOCK_SQL, organization_id)
-    current: Final = await tx.litellm_organizationtable.find_unique(where={"organization_id": organization_id})
-    if current is None or usable_org_s3_entry(current.metadata) == usable_org_s3_entry(saved):
-        return
-    raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail={
-            "error": "The organization's S3 logging destination changed during this update. "
-            "Reload the organization and try again."
-        },
-    )
+def _may_undo_s3_destination_change(caller: UserAPIKeyAuth, saved_metadata: object) -> bool:
+    return saved_metadata is not None and caller.user_role != LitellmUserRoles.PROXY_ADMIN
+
+
+async def _keep_current_s3_destination(
+    tx: _TransactionTables,
+    caller: UserAPIKeyAuth,
+    organization_id: str,
+    saved_metadata: object,
+    write: Mapping[str, object],
+) -> Mapping[str, object]:
+    """The caller's save was checked against a row read before `tx`. If a proxy admin has changed the destination
+    since, the save keeps the new one. The row stays locked until `tx` ends."""
+    if not _may_undo_s3_destination_change(caller, saved_metadata):
+        return write
+    locked: Final = _LOCKED_ORGANIZATIONS.validate_python(await tx.query_raw(_LOCK_ORGANIZATION_SQL, organization_id))
+    if not locked or usable_org_s3_entry(locked[0]["metadata"]) == usable_org_s3_entry(saved_metadata):
+        return write
+    current: Final = string_keyed(locked[0]["metadata"])
+    others: Final = {name: value for name, value in string_keyed(saved_metadata).items() if name != "logging"}
+    return {
+        **write,
+        "metadata": json.dumps({**others, "logging": current["logging"]} if "logging" in current else others),
+    }
 
 
 async def _write_organization_row(
     prisma_client: PrismaClient,
+    caller: UserAPIKeyAuth,
     organization_id: str,
-    data: Mapping[str, object],
-    *,
-    metadata_to_recheck: Mapping[str, object] | None,
+    saved_metadata: object,
+    write: Mapping[str, object],
 ) -> "PrismaOrganizationTable | None":
     by_id: Final[_OrganizationIdFilter] = {"organization_id": organization_id}
-    if metadata_to_recheck is None:
+    if not _may_undo_s3_destination_change(caller, saved_metadata):
         return await _table(OrganizationRepository(prisma_client)).update(
-            where=by_id, data=data, include=_ORGANIZATION_UPDATE_INCLUDE
+            where=by_id, data=write, include=_ORGANIZATION_UPDATE_INCLUDE
         )
     tx_manager: Final[_TransactionManager] = prisma_client.db.tx()
     async with tx_manager as tx:
-        await _recheck_s3_destination_locked(tx, organization_id, metadata_to_recheck)
-        return await tx.litellm_organizationtable.update(where=by_id, data=data, include=_ORGANIZATION_UPDATE_INCLUDE)
+        return await tx.litellm_organizationtable.update(
+            where=by_id,
+            data=await _keep_current_s3_destination(tx, caller, organization_id, saved_metadata, write),
+            include=_ORGANIZATION_UPDATE_INCLUDE,
+        )
 
 
 @router.patch(
@@ -910,9 +927,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
     _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata)
-    saved_metadata: Final = update_dictionary({**string_keyed(existing_organization_row.metadata)}, data.metadata or {})
     _require_proxy_admin_for_s3_destination(
-        user_api_key_dict, stored=existing_organization_row.metadata, saved=saved_metadata
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=update_dictionary({**string_keyed(existing_organization_row.metadata)}, data.metadata or {}),
     )
 
     reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
@@ -962,14 +980,12 @@ async def update_organization(
     if reassigned_budget_id is not None:
         updated_organization_row["budget_id"] = reassigned_budget_id
 
-    writes_metadata: Final = "metadata" in updated_organization_row
     response: Final = await _write_organization_row(
         prisma_client,
+        user_api_key_dict,
         data.organization_id,
+        updated_organization_row_json.get("metadata"),
         updated_organization_row,
-        metadata_to_recheck=(
-            saved_metadata if writes_metadata and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN else None
-        ),
     )
 
     if data.spend is not None:
@@ -1177,11 +1193,11 @@ async def update_organization_v2(
                 where={"budget_id": existing_organization_row.budget_id},
                 data=budget_write_data,
             )
-        if "metadata" in present_fields and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            await _recheck_s3_destination_locked(tx, organization_id, data.metadata)
         response: Final = await tx.litellm_organizationtable.update(
             where={"organization_id": organization_id},
-            data=organization_write_data,
+            data=await _keep_current_s3_destination(
+                tx, user_api_key_dict, organization_id, org_column_updates.get("metadata"), organization_write_data
+            ),
             include=_ORGANIZATION_UPDATE_INCLUDE,
         )
 

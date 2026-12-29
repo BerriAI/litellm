@@ -810,9 +810,12 @@ def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route
 
 
 @pytest.mark.parametrize("route", ("/organization/update", "/v2/organization/*"))
-def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(rig: Rig, route: str) -> None:
+@pytest.mark.parametrize("buckets", (("another-bucket",), ()), ids=("changed", "removed"))
+def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(
+    rig: Rig, route: str, buckets: tuple[str, ...]
+) -> None:
     first: Final = _s3_entry("org-bucket")
-    changed: Final[dict[str, JsonValue]] = {"cost_center": "cc-1", "logging": [_s3_entry("another-bucket")]}
+    meanwhile: Final[dict[str, JsonValue]] = {"logging": [_s3_entry(bucket) for bucket in buckets]}
     with rig.proxy.scenario() as scenario:
         org: Final = scenario.organization(metadata={"cost_center": "cc-1", "logging": [first]})
         org_admin: Final = scenario.key(user_id=scenario.org_member(org, "org_admin"), allowed_routes=[route])
@@ -821,7 +824,7 @@ def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(ri
                 (holder,) = uncommitted.execute(
                     'UPDATE "LiteLLM_OrganizationTable" SET metadata = %s WHERE organization_id = %s '
                     "RETURNING pg_backend_pid()::text",
-                    (Jsonb(changed), org),
+                    (Jsonb({"cost_center": "cc-1", **meanwhile}), org),
                 ).fetchall()[0]
                 save: Final = saver.submit(
                     _save_metadata, rig, route, org, {"cost_center": "cc-2", "logging": [first]}, org_admin
@@ -835,9 +838,9 @@ def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(ri
                     lambda rows: rows[0]["waiting"] == 1,
                 )
             status, answer = save.result()
-        assert (status, "Reload the organization" in answer) == (409, True), answer
-        assert rig.proxy.get("/organization/info", {"organization_id": org})["metadata"] == changed
-        assert _save_metadata(rig, route, org, {**changed, "cost_center": "cc-2"}, org_admin)[0] == 200
+        assert status == 200, answer
+        stored: Final = rig.proxy.get("/organization/info", {"organization_id": org})["metadata"]
+        assert stored == {"cost_center": "cc-2", **meanwhile}
 
 
 @pytest.mark.parametrize("organization_from", ("key", "team"))
