@@ -91,7 +91,9 @@ def test_signing_in_to_the_dashboard_sends_no_expiry_alert_for_the_session_key(
                 {"team_id": "litellm-dashboard", "user_id": owner, "due": True}
             ]
 
-            after_login: Final = _new_key_is_alerted(scenario, mailbox, owner, owner_email, scenario.team())
+            team_id: Final = scenario.team()
+            scenario.key(user_id=owner, duration="12h", team_id=team_id, blocked=True)
+            after_login: Final = _new_key_is_alerted(scenario, mailbox, owner, owner_email, team_id)
             one_scan_later: Final = _new_key_is_alerted(scenario, mailbox, owner, owner_email)
 
             assert _keys_alerted(mailbox, owner_email) == [before_login, after_login, one_scan_later]
