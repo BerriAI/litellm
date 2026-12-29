@@ -2176,6 +2176,7 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
     rpm_limit: int | None = Field(default=None, ge=0)
     tpd_limit: int | None = None
     max_budget: float | None = None
+    max_budget_ceiling:  float | None = None
     soft_budget: float | None = None
     models: list | None = None
     blocked: bool | None = None

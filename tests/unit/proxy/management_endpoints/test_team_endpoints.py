@@ -21597,3 +21597,105 @@ async def test_team_routes_hide_secret_manager_credentials(call_route: Callable[
     serialized: Final = json.dumps(jsonable_encoder(response))
     assert "stored-secret" not in serialized
     assert '"aws_region_name": "us-gov-west-1"' in serialized
+
+
+def test_team_max_budget_ceiling_allows_team_admin_raise_within_ceiling():
+    from litellm.proxy._types import LitellmUserRoles, UpdateTeamRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _check_team_budget_update_authority,
+    )
+
+    data = UpdateTeamRequest(team_id="team-1", max_budget=400.0)
+    user = UserAPIKeyAuth(user_id="team-admin-1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    guard = _check_team_budget_update_authority(
+        data=data,
+        user_api_key_dict=user,
+        existing_team_max_budget=100.0,
+        existing_team_organization_id=None,
+        may_raise=True,
+        existing_team_max_budget_ceiling=500.0,
+    )
+    assert guard is not None
+
+
+def test_team_max_budget_ceiling_blocks_team_admin_raise_above_ceiling():
+    from fastapi import HTTPException
+    import pytest as _pytest
+    from litellm.proxy._types import LitellmUserRoles, UpdateTeamRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _check_team_budget_update_authority,
+    )
+
+    data = UpdateTeamRequest(team_id="team-1", max_budget=600.0)
+    user = UserAPIKeyAuth(user_id="team-admin-1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    with _pytest.raises(HTTPException) as exc_info:
+        _check_team_budget_update_authority(
+            data=data,
+            user_api_key_dict=user,
+            existing_team_max_budget=100.0,
+            existing_team_organization_id=None,
+            may_raise=True,
+            existing_team_max_budget_ceiling=500.0,
+        )
+    assert "max_budget_ceiling" in str(exc_info.value)
+
+
+def test_team_max_budget_ceiling_enforced_when_existing_max_budget_is_none():
+    from fastapi import HTTPException
+    import pytest as _pytest
+    from litellm.proxy._types import LitellmUserRoles, UpdateTeamRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _check_team_budget_update_authority,
+    )
+
+    data = UpdateTeamRequest(team_id="team-1", max_budget=550.0)
+    user = UserAPIKeyAuth(user_id="team-admin-1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    with _pytest.raises(HTTPException) as exc_info:
+        _check_team_budget_update_authority(
+            data=data,
+            user_api_key_dict=user,
+            existing_team_max_budget=None,
+            existing_team_organization_id=None,
+            may_raise=True,
+            existing_team_max_budget_ceiling=500.0,
+        )
+    assert exc_info.value.status_code == 403
+
+
+def test_team_max_budget_ceiling_allows_proxy_admin_above_ceiling():
+    from litellm.proxy._types import LitellmUserRoles, UpdateTeamRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _check_team_budget_update_authority,
+    )
+
+    data = UpdateTeamRequest(team_id="team-1", max_budget=900.0)
+    proxy_admin = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    guard = _check_team_budget_update_authority(
+        data=data,
+        user_api_key_dict=proxy_admin,
+        existing_team_max_budget=100.0,
+        existing_team_organization_id=None,
+        may_raise=False,
+        existing_team_max_budget_ceiling=500.0,
+    )
+    assert guard is None
+
+
+def test_team_max_budget_ceiling_rejected_on_new_team_for_non_proxy_admin():
+    import asyncio
+    from fastapi import HTTPException
+    import pytest as _pytest
+    from litellm.proxy._types import LitellmUserRoles, NewTeamRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    data = NewTeamRequest(team_alias="test-team", max_budget=100.0, max_budget_ceiling=500.0)
+    non_admin = UserAPIKeyAuth(user_id="user-1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    with _pytest.raises(Exception) as exc_info:
+        asyncio.run(new_team(data=data, http_request=None, user_api_key_dict=non_admin))
+    assert "max_budget_ceiling" in str(exc_info.value)
+

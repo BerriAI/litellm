@@ -1638,6 +1638,7 @@ def _check_team_budget_update_authority(
     existing_team_max_budget: float | None,
     existing_team_organization_id: str | None,
     may_raise: bool,
+    existing_team_max_budget_ceiling:  float | None = None,
 ) -> _MaxBudgetGuard | None:
     """
     Restrict who can grow a team's spend ceiling on /team/update.
@@ -1664,6 +1665,26 @@ def _check_team_budget_update_authority(
         if budget_explicitly_set
         else None
     )
+    effective_ceiling = (
+        data.max_budget_ceiling
+        if "max_budget_ceiling" in (getattr(data, "model_fields_set", None) or set())
+        else existing_team_max_budget_ceiling
+    )
+
+    if (
+        isinstance(data.max_budget, (int, float))
+        and not isinstance(data.max_budget, bool)
+        and isinstance(effective_ceiling, (int, float))
+        and not isinstance(effective_ceiling, bool)
+        and data.max_budget > effective_ceiling
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": f"Team's max_budget={data.max_budget} cannot exceed the team's max_budget_ceiling={effective_ceiling}. Only a proxy admin can raise or remove max_budget_ceiling."
+            },
+        )
+
     if existing_team_max_budget is None:
         return guard
 
@@ -1679,9 +1700,10 @@ def _check_team_budget_update_authority(
         raise HTTPException(
             status_code=403,
             detail={
-                "error": f"Only a proxy admin can raise a team's max_budget. Team's current max_budget={existing_team_max_budget}, requested={data.max_budget}."
+                "error": f"Only a proxy admin can raise a team's max_budget. Team's current max_budget={existing_team_max_budget}, requested max_budget={data.max_budget}."
             },
         )
+
     return guard
 
 
@@ -1773,6 +1795,7 @@ def _check_team_model_budget_update_authority(
     user_api_key_dict: UserAPIKeyAuth,
     existing_model_max_budget: Mapping[str, object] | None,
     routed_models_source: Callable[[str | None], RoutedModels] = proxy_routed_models,
+
 ) -> None:
     """Like `_check_team_budget_update_authority`: only a proxy admin may raise, re-window or drop a per-model cap, or
     add an entry that takes precedence over one."""
@@ -2057,7 +2080,22 @@ async def new_team(
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
+        if (
+            getattr(data, "max_budget_ceiling", None) is not None
+            and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "Only a proxy admin can set max_budget_ceiling when creating a team."},
+            )
 
+        if getattr(data, "max_budget_ceiling", None) is not None and (
+            not math.isfinite(data.max_budget_ceiling) or data.max_budget_ceiling < 0
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "max_budget_ceiling must be a non-negative finite number."},
+            )
         # Validate budget values are not negative
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
             raise HTTPException(
@@ -3172,6 +3210,8 @@ async def update_team(
                 existing_team_max_budget=existing_team_row.max_budget,
                 existing_team_organization_id=existing_team_row.organization_id,
                 may_raise=access_role == "team_admin" and team_admin_may_raise_max_budget(_general_settings()),
+                existing_team_max_budget_ceiling=getattr(existing_team_row, "max_budget_ceiling",None),
+                
             )
             if org_id_to_check is None or access_role == "team_admin"
             else None
