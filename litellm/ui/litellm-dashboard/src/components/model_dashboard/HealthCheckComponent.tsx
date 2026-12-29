@@ -169,12 +169,15 @@ const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
   replacedStoredCheck: current?.replacedStoredCheck ?? current?.lastCheck ?? STORED_CHECK_UNKNOWN,
 });
 
+const checkTime = (checkedAt: string): number => Date.parse(checkedAt) || 0;
+
 const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus => {
   if (!current) return stored;
   if (current.replacedStoredCheck === STORED_CHECK_UNKNOWN)
     return { ...current, replacedStoredCheck: stored.lastCheck };
 
-  const hasNewStoredCheck = stored.lastCheck !== "None" && stored.lastCheck !== current.replacedStoredCheck;
+  const knownStoredCheck = current.replacedStoredCheck ?? current.lastCheck;
+  const hasNewStoredCheck = checkTime(stored.lastCheck) > checkTime(knownStoredCheck);
   return current.loading || !hasNewStoredCheck ? current : stored;
 };
 

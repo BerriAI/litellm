@@ -372,27 +372,40 @@ describe("HealthCheckComponent", () => {
       expect(screen.getByText("healthy")).toBeInTheDocument();
     });
 
-    it("shows the last stored results when two reloads overlap", async () => {
+    it.each([
+      ["in order", [0, 1]],
+      ["out of order", [1, 0]],
+    ])("shows the newest stored results when two reloads finish %s", async (_order, finishOrder) => {
       const queryClient = new QueryClient();
-      const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
-      const finishLoads: ((status: object) => void)[] = [];
+      const props = { modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 };
+      const finishLoads: (() => void)[] = [];
+      const responses = [
+        { "id-alpha": storedHealthy, "id-beta": storedHealthy },
+        { "id-alpha": failure, "id-beta": storedHealthy },
+      ];
       mockLatestHealthChecksCall.mockImplementation(
         () =>
-          new Promise((resolve) =>
-            finishLoads.push((status) => resolve({ latest_health_checks: { "id-alpha": status } })),
-          ),
+          new Promise((resolve) => {
+            const response = { latest_health_checks: responses[finishLoads.length] };
+            finishLoads.push(() => resolve(response));
+          }),
       );
       const firstVisit = await renderHealthCheck(props, queryClient);
       firstVisit.unmount();
       await renderHealthCheck(props, queryClient);
 
-      await act(async () => finishLoads[0](storedHealthy));
-      finishLoads[1](failure);
+      for (const index of finishOrder) {
+        finishLoads[index]();
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
 
-      expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+      expect(screen.getAllByText("unhealthy")).toHaveLength(1);
+      expect(screen.getAllByText("healthy")).toHaveLength(1);
     });
 
-    it("keeps results across a reload when nothing is stored", async () => {
+    it("keeps results across reloads until one is stored", async () => {
       const queryClient = new QueryClient();
       const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
       const firstVisit = await renderHealthCheck(props, queryClient);
@@ -400,9 +413,14 @@ describe("HealthCheckComponent", () => {
       expect(await screen.findByText("healthy")).toBeInTheDocument();
       firstVisit.unmount();
 
+      const secondVisit = await renderHealthCheck(props, queryClient);
+      expect(screen.getByText("healthy")).toBeInTheDocument();
+      secondVisit.unmount();
+
+      mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": failure } });
       await renderHealthCheck(props, queryClient);
 
-      expect(screen.getByText("healthy")).toBeInTheDocument();
+      expect(await screen.findByText("unhealthy")).toBeInTheDocument();
     });
 
     it("treats a full page selection as running everything", async () => {
