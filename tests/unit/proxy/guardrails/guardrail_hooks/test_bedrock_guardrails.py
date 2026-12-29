@@ -13,6 +13,7 @@ import sys
 import uuid
 from itertools import chain
 from types import MappingProxyType
+from botocore.credentials import Credentials
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -4254,10 +4255,7 @@ async def test_apply_guardrail_text_units_per_second_throttle_retries_without_sp
     guardrail = _bedrock_guardrail_for_chunk_tests()
     text = "first sentence of the message. second sentence of the message."
 
-    mock_credentials = MagicMock()
-    mock_credentials.access_key = "k"
-    mock_credentials.secret_key = "s"
-    mock_credentials.token = None
+    credentials = Credentials(access_key="k", secret_key="s")
 
     throttled = _throttling_httpx_response()
     throttled.json.return_value = {
@@ -4268,8 +4266,7 @@ async def test_apply_guardrail_text_units_per_second_throttle_retries_without_sp
 
     with (
         patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
-        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
-        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch.object(guardrail, "_load_credentials", return_value=(credentials, "us-east-1")),
         patch(
             "litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails.asyncio.sleep",
             new_callable=AsyncMock,
@@ -4283,7 +4280,11 @@ async def test_apply_guardrail_text_units_per_second_throttle_retries_without_sp
             request_data={"model": "bedrock-nova-micro"},
         )
 
-    assert mock_post.await_count == 2
+    posted_texts = [
+        [item["text"]["text"] for item in json.loads(call.kwargs["data"])["content"]]
+        for call in mock_post.await_args_list
+    ]
+    assert posted_texts == [[text], [text]]
     mock_sleep.assert_awaited_once()
     assert [output.get("text") for output in result.get("outputs") or []] == ["scanned"]
 
