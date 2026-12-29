@@ -7932,6 +7932,18 @@ async def _latest_only_guardrail(
             await callback._close_http_session()
 
 
+def _logging_obj_for(call_type: str) -> Logging:
+    return Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"latest-only-{call_type}",
+        function_id=f"latest-only-{call_type}",
+    )
+
+
 def _chat_history(older: str, latest: str) -> dict[str, object]:
     return {
         "model": "gpt-4o",
@@ -8052,16 +8064,53 @@ async def test_latest_role_message_only_skips_a_responses_reasoning_item_after_t
         "model": "gpt-4o",
         "input": [
             {"role": "user", "content": f"card {_CARD_NUMBER}"},
-            {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "think"}]},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "think"}],
+            },
             {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_1", "output": "tool output"},
         ],
     }
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
-        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
 
     assert analyzed == [f"card {_CARD_NUMBER}"]
     assert data["input"][0]["content"] == "card <CREDIT_CARD>"
+
+
+def _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning() -> dict[str, object]:
+    return {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": f"new card {_CARD_NUMBER}"},
+        ],
+        "input": [{"content": "x"}, {"content": "y"}, {"type": "reasoning", "content": "z"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_ignores_an_input_list_sent_to_chat_completions() -> None:
+    data: Final = _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning()
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
+
+    assert analyzed == [f"new card {_CARD_NUMBER}"]
+    assert data["messages"][2]["content"] == "new card <CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_every_text_when_an_input_list_comes_with_no_call_type() -> None:
+    data: Final = _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning()
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert sorted(analyzed) == sorted(["hello", "Noted.", f"new card {_CARD_NUMBER}"])
+    assert data["messages"][2]["content"] == "new card <CREDIT_CARD>"
 
 
 @pytest.mark.asyncio

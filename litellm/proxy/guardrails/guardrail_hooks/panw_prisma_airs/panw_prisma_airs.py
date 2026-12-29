@@ -56,7 +56,11 @@ from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_scan_id,
     add_guardrail_to_applied_guardrails_header,
 )
-from litellm.proxy.guardrails.latest_role_message import latest_role_text_indices, text_source_message_indices
+from litellm.proxy.guardrails.latest_role_message import (
+    latest_role_text_indices,
+    responses_reasoning_text_indices,
+    text_source_message_indices,
+)
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -1700,10 +1704,13 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return latest_role_text_indices(
             texts,
             messages,
-            request_data,
+            responses_reasoning_text_indices(
+                texts,
+                request_data,
+                skip_system=effective_skip_system_message_for_guardrail(self),
+                skip_tool=effective_skip_tool_message_for_guardrail(self),
+            ),
             roles=("user", "developer"),
-            skip_system=effective_skip_system_message_for_guardrail(self),
-            skip_tool=effective_skip_tool_message_for_guardrail(self),
         )
 
     def supports_scan_only_tool_results(self) -> bool:

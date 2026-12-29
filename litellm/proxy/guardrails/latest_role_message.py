@@ -15,6 +15,7 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import CallTypes
 
 
 class _ResponsesContentPart(LiteLLMBaseModel):
@@ -116,32 +117,51 @@ def responses_reasoning_text_indices(
     )
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+
+
+def call_reasoning_text_indices(
+    texts: Sequence[str],
+    request_data: Mapping[str, object],
+    call_type: str | None,
+    *,
+    skip_system: bool,
+    skip_tool: bool,
+) -> frozenset[int] | None:
+    """Return the ``texts`` indices flattened from Responses ``reasoning`` items, read only on a Responses call.
+
+    The request body cannot say which endpoint it came in on, so its ``input`` list counts
+    only when ``call_type`` is a Responses call. Empty for any other call type; None, meaning
+    the reasoning texts cannot be told apart, when ``call_type`` is unknown and the body
+    carries an ``input`` list, or when that list does not account for every entry of ``texts``.
+    """
+    if call_type in _RESPONSES_CALL_TYPES:
+        return responses_reasoning_text_indices(texts, request_data, skip_system=skip_system, skip_tool=skip_tool)
+    if call_type is None and isinstance(request_data.get("input"), list):
+        return None
+    return frozenset()
+
+
 def latest_role_text_indices(
     texts: Sequence[str],
     messages: Sequence[AllMessageValues],
-    request_data: Mapping[str, object],
+    reasoning_texts: frozenset[int] | None,
     *,
     roles: Collection[str],
-    skip_system: bool,
-    skip_tool: bool,
 ) -> frozenset[int] | None:
     """Return the ``texts`` indices of only the latest message whose role is one of ``roles``.
 
     The latest message is chosen from ``messages`` itself, so a latest turn without text
     (image only) yields an empty set rather than promoting an earlier turn. Messages
-    flattened from Responses ``reasoning`` items are never that turn. Returns None when
-    ``texts`` cannot be aligned with ``messages`` or ``request_data``, no such message
-    exists, or the latest one carries text that never reached ``texts``.
+    holding a ``reasoning_texts`` index, which come from Responses ``reasoning`` items,
+    are never that turn. Returns None when ``reasoning_texts`` is None, ``texts`` cannot be
+    aligned with ``messages``, no such message exists, or the latest one carries text that
+    never reached ``texts``.
     """
     sources: Final = text_source_message_indices(texts, messages)
-    if sources is None:
+    if sources is None or reasoning_texts is None:
         return None
-    reasoning: Final = responses_reasoning_text_indices(
-        texts, request_data, skip_system=skip_system, skip_tool=skip_tool
-    )
-    if reasoning is None:
-        return None
-    reasoning_messages: Final = frozenset(sources[text_idx] for text_idx in reasoning)
+    reasoning_messages: Final = frozenset(sources[text_idx] for text_idx in reasoning_texts)
     latest: Final = max(
         (idx for idx, message in enumerate(messages) if idx not in reasoning_messages and message.get("role") in roles),
         default=None,

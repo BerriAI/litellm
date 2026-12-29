@@ -90,7 +90,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     has_unreadable_json_event,
     is_anthropic_sse_stream,
 )
-from litellm.proxy.guardrails.latest_role_message import latest_role_text_indices
+from litellm.proxy.guardrails.latest_role_message import call_reasoning_text_indices, latest_role_text_indices
 from litellm.types.guardrails import (
     GuardrailEventHooks,
     LitellmParams,
@@ -2477,6 +2477,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self._latest_user_text_indices(
                 inputs,
                 cast("Mapping[str, object] | None", request_data),  # cast-ok: apply_guardrail's request_data is untyped
+                None if logging_obj is None else logging_obj.call_type,
             )
             if input_type == "request"
             else None
@@ -2505,23 +2506,32 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         }
 
     def _latest_user_text_indices(
-        self, inputs: "GenericGuardrailAPIInputs", request_data: Mapping[str, object] | None
+        self,
+        inputs: "GenericGuardrailAPIInputs",
+        request_data: Mapping[str, object] | None,
+        call_type: str | None,
     ) -> frozenset[int] | None:
         """Positions in ``inputs["texts"]`` that come from the latest user message.
 
         Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
         is off, the request has no user message, or the texts cannot be matched to
-        ``inputs["structured_messages"]`` message by message.
+        ``inputs["structured_messages"]`` message by message. The request's ``input`` list
+        decides which texts are Responses reasoning only when ``call_type`` is a Responses call.
         """
         if self.experimental_use_latest_role_message_only is not True:
             return None
+        texts: Final = inputs.get("texts", [])
         indices: Final = latest_role_text_indices(
-            inputs.get("texts", []),
+            texts,
             inputs.get("structured_messages") or [],
-            request_data or {},
+            call_reasoning_text_indices(
+                texts,
+                request_data or {},
+                call_type,
+                skip_system=effective_skip_system_message_for_guardrail(self),
+                skip_tool=effective_skip_tool_message_for_guardrail(self),
+            ),
             roles=("user",),
-            skip_system=effective_skip_system_message_for_guardrail(self),
-            skip_tool=effective_skip_tool_message_for_guardrail(self),
         )
         if indices is None:
             verbose_proxy_logger.debug(
