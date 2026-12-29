@@ -5086,6 +5086,103 @@ async def test_user_info_v2_url_encoding_plus_character(mocker):
     assert response.user_id == expected_user_id
 
 
+@pytest.mark.asyncio
+async def test_user_info_v2_falls_back_to_space_user_id_when_plus_encoded(mocker: MockerFixture) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import UserInfoV2Response
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info_v2
+
+    mock_prisma_client = mocker.MagicMock()
+    expected_user_id = "John Doe"
+    mock_user_row = mocker.MagicMock()
+    mock_user_row.model_dump.return_value = {
+        "user_id": expected_user_id,
+        "user_email": None,
+        "user_alias": None,
+        "user_role": "internal_user",
+        "spend": 0.0,
+        "max_budget": None,
+        "models": [],
+        "budget_duration": None,
+        "budget_reset_at": None,
+        "metadata": None,
+        "created_at": None,
+        "updated_at": None,
+        "sso_user_id": None,
+        "teams": [],
+    }
+
+    async def mock_find_unique(*args, **kwargs):
+        if kwargs.get("where", {}).get("user_id") == expected_user_id:
+            return mock_user_row
+        return None
+
+    mock_prisma_client.db.litellm_usertable.find_unique = mocker.AsyncMock(side_effect=mock_find_unique)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    mock_request = mocker.MagicMock(spec=Request)
+    mock_request.url.query = "user_id=John+Doe"
+
+    admin_key = UserAPIKeyAuth(user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
+    response = await user_info_v2(
+        request=mock_request,
+        user_id="John Doe",
+        user_api_key_dict=admin_key,
+    )
+
+    assert isinstance(response, UserInfoV2Response)
+    assert response.user_id == expected_user_id
+
+
+@pytest.mark.asyncio
+async def test_user_info_v1_falls_back_to_space_user_id_and_blocks_cross_user_plus_lookup(
+    mocker: MockerFixture,
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import LiteLLM_UserTable, ProxyException
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info
+
+    mock_prisma_client = mocker.MagicMock()
+    spaced_user_id = "John Doe"
+    spaced_user_row = LiteLLM_UserTable(user_id=spaced_user_id, teams=[])
+
+    async def mock_get_data(*args, **kwargs):
+        if kwargs.get("table_name") == "key":
+            return []
+        if kwargs.get("user_id") == spaced_user_id:
+            return spaced_user_row
+        return None
+
+    mock_prisma_client.get_data = mocker.AsyncMock(side_effect=mock_get_data)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints._get_user_info_teams",
+        mocker.AsyncMock(return_value=([], None)),
+    )
+
+    mock_request = mocker.MagicMock(spec=Request)
+    mock_request.url.query = "user_id=John+Doe"
+
+    admin_key = UserAPIKeyAuth(user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
+    admin_resp = await user_info(
+        request=mock_request,
+        user_id="John Doe",
+        user_api_key_dict=admin_key,
+    )
+    assert admin_resp.user_id == spaced_user_id
+
+    other_user = UserAPIKeyAuth(user_id="other-user", user_role=LitellmUserRoles.INTERNAL_USER)
+    with pytest.raises(ProxyException) as exc_info:
+        await user_info(
+            request=mock_request,
+            user_id="John Doe",
+            user_api_key_dict=other_user,
+        )
+    assert str(exc_info.value.code) == "403"
+
+
 class TestGetUserIdFromRequestValidation:
     """Tests for user_id input validation in get_user_id_from_request."""
 
