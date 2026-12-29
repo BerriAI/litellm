@@ -706,6 +706,27 @@ _ROTATION_ONLY_FIELDS: Final = frozenset({"key", "new_key", "grace_period"})
 _REGENERATE_FORBIDDEN_ERROR: Final = "You are not authorized to regenerate this key"
 
 
+async def _key_holds_mcp_access_outside_its_team(
+    object_permission: LiteLLM_ObjectPermissionTable,
+    team: LiteLLM_TeamTableCachedObj | None,
+    prisma_client: PrismaClient,
+) -> bool:
+    try:
+        await validate_key_mcp_servers_against_team(
+            object_permission=ObjectPermissionDict(
+                mcp_servers=object_permission.mcp_servers,
+                mcp_access_groups=object_permission.mcp_access_groups,
+                mcp_tool_permissions=object_permission.mcp_tool_permissions,
+                mcp_toolsets=object_permission.mcp_toolsets,
+            ),
+            team_obj=team,
+            prisma_client=prisma_client,
+        )
+    except HTTPException:
+        return True
+    return False
+
+
 async def _member_regenerate_denial(
     data: RegenerateKeyRequest | None,
     key: LiteLLM_VerificationToken,
@@ -737,7 +758,7 @@ async def _member_regenerate_denial(
             user_api_key_cache=user_api_key_cache,
             check_db_only=True,
         )
-        if key.access_group_ids
+        if key.access_group_ids or object_permission is not None
         else None
     )
     if key_has_admin_only_grants(
@@ -745,6 +766,9 @@ async def _member_regenerate_denial(
         object_permission=object_permission,
         member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(_configured_default_allowed_routes() or ()),
         team_access_group_ids=(team.access_group_ids if team is not None else None) or (),
+    ) or (
+        object_permission is not None
+        and await _key_holds_mcp_access_outside_its_team(object_permission, team, prisma_client)
     ):
         return (
             "This key has access or limits that only an admin can grant, so a team member cannot regenerate it. "

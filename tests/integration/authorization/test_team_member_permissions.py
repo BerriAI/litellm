@@ -15,6 +15,7 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, write_rows
+from integration._support.mcp import peer_of, register_mcp
 from pydantic import BaseModel, JsonValue
 
 PERMISSION_ERROR: Final = "team_member_permission_error"
@@ -670,6 +671,34 @@ def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_access_group
         replacement: Final = string_value(rotated.json()["key"])
         scenario.cleanups.callback(delete_key_if_present, gateway, replacement)
         assert _call_model(gateway, replacement, group_model) == 200
+
+
+@pytest.mark.parametrize(
+    "team_has_server, status", [(False, 403), (True, 200)], ids=["outside_the_team", "team_server"]
+)
+def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_mcp_server(
+    gateway: Gateway, team_has_server: bool, status: int
+) -> None:
+    with peer_of("http") as peer, gateway.scenario() as scenario:
+        server: Final = register_mcp(scenario, peer, "regen" + uuid.uuid4().hex[:8])
+        team: Final = scenario.team(
+            team_member_permissions=["/key/regenerate"],
+            object_permission={"mcp_servers": [server] if team_has_server else []},
+        )
+        member_key: Final = scenario.key(team_id=team, user_id=scenario.member(team))
+        created: Final = gateway.post("/key/generate", {"object_permission": {"mcp_servers": [server]}})
+        shared: Final = string_value(created["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, shared)
+        moved: Final = gateway.request("POST", "/key/update", {"key": shared, "team_id": team})
+        assert moved.status_code == 200, moved.text
+
+        rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
+        assert rotated.status_code == status, rotated.text
+        if status == 403:
+            assert "only an admin can grant" in rotated.text
+            assert _key_status(gateway, shared) == 200
+            return
+        scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
 
 
 def test_member_rotates_an_ownerless_key_limited_to_model_calls(gateway: Gateway) -> None:

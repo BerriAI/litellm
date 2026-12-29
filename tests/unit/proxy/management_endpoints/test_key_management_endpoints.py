@@ -17362,8 +17362,18 @@ _SPEND_ACCESS: Final = MappingProxyType({"permissions": {"get_spend_routes": Tru
             {"object_permission_id": "permission-1"},
             LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", apps=["app-1"]),
         ),
+        (
+            {"object_permission_id": "permission-1"},
+            LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", mcp_access_groups=["mcp-group"]),
+        ),
     ],
-    ids=["permissions", "routes", "access_group_outside_the_team", "linked_object_permission"],
+    ids=[
+        "permissions",
+        "routes",
+        "access_group_outside_the_team",
+        "linked_object_permission",
+        "mcp_access_group_outside_the_team",
+    ],
 )
 async def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
     stored_fields: Mapping[str, object], object_permission: LiteLLM_ObjectPermissionTable | None
