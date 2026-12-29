@@ -30,6 +30,7 @@ from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
 
 _NOW: Final = 1_800_000_000
 _OWNER: Final = UserAPIKeyAuth(token="owner-key-hash", team_id="team-a")
+_UPSTREAM_API_KEY: Final = "upstream-provider-key"
 _SESSION: Final = _LiveSession(session_id="live_upstream", model="gpt-live-1", deployment_id="deployment-1")
 
 
@@ -125,7 +126,7 @@ def live_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     model_list: Final = [  # mutable-ok: Router takes a list of deployments
         {
             "model_name": "live-group",
-            "litellm_params": {"model": "openai/gpt-live-1", "api_key": "sk-upstream"},
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": _UPSTREAM_API_KEY},
             "model_info": {"id": "deployment-1"},
         }
     ]
@@ -157,7 +158,7 @@ def test_create_answers_with_the_sdp_and_a_token_for_the_deployment_that_serves_
     assert created["session"]["model"] == "live-group"
     assert _attachable_session(created["session"]["id"], _OWNER) == expected_session
     assert started_sidebands == [expected_session]
-    assert upstream.calls.last.request.headers["authorization"] == "Bearer sk-upstream"
+    assert upstream.calls.last.request.headers["authorization"] == f"Bearer {_UPSTREAM_API_KEY}"
     assert json.loads(upstream.calls.last.request.content) == {
         "session": {"model": "gpt-live-1"},
         "transport": {"type": "webrtc", "sdp": "v=0 offer"},
@@ -354,7 +355,7 @@ async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_ha
     assert "v=0 answer" not in response.text, "without the SDP answer the browser cannot start an unmetered session"
     assert "could not join this session to meter it" in response.text
     assert hangup.call_count == 1, "a session the provider would not let the proxy join must still be ended"
-    assert hangup.calls.last.request.headers["authorization"] == "Bearer sk-upstream"
+    assert hangup.calls.last.request.headers["authorization"] == f"Bearer {_UPSTREAM_API_KEY}"
     logged: Final = [(record.levelno, record.getMessage()) for record in caplog.records]
     assert (
         logging.WARNING,
