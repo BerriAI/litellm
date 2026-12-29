@@ -41,6 +41,10 @@ pub enum DecisionsRefusal {
         allowed: Vec<&'static str>,
         got: Vec<String>,
     },
+    #[error(
+        "{provider} takes image base64 only in the base64 alphabet, and {count} image(s) have other characters, such as a line break"
+    )]
+    ImageEncoding { provider: String, count: usize },
     #[error("{provider} takes at most {max} images per request, got {got}")]
     TooManyImages {
         provider: String,

@@ -5,13 +5,14 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
 
 use litellm_llms_types::formats::decisions::{
-    DecisionsIRRequest, DecisionsIRResponse, OpenAIDecisionRequest, OpenAIDecisionResponse,
-    SystemOneRequest,
+    DecisionsIRInput, DecisionsIRRequest, DecisionsIRResponse, OpenAIDecisionContent,
+    OpenAIDecisionContentPart, OpenAIDecisionInputImage, OpenAIDecisionInputMessage,
+    OpenAIDecisionRequest, OpenAIDecisionResponse, SystemOneRequest,
 };
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
-    ir_to_systemone_request, read_decisions_response,
+    ir_to_systemone_request, kept_image_positions, read_decisions_response,
 };
 use crate::bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG;
 use crate::openai::decisions::transformation::{
@@ -117,6 +118,7 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
         let without_media = DecisionsIRRequest {
+            input: with_dropped_image_parts(request),
             audio: Vec::new(),
             videos: Vec::new(),
             ..request.clone()
@@ -221,7 +223,7 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
             .safety_identifier
             .clone()
             .map(|identifier| ("safety_identifier".to_owned(), Value::String(identifier)));
-        Ok(serde_json::to_value(SystemOneRequest {
+        let mut hop = serde_json::to_value(SystemOneRequest {
             extra: body
                 .extra
                 .into_iter()
@@ -230,7 +232,15 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
                 .collect(),
             ..body
         })
-        .expect("System One requests serialize"))
+        .expect("System One requests serialize");
+        if let Some(images) = hop.get_mut("images").and_then(Value::as_array_mut) {
+            *images = std::mem::take(images)
+                .into_iter()
+                .zip(dropped_around_each_image(request))
+                .flat_map(|(image, dropped)| between_slots(image, dropped, Value::Null))
+                .collect();
+        }
+        Ok(hop)
     }
 
     fn transform_decisions_response(
@@ -258,6 +268,69 @@ fn hop_fields(request: &DecisionsIRRequest) -> Map<String, Value> {
         .into_iter()
         .chain(drop_params)
         .collect()
+}
+
+/// How many dropped images were given before each kept one, and after the last one. A hop that
+/// passes on `drop_params` fills their places, so the proxy behind drops them again and names the
+/// others by the same positions
+fn dropped_around_each_image(request: &DecisionsIRRequest) -> Vec<(usize, usize)> {
+    let kept = kept_image_positions(request);
+    if !request.drop_params {
+        return vec![(0, 0); kept.len()];
+    }
+    let total = kept.len() + request.dropped_image_positions.len();
+    let last = kept.len().saturating_sub(1);
+    kept.iter()
+        .enumerate()
+        .map(|(index, position)| {
+            let previous = index.checked_sub(1).map_or(0, |index| kept[index]);
+            let after = if index == last { total - position } else { 0 };
+            (position - previous - 1, after)
+        })
+        .collect()
+}
+
+fn between_slots<T: Clone>(
+    item: T,
+    (before, after): (usize, usize),
+    slot: T,
+) -> impl Iterator<Item = T> {
+    std::iter::repeat_n(slot.clone(), before)
+        .chain([item])
+        .chain(std::iter::repeat_n(slot, after))
+}
+
+fn with_dropped_image_parts(request: &DecisionsIRRequest) -> DecisionsIRInput {
+    let DecisionsIRInput::Messages(messages) = &request.input else {
+        return request.input.clone();
+    };
+    let dropped_part = OpenAIDecisionContentPart::InputImage(OpenAIDecisionInputImage {
+        image_url: String::new(),
+        detail: None,
+        prompt_cache_breakpoint: None,
+    });
+    let mut dropped = dropped_around_each_image(request).into_iter();
+    let mut slotted = |part: &OpenAIDecisionContentPart| {
+        let around = match part {
+            OpenAIDecisionContentPart::InputImage(_) => dropped.next().unwrap_or_default(),
+            _ => (0, 0),
+        };
+        between_slots(part.clone(), around, dropped_part.clone())
+    };
+    DecisionsIRInput::Messages(
+        messages
+            .iter()
+            .map(|message| match &message.content {
+                OpenAIDecisionContent::Text(_) => message.clone(),
+                OpenAIDecisionContent::Parts(parts) => OpenAIDecisionInputMessage {
+                    content: OpenAIDecisionContent::Parts(
+                        parts.iter().flat_map(&mut slotted).collect(),
+                    ),
+                    ..message.clone()
+                },
+            })
+            .collect(),
+    )
 }
 
 fn read_with_reported_cost(
@@ -374,5 +447,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.extra.get("citations"), Some(&json!(["a"])));
+    }
+
+    #[rstest]
+    #[case::passed_on(true, json!([null, "a", null, "b"]))]
+    #[case::not_the_callers(false, json!(["a", "b"]))]
+    fn the_system_one_hop_marks_dropped_images_only_with_drop_params(
+        #[case] drop_params: bool,
+        #[case] images: Value,
+    ) {
+        let request = DecisionsIRRequest {
+            drop_params,
+            dropped_image_positions: [1, 3].into(),
+            ..systemone_request_to_ir(
+                serde_json::from_value(json!({
+                    "model": "ignored",
+                    "state": "s",
+                    "images": ["a", "b"],
+                    "questions": {},
+                }))
+                .unwrap(),
+            )
+        };
+
+        let body = LITELLM_PROXY_SYSTEMONE_CONFIG
+            .transform_decisions_request("m", &request)
+            .unwrap();
+
+        assert_eq!(body["images"], images);
     }
 }

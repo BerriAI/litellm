@@ -275,10 +275,12 @@ pub struct OpenAIScoreAnswer {
 pub struct OpenAIBoxAnswer {
     #[serde(deserialize_with = "Option::deserialize")]
     pub name: Option<String>,
-    #[serde(rename = "box")]
-    pub region: DecisionsBox,
+    #[serde(rename = "box", deserialize_with = "Option::deserialize")]
+    pub region: Option<DecisionsBox>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<f64>,
 }
 
 #[macro_rules_attribute::apply(crate::wire_type)]
@@ -456,6 +458,8 @@ mod tests {
     #[rstest]
     #[case::box_null_confidence(json!({"type": "box", "name": null, "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}, "confidence": null}), true)]
     #[case::box_missing_confidence(json!({"type": "box", "name": null, "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}}), false)]
+    #[case::box_not_found(json!({"type": "box", "name": null, "box": null, "confidence": null, "found": 0.03}), true)]
+    #[case::box_missing_box(json!({"type": "box", "name": null, "confidence": null}), false)]
     #[case::box_missing_name(json!({"type": "box", "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}, "confidence": 0.5}), false)]
     #[case::predicate_missing_name(json!({"type": "predicate", "probability": 0.5}), false)]
     #[case::choice_missing_name(json!({"type": "choice", "choice": "a", "probabilities": []}), false)]
