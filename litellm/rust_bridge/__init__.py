@@ -23,9 +23,9 @@ else:
     if _refusal is not None:
         raise _refusal
 
-    import litellm_runtime
-    from litellm_runtime import _rust
+    import litellm_runtime._rust
 
+    _rust: Final = litellm_runtime._rust
     __path__ = [*litellm_runtime.__path__, *__path__]
     sys.modules[f"{__name__}._rust"] = _rust
 
