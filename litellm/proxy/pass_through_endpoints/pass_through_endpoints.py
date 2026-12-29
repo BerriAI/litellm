@@ -26,7 +26,7 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, reduce
-from itertools import chain, count, groupby, takewhile
+from itertools import accumulate, chain, count, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -5202,12 +5202,27 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    saved_routes: Final = frozenset(map(_route_served, pass_through_endpoints)) - {None}
-    return pass_through_endpoints + [
-        endpoint for endpoint in config_pass_through_endpoints if _route_served(endpoint) not in saved_routes
-    ]
+    config_entries: Final = frozenset(map(id, config_pass_through_endpoints))
+    replacements: Final = MappingProxyType(
+        {
+            route: endpoint
+            for endpoint in reversed(pass_through_endpoints)
+            if id(endpoint) not in config_entries and (route := _route_served(endpoint)) is not None
+        }
+    )
+    in_config_order: Final = tuple(
+        {
+            id(endpoint): endpoint
+            for endpoint in (
+                replacements.get(_route_served(entry) or _NO_ROUTE, entry) for entry in config_pass_through_endpoints
+            )
+        }.values()
+    )
+    placed: Final = frozenset(map(id, in_config_order))
+    return [*in_config_order, *(endpoint for endpoint in pass_through_endpoints if id(endpoint) not in placed)]
 
 
+_NO_ROUTE: Final = ("", frozenset[str](), False)
 _ALL_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
 
 
@@ -5510,27 +5525,34 @@ async def initialize_pass_through_endpoints(
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )
-    _put_config_routes_first(combined_pass_through_endpoints, config_passthrough_endpoints or ())
+    _put_routes_in_order(combined_pass_through_endpoints)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
 
 
-def _put_config_routes_first(
-    registered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint],
-    config_endpoints: Sequence[object],
-) -> None:
-    config_entries: Final = frozenset(map(id, config_endpoints))
-    config_endpoint_ids: Final = frozenset(
-        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id")
-        for endpoint in registered
-        if id(endpoint) in config_entries
+def _put_routes_in_order(ordered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint]) -> None:
+    endpoint_ids: Final = tuple(
+        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id") for endpoint in ordered
     )
-    in_boot_order: Final = sorted(
-        _registered_pass_through_routes.items(), key=lambda item: item[1]["endpoint_id"] not in config_endpoint_ids
+    rank: Final = MappingProxyType(
+        {endpoint_id: index for index, endpoint_id in reversed(tuple(enumerate(endpoint_ids)))}
     )
+    current: Final = tuple(_registered_pass_through_routes.items())
+    places: Final = tuple(
+        accumulate(
+            (rank.get(route["endpoint_id"]) for _, route in current),
+            _own_or_previous_place,
+            initial=-1,
+        )
+    )[1:]
+    in_order: Final = tuple(item for _, item in sorted(zip(places, current), key=lambda pair: pair[0]))
     _registered_pass_through_routes.clear()
-    _registered_pass_through_routes.update(in_boot_order)
+    _registered_pass_through_routes.update(in_order)
+
+
+def _own_or_previous_place(previous: int, own: int | None) -> int:
+    return previous if own is None else own
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:

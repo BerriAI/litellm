@@ -1604,6 +1604,57 @@ async def test_a_saved_pass_through_overrides_only_the_config_file_entry_serving
 
 
 @pytest.mark.asyncio
+async def test_a_saved_route_replacing_a_config_subpath_parent_serves_the_paths_under_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import respx
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _registered_pass_through_routes,
+        initialize_pass_through_endpoints,
+    )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    config_parent: Final = {
+        "id": "config-parent",
+        "path": "/team-a/fam",
+        "include_subpath": True,
+        "target": "https://config.example/fam",
+    }
+    config_child: Final = {"id": "config-child", "path": "/team-a/fam/models", "target": "https://config.example/child"}
+    saved_parent: Final = {**config_parent, "id": "team-a-fam", "target": "https://saved.example/fam"}
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(
+        return_value=types.SimpleNamespace(
+            param_name="general_settings", param_value={"pass_through_endpoints": [saved_parent]}
+        )
+    )
+    worker_config: Final = proxy_server_module.ProxyConfig()
+    worker_app: Final = FastAPI()
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "app", worker_app)
+    monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", [config_parent, config_child])
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
+            upstream.route(host="saved.example", path="/fam/models").respond(200, json={"from": "saved parent"})
+            upstream.route(host="saved.example").respond(404, json={"from": "saved, wrong path"})
+            upstream.route(host="config.example").respond(200, json={"from": "config"})
+            await initialize_pass_through_endpoints(pass_through_endpoints=[config_parent, config_child])
+            await worker_config.reload_pass_through_endpoints_from_db()
+            answer: Final = client.get("/team-a/fam/models").json()
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+    assert answer == {"from": "saved parent"}
+
+
+@pytest.mark.asyncio
 async def test_a_config_route_back_from_under_a_deleted_saved_route_answers_as_on_a_freshly_started_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
