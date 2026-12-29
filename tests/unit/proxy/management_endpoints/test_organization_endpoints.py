@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2540,9 +2540,15 @@ class _OrgMemberTables:
     Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it. The read
     replica lags, so it has none of the users or memberships."""
 
-    def __init__(self, users: tuple[LiteLLM_UserTable, ...], insert_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        users: tuple[LiteLLM_UserTable, ...],
+        insert_error: Exception | None = None,
+        lock_wait: timedelta = timedelta(),
+    ) -> None:
         self.users = users
         self.insert_error = insert_error
+        self.lock_wait = lock_wait
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
@@ -2616,12 +2622,14 @@ class _OrgMemberTables:
         return SimpleNamespace(**data)
 
     @asynccontextmanager
-    async def tx(self, **_: object) -> AsyncIterator[SimpleNamespace]:
+    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
         staged: Final = copy(self)
         yield SimpleNamespace(
             litellm_budgettable=SimpleNamespace(create=staged._create_budget),
             litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
         )
+        if self.lock_wait > timeout:
+            raise TimeoutError("transaction expired while waiting on a lock")
         self.budgets, self.memberships = staged.budgets, staged.memberships
 
 
@@ -2810,6 +2818,18 @@ async def test_a_member_whose_membership_insert_fails_leaves_no_budget(monkeypat
 
     assert "membership insert refused" in exc_info.value.message
     assert (tables.budgets, tables.memberships) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_a_budgeted_add_survives_a_lock_wait_the_database_client_allows(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), lock_wait=timedelta(seconds=29))
+
+    await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
+    )
+
+    assert [max_budget for _, max_budget in tables.budgets] == [7.0]
+    assert [row.user_id for row in tables.memberships] == ["u1"]
 
 
 @pytest.mark.asyncio

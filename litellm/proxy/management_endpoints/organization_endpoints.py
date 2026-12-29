@@ -350,7 +350,8 @@ _STR_OBJECT_DICT_ADAPTER: Final = TypeAdapter(dict[str, object], config=ConfigDi
 _BUDGET_SETTABLE_FIELDS: Final = (
     frozenset(LiteLLM_BudgetTable.model_fields.keys()) - {"budget_id"} - CUSTOMER_ONLY_BUDGET_FIELDS
 )
-_MEMBER_ADD_WAIT: Final = timedelta(seconds=25)  # under the 30s the database client waits for any reply
+_MEMBER_ADD_MAX_WAIT: Final = timedelta(seconds=25)
+_MEMBER_ADD_TIMEOUT: Final = timedelta(seconds=60)  # over the 30s the database client waits for any reply
 _MEMBER_ADD_SLOTS: Final = asyncio.Semaphore(4)
 _ORG_COLUMN_FIELDS: Final = frozenset({"organization_alias", "models"})
 _ORG_METADATA_FIELDS: Final = tuple(
@@ -1552,7 +1553,7 @@ async def _create_membership(
     if member_budget is None:
         return await _table(OrganizationMembershipRepository(prisma_client)).create(data=data)
 
-    async with _MEMBER_ADD_SLOTS, prisma_client.db.tx(max_wait=_MEMBER_ADD_WAIT, timeout=_MEMBER_ADD_WAIT) as tx:
+    async with _MEMBER_ADD_SLOTS, prisma_client.db.tx(max_wait=_MEMBER_ADD_MAX_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx:
         transaction: Final = TransactionDatabase(tx)
         budget_id: Final = str(uuid.uuid4())
         await new_budget(
