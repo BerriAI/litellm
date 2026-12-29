@@ -582,6 +582,7 @@ from .exceptions import (
 if TYPE_CHECKING:
     from litellm import MockException
     from litellm.litellm_core_utils.reasoning_effort_strength import ReasoningEffortRounding
+    from litellm.llms.claude_subscription_preference import SubscriptionWithApiKey
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -2668,28 +2669,46 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 )
 
 
+_LoggedCall = TypeVar("_LoggedCall", bound=Callable[..., object])
+
+
+def _subscription_plan(args: tuple[object, ...], kwargs: Mapping[str, object]) -> SubscriptionWithApiKey | None:
+    if not kwargs.get("litellm_credential_name"):
+        return None
+    from litellm.llms.claude_subscription_preference import subscription_with_api_key
+
+    return subscription_with_api_key(kwargs, args[0] if args else kwargs.get("model"))
+
+
+def _subscription_first(call: _LoggedCall) -> _LoggedCall:
+    @wraps(call)
+    def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
+        plan: Final = _subscription_plan(args, kwargs)
+        return call(*args, **kwargs) if plan is None else plan.run(lambda request: call(*args, **request))
+
+    return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
+
+
+def _async_subscription_first(call: _LoggedCall) -> _LoggedCall:
+    run: Final = cast("Callable[..., Awaitable[object]]", call)  # cast-ok: only decorates coroutine functions
+
+    @wraps(call)
+    async def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
+        plan: Final = _subscription_plan(args, kwargs)
+        return await (run(*args, **kwargs) if plan is None else plan.arun(lambda request: run(*args, **request)))
+
+    return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
     Rules: Final = litellm_utils.Rules
     rules_obj: Final = Rules()
 
+    @_subscription_first
     @wraps(original_function)
     def wrapper(*args, **kwargs):
-        named_request: Final = cast("dict[str, object]", kwargs)  # cast-ok: Python keyword names are strings
-        if named_request.get("litellm_credential_name"):
-            from litellm.llms.claude_subscription_preference import subscription_with_api_key
-
-            positionals: Final = cast("tuple[object, ...]", args)  # cast-ok: args is the untyped request tuple
-            subscription_first: Final = subscription_with_api_key(
-                named_request, positionals[0] if positionals else named_request.get("model")
-            )
-            if subscription_first is not None:
-
-                def attempt(request: Mapping[str, object]) -> object:
-                    return wrapper(*args, **request)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # wrapper forwards the untyped wrapped call
-
-                return subscription_first.run(attempt)
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
@@ -2972,22 +2991,9 @@ def client(original_function):
                 )  # DO NOT MAKE THREADED - router retry fallback relies on this!
             raise e
 
+    @_async_subscription_first
     @wraps(original_function)
     async def wrapper_async(*args, **kwargs):
-        named_request: Final = cast("dict[str, object]", kwargs)  # cast-ok: Python keyword names are strings
-        if named_request.get("litellm_credential_name"):
-            from litellm.llms.claude_subscription_preference import subscription_with_api_key
-
-            positionals: Final = cast("tuple[object, ...]", args)  # cast-ok: args is the untyped request tuple
-            subscription_first: Final = subscription_with_api_key(
-                named_request, positionals[0] if positionals else named_request.get("model")
-            )
-            if subscription_first is not None:
-
-                async def attempt(request: Mapping[str, object]) -> object:
-                    return await wrapper_async(*args, **request)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # wrapper_async forwards the untyped wrapped call
-
-                return await subscription_first.arun(attempt)
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
