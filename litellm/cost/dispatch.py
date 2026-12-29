@@ -393,7 +393,9 @@ def _override_row_cost(
             vertex_location=vertex_location,
         )
         if provider_priced is not None:
-            return provider_priced
+            return provider_priced[0], provider_priced[1] + (
+                gemini_pricing.cost_per_generated_song(response, row) if custom_llm_provider == "vertex_ai" else 0.0
+            )
     if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return anthropic_pricing.cost_per_token(
             model=model,
@@ -412,7 +414,7 @@ def _override_row_cost(
         model_info=row,
         completion_window=completion_window,
     )
-    if custom_llm_provider == "gemini":
+    if custom_llm_provider in ("gemini", "vertex_ai"):
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
 

@@ -411,18 +411,23 @@ def test_only_a_row_that_returns_audio_and_no_images_reads_the_per_image_price_a
     assert cost == pytest.approx(11 * 0.001 + 20 * 0.002 + expected_extra)
 
 
-def test_a_deployment_row_override_bills_its_own_flat_song_price():
+@pytest.mark.parametrize(
+    ("provider", "is_deployment_row"), [("gemini", False), ("vertex_ai", False), ("vertex_ai", True)]
+)
+def test_a_deployment_row_override_bills_its_own_flat_song_price(provider, is_deployment_row):
+    row = {
+        "input_cost_per_token": 0,
+        "output_cost_per_token": 0,
+        "output_cost_per_image": 0.25,
+        "supported_output_modalities": ["audio"],
+    }
     prompt_cost, song_cost = litellm.cost_per_token(
         model="lyria-not-in-the-cost-map",
-        custom_llm_provider="gemini",
+        custom_llm_provider=provider,
         usage_object=Usage(prompt_tokens=11, completion_tokens=0, total_tokens=11),
         response=_song_response("lyria-not-in-the-cost-map", completion_tokens=0),
-        requested_model_info_override={
-            "input_cost_per_token": 0,
-            "output_cost_per_token": 0,
-            "output_cost_per_image": 0.25,
-            "supported_output_modalities": ["audio"],
-        },
+        requested_model_info_override=row,
+        deployment_row=row if is_deployment_row else None,
     )
 
     assert (prompt_cost, song_cost) == (0.0, 0.25)
