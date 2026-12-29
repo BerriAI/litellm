@@ -76,7 +76,11 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.get_provider_specific_headers import override_headers
+from litellm.litellm_core_utils.get_provider_specific_headers import (
+    deployment_base_model,
+    override_headers,
+    takes_anthropic_user_profile_id,
+)
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -1959,6 +1963,25 @@ async def handle_bedrock_count_tokens(
     )
 
 
+def _mantle_count_request(
+    request_body: dict[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    counted_model: str,
+    deployment: Mapping[str, object] | None,
+) -> dict[str, object]:
+    pinned: Final = pinned_anthropic_user_profile_id(user_api_key_dict)
+    if pinned is None:
+        return request_body
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    takes_profile_id: Final = takes_anthropic_user_profile_id(
+        counted_model,
+        LlmProviders.BEDROCK_MANTLE.value,
+        deployment_base_model(litellm_params, None if deployment is None else deployment.get("model_info")),
+    )
+    without_caller_profile: Final = {name: value for name, value in request_body.items() if name != "user_profile_id"}
+    return {**without_caller_profile, "user_profile_id": pinned} if takes_profile_id else without_caller_profile
+
+
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
@@ -2033,7 +2056,9 @@ async def _bedrock_count_tokens(
         )
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
-                request_data=request_body,
+                request_data=_mantle_count_request(
+                    request_body, user_api_key_dict, get_bedrock_base_model(counted_model), deployment
+                ),
                 litellm_params=mantle_params,
                 resolved_model=get_bedrock_base_model(counted_model),
             )

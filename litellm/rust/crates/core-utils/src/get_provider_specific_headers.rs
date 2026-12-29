@@ -71,9 +71,11 @@ fn text_values_by_name<'a>(
     values
 }
 
-fn sent_values<'a, 'b>(values: &'a [&'b str], prefix: &str) -> &'a [&'b str] {
+const ANTHROPIC_OAUTH_BEARER: &str = "Bearer sk-ant-oat";
+
+fn sent_values<'a, 'b>(values: &'a [&'b str]) -> &'a [&'b str] {
     match values {
-        [first, ..] if first.starts_with(prefix) => &values[..1],
+        [first, ..] if first.starts_with(ANTHROPIC_OAUTH_BEARER) => &values[..1],
         _ => values,
     }
 }
@@ -85,7 +87,7 @@ fn sends(
     caller_credentials: &[String],
     contributed_values: &HashSet<&str>,
 ) -> bool {
-    sent_values(values_by_name.get(name).map_or(&[], Vec::as_slice), prefix)
+    sent_values(values_by_name.get(name).map_or(&[], Vec::as_slice))
         .iter()
         .any(|value| {
             value.starts_with(prefix)
@@ -362,6 +364,40 @@ mod tests {
         }))
         .unwrap();
         let expected = if configured_token_sent != without_configured_credential {
+            json!({"anthropic-user-profile-id": "uprof_pinned"})
+        } else {
+            json!({})
+        };
+        assert_eq!(
+            Value::Object(get_provider_specific_headers(
+                Some(&entry),
+                "anthropic",
+                true,
+                configured.as_object().unwrap()
+            )),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::configured_key_behind_the_callers(json!({"x-api-key": "caller-key", "X-Api-Key": "deployment-key"}), true)]
+    #[case::only_the_callers_key(json!({"x-api-key": "caller-key"}), false)]
+    #[case::oauth_token_first(
+        json!({"authorization": format!("{ANTHROPIC_OAUTH_BEARER}01-caller"), "Authorization": "Bearer deployment-key"}),
+        false
+    )]
+    fn an_api_key_entry_counts_every_value_sent_unless_an_oauth_token_comes_first(
+        #[case] configured: Value,
+        #[case] configured_key_sent: bool,
+    ) {
+        let entry: ProviderSpecificHeaders = serde_json::from_value(json!({
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
+            "configured_credential_headers": ["authorization", "x-api-key"],
+            "caller_credentials": ["caller-key", format!("{ANTHROPIC_OAUTH_BEARER}01-caller")]
+        }))
+        .unwrap();
+        let expected = if configured_key_sent {
             json!({"anthropic-user-profile-id": "uprof_pinned"})
         } else {
             json!({})

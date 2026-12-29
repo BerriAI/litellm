@@ -6,7 +6,7 @@ from typing import Final, TypeVar
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.llms.anthropic import ANTHROPIC_USER_PROFILE_ID_HEADER
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, ANTHROPIC_USER_PROFILE_ID_HEADER
 from litellm.types.utils import LlmProviders, ProviderSpecificHeader
 from litellm.utils import supports_anthropic_user_profile_id
 
@@ -86,16 +86,18 @@ def _text_values_by_name(headers: Mapping[str, object]) -> Mapping[str, tuple[st
     )
 
 
-def _sent_values(values: tuple[str, ...], prefix: str) -> tuple[str, ...]:
-    return values[:1] if values and values[0].startswith(prefix) else values
+_ANTHROPIC_OAUTH_BEARER: Final = f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}"
+
+
+def _sent_values(values: tuple[str, ...]) -> tuple[str, ...]:
+    return values[:1] if values and values[0].startswith(_ANTHROPIC_OAUTH_BEARER) else values
 
 
 def _sends(
     values_by_name: Mapping[str, tuple[str, ...]], name: str, prefix: str, not_configured: frozenset[str]
 ) -> bool:
     return any(
-        value.startswith(prefix) and value not in not_configured
-        for value in _sent_values(values_by_name.get(name, ()), prefix)
+        value.startswith(prefix) and value not in not_configured for value in _sent_values(values_by_name.get(name, ()))
     )
 
 
@@ -210,8 +212,8 @@ class ProviderSpecificHeaderUtils:
         letter case, is sent that starts with `configured_credential_prefix`, is not one of the entry's
         `caller_credentials`, and is not a value another applicable entry contributes. The values sent are
         `configured_headers` after the other applicable entries replace the ones of the same name, and only the first
-        is sent when it starts with that prefix, since the OAuth handling then drops the rest. Entries also marked `without_configured_credential` contribute only when no such value is
-        sent.
+        is sent when it is an Anthropic OAuth bearer token, since the OAuth handling then drops the rest. Entries also
+        marked `without_configured_credential` contribute only when no such value is sent.
 
         Returns:
             Dict: The provider specific headers for the given custom llm provider

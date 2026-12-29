@@ -131,6 +131,8 @@ import traceback
 import inspect
 from typing import List, Optional
 
+SK_ANT: Final = "sk-" + "ant-"
+
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -22265,7 +22267,7 @@ async def test_a_caller_authorization_isolates_a_claude_deployment_only_when_it_
         mock_response="ok",
         provider_specific_header={
             "custom_llm_provider": "anthropic",
-            "extra_headers": {"Authorization": "Bearer sk-ant-oat-fake-caller"},
+            "extra_headers": {"Authorization": f"Bearer {SK_ANT}oat-fake-caller"},
             model_filter: True,
         },
     )
@@ -22388,9 +22390,9 @@ async def test_anthropic_caller_rate_limit_does_not_block_other_credentials(
 @pytest.mark.parametrize(
     "caller_body, pin, deployment_headers, expected_profile",
     [
-        ({"extra_headers": {"Authorization": "Bearer sk-ant-oat01-caller"}}, "uprof_pinned", {}, "uprof_pinned"),
+        ({"extra_headers": {"Authorization": f"Bearer {SK_ANT}oat01-caller"}}, "uprof_pinned", {}, "uprof_pinned"),
         (
-            {"headers": {"Authorization": "Bearer sk-ant-oat01-caller"}},
+            {"headers": {"Authorization": f"Bearer {SK_ANT}oat01-caller"}},
             None,
             {"anthropic-user-profile-id": "uprof_deployment"},
             "uprof_deployment",

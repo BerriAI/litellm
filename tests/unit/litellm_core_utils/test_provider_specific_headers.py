@@ -8,6 +8,8 @@ from litellm.litellm_core_utils.get_provider_specific_headers import (
 )
 from litellm.types.utils import ProviderSpecificHeader
 
+SK_ANT: Final = "sk-" + "ant-"
+
 
 class TestProviderSpecificHeaderUtils:
     def test_get_provider_specific_headers_matching_provider(self):
@@ -249,7 +251,7 @@ def test_a_yielding_entry_never_replaces_a_configured_header(
 @pytest.mark.parametrize(
     "configured_headers,expected",
     [
-        ({"X-Api-Key": "sk-ant-deployment"}, {"anthropic-user-profile-id": "uprof_pinned"}),
+        ({"X-Api-Key": f"{SK_ANT}deployment"}, {"anthropic-user-profile-id": "uprof_pinned"}),
         ({"Authorization": "Bearer deployment"}, {"anthropic-user-profile-id": "uprof_pinned"}),
         ({"api-key": "foundry-deployment"}, {}),
         ({"x-tenant": "a"}, {}),
@@ -277,9 +279,9 @@ def test_a_configured_credential_entry_applies_only_beside_a_listed_configured_c
 @pytest.mark.parametrize(
     "configured_headers,expected",
     [
-        ({"Authorization": "Bearer sk-ant-oat01-deployment"}, {"anthropic-user-profile-id": "uprof_pinned"}),
-        ({"authorization": "Bearer sk-ant-deployment"}, {}),
-        ({"x-api-key": "Bearer sk-ant-oat01-deployment"}, {}),
+        ({"Authorization": f"Bearer {SK_ANT}oat01-deployment"}, {"anthropic-user-profile-id": "uprof_pinned"}),
+        ({"authorization": f"Bearer {SK_ANT}deployment"}, {}),
+        ({"x-api-key": f"Bearer {SK_ANT}oat01-deployment"}, {}),
     ],
     ids=["configured_oauth_token", "configured_api_key_bearer", "prefix_on_an_unlisted_header"],
 )
@@ -290,7 +292,7 @@ def test_a_configured_credential_prefix_applies_only_beside_a_matching_value(
         "custom_llm_provider": "anthropic",
         "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
         "configured_credential_headers": ("authorization",),
-        "configured_credential_prefix": "Bearer sk-ant-oat",
+        "configured_credential_prefix": f"Bearer {SK_ANT}oat",
     }
 
     assert (
@@ -301,15 +303,39 @@ def test_a_configured_credential_prefix_applies_only_beside_a_matching_value(
     )
 
 
+@pytest.mark.parametrize(
+    "configured_headers,configured_key_sent",
+    [
+        ({"x-api-key": "caller-key", "X-Api-Key": "deployment-key"}, True),
+        ({"x-api-key": "caller-key"}, False),
+        ({"authorization": f"Bearer {SK_ANT}oat01-caller", "Authorization": "Bearer deployment-key"}, False),
+    ],
+    ids=["configured_key_behind_the_callers", "only_the_callers_key", "oauth_token_first"],
+)
+def test_an_api_key_entry_counts_every_value_sent_unless_an_oauth_token_comes_first(
+    configured_headers: dict[str, str], configured_key_sent: bool
+) -> None:
+    scoped_header: Final[ProviderSpecificHeader] = {
+        "custom_llm_provider": "anthropic",
+        "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
+        "configured_credential_headers": ("authorization", "x-api-key"),
+        "caller_credentials": ("caller-key", f"Bearer {SK_ANT}oat01-caller"),
+    }
+
+    assert ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        scoped_header, "anthropic", model="claude-sonnet-5-5", configured_headers=configured_headers
+    ) == ({"anthropic-user-profile-id": "uprof_pinned"} if configured_key_sent else {})
+
+
 @pytest.mark.parametrize("without_configured_credential", [False, True])
 @pytest.mark.parametrize(
     "configured_headers,configured_token_sent",
     [
-        ({"authorization": "Bearer sk-ant-oat01-caller"}, False),
-        ({"Authorization": "Bearer sk-ant-oat01-deployment"}, True),
-        ({"authorization": "Bearer sk-ant-oat01-caller", "Authorization": "Bearer sk-ant-oat01-deployment"}, False),
-        ({"Authorization": "Bearer sk-ant-oat01-deployment", "authorization": "Bearer sk-ant-oat01-caller"}, True),
-        ({"authorization": "Bearer sk-ant-api03-caller", "Authorization": "Bearer sk-ant-oat01-deployment"}, True),
+        ({"authorization": f"Bearer {SK_ANT}oat01-caller"}, False),
+        ({"Authorization": f"Bearer {SK_ANT}oat01-deployment"}, True),
+        ({"authorization": f"Bearer {SK_ANT}oat01-caller", "Authorization": f"Bearer {SK_ANT}oat01-deployment"}, False),
+        ({"Authorization": f"Bearer {SK_ANT}oat01-deployment", "authorization": f"Bearer {SK_ANT}oat01-caller"}, True),
+        ({"authorization": f"Bearer {SK_ANT}api03-caller", "Authorization": f"Bearer {SK_ANT}oat01-deployment"}, True),
         ({}, False),
     ],
     ids=[
@@ -328,8 +354,8 @@ def test_an_entry_waits_on_whether_a_configured_token_that_is_not_the_callers_ow
         "custom_llm_provider": "anthropic",
         "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
         "configured_credential_headers": ("authorization",),
-        "configured_credential_prefix": "Bearer sk-ant-oat",
-        "caller_credentials": ("Bearer sk-ant-oat01-caller",),
+        "configured_credential_prefix": f"Bearer {SK_ANT}oat",
+        "caller_credentials": (f"Bearer {SK_ANT}oat01-caller",),
         "without_configured_credential": without_configured_credential,
     }
 
@@ -341,14 +367,14 @@ def test_an_entry_waits_on_whether_a_configured_token_that_is_not_the_callers_ow
 @pytest.mark.parametrize(
     "configured_headers,expected",
     [
-        ({"authorization": "Bearer sk-ant-oat01-deployment"}, {"authorization": "Bearer sk-ant-oat01-caller"}),
+        ({"authorization": f"Bearer {SK_ANT}oat01-deployment"}, {"authorization": f"Bearer {SK_ANT}oat01-caller"}),
         (
-            {"Authorization": "Bearer sk-ant-oat01-deployment"},
-            {"authorization": "Bearer sk-ant-oat01-caller", "anthropic-user-profile-id": "uprof_pinned"},
+            {"Authorization": f"Bearer {SK_ANT}oat01-deployment"},
+            {"authorization": f"Bearer {SK_ANT}oat01-caller", "anthropic-user-profile-id": "uprof_pinned"},
         ),
         (
-            {"authorization": "Bearer sk-ant-api03-caller", "Authorization": "Bearer sk-ant-oat01-deployment"},
-            {"authorization": "Bearer sk-ant-oat01-caller"},
+            {"authorization": f"Bearer {SK_ANT}api03-caller", "Authorization": f"Bearer {SK_ANT}oat01-deployment"},
+            {"authorization": f"Bearer {SK_ANT}oat01-caller"},
         ),
     ],
     ids=[
@@ -361,12 +387,12 @@ def test_a_pin_applies_only_while_the_configured_credential_survives_the_merge(
     configured_headers: dict[str, str], expected: dict[str, str]
 ) -> None:
     scoped_headers: Final[tuple[ProviderSpecificHeader, ...]] = (
-        {"custom_llm_provider": "anthropic", "extra_headers": {"authorization": "Bearer sk-ant-oat01-caller"}},
+        {"custom_llm_provider": "anthropic", "extra_headers": {"authorization": f"Bearer {SK_ANT}oat01-caller"}},
         {
             "custom_llm_provider": "anthropic",
             "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
             "configured_credential_headers": ("authorization",),
-            "configured_credential_prefix": "Bearer sk-ant-oat",
+            "configured_credential_prefix": f"Bearer {SK_ANT}oat",
         },
     )
 

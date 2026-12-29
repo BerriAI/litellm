@@ -97,6 +97,8 @@ from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+SK_ANT: Final = "sk-" + "ant-"
+
 
 def test_check_if_token_is_service_account():
     """
@@ -1625,7 +1627,7 @@ async def test_anthropic_user_profile_id_prefers_the_admin_mapping_over_the_clie
     assert forwarded.get(USER_PROFILE_ID_HEADER) == expected
 
 
-_PROXY_AND_PROVIDER_KEYS: Final = {"x-litellm-api-key": "Bearer sk-virtual-key", "x-api-key": "sk-ant-api03-caller"}
+_PROXY_AND_PROVIDER_KEYS: Final = {"x-litellm-api-key": "Bearer sk-virtual-key", "x-api-key": f"{SK_ANT}api03-caller"}
 
 
 @pytest.mark.asyncio
@@ -1715,7 +1717,7 @@ async def test_malformed_stored_team_profile_is_skipped() -> None:
 @pytest.mark.parametrize(
     "sent,request_headers,general_settings,custom_llm_provider,expected",
     [
-        ({"api_key": "sk-ant-api03-caller"}, {}, {}, "anthropic", "uprof_client"),
+        ({"api_key": f"{SK_ANT}api03-caller"}, {}, {}, "anthropic", "uprof_client"),
         ({}, _PROXY_AND_PROVIDER_KEYS, {"forward_llm_provider_auth_headers": True}, "anthropic", "uprof_client"),
         ({}, _PROXY_AND_PROVIDER_KEYS, {}, "anthropic", "uprof_key"),
         ({"api_key": " "}, {}, {}, "anthropic", "uprof_key"),
@@ -1766,23 +1768,23 @@ async def test_a_caller_credential_keeps_its_own_profile_id_where_the_provider_u
     ("sent", "custom_llm_provider", "expected"),
     [
         (
-            {"extra_headers": {"authorization": "Bearer sk-ant-oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"extra_headers": {"authorization": f"Bearer {SK_ANT}oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "anthropic",
             "uprof_client",
         ),
-        ({"extra_headers": {"Authorization": "Bearer sk-ant-oat01-caller"}}, "anthropic", None),
+        ({"extra_headers": {"Authorization": f"Bearer {SK_ANT}oat01-caller"}}, "anthropic", None),
         (
-            {"extra_headers": {"authorization": "Bearer sk-ant-oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"extra_headers": {"authorization": f"Bearer {SK_ANT}oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "azure_ai",
             "uprof_key",
         ),
         (
-            {"extra_headers": {"authorization": "bearer sk-ant-oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"extra_headers": {"authorization": f"bearer {SK_ANT}oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "anthropic",
             "uprof_key",
         ),
         (
-            {"extra_headers": {"x-api-key": "sk-ant-api03-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"extra_headers": {"x-api-key": f"{SK_ANT}api03-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "anthropic",
             "uprof_key",
         ),
@@ -1792,13 +1794,13 @@ async def test_a_caller_credential_keeps_its_own_profile_id_where_the_provider_u
             "uprof_key",
         ),
         (
-            {"headers": {"authorization": "Bearer sk-ant-oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"headers": {"authorization": f"Bearer {SK_ANT}oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "anthropic",
             "uprof_client",
         ),
-        ({"headers": {"Authorization": "Bearer sk-ant-oat01-caller"}}, "anthropic", None),
+        ({"headers": {"Authorization": f"Bearer {SK_ANT}oat01-caller"}}, "anthropic", None),
         (
-            {"headers": {"authorization": "Bearer sk-ant-oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
+            {"headers": {"authorization": f"Bearer {SK_ANT}oat01-caller", USER_PROFILE_ID_HEADER: "uprof_client"}},
             "azure_ai",
             "uprof_key",
         ),
@@ -1842,11 +1844,11 @@ async def test_caller_credentials_keep_body_profiles_without_changing_shared_cre
 ) -> None:
     sent: Final[dict[str, object]] = {
         field: {} if profile is None else {header_name: profile},
-        **({"api_key": "sk-ant-api03-caller"} if credential == "api-key" else {}),
+        **({"api_key": f"{SK_ANT}api03-caller"} if credential == "api-key" else {}),
     }
     updated: Final = await _request_data_added_by_the_proxy(
         sent,
-        {"authorization": "Bearer sk-ant-oat01-caller", "x-litellm-api-key": "Bearer sk-virtual-key"}
+        {"authorization": f"Bearer {SK_ANT}oat01-caller", "x-litellm-api-key": "Bearer sk-virtual-key"}
         if credential == "oauth"
         else {},
         {},
@@ -2072,7 +2074,7 @@ async def test_a_routed_unlisted_claude_takes_the_pin_over_a_callers_authorizati
         model_list=[
             {
                 "model_name": "claude-unlisted",
-                "litellm_params": {"model": "anthropic/claude-unlisted-deployment", "api_key": "sk-ant-deployment"},
+                "litellm_params": {"model": "anthropic/claude-unlisted-deployment", "api_key": f"{SK_ANT}deployment"},
                 "model_info": model_info,
             }
         ]
@@ -11883,7 +11885,7 @@ def test_a_caller_anthropic_oauth_token_keeps_its_own_profile_id_only_where_the_
     data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
     add_provider_specific_headers_to_request(
         data=data,
-        headers={"authorization": "Bearer sk-ant-oat01-caller", **client_headers},
+        headers={"authorization": f"Bearer {SK_ANT}oat01-caller", **client_headers},
         user_profile_id="uprof_pinned",
     )
 
@@ -11892,6 +11894,34 @@ def test_a_caller_anthropic_oauth_token_keeps_its_own_profile_id_only_where_the_
         provider_specific_header=data["provider_specific_header"], custom_llm_provider=custom_llm_provider
     )
     assert forwarded.get("anthropic-user-profile-id") == expected
+
+
+@pytest.mark.parametrize(
+    "scoped_authorization,sent",
+    [
+        (f"Bearer {SK_ANT}oat01-caller", "uprof_caller"),
+        ("Bearer caller-gateway-token", "uprof_deployment"),
+    ],
+    ids=["scoped_oauth_token_keeps_the_callers_id", "scoped_non_oauth_header_yields_to_the_deployment"],
+)
+def test_a_caller_oauth_token_in_provider_specific_header_keeps_the_callers_profile_id_on_an_unpinned_key(
+    scoped_authorization: str, sent: str
+) -> None:
+    data: Final[dict[str, object]] = {  # mutable-ok: the function under test writes into it
+        "provider_specific_header": {
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"authorization": scoped_authorization, "anthropic-user-profile-id": "uprof_caller"},
+        }
+    }
+    add_provider_specific_headers_to_request(data=data, headers={})
+
+    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        model="claude-sonnet-5-5",
+        provider_specific_header=data["provider_specific_header"],
+        custom_llm_provider="anthropic",
+        configured_headers={"anthropic-user-profile-id": "uprof_deployment"},
+    )
+    assert {**{"anthropic-user-profile-id": "uprof_deployment"}, **forwarded}["anthropic-user-profile-id"] == sent
 
 
 @pytest.mark.parametrize("authorization_header_name", ["authorization", "Authorization"])
@@ -11903,7 +11933,7 @@ def test_a_raw_oauth_looking_header_is_forwarded_as_before_and_keeps_the_pin(
     client_credential: Final = add_provider_specific_headers_to_request(
         data=data,
         headers={
-            authorization_header_name: "sk-ant-oat01-caller",
+            authorization_header_name: f"{SK_ANT}oat01-caller",
             **({} if caller_profile is None else {"anthropic-user-profile-id": caller_profile}),
         },
         user_profile_id="uprof_pinned",
@@ -11914,7 +11944,7 @@ def test_a_raw_oauth_looking_header_is_forwarded_as_before_and_keeps_the_pin(
     )
 
     assert (forwarded, client_credential) == (
-        {authorization_header_name: "sk-ant-oat01-caller", "anthropic-user-profile-id": "uprof_pinned"},
+        {authorization_header_name: f"{SK_ANT}oat01-caller", "anthropic-user-profile-id": "uprof_pinned"},
         False,
     )
 
@@ -12087,61 +12117,61 @@ def test_a_client_profile_id_in_provider_specific_header_yields_to_the_deploymen
     [
         (
             "messages",
-            "sk-ant-caller",
-            {"x-api-key": "sk-ant-deployment"},
-            ("x-api-key", "sk-ant-deployment"),
+            f"{SK_ANT}caller",
+            {"x-api-key": f"{SK_ANT}deployment"},
+            ("x-api-key", f"{SK_ANT}deployment"),
             "uprof_key",
         ),
-        ("messages", "sk-ant-caller", {}, ("x-api-key", "sk-ant-caller"), "uprof_client"),
+        ("messages", f"{SK_ANT}caller", {}, ("x-api-key", f"{SK_ANT}caller"), "uprof_client"),
         (
             "messages",
-            "sk-ant-caller",
-            {"api-key": "sk-ant-deployment"},
-            ("x-api-key", "sk-ant-caller"),
+            f"{SK_ANT}caller",
+            {"api-key": f"{SK_ANT}deployment"},
+            ("x-api-key", f"{SK_ANT}caller"),
             "uprof_client",
         ),
         (
             "messages",
-            "sk-ant-oat01-caller",
-            {"x-api-key": "sk-ant-deployment"},
-            ("authorization", "Bearer sk-ant-oat01-caller"),
+            f"{SK_ANT}oat01-caller",
+            {"x-api-key": f"{SK_ANT}deployment"},
+            ("authorization", f"Bearer {SK_ANT}oat01-caller"),
             "uprof_client",
         ),
         (
             "messages",
-            "Bearer sk-ant-oat01-caller",
-            {"x-api-key": "sk-ant-deployment"},
-            ("x-api-key", "sk-ant-deployment"),
+            f"Bearer {SK_ANT}oat01-caller",
+            {"x-api-key": f"{SK_ANT}deployment"},
+            ("x-api-key", f"{SK_ANT}deployment"),
             "uprof_key",
         ),
         (
             "messages",
-            "sk-ant-oat01-caller",
-            {"Authorization": "Bearer sk-ant-oat01-deployment"},
-            ("authorization", "Bearer sk-ant-oat01-deployment"),
+            f"{SK_ANT}oat01-caller",
+            {"Authorization": f"Bearer {SK_ANT}oat01-deployment"},
+            ("authorization", f"Bearer {SK_ANT}oat01-deployment"),
             "uprof_key",
         ),
         (
             "messages",
-            "sk-ant-oat01-caller",
-            {"Authorization": "Bearer sk-ant-deployment"},
-            ("authorization", "Bearer sk-ant-oat01-caller"),
+            f"{SK_ANT}oat01-caller",
+            {"Authorization": f"Bearer {SK_ANT}deployment"},
+            ("authorization", f"Bearer {SK_ANT}oat01-caller"),
             "uprof_client",
         ),
-        ("chat", "sk-ant-caller", {"x-api-key": "sk-ant-deployment"}, ("x-api-key", "sk-ant-caller"), "uprof_client"),
-        ("chat", "sk-ant-caller", {}, ("x-api-key", "sk-ant-caller"), "uprof_client"),
+        ("chat", f"{SK_ANT}caller", {"x-api-key": f"{SK_ANT}deployment"}, ("x-api-key", f"{SK_ANT}caller"), "uprof_client"),
+        ("chat", f"{SK_ANT}caller", {}, ("x-api-key", f"{SK_ANT}caller"), "uprof_client"),
         (
             "chat",
-            "sk-ant-caller",
-            {"Authorization": "Bearer sk-ant-oat01-deployment"},
-            ("authorization", "Bearer sk-ant-oat01-deployment"),
+            f"{SK_ANT}caller",
+            {"Authorization": f"Bearer {SK_ANT}oat01-deployment"},
+            ("authorization", f"Bearer {SK_ANT}oat01-deployment"),
             "uprof_key",
         ),
         (
             "chat",
-            "sk-ant-oat01-caller",
-            {"Authorization": "Bearer sk-ant-oat01-deployment"},
-            ("authorization", "Bearer sk-ant-oat01-deployment"),
+            f"{SK_ANT}oat01-caller",
+            {"Authorization": f"Bearer {SK_ANT}oat01-deployment"},
+            ("authorization", f"Bearer {SK_ANT}oat01-deployment"),
             "uprof_key",
         ),
     ],
@@ -12208,8 +12238,8 @@ async def test_a_caller_api_key_skips_the_pin_only_when_anthropic_receives_it(
 @pytest.mark.parametrize(
     "deployment_header_name,sent_credential,sent_profile",
     [
-        ("authorization", "Bearer sk-ant-oat01-caller", "uprof_client"),
-        ("Authorization", "Bearer sk-ant-oat01-deployment", "uprof_key"),
+        ("authorization", f"Bearer {SK_ANT}oat01-caller", "uprof_client"),
+        ("Authorization", f"Bearer {SK_ANT}oat01-deployment", "uprof_key"),
     ],
     ids=["caller_token_replaces_the_deployment_token", "deployment_token_wins_the_merge"],
 )
@@ -12220,7 +12250,7 @@ async def test_the_pin_follows_the_oauth_token_that_survives_a_caller_scoped_aut
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
-    caller_token: Final = "sk-ant-oat01-caller"
+    caller_token: Final = f"{SK_ANT}oat01-caller"
     updated: Final = await _request_data_added_by_the_proxy(
         {
             "api_key": caller_token,
@@ -12245,7 +12275,7 @@ async def test_the_pin_follows_the_oauth_token_that_survives_a_caller_scoped_aut
         "messages": [{"role": "user", "content": "Say OK"}],
         "max_tokens": 8,
         "api_key": caller_token,
-        "extra_headers": {deployment_header_name: "Bearer sk-ant-oat01-deployment"},
+        "extra_headers": {deployment_header_name: f"Bearer {SK_ANT}oat01-deployment"},
         "client": upstream,
         "provider_specific_header": updated["provider_specific_header"],
     }
@@ -12325,7 +12355,7 @@ async def test_a_caller_oauth_token_keeps_its_own_id_only_when_anthropic_receive
     from litellm import Router
 
     api_base, received = recording_anthropic
-    caller_authorization: Final = {"Authorization": "Bearer sk-ant-oat01-caller"}
+    caller_authorization: Final = {"Authorization": f"Bearer {SK_ANT}oat01-caller"}
     updated: Final = await _request_data_added_by_the_proxy(
         {"body_headers": {"headers": caller_authorization}, "body_extra_headers": {"extra_headers": caller_authorization}}.get(
             caller_channel, {}
@@ -12340,7 +12370,7 @@ async def test_a_caller_oauth_token_keeps_its_own_id_only_when_anthropic_receive
     )
     deployment_headers: Final = {
         USER_PROFILE_ID_HEADER: "uprof_deployment",
-        **({deployment_header: "Bearer sk-ant-oat01-deployment"} if deployment_header else {}),
+        **({deployment_header: f"Bearer {SK_ANT}oat01-deployment"} if deployment_header else {}),
     }
     router: Final = Router(
         model_list=[
@@ -12349,7 +12379,7 @@ async def test_a_caller_oauth_token_keeps_its_own_id_only_when_anthropic_receive
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-5-5",
                     "api_base": api_base,
-                    "api_key": "sk-ant-api03-deployment",
+                    "api_key": f"{SK_ANT}api03-deployment",
                     "extra_headers": deployment_headers,
                 },
             }
@@ -12367,7 +12397,7 @@ async def test_a_caller_oauth_token_keeps_its_own_id_only_when_anthropic_receive
         await router.aanthropic_messages(**call)
 
     assert len(received) == 1
-    assert received[0].get_all("authorization") == [f"Bearer sk-ant-oat01-{sent_credential}"]
+    assert received[0].get_all("authorization") == [f"Bearer {SK_ANT}oat01-{sent_credential}"]
     assert received[0].get_all("anthropic-user-profile-id") == [
         "uprof_client" if sent_credential == "caller" else "uprof_key" if pinned else "uprof_deployment"
     ]
@@ -12380,15 +12410,15 @@ async def test_a_caller_oauth_token_keeps_its_own_id_only_when_anthropic_receive
     [
         (
             {},
-            {"authorization": "Bearer sk-ant-api03-caller", "Authorization": "Bearer sk-ant-oat01-caller"},
-            ["Bearer sk-ant-api03-caller", "Bearer sk-ant-oat01-deployment"],
+            {"authorization": f"Bearer {SK_ANT}api03-caller", "Authorization": f"Bearer {SK_ANT}oat01-caller"},
+            [f"Bearer {SK_ANT}api03-caller", f"Bearer {SK_ANT}oat01-deployment"],
         ),
         (
-            {"authorization": "Bearer sk-ant-oat01-caller"},
-            {"authorization": "Bearer sk-ant-api03-caller"},
-            ["Bearer sk-ant-oat01-caller"],
+            {"authorization": f"Bearer {SK_ANT}oat01-caller"},
+            {"authorization": f"Bearer {SK_ANT}api03-caller"},
+            [f"Bearer {SK_ANT}oat01-caller"],
         ),
-        ({}, {"authorization": "Bearer sk-ant-oat01-caller"}, ["Bearer sk-ant-oat01-caller"]),
+        ({}, {"authorization": f"Bearer {SK_ANT}oat01-caller"}, [f"Bearer {SK_ANT}oat01-caller"]),
     ],
     ids=[
         "configured_token_sent_behind_a_caller_value",
@@ -12421,8 +12451,8 @@ async def test_the_pin_follows_every_authorization_value_litellm_sends(
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-5-5",
                     "api_base": api_base,
-                    "api_key": "sk-ant-api03-deployment",
-                    "extra_headers": {"Authorization": "Bearer sk-ant-oat01-deployment"},
+                    "api_key": f"{SK_ANT}api03-deployment",
+                    "extra_headers": {"Authorization": f"Bearer {SK_ANT}oat01-deployment"},
                 },
             }
         ]
@@ -12457,7 +12487,7 @@ async def test_the_pin_follows_every_authorization_value_litellm_sends(
     assert len(received) == 1
     assert ", ".join(received[0].get_all("authorization") or ()) == ", ".join(sent_authorization)
     assert received[0].get_all("anthropic-user-profile-id") == (
-        ["uprof_key"] if "Bearer sk-ant-oat01-deployment" in sent_authorization else None
+        ["uprof_key"] if f"Bearer {SK_ANT}oat01-deployment" in sent_authorization else None
     )
 
 

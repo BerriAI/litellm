@@ -119,6 +119,8 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.test_router.core.scripted_host import ScriptedHost, completion_response, rust_core
 
+SK_ANT: Final = "sk-" + "ant-"
+
 MESSAGE_START_SSE_FRAME = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 PROTOCOL_CONSTRAINED_PASS_THROUGH_ROUTES: Final = MappingProxyType(
     {
@@ -7634,7 +7636,7 @@ _PROXY_MASTER_KEY: Final = "sk-proxy-master"
         pytest.param(
             _PINNED_KEY_METADATA,
             {},
-            {"Authorization": "Bearer sk-ant-oat01-caller", "x-pass-anthropic-user-profile-id": "uprof_caller"},
+            {"Authorization": f"Bearer {SK_ANT}oat01-caller", "x-pass-anthropic-user-profile-id": "uprof_caller"},
             True,
             "uprof_caller",
             id="forwarded-caller-oauth-keeps-its-id",

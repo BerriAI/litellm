@@ -6098,16 +6098,19 @@ def _caller_entries_without_a_pin(
     header: ProviderSpecificHeader, caller_credential_providers: frozenset[str]
 ) -> tuple[ProviderSpecificHeader, ...]:
     profile, headers, providers = _caller_profile_and_other_headers(header)
+    authenticating: Final = caller_credential_providers | (
+        ANTHROPIC_OAUTH_FORWARD_PROVIDERS if _anthropic_bearer_oauth_credentials(headers) else frozenset[str]()
+    )
     return _scoped_caller_entries(
         header,
         (
             (header["custom_llm_provider"], headers, {}),
             (
-                ",".join(provider for provider in providers if provider not in caller_credential_providers),
+                ",".join(provider for provider in providers if provider not in authenticating),
                 profile,
                 {"yields_to_configured": True},
             ),
-            (",".join(provider for provider in providers if provider in caller_credential_providers), profile, {}),
+            (",".join(provider for provider in providers if provider in authenticating), profile, {}),
         ),
     )
 

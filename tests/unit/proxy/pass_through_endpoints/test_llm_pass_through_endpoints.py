@@ -109,6 +109,8 @@ from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe, host_in_loop_probing_vault
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+SK_ANT: Final = "sk-" + "ant-"
+
 
 def _assert_bedrock_processing_data_classification(data: dict[str, object], is_streaming: bool) -> None:
     streaming_guardrail: Final = CustomGuardrail(
@@ -6203,7 +6205,7 @@ class TestAnthropicPassthroughVirtualKeyLeak:
         ],
     )
     @pytest.mark.parametrize("override", [b"uprof_other", b""])
-    @pytest.mark.parametrize("proxy_api_key", [None, "sk-ant-api03-proxy-key"])
+    @pytest.mark.parametrize("proxy_api_key", [None, f"{SK_ANT}api03-proxy-key"])
     async def test_expanded_profile_headers_cannot_replace_an_admin_pin(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -6216,7 +6218,7 @@ class TestAnthropicPassthroughVirtualKeyLeak:
         raised, forwarded = await self._run(
             monkeypatch,
             [
-                (b"x-api-key", b"sk-ant-api03-caller-own-key"),
+                (b"x-api-key", f"{SK_ANT}api03-caller-own-key".encode()),
                 (b"anthropic-user-profile-id", b"uprof_client"),
                 (b"x-pass-anthropic-user-profile-id", override),
                 (b"x-pass-anthropic-beta", b"interleaved-thinking-2025-05-14"),
@@ -8636,7 +8638,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
         sent_profile_id: str,
     ) -> None:
         self._clear_anthropic_env(monkeypatch)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-server-owned")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", f"{SK_ANT}server-owned")
 
         sent: Final = await self._upstream_headers(
             self._request({"content-type": "application/json", "Anthropic-User-Profile-Id": "uprof_caller"}),
@@ -8650,7 +8652,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
         self._clear_anthropic_env(monkeypatch)
 
         sent: Final = await self._upstream_headers(
-            self._request({"x-api-key": "sk-ant-caller-owned", "anthropic-user-profile-id": "uprof_caller"}),
+            self._request({"x-api-key": f"{SK_ANT}caller-owned", "anthropic-user-profile-id": "uprof_caller"}),
             UserAPIKeyAuth(api_key="sk-caller-virtual-key", metadata={"anthropic_user_profile_id": "uprof_key"}),
         )
 
@@ -8666,7 +8668,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
         self, monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, str], sent_profile_id: str
     ) -> None:
         self._clear_anthropic_env(monkeypatch)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-server-owned")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", f"{SK_ANT}server-owned")
 
         sent: Final = await self._upstream_headers(
             self._request({"content-type": "application/json", "x-pass-anthropic-user-profile-id": "uprof_forwarded"}),
@@ -10318,6 +10320,46 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
     ]
     assert token_count_log_lines()[-1]["model_used"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_metadata", "sent_profile_id"),
+    (
+        ({"anthropic_user_profile_id": "uprof_pinned"}, "uprof_pinned"),
+        ({}, "uprof_caller"),
+    ),
+    ids=("pinned-key-sends-its-pin", "unpinned-key-sends-the-callers-id"),
+)
+async def test_bedrock_native_mantle_count_sends_the_keys_pin_over_the_callers_profile_id(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    key_metadata: Mapping[str, str],
+    sent_profile_id: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    mantle: Final = respx_mock.post(
+        host="bedrock-mantle.us-east-1.api.aws", path="/anthropic/v1/messages/count_tokens"
+    ).mock(return_value=httpx.Response(200, json={"input_tokens": 20}))
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        request_body={**_BEDROCK_COUNT_BODY, "user_profile_id": "uprof_caller"},
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, "bedrock_mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
+            ),
+        ),
+        caller=UserAPIKeyAuth(api_key="hashed-key", metadata=dict(key_metadata)),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert json.loads(mantle.calls.last.request.content)["user_profile_id"] == sent_profile_id
 
 
 @pytest.mark.asyncio

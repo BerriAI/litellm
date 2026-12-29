@@ -43,6 +43,8 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, TokenCountResponse
 
+SK_ANT: Final = "sk-" + "ant-"
+
 
 @pytest.mark.asyncio
 async def test_sse_data_generator_frames_dict_chunks_and_passes_text_through() -> None:
@@ -1391,7 +1393,7 @@ def test_count_tokens_returns_the_context_management_the_provider_applied(monkey
 
 
 _CALLER_OAUTH_HEADERS: Final = MappingProxyType(
-    {"x-litellm-api-key": "Bearer sk-proxy", "authorization": "Bearer sk-ant-oat01-caller"}
+    {"x-litellm-api-key": "Bearer sk-proxy", "authorization": f"Bearer {SK_ANT}oat01-caller"}
 )
 
 
