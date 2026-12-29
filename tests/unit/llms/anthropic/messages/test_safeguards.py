@@ -717,18 +717,28 @@ def _coder_deployment(name: str, **routing: object) -> dict[str, object]:
     }
 
 
+def _other_group_deployment(**routing: object) -> dict[str, object]:
+    return {
+        "model_name": "other",
+        "litellm_params": {"model": "openai/other", "api_key": "sk-other-test", **routing},
+    }
+
+
 @pytest.mark.parametrize(
     ("deployments", "reviewed"),
     (
-        pytest.param((_coder_deployment("a"), _coder_deployment("b")), True, id="untagged_group"),
+        pytest.param((_coder_deployment("a"), _coder_deployment("b")), True, id="no_tags_anywhere"),
         pytest.param(
             (_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])), False, id="tags"
         ),
         pytest.param((_coder_deployment("a"), _coder_deployment("b", tags=["team-b"])), False, id="one_tagged"),
         pytest.param((_coder_deployment("a", tag_regex=["^User-Agent: claude-cli"]),), False, id="tag_regex"),
+        pytest.param(
+            (_coder_deployment("a"), _other_group_deployment(tags=["team-b"])), False, id="tags_in_another_group"
+        ),
     ),
 )
-def test_the_routed_review_stays_off_on_a_group_split_by_tags(
+def test_the_routed_review_stays_off_on_a_proxy_that_routes_by_tags(
     deployments: tuple[dict[str, object], ...], reviewed: bool
 ) -> None:
     router: Final = Router(model_list=list(deployments), enable_tag_filtering=True)
@@ -742,6 +752,24 @@ def test_the_routed_review_stays_off_on_a_group_split_by_tags(
             logging_kwargs={},
         )
     assert (evaluator is not None) is reviewed
+
+
+def test_the_routed_review_stays_off_when_an_alias_reaches_a_tagged_group() -> None:
+    router: Final = Router(
+        model_list=[_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])],
+        model_group_alias={"coding-alias": "coder"},
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "coding-alias", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is None
 
 
 @pytest.mark.asyncio

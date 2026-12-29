@@ -13,6 +13,7 @@ use litellm_python_compat::lenient::Lenient;
 use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
+    model::{SAFEGUARDS_CLASSIFIER_MODEL, SafeguardsClassifier, safeguards_classifier},
 };
 use crate::admit::{Companion, PythonEnforced};
 use crate::{
@@ -419,7 +420,11 @@ fn general(
         "general_settings.",
         additional_fields
             .keys()
-            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools"),
+            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools")
+            .filter(move |key| {
+                key.as_str() != SAFEGUARDS_CLASSIFIER_MODEL
+                    || safeguards_classifier(config) == SafeguardsClassifier::Named
+            }),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -1030,6 +1035,10 @@ mod tests {
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, s3_v2]\n"
+    )]
+    #[case::a_safeguards_classifier_turned_off("general_settings:\n  safeguards_classifier_model: false\n")]
+    #[case::a_safeguards_classifier_left_to_the_routed_model(
+        "general_settings:\n  safeguards_classifier_model: null\n"
     )]
     #[case::s3_v2_with_the_params_its_sink_reads(
         "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_bucket_name: logs\n    s3_region_name: us-east-1\n    s3_path: team\n    s3_use_key_prefix: true\n    s3_log_prompts_only: true\n    s3_partition_granularity: hour\n"

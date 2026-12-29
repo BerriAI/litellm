@@ -5,7 +5,7 @@
 //! serve as Python does sends its whole group to Python, and so does a fallback to such a group.
 
 use axum::http::Uri;
-use litellm_config::{LitellmParams, Model, Spelled};
+use litellm_config::{Config, LitellmParams, Model, Spelled, Value as ConfigValue};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_inference::provider::resolve_llm_provider;
 use litellm_model_catalog::Catalog;
@@ -91,7 +91,90 @@ pub(in crate::admit) fn model(
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
+        .or_else(|| {
+            reached
+                .iter()
+                .find_map(|reached| reviewed_by_python(admit, fields, reached.group.as_str()))
+        })
         .map(|over| Reason::new(Refused::Model, over))
+}
+
+pub(in crate::admit) const SAFEGUARDS_CLASSIFIER_MODEL: &str = "safeguards_classifier_model";
+
+/// What `general_settings.safeguards_classifier_model` asks the proxy for, read as Python reads it:
+/// a model name reviews every call, `false` turns the review off, and anything else leaves the
+/// routed model group reviewing a non-Claude model's tool calls itself.
+#[derive(PartialEq, Eq)]
+pub(in crate::admit) enum SafeguardsClassifier {
+    Named,
+    Off,
+    Routed,
+}
+
+pub(in crate::admit) fn safeguards_classifier(config: &Config) -> SafeguardsClassifier {
+    match config
+        .general_settings
+        .additional_fields
+        .get(SAFEGUARDS_CLASSIFIER_MODEL)
+    {
+        Some(ConfigValue::Bool(false)) => SafeguardsClassifier::Off,
+        Some(ConfigValue::String(name)) if !name.is_empty() => SafeguardsClassifier::Named,
+        _ => SafeguardsClassifier::Routed,
+    }
+}
+
+/// A body asking for the dangerous-tool-use review of a non-Claude model in `group`, which the
+/// proxy answers with the routed group's own review and the Rust app does not, unless any
+/// deployment is tagged, where the proxy leaves the review to Claude Code.
+fn reviewed_by_python(admit: &Admit, fields: &Map<String, Value>, group: &str) -> Option<Box<str>> {
+    if !asks_for_tool_use_review(fields)
+        || safeguards_classifier(&admit.config) != SafeguardsClassifier::Routed
+        || routes_by_tag(admit)
+    {
+        return None;
+    }
+    let deployments = admit.router.registry().deployments(&DeploymentFilter {
+        model_name: Some(group),
+        ..DeploymentFilter::default()
+    });
+    deployments
+        .iter()
+        .find(|deployment| !deployment.params.model.to_lowercase().contains("claude"))
+        .map(|deployment| {
+            format!(
+                "general_settings.safeguards_classifier_model unset, so the proxy reviews {}",
+                deployment.params.model
+            )
+            .into()
+        })
+}
+
+fn routes_by_tag(admit: &Admit) -> bool {
+    admit
+        .router
+        .registry()
+        .deployments(&DeploymentFilter::default())
+        .iter()
+        .any(|deployment| {
+            deployment
+                .params
+                .tags
+                .as_ref()
+                .is_some_and(|tags| !tags.is_empty())
+                || deployment
+                    .raw_params
+                    .get("tag_regex")
+                    .is_some_and(|regex| !regex.is_null())
+        })
+}
+
+fn asks_for_tool_use_review(fields: &Map<String, Value>) -> bool {
+    fields
+        .get("safeguards")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.get("type").and_then(Value::as_str) == Some("dangerous_tool_use"))
 }
 
 /// What a router setting the Rust host does not serve for the group `reached`, or the first of
@@ -400,6 +483,75 @@ mod tests {
         let config =
             Config::from_yaml(&format!("model_list:\n  - model_name: claude\n{written}")).unwrap();
         refusal_for(&Admit::over(&config, deployed), "claude")
+    }
+
+    fn review_refusal(
+        general_settings: &str,
+        deployment: &str,
+        safeguards: bool,
+    ) -> Option<String> {
+        let config = Config::from_yaml(&format!(
+            "model_list:\n  - model_name: coder\n    litellm_params:\n{deployment}general_settings:\n{general_settings}"
+        ))
+        .unwrap();
+        let admit = Admit::over(&config, anthropic(&["coder"]));
+        let body = if safeguards {
+            json!({"model": "coder", "messages": [], "safeguards": [{"type": "dangerous_tool_use"}]})
+        } else {
+            json!({"model": "coder", "messages": []})
+        };
+        model(&admit, body.as_object().unwrap(), None).map(|reason| reason.over.into())
+    }
+
+    const OPEN_MODEL: &str = "      model: anthropic/deepseek-v4-pro\n      api_base: https://api.deepseek.com/anthropic\n      api_key: provider-key\n";
+    const CLAUDE_MODEL: &str =
+        "      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n";
+    const TAGGED_OPEN_MODEL: &str = "      model: anthropic/deepseek-v4-pro\n      api_base: https://api.deepseek.com/anthropic\n      api_key: provider-key\n      tags: [team-a]\n";
+    const REVIEWED: &str = "general_settings.safeguards_classifier_model unset, so the proxy reviews anthropic/deepseek-v4-pro";
+
+    #[rstest]
+    #[case::unset("  store_model_in_db: false\n", OPEN_MODEL, true, Some(REVIEWED))]
+    #[case::blank(
+        "  safeguards_classifier_model: \"\"\n",
+        OPEN_MODEL,
+        true,
+        Some(REVIEWED)
+    )]
+    #[case::null(
+        "  safeguards_classifier_model: null\n",
+        OPEN_MODEL,
+        true,
+        Some(REVIEWED)
+    )]
+    #[case::turned_off("  safeguards_classifier_model: false\n", OPEN_MODEL, true, None)]
+    #[case::named_elsewhere("  safeguards_classifier_model: coder\n", OPEN_MODEL, true, None)]
+    #[case::no_review_asked("  store_model_in_db: false\n", OPEN_MODEL, false, None)]
+    #[case::claude_answers_itself("  store_model_in_db: false\n", CLAUDE_MODEL, true, None)]
+    #[case::tagged_group("  store_model_in_db: false\n", TAGGED_OPEN_MODEL, true, None)]
+    fn a_review_the_proxy_runs_by_default_sends_the_request_to_python(
+        #[case] general_settings: &str,
+        #[case] deployment: &str,
+        #[case] safeguards: bool,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(
+            review_refusal(general_settings, deployment, safeguards).as_deref(),
+            over
+        );
+    }
+
+    #[rstest]
+    fn a_tag_on_any_deployment_keeps_the_default_review_off() {
+        let config = Config::from_yaml(&format!(
+            "model_list:\n  - model_name: coder\n    litellm_params:\n{OPEN_MODEL}  - model_name: other\n    litellm_params:\n{TAGGED_OPEN_MODEL}"
+        ))
+        .unwrap();
+        let admit = Admit::over(&config, anthropic(&["coder", "other"]));
+        let body = json!({"model": "coder", "messages": [], "safeguards": [{"type": "dangerous_tool_use"}]});
+        assert_eq!(
+            model(&admit, body.as_object().unwrap(), None).map(|reason| reason.over.to_string()),
+            None
+        );
     }
 
     #[rstest]

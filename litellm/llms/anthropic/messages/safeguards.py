@@ -577,7 +577,7 @@ def build_safeguards_evaluator(
     routed: Final = read_classifier_model_setting() is None
     router_amessages: Final[ClassifierAmessages | None] = getattr(llm_router, "aanthropic_messages", None)
     team_id: Final = getattr(user_api_key_auth, "team_id", None)
-    if routed and (router_amessages is None or _routed_group_splits_by_tag(classifier, llm_router, team_id)):
+    if routed and (router_amessages is None or _proxy_routes_by_tag(llm_router)):
         return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
     router_adecisions: Final[ClassifierAdecisions | None] = getattr(llm_router, "adecisions", None)
@@ -612,15 +612,14 @@ def build_safeguards_evaluator(
     )
 
 
-def _routed_group_splits_by_tag(model_group: str, llm_router: "Router | None", team_id: str | None) -> bool:
-    """Whether any deployment of the routed group carries tags, so tag-based routing could keep the request off a
-    deployment the routed review would land on. Claude Code's own classifier then reviews through the proxy instead,
-    routed with the caller's own tags."""
+def _proxy_routes_by_tag(llm_router: "Router | None") -> bool:
+    """Whether any deployment carries tags, so tag-based routing, reached through an alias, a wildcard, or a router
+    group as well, could keep the request off a deployment the routed review would land on. Claude Code's own
+    classifier then reviews through the proxy instead, routed with the caller's own tags."""
     registry: Final[Callable[[], RouterRegistry] | None] = getattr(llm_router, "registry", None)
     if registry is None:
         return False
-    deployments: Final = registry().deployments(model_group, source="all", team_id=team_id)
-    return any(_deployment_is_tagged(deployment) for deployment in deployments)
+    return any(_deployment_is_tagged(deployment) for deployment in _objects(registry().all()))
 
 
 def _deployment_is_tagged(deployment: object) -> bool:
