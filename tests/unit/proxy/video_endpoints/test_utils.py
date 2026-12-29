@@ -1686,9 +1686,9 @@ async def test_video_list_target_lends_nothing_to_an_agent_key_without_model_gra
     agent_key: Final = _agent_key([])
 
     assert await video_list_target(None, "openai", _video_list_router(), agent_key) == VideoListTarget()
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(ProxyException) as refused:
         await video_list_target("sora-video", None, _video_list_router(), agent_key)
-    assert refused.value.status_code == 403
+    assert str(refused.value.code) == "403"
 
 
 @pytest.mark.asyncio
