@@ -279,28 +279,17 @@ def _rewritten_sse_blocks(
     source_tool_indexes: Final = _source_indexes_of_type(source_blocks, started, _TOOL_BLOCK_TYPES)
 
     if (
-        len(text_blocks) not in (0, len(source_text_indexes))
-        or len(thinking_blocks) not in (0, len(source_thinking_indexes))
-        or len(tool_blocks) not in (0, len(source_tool_indexes))
+        len(text_blocks) != len(source_text_indexes)
+        or len(thinking_blocks) != len(source_thinking_indexes)
+        or len(tool_blocks) != len(source_tool_indexes)
     ):
-        if len(text_blocks) == 1 and len(source_text_indexes) > 1:
-            return None
-        if not text_blocks and not thinking_blocks and not tool_blocks:
-            return None
+        return None
 
     rewritten: Final = list(source_blocks)
-    if len(text_blocks) == len(source_text_indexes):
-        for source_index, text in zip(source_text_indexes, text_blocks, strict=True):
-            rewritten[source_index] = _rewrite_block(rewritten[source_index], started, None, fallback_text=text)
-    elif len(text_blocks) == 1 and len(source_text_indexes) == 1:
-        rewritten[source_text_indexes[0]] = _rewrite_block(
-            rewritten[source_text_indexes[0]], started, None, fallback_text=text_blocks[0]
-        )
-    if len(tool_blocks) == len(source_tool_indexes):
-        for source_index, tool_input in zip(source_tool_indexes, tool_blocks, strict=True):
-            rewritten[source_index] = _rewrite_block(
-                rewritten[source_index], started, None, fallback_tool_input=tool_input
-            )
+    for source_index, text in zip(source_text_indexes, text_blocks, strict=True):
+        rewritten[source_index] = _rewrite_block(rewritten[source_index], started, None, fallback_text=text)
+    for source_index, tool_input in zip(source_tool_indexes, tool_blocks, strict=True):
+        rewritten[source_index] = _rewrite_block(rewritten[source_index], started, None, fallback_tool_input=tool_input)
     return tuple(rewritten)
 
 

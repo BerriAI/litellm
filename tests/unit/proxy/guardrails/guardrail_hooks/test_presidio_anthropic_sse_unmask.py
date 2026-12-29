@@ -300,5 +300,3 @@ async def test_non_messages_anthropic_passthrough_stream_is_not_wrapped() -> Non
 
     proxy_logging_obj.async_post_call_streaming_iterator_hook.assert_not_called()
     assert restored == stream_bytes
-
-

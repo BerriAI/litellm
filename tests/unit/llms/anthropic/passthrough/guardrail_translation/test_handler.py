@@ -38,9 +38,7 @@ class _UnmaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         texts: Final = inputs.get("texts", [])
         rewritten: Final = [
-            text.replace(_PLACEHOLDER, _RESTORED_NAME).replace(
-                "Repeat this sentence exactly.", "rewritten-top-level"
-            )
+            text.replace(_PLACEHOLDER, _RESTORED_NAME).replace("Repeat this sentence exactly.", "rewritten-top-level")
             for text in texts
         ]
         return {**inputs, "texts": rewritten}
@@ -138,7 +136,9 @@ async def _restore_hook(data: dict, user_api_key_dict: object, response: object)
             rewritten: list[object] = []
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    rewritten.append({**block, "text": str(block.get("text", "")).replace(_PLACEHOLDER, _RESTORED_NAME)})
+                    rewritten.append(
+                        {**block, "text": str(block.get("text", "")).replace(_PLACEHOLDER, _RESTORED_NAME)}
+                    )
                 elif isinstance(block, dict) and block.get("type") == "tool_use":
                     tool_input: object = block.get("input")
                     if isinstance(tool_input, dict):
@@ -146,7 +146,9 @@ async def _restore_hook(data: dict, user_api_key_dict: object, response: object)
                             {
                                 **block,
                                 "input": {
-                                    key: value.replace(_PLACEHOLDER, _RESTORED_NAME) if isinstance(value, str) else value
+                                    key: value.replace(_PLACEHOLDER, _RESTORED_NAME)
+                                    if isinstance(value, str)
+                                    else value
                                     for key, value in tool_input.items()
                                 },
                             }
@@ -373,8 +375,38 @@ async def test_mismatched_post_call_shape_still_restores_from_request_tokens() -
 
 
 @pytest.mark.asyncio
+async def test_post_call_text_block_count_mismatch_falls_back_to_request_tokens() -> None:
+    stream_bytes: Final = _messages_stream(deltas=(_MASKED_SENTENCE,))
+
+    async def split_text_hook(data: dict, user_api_key_dict: object, response: object) -> object:
+        return {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": f"My colleague {_RESTORED_NAME}"},
+                {"type": "text", "text": " ships software."},
+            ],
+        }
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_success_hook = AsyncMock(side_effect=split_text_hook)
+    request_data: Final = {**_passthrough_request(), "metadata": {"pii_tokens": {_PLACEHOLDER: _RESTORED_NAME}}}
+
+    restored: Final = await AnthropicPassthroughGuardrailHandler.de_anonymize_event_stream(
+        body_bytes=stream_bytes,
+        proxy_logging_obj=proxy_logging_obj,
+        user_api_key_dict=MagicMock(),
+        data=request_data,
+    )
+
+    assert _assembled_delta_text(restored) == _RESTORED_SENTENCE
+    assert _PLACEHOLDER not in restored.decode("utf-8")
+
+
+@pytest.mark.asyncio
 async def test_unassembled_stream_still_runs_post_call_success_hook() -> None:
-    stream_bytes: Final = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n"
+    stream_bytes: Final = b'event: error\ndata: {"type":"error","error":{"message":"boom"}}\n\n'
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.post_call_success_hook = AsyncMock(side_effect=_restore_hook)
 

@@ -1925,6 +1925,10 @@ async def _stream_with_post_call_guardrails(
             yield chunk
         return
 
+    # Scope: the whole upstream stream is handed to every post_call streaming guardrail as
+    # raw bytes, not a normalized ``ModelResponse``. Only a guardrail that parses Anthropic SSE
+    # (frames delimited by ``\n\n``, see Presidio's ``split_complete_sse_frames``) can act on it.
+    # Narrowing this wrap to those guardrails is an open design call for the maintainers.
     guarded: Final = proxy_logging_obj.async_post_call_streaming_iterator_hook(
         user_api_key_dict=user_api_key_dict,
         response=stream,
