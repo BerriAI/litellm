@@ -31,6 +31,7 @@ from litellm_proxy_extras.migration_data_checks import (
     find_blockers,
     migration_data_check_timeout_seconds,
     report,
+    set_statement_timeout,
 )
 from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT, held_migration_lock
 
@@ -123,7 +124,7 @@ _DDL_LOCK_ATTEMPTS: Final = 10
 _DDL_RETRY_BASE_SECONDS: Final = 0.25
 _DDL_RETRY_MAX_SECONDS: Final = 8.0
 _LOCK_HANDOVER_SECONDS: Final = 2.0
-_SHORTEST_STATEMENT_SECONDS: Final = 0.001
+_SHORTEST_STATEMENT_SECONDS: Final = 0.1
 _DIGEST_LENGTH: Final = 8
 _CREATE_INDEX_STATEMENT: Final = re.compile(
     r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
@@ -411,8 +412,8 @@ def _is_past(deadline: float | None) -> bool:
 
 
 def _seconds_left(deadline: float | None) -> float:
-    """The statement timeout the next step gets, never under a millisecond so it cannot round to Postgres's
-    0, which means no limit."""
+    """The statement timeout the next step gets, never under a tenth of a second, so it cannot round to
+    Postgres's 0, which means no limit, and the SET that lifts it afterwards has time to run."""
     if deadline is None:
         return NO_MIGRATION_DATA_CHECK_TIMEOUT
     return max(deadline - time.monotonic(), _SHORTEST_STATEMENT_SECONDS)
@@ -623,9 +624,8 @@ def _finished_before(
     """Run `statement` with the time left before `deadline` as its statement timeout. False when Postgres
     cancelled it there."""
     import psycopg
-    from psycopg import sql
 
-    connection.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(int(_seconds_left(deadline) * 1000))))
+    set_statement_timeout(connection, int(_seconds_left(deadline) * 1000))
     try:
         connection.execute(statement)
     except psycopg.errors.QueryCanceled:
@@ -633,7 +633,7 @@ def _finished_before(
     else:
         return True
     finally:
-        connection.execute("SET statement_timeout = 0")
+        set_statement_timeout(connection, 0)
 
 
 def _drop_unfinished_index(

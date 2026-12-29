@@ -2080,25 +2080,21 @@ def test_a_build_cancelled_at_the_time_limit_leaves_no_index_for_writes_to_maint
 def test_partition_builds_cut_off_at_the_time_limit_keep_the_finished_partitions_for_the_next_run(
     partitioned_database: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The default partition is built last, and a write held open on it makes its build outlast the limit. The
-    partitions built before then stay attached, nothing invalid is left on the default partition, and the job
-    does not fail. A later run with no time limit builds only what is left."""
+    """The default partition is built last, and a session holding a lock on it makes its build outlast the
+    limit. The partitions built before then stay attached, nothing is left on the default partition, and the
+    job does not fail. A later run with no time limit builds only what is left."""
     with psycopg.connect(partitioned_database, autocommit=True) as conn:
-        conn.execute(
-            sql.SQL('CREATE INDEX {} ON ONLY {} ("user", "startTime")').format(
-                sql.Identifier(USER_INDEX), sql.Identifier("LiteLLM_SpendLogs")
-            )
-        )
+        conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(USER_INDEX)))
     time_limit_seconds: Final = 30.0
-    with psycopg.connect(partitioned_database) as open_write:
-        _insert_spend_log(open_write, "held-open", "2020-01-01")
-        committer: Final = threading.Timer(time_limit_seconds + 5, open_write.commit)
-        committer.start()
+    with psycopg.connect(partitioned_database) as holding_the_default_partition:
+        holding_the_default_partition.execute(
+            sql.SQL("LOCK TABLE {} IN SHARE UPDATE EXCLUSIVE MODE").format(sql.Identifier(DEFAULT_PARTITION))
+        )
         with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
             finished: Final = ensure_request_log_indexes(
                 partitioned_database, "public", (USER_INDEX_DEFINITION,), time_limit_seconds=lambda: time_limit_seconds
             )
-        committer.join()
+        holding_the_default_partition.commit()
 
     assert finished is True
     left: Final = _index_validity(partitioned_database, "user_startTime_idx")
