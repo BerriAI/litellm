@@ -1248,11 +1248,14 @@ async def test_video_list_target_keeps_a_teams_deployment_from_a_key_without_a_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_model", ["dep-team-b", "team-b-seedance"])
-async def test_video_list_target_lets_a_proxy_admin_name_a_teams_deployment(requested_model: str) -> None:
+@pytest.mark.parametrize("custom_llm_provider", [None, "volcengine"])
+@pytest.mark.parametrize("requested_model", ["dep-team-b", "team-b-seedance", "seedance"])
+async def test_video_list_target_lets_a_proxy_admin_name_a_teams_deployment(
+    requested_model: str, custom_llm_provider: str | None
+) -> None:
     router: Final = _video_router(_SHARED_SEEDANCE, _TEAM_B_SEEDANCE)
 
-    target: Final = await video_list_target(requested_model, "volcengine", router, _PROXY_ADMIN)
+    target: Final = await video_list_target(requested_model, custom_llm_provider, router, _PROXY_ADMIN)
 
     assert _listed_with(target) == "dep-team-b"
 

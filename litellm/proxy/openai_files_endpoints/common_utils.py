@@ -782,7 +782,7 @@ async def video_deployment_in_group(
         deployment
         for deployment in _provider_deployments_in_group(registry, model_name, team_id, custom_llm_provider)
         if every_team or _usable_by_team(registry, deployment.deployment_id, team_id)
-    )
+    ) or (_team_deployments_by_public_name(registry, model_name, custom_llm_provider) if every_team else ())
     fit: Final = _video_fit(registry)
     for deployment in sorted(usable, key=lambda deployment: fit(deployment.deployment_id)):
         if await tags_route_to_deployment(llm_router, deployment, request_kwargs):
@@ -1129,6 +1129,33 @@ def _provider_deployment_by_name(
     if credentials is None or deployment is None or deployment.model_info.id is None:
         return ()
     return (TeamProviderDeployment(deployment.model_info.id, model_name, credentials),)
+
+
+def _team_deployment_id_named(deployment: object, public_model_name: str) -> str | None:
+    model_info: Final = require_attributes(subscript(deployment, "model_info"), _SupportsGet, "get")
+    deployment_id: Final = model_info.get("id")
+    if model_info.get("team_public_model_name") != public_model_name or not isinstance(deployment_id, str):
+        return None
+    return deployment_id
+
+
+def _team_deployments_by_public_name(
+    registry: "RouterRegistry", public_model_name: str, custom_llm_provider: str | None
+) -> tuple[TeamProviderDeployment, ...]:
+    if public_model_name in registry.names(kind="group_set") or public_model_name not in registry.names(
+        kind="team_public"
+    ):
+        return ()
+    deployment_ids: Final = (
+        deployment_id
+        for deployment in iter_items(registry.all() or [])
+        if (deployment_id := _team_deployment_id_named(deployment, public_model_name)) is not None
+    )
+    return tuple(
+        TeamProviderDeployment(deployment_id, public_model_name, credentials)
+        for deployment_id in deployment_ids
+        if (credentials := _provider_credentials(registry, deployment_id, None, custom_llm_provider)) is not None
+    )
 
 
 def _usable_by_team(registry: "RouterRegistry", deployment_id: str, team_id: str | None) -> bool:
