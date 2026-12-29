@@ -42,6 +42,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    STORED_CREDENTIAL_PARAM,
     reject_server_owned_wif_params,
 )
 from litellm.proxy.auth.model_checks import get_key_models
@@ -158,7 +159,7 @@ def _request_inherits_config_credentials(
         return False
     if allow_client_side_credentials:
         return True
-    return not any(param in request_params for param in _BANNED_REQUEST_BODY_PARAMS)
+    return not any(param in request_params for param in _BANNED_REQUEST_BODY_PARAMS if param != STORED_CREDENTIAL_PARAM)
 
 
 def _config_base_for_health_check(
