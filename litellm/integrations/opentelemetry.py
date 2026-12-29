@@ -36,7 +36,7 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
+from litellm.integrations.otel.model.semconv import GenAI, LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
@@ -1936,16 +1936,17 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         params: Final = kwargs.get("litellm_params") or {}
         provider: Final = _provider_label(params.get("custom_llm_provider"))
 
+        std_log: Final = kwargs.get("standard_logging_object")
+        model_group: Final = getattr(std_log, "model_group", None) or (std_log or {}).get("model_group")
         common_attrs = {
             "gen_ai.operation.name": (
                 self._gen_ai_operation_name(kwargs) if self._gen_ai_semconv_latest_experimental else "chat"
             ),
             "gen_ai.system": provider,
-            "gen_ai.request.model": kwargs.get("model"),
+            "gen_ai.request.model": model_group or kwargs.get("model"),
             "gen_ai.framework": "litellm",
         }
 
-        std_log: Final = kwargs.get("standard_logging_object")
         md: Final = getattr(std_log, "metadata", None) or (std_log or {}).get("metadata", {})
         for key in METRIC_METADATA_KEYS:
             value = md.get(key)
@@ -2825,6 +2826,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         )
             self.safe_set_attribute(span=span, key=LiteLLM.CACHE_HIT, value=cache_hit)
             if cache_hit:
+                self.safe_set_attribute(span=span, key=GenAI.RESPONSE_CACHED, value=True)
                 saved_cache_cost: Final = cache_view.get("saved_cache_cost")
                 if isinstance(saved_cache_cost, (int, float)):
                     self.safe_set_attribute(span=span, key=LiteLLM.SAVED_CACHE_COST, value=saved_cache_cost)
@@ -2832,8 +2834,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             ########## LLM Request Attributes ###########
             #############################################
 
-            # The name of the LLM a request is being made to
-            request_model: Final = as_str(_OPAQUE_VALUE.validate_python(kwargs.get("model")))
+            # The name of the LLM a request is being made to. The model group is
+            # what the caller asked for, while kwargs["model"] carries the
+            # provider-prefixed deployment name on a cache hit, so preferring
+            # the group keeps the value the same on hits and misses.
+            request_model: Final = as_str(standard_logging_payload.get("model_group")) or as_str(
+                _OPAQUE_VALUE.validate_python(kwargs.get("model"))
+            )
             if request_model:
                 self.safe_set_attribute(
                     span=span,

@@ -868,7 +868,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
         mock_span: Final = MagicMock()
 
         kwargs: Final = {
-            "model": "gpt-4",
+            "model": "openai/gpt-4",
             "messages": [{"role": "user", "content": "Hello"}],
             "optional_params": {},
             "litellm_params": {"custom_llm_provider": "openai"},
@@ -876,6 +876,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
                 "id": "test-id",
                 "call_type": "completion",
                 "metadata": {},
+                "model_group": "gpt-4",
                 "cache_hit": True,
                 "saved_cache_cost": 0.003,
                 "cost_breakdown": {"input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0, "tool_usage_cost": 0.0},
@@ -892,6 +893,8 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
         otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=response_obj)
 
         mock_span.set_attribute.assert_any_call("litellm.cache_hit", True)
+        mock_span.set_attribute.assert_any_call("gen_ai.response.cached", True)
+        mock_span.set_attribute.assert_any_call("gen_ai.request.model", "gpt-4")
         mock_span.set_attribute.assert_any_call("litellm.saved_cache_cost", 0.003)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.total_cost", 0.0)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.input_cost", 0.0)
@@ -925,6 +928,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
 
         call_args_list: Final = [call[0] for call in mock_span.set_attribute.call_args_list]
         assert ("litellm.cache_hit", False) in call_args_list
+        assert all(key != "gen_ai.response.cached" for key, _value in call_args_list)
         assert all(key != "litellm.saved_cache_cost" for key, _value in call_args_list)
         assert all(not key.startswith("gen_ai.cost.") for key, _value in call_args_list)
 
