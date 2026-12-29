@@ -31,6 +31,7 @@ def current_probe_claims() -> ProbeClaims | None:
 
 
 _PROBE_DEADLINE_FLOOR: Final = 60.0
+_PROBE_DEADLINE_CEILING: Final = 600.0
 
 
 def _window(cooldown: CooldownCacheValue, opens: float, length: float) -> CooldownCacheValue:
@@ -78,7 +79,7 @@ class ProbeClaims:
     async def _claim(self, model_id: str, window: CooldownCacheValue) -> bool:
         if model_id in self._held:
             return True
-        deadline: Final = float(window["cooldown_time"]) / 2
+        deadline: Final = min(float(window["cooldown_time"]) / 2, _PROBE_DEADLINE_CEILING)
         claimed: Final = await _quietly(self._store.async_claim_probe(model_id, deadline), "claim", model_id)
         if claimed is None:
             return True

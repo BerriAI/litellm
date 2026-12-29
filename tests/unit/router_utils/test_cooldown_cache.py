@@ -247,3 +247,27 @@ async def test_a_probe_claim_that_errors_routes_as_if_no_cooldown_had_ended() ->
     )
 
     assert seen == {}
+
+
+class _LeaseRecorder(RouterCooldownStore):
+    lease: float | None = None
+
+    async def async_claim_probe(self, model_id: str, ttl: float) -> int | None:
+        self.lease = ttl
+        return await super().async_claim_probe(model_id, ttl)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cooldown_time", "lease"), ((5.0, 60.0), (300.0, 300.0), (7 * 24 * 60 * 60.0, 600.0)))
+async def test_a_probe_claims_lease_follows_the_cooldown_up_to_ten_minutes(
+    cooldown_time: float, lease: float
+) -> None:
+    store: Final = _LeaseRecorder(connect(None).router_cooldowns())
+    now: Final = time.time()
+    cache: Final = CooldownCache(store, cooldown_time, clock=lambda: now - cooldown_time)
+    cache.add_deployment_to_cooldown("bad", RuntimeError("rate limited"), 429, cooldown_time)
+    windows: Final = dict(cache.get_active_cooldowns([half_open_id("bad")], None))
+
+    seen: Final = await ProbeClaims(store, lambda: now).gate(["bad", "good"], windows)
+
+    assert (seen, store.lease) == ({}, lease)
