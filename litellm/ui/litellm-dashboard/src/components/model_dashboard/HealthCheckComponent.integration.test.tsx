@@ -439,6 +439,44 @@ describe("HealthCheckComponent", () => {
       },
     );
 
+    it.each([
+      ["row", "changing the page and coming back", "page"],
+      ["selected", "changing the page and coming back", "page"],
+      ["row", "leaving the tab and coming back", "tab"],
+      ["selected", "leaving the tab and coming back", "tab"],
+    ])("frees the page of a hung %s check after %s", async (check, _name, navigation) => {
+      const queryClient = new QueryClient();
+      const props = { allModelsOnProxy: [...bothIds, "id-gamma"], rowCount: 3 };
+      const firstPage = { ...props, modelData: { data: bothIds.map((id) => makeModel(id)) } };
+      const secondPage = { ...props, modelData: { data: [makeModel("id-gamma")] } };
+      mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+      const view = await renderHealthCheck(firstPage, queryClient);
+      const user = userEvent.setup();
+      if (check === "selected") await user.click(screen.getByTestId("datatable-select-row-id-alpha"));
+      await user.click(
+        check === "selected"
+          ? screen.getByTestId("run-health-checks")
+          : screen.getAllByTestId("run-health-check-btn")[0],
+      );
+      expect(screen.getAllByTestId("run-health-check-btn")[0]).toBeDisabled();
+
+      mockLatestHealthChecksCall.mockReturnValue(new Promise(() => {}));
+      if (navigation === "tab") {
+        view.unmount();
+        await renderHealthCheck({ ...firstPage }, queryClient);
+      } else {
+        await act(async () => view.rerender(<Harness {...secondPage} />));
+        await act(async () => view.rerender(<Harness {...firstPage} />));
+        if (check === "selected") await user.click(screen.getByTestId("datatable-select-row-id-alpha"));
+      }
+      expect(screen.getAllByTestId("run-health-check-btn")[0]).toBeEnabled();
+      await user.click(screen.getByTestId("datatable-select-row-id-beta"));
+      await user.click(screen.getByTestId("run-health-checks"));
+
+      const checkedIds = mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
+      expect(checkedIds).toEqual(bothIds);
+    });
+
     it("checks the loaded page when the model list fails, and every model on the next run", async () => {
       const allIds = [...bothIds, "id-other-page"];
       const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(allIds);

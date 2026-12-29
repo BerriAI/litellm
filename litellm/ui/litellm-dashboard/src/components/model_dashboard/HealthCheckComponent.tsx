@@ -185,6 +185,13 @@ const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
 const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus =>
   current && (current.loading || stored.lastCheck === "None") ? current : stored;
 
+const releaseUnfinishedChecks = (statuses: HealthStatusMap, modelIds: string[]): HealthStatusMap =>
+  Object.fromEntries(
+    Object.entries(statuses).filter(
+      ([modelId, status]) => !status.loading || status.inFullRun || !modelIds.includes(modelId),
+    ),
+  );
+
 interface HealthCheckComponentProps {
   accessToken: string | null;
   modelData: any;
@@ -257,6 +264,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           };
         }
       });
+
+      setModelHealthStatuses((prev) => releaseUnfinishedChecks(prev, Object.keys(healthStatusMap)));
 
       try {
         const latestHealthChecks = await latestHealthChecksCall(accessToken);
