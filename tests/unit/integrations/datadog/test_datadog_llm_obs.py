@@ -179,8 +179,8 @@ def _is_uuid(value: object) -> bool:
 
 @pytest.mark.parametrize(
     "span_id",
-    [["a"], {"a": 1}, True, "", "\x00", None],
-    ids=["list", "dict", "bool", "empty-string", "nul-only", "null"],
+    [["a"], {"a": 1}, True, 1.5, 10**5000, "", "\x00", None],
+    ids=["list", "dict", "bool", "float", "integer-too-long-for-text", "empty-string", "nul-only", "null"],
 )
 def test_a_caller_span_id_datadog_would_refuse_is_replaced_with_a_minted_one(
     logger: DataDogLLMObsLogger, span_id: object
@@ -193,7 +193,7 @@ def test_a_caller_span_id_datadog_would_refuse_is_replaced_with_a_minted_one(
 def test_a_caller_span_name_datadog_would_refuse_falls_back_to_the_default_name(
     logger: DataDogLLMObsLogger, name: object
 ) -> None:
-    assert _span_for_request(logger, {"name": name})["name"] == _span_for_request(logger, {})["name"]
+    assert _span_for_request(logger, {"name": name})["name"] == "litellm_llm_call"
 
 
 CALLER_SPAN_UUID: Final = uuid.UUID("3f2b8c1e-5d4a-4b6f-9e21-7a0c8d9e1f23")
@@ -218,15 +218,25 @@ def test_a_caller_span_id_and_name_the_intake_takes_reach_the_span_as_sent(
     assert (span["span_id"], span["name"]) == expected
 
 
-def test_an_integer_span_id_and_its_childs_integer_parent_id_still_link(logger: DataDogLLMObsLogger) -> None:
-    parent: Final = _span_for_request(logger, {"span_id": 8675309})
-    child: Final = _span_for_request(logger, {"parent_id": 8675309})
+@pytest.mark.parametrize(
+    "parent_id",
+    [["a"], True, 1.5, "", "\x00\x00", None],
+    ids=["list", "bool", "float", "empty-string", "nul-only", "null"],
+)
+def test_a_caller_parent_id_no_caller_span_id_could_match_leaves_the_span_a_root(
+    logger: DataDogLLMObsLogger, parent_id: object
+) -> None:
+    assert _span_for_request(logger, {"parent_id": parent_id})["parent_id"] == "undefined"
+
+
+@pytest.mark.parametrize("caller_id", [0, 8675309, "caller-span-7"], ids=["zero", "integer", "text"])
+def test_a_child_names_its_parent_by_the_same_id_the_parent_span_carries(
+    logger: DataDogLLMObsLogger, caller_id: object
+) -> None:
+    parent: Final = _span_for_request(logger, {"span_id": caller_id})
+    child: Final = _span_for_request(logger, {"parent_id": caller_id})
 
     assert child["parent_id"] == parent["span_id"]
-
-
-def test_a_caller_parent_id_that_is_only_nul_characters_leaves_the_span_a_root(logger: DataDogLLMObsLogger) -> None:
-    assert _span_for_request(logger, {"parent_id": "\x00\x00"})["parent_id"] == "undefined"
 
 
 @pytest.mark.parametrize("trace_id", ["\x00", "", None], ids=["nul-only", "empty-string", "null"])

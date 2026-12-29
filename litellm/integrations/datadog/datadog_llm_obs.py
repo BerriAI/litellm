@@ -339,10 +339,19 @@ def _intake_text(key: str, value: object) -> str | None:
     return None
 
 
-def _caller_span_id(metadata: Mapping[str, object]) -> str | None:
-    value: Final = metadata.get("span_id")
-    is_integer: Final = isinstance(value, int) and not isinstance(value, bool)
-    return _intake_text("span_id", str(value) if is_integer else value)
+def _integer_text(value: int) -> str | None:
+    try:
+        return str(value)
+    except ValueError:
+        return None
+
+
+def _caller_id(key: str, value: object) -> str | None:
+    """A caller's span or parent id, an integer one (as ddtrace hands out) sent as its digits so parent and child link."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        digits: Final = _integer_text(value)
+        return _intake_text(key, value if digits is None else digits)
+    return _intake_text(key, value)
 
 
 def _content_blocks(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
@@ -871,8 +880,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             raise Exception("DataDogLLMObs: standard_logging_object is not set")
 
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or _EMPTY_MAPPING
-        raw_metadata: Final = litellm_params.get("metadata")
-        metadata: Final = raw_metadata if isinstance(raw_metadata, dict) else {}
+        metadata: Final = as_str_mapping(litellm_params.get("metadata")) or _EMPTY_MAPPING
         redact_payload: Final = self._payload_logging_is_off(kwargs)
 
         input_messages: Final = _to_dd_messages(standard_logging_payload.get("messages"))
@@ -888,8 +896,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         error_info: Final = self._assemble_error_info(standard_logging_payload)
 
-        raw_parent_id: Final = metadata.get("parent_id")
-        metadata_parent_id: Final = _intake_text("parent_id", f"{raw_parent_id}") if raw_parent_id else None
+        metadata_parent_id: Final = _caller_id("parent_id", metadata.get("parent_id"))
 
         tool_definitions: Final = (
             () if redact_payload else _to_dd_tool_definitions(standard_logging_payload.get("model_parameters"))
@@ -922,7 +929,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
             trace_id=_intake_text("trace_id", standard_logging_payload.get("trace_id")) or str(uuid.uuid4()),
-            span_id=_caller_span_id(metadata) or str(uuid.uuid4()),
+            span_id=_caller_id("span_id", metadata.get("span_id")) or str(uuid.uuid4()),
             name=_intake_text("name", metadata.get("name")) or "litellm_llm_call",
             meta=meta,
             start_ns=int(start_time.timestamp() * 1e9),
