@@ -26,9 +26,11 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import common_checks
+from litellm.proxy.auth import auth_utils
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
     _check_valid_ip,
+    _warn_ip_allowlist_trusts_every_forwarder,
     _warn_ip_allowlist_trusts_loopback_forwarders,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
@@ -156,35 +158,46 @@ def test_general_allowed_ips_matches_addresses_and_ranges(
 
 
 LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is not"
+EVERY_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is *"
 
 
 @pytest.mark.parametrize(
-    ("environ", "allowlist", "use_xff", "warnings_seen"),
+    ("at_server_start", "set_after_start", "allowlist", "use_xff", "warning_seen"),
     [
-        ({}, ["192.0.2.7"], False, 1),
-        ({}, ["192.0.2.7"], None, 1),
-        ({}, ["192.0.2.7"], True, 0),
-        ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], False, 0),
-        ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], False, 0),
-        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 1),
-        ({}, None, False, 0),
+        (None, None, ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], None, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], True, None),
+        (None, "", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, "127.0.0.1,::1", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        ("", None, ["192.0.2.7"], False, None),
+        ("127.0.0.1,::1", None, ["192.0.2.7"], False, None),
+        ("10.0.0.0/8", None, ["192.0.2.7"], False, None),
+        ("*", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], None, EVERY_FORWARDER_WARNING),
+        ("*", "", ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("10.0.0.1, *", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], True, None),
+        (None, None, None, False, None),
+        ("*", None, None, False, None),
     ],
 )
 @pytest.mark.parametrize("check", ["general", "key"])
-def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trusted_by_default(
+def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_address_it_sees(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     check: str,
-    environ: Mapping[str, str],
+    at_server_start: str | None,
+    set_after_start: str | None,
     allowlist: list[str] | None,
     use_xff: bool | None,
-    warnings_seen: int,
+    warning_seen: str | None,
 ) -> None:
-    for name in ("FORWARDED_ALLOW_IPS", "UVICORN_FORWARDED_ALLOW_IPS"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in environ.items():
-        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(auth_utils, "_FORWARDED_ALLOW_IPS_AT_SERVER_START", at_server_start)
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if set_after_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", set_after_start)
     _warn_ip_allowlist_trusts_loopback_forwarders.cache_clear()
+    _warn_ip_allowlist_trusts_every_forwarder.cache_clear()
     request: Final = Request({"type": "http", "client": ("192.0.2.7", 8000), "headers": []})
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
@@ -194,8 +207,13 @@ def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trust
             else:
                 assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
 
-    warnings: Final = [record for record in caplog.records if LOOPBACK_FORWARDER_WARNING in record.message]
-    assert len(warnings) == warnings_seen
+    warnings: Final = [
+        warning
+        for record in caplog.records
+        for warning in (LOOPBACK_FORWARDER_WARNING, EVERY_FORWARDER_WARNING)
+        if warning in record.message
+    ]
+    assert warnings == ([warning_seen] if warning_seen is not None else [])
 
 
 @pytest.mark.parametrize(
