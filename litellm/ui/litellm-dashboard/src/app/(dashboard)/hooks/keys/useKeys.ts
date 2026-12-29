@@ -38,6 +38,7 @@ export interface KeyListCallOptions {
   organizationID?: string | null;
   teamID?: string | null;
   projectID?: string | null;
+  accessGroup?: string | null;
   agentID?: string | null;
   selectedKeyAlias?: string | null;
   userID?: string | null;
@@ -61,6 +62,7 @@ const keyListCall = async (accessToken: string, page: number, pageSize: number, 
       Object.entries({
         team_id: options.teamID,
         project_id: options.projectID,
+        access_group: options.accessGroup,
         agent_id: options.agentID,
         organization_id: options.organizationID,
         key_alias: options.selectedKeyAlias,

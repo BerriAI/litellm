@@ -58,7 +58,7 @@ export const KEY_TABLE_SORT_FIELDS: readonly string[] = [
   ...KEY_RATE_LIMIT_SORT_FIELDS.map((field) => field.id),
 ];
 
-const getKeyStatus = (key: KeyResponse, t: TFunction): KeyStatus => {
+export const getKeyStatus = (key: KeyResponse, t: TFunction): KeyStatus => {
   if (key.deleted_at) {
     return {
       tone: "neutral",

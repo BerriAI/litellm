@@ -1,8 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import React from "react";
+import type { UrlUpdateEvent } from "nuqs/adapters/testing";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 
 const { GET, PUT, DELETE, userRole } = vi.hoisted(() => ({
   GET: vi.fn(),
@@ -13,7 +14,7 @@ const { GET, PUT, DELETE, userRole } = vi.hoisted(() => ({
 vi.mock("@/lib/http/api", () => ({ fetchClient: { GET, PUT, DELETE } }));
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => ({ accessToken: "sk-test", userRole: userRole.current }),
+  default: () => ({ accessToken: "test-token", userRole: userRole.current }),
 }));
 
 import AccessGroupBudgetsPanel from "./AccessGroupBudgetsPanel";
@@ -40,14 +41,17 @@ const FREE_GROUP = {
   budget: null,
 };
 
-const renderPanel = () => {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <AccessGroupBudgetsPanel />
-    </QueryClientProvider>,
-  );
+const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
+
+const lastUrlUpdate = () => {
+  const event = onUrlUpdate.mock.lastCall?.[0];
+  return { url: event?.queryString, history: event?.options.history };
 };
+
+const renderPanel = (searchParams = "") =>
+  renderWithProviders(<AccessGroupBudgetsPanel />, { searchParams, onUrlUpdate });
+
+const USAGE_TITLE = 'Teams and keys with "premium"';
 
 const openActions = async (accessGroup: string) => {
   await userEvent.click(await screen.findByTestId(`access-group-actions-${accessGroup}`));
@@ -56,6 +60,7 @@ const openActions = async (accessGroup: string) => {
 describe("AccessGroupBudgetsPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    testQueryClient.clear();
     userRole.current = "Admin";
     GET.mockResolvedValue({ data: { access_groups: [BUDGETED_GROUP, FREE_GROUP] } });
     PUT.mockResolvedValue({ data: { access_group: "shared", spend: 0, budget: null } });
@@ -210,5 +215,41 @@ describe("AccessGroupBudgetsPanel", () => {
         params: { path: { access_group: "premium" } },
       }),
     );
+  });
+
+  it("opens the teams and keys of a group as a step Back can undo, and closes without adding another", async () => {
+    renderPanel();
+    await openActions("premium");
+    await userEvent.click(await screen.findByRole("menuitem", { name: "View teams and keys" }));
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(lastUrlUpdate()).toEqual({ url: "?access_group_usage=premium", history: "push" });
+
+    await userEvent.click(screen.getByRole("tab", { name: /Keys/ }));
+    await waitFor(() =>
+      expect(lastUrlUpdate()).toEqual({
+        url: "?access_group_usage=premium&access_group_usage_tab=keys",
+        history: "replace",
+      }),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: USAGE_TITLE })).not.toBeInTheDocument());
+    expect(lastUrlUpdate()).toEqual({ url: "", history: "replace" });
+  });
+
+  it("opens the group and list named in the URL", async () => {
+    renderPanel("?access_group_usage=premium&access_group_usage_tab=keys");
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Keys/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("falls back to the teams list when the URL names a list that does not exist", async () => {
+    renderPanel("?access_group_usage=premium&access_group_usage_tab=bogus");
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Teams/ })).toHaveAttribute("aria-selected", "true");
   });
 });
