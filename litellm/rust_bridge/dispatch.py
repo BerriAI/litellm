@@ -8,6 +8,7 @@ from litellm._logging import verbose_logger
 from litellm.rust_bridge import catalog, runtime
 from litellm.rust_bridge.bindings import NativeBinding
 from litellm.rust_bridge.catalog import Route, RouteContext, Rules
+from litellm.utils import after_deployment_hooks
 
 RequestT = TypeVar("RequestT")
 NativeT = TypeVar("NativeT")
@@ -117,5 +118,6 @@ class PublicDispatch(Generic[RequestT]):
             binding=binding,
             native=lambda hook: native(hook, request, args, kwargs),
             python=lambda: python(*args, **kwargs),
+            python_prepared=lambda prepared: python(*args, **after_deployment_hooks(prepared)),
             rules=selected_rules,
         )

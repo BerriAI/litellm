@@ -13,6 +13,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.eevo.decisions.transformation import EevoDecisionsConfig
 from litellm.types.decisions import DecisionsResponse
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _EEVO_URL: Final = "https://eevo.io/api/v1/systemone"
 _EU_EEVO_URL: Final = "https://eu.eevo.io/api/v1/systemone"
 _STATE: Final = "A customer was charged twice for one order and asks for the duplicate back."

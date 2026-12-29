@@ -24,7 +24,7 @@ class UpstreamFailure(Exception):
         self.__cause__ = cause
 
 
-def _upstream_failure(error: Exception, api_base: str | None) -> Exception:
+def upstream_failure(error: Exception, api_base: str | None) -> Exception:
     try:
         status, body = _UPSTREAM_ARGS.validate_python(error.args)
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
@@ -70,7 +70,7 @@ def map_native_failure(
     error: Exception, model: str, request_provider: str, kwargs: Mapping[str, object], api_base: str | None = None
 ) -> Exception:
     """`map_failure`, reading a native `(status, body)` provider failure as the HTTP response it was."""
-    original: Final = _upstream_failure(error, api_base)
+    original: Final = upstream_failure(error, api_base)
     public_error: Final = map_failure(original, model, request_provider, kwargs)
     if isinstance(original, UpstreamFailure) and public_error.__context__ is original:
         public_error.__context__ = error

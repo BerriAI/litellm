@@ -21,6 +21,8 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _ANSWER: Final = {
     "answers": {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
     "usage": {"total_input_tokens": 200, "total_output_tokens": 0, "total_tokens": 200},

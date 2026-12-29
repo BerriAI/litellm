@@ -2250,6 +2250,17 @@ def _deployment_provider(kwargs: Mapping[str, object]) -> str:
         return ""
 
 
+_DEPLOYMENT_HOOKS_RAN_KEY: Final = "_deployment_hooks_ran"
+_DEPLOYMENT_HOOKS_RAN: Final = object()
+
+
+def after_deployment_hooks(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """Keywords for a ``@client`` async call whose ``async_pre_call_deployment_hook`` already ran, so it runs once.
+
+    ``@client`` compares the mark by identity, so no value a caller can send skips a hook."""
+    return {**kwargs, _DEPLOYMENT_HOOKS_RAN_KEY: _DEPLOYMENT_HOOKS_RAN}
+
+
 async def async_pre_call_deployment_hook(
     kwargs: Mapping[str, object], call_type: str, *, include_v2: bool = False
 ) -> dict[str, Any]:  # mutable-ok: callers merge the returned kwargs
@@ -2992,6 +3003,8 @@ def client(original_function):
     @wraps(original_function)
     @_async_subscription_first
     async def wrapper_async(*args, **kwargs):
+        call_marks: Final = cast("dict[str, object]", kwargs)  # cast-ok: Python keyword names are strings
+        deployment_hooks_ran: Final = call_marks.pop(_DEPLOYMENT_HOOKS_RAN_KEY, None) is _DEPLOYMENT_HOOKS_RAN
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
@@ -3031,7 +3044,11 @@ def client(original_function):
                 bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
 
             kwargs["litellm_logging_obj"] = logging_obj
-            modified_kwargs: Final = await async_pre_call_deployment_hook(kwargs, call_type, include_v2=True)
+            modified_kwargs: Final[dict[str, Any]] = (  # mutable-ok: becomes the kwargs this wrapper updates
+                kwargs
+                if deployment_hooks_ran
+                else await async_pre_call_deployment_hook(kwargs, call_type, include_v2=True)
+            )
             transcription_runs_unstreamed: Final = _transcription_runs_unstreamed(call_type, kwargs, modified_kwargs)
             if modified_kwargs is not None:
                 kwargs = modified_kwargs

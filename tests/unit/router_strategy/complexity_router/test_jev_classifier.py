@@ -33,6 +33,8 @@ from litellm.router_strategy.complexity_router.jev_classifier import (
 )
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 
 class _UsageRecorder(CustomLogger):
     def __init__(self, model_key: str = "typesafe/jev-accounting") -> None:

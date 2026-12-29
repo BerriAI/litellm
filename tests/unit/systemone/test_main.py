@@ -18,6 +18,8 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from tests.unit.conftest import AsyncOnlyImageFetch
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _STATE: Final = "Customer asked for a refund"
 _SYSTEMONE_QUESTIONS: Final[Mapping[str, object]] = MappingProxyType(
     {"is_refund": {"type": "noul", "instructions": "Is this a refund request?"}}

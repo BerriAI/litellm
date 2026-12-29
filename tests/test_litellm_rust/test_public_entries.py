@@ -9,17 +9,26 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # public entries retu
 import pytest
 
 import litellm
+from litellm.decisions import dispatch as decisions
 from litellm.messages import dispatch as messages
 from litellm.rust_bridge.bindings import NativeBinding
 from litellm.rust_bridge.catalog import Route, RouteRule
 from litellm.rust_bridge.chat_completions.entrypoints import NATIVE_ACOMPLETION, NATIVE_COMPLETION
 from litellm.rust_bridge.configuration import Rollout
+from litellm.rust_bridge.decisions.entrypoints import (
+    NATIVE_ADECISIONS,
+    NATIVE_ASYSTEMONE,
+    NATIVE_DECISIONS,
+    NATIVE_SYSTEMONE,
+)
 from litellm.rust_bridge.embeddings.entrypoints import NATIVE_AEMBEDDING, NATIVE_EMBEDDING
 from litellm.rust_bridge.messages.entrypoints import NATIVE_AMESSAGES, NATIVE_MESSAGES
 from litellm.rust_bridge.ocr.entrypoints import NATIVE_AOCR, NATIVE_OCR
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.rust_bridge.responses.entrypoints import NATIVE_ARESPONSES, NATIVE_RESPONSES
 from litellm.rust_bridge.runtime import NoPythonImplementationError
+from litellm.systemone import dispatch as systemone
+from litellm.types.decisions import DecisionsResponse
 from litellm.types.utils import ModelResponse
 from tests.test_litellm_rust.support.routing import routed
 
@@ -45,6 +54,7 @@ class Entry:
     positional: int
     python: Served | None
     executor_hop: bool
+    name: str | None = None
 
     def args(self) -> tuple[object, ...]:
         return tuple(self.arguments.values())[: self.positional]
@@ -71,6 +81,25 @@ def _responses(result: object) -> bool:
 
 def _messages(result: object) -> bool:
     return isinstance(result, Mapping) and result["content"][0]["text"] == "python"
+
+
+DECIDED_BY_PYTHON: Final = DecisionsResponse(answers={})
+
+
+def _decided(result: object) -> bool:
+    return result is DECIDED_BY_PYTHON
+
+
+@pytest.fixture(autouse=True)
+def python_decides_without_a_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decisions has no ``mock_response``, so its Python side is replaced where dispatch calls it."""
+
+    async def adecide(*_: object, **__: object) -> DecisionsResponse:  # kwargs-ok: takes any public call
+        return DECIDED_BY_PYTHON
+
+    for module, name in ((decisions, "DECISIONS"), (systemone, "SYSTEMONE")):
+        monkeypatch.setattr(module, f"_PYTHON_{name}", lambda *_, **__: DECIDED_BY_PYTHON)
+        monkeypatch.setattr(module, f"_PYTHON_A{name}", adecide)
 
 
 ENTRIES: Final = (
@@ -138,6 +167,39 @@ ENTRIES: Final = (
         positional=2,
         python=None,
         executor_hop=False,
+    ),
+    Entry(
+        route=Route.DECISIONS,
+        sync=litellm.decisions,
+        asynchronous=litellm.adecisions,
+        flag="adecisions",
+        sync_binding=_binding(NATIVE_DECISIONS),
+        async_binding=_binding(NATIVE_ADECISIONS),
+        arguments={
+            "model": "openai/judge",
+            "input": "hi",
+            "questions": [{"type": "predicate", "instructions": "Is it?"}],
+        },
+        positional=1,
+        python=_decided,
+        executor_hop=True,
+    ),
+    Entry(
+        route=Route.DECISIONS,
+        sync=litellm.systemone,
+        asynchronous=litellm.asystemone,
+        flag="asystemone",
+        sync_binding=_binding(NATIVE_SYSTEMONE),
+        async_binding=_binding(NATIVE_ASYSTEMONE),
+        arguments={
+            "model": "typesafe/jev",
+            "state": "hi",
+            "questions": {"is_it": {"type": "noul", "instructions": "Is it?"}},
+        },
+        positional=1,
+        python=_decided,
+        executor_hop=True,
+        name="systemone",
     ),
 )
 
@@ -231,7 +293,7 @@ def scenario_rules(entry: Entry, scenario: Scenario) -> Iterator[None]:
 
 
 def entry_id(entry: Entry) -> str:
-    return entry.route.value
+    return entry.name or entry.route.value
 
 
 @pytest.mark.parametrize("form", tuple(Form), ids=lambda form: form.name.lower())

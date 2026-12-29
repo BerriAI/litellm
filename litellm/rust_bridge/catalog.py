@@ -21,6 +21,8 @@ class Route(str, Enum):
     RESPONSES = "responses"
     TRANSCRIPTION = "transcription"
     OCR = "ocr"
+    DECISIONS = "decisions"
+    """Both /v1/decisions and /v1/systemone."""
     TOKEN_COUNTER = "token_counter"
     TOKENIZER = "tokenizer"
 
@@ -98,6 +100,12 @@ class Feature(str, Enum):
     MODEL_ALIAS_MAP = "model_alias_map"
     """A model that litellm.model_alias_map rewrites before the call."""
     LATEST_ALIAS = "latest_alias"
+    PROVIDER_RESOLUTION = "provider_resolution"
+    """A model Python resolves to another provider than Rust does, as with use_litellm_proxy."""
+    UNSENDABLE_API_BASE = "unsendable_api_base"
+    """An api_base the native URL parser could read otherwise than Python's HTTP clients."""
+    GOOGLE_REQUEST = "google_request"
+    """The Google-native request behind the call, whose body Python sends to Gemini as the caller wrote it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +201,16 @@ RESPONSES_PYTHON_FEATURES: Final = COMMON_PYTHON_FEATURES | {
     Feature.DEPLOYMENT_HOOK,
 }
 
+DECISIONS_PYTHON_FEATURES: Final = frozenset(
+    {
+        Feature.TIMEOUT_VARIANTS,
+        Feature.TLS_POLICY,
+        Feature.PROVIDER_RESOLUTION,
+        Feature.UNSENDABLE_API_BASE,
+        Feature.GOOGLE_REQUEST,
+    }
+)
+
 RULES: Final[Rules] = (
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY, features=CHAT_PYTHON_FEATURES),
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY),
@@ -215,6 +233,8 @@ RULES: Final[Rules] = (
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),
     RouteRule(Route.RESPONSES, Rollout.PYTHON_ONLY, features=RESPONSES_PYTHON_FEATURES),
     RouteRule(Route.RESPONSES, Rollout.PYTHON_ONLY),
+    RouteRule(Route.DECISIONS, Rollout.PYTHON_ONLY, features=DECISIONS_PYTHON_FEATURES),
+    RouteRule(Route.DECISIONS, Rollout.RUST_OPT_OUT),
     RouteRule(Route.TOKEN_COUNTER, Rollout.PYTHON_ONLY),
     RouteRule(Route.TOKENIZER, Rollout.PYTHON_ONLY),
     RouteRule(Route.TRANSCRIPTION, Rollout.RUST_REQUIRED, providers=frozenset({"bedrock"})),
