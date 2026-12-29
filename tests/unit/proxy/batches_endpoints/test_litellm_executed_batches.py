@@ -1444,6 +1444,7 @@ async def test_rows_that_set_their_own_tags_are_refused_once_a_team_tag_budget_i
     responses: Final = await run_rows_through(router, row_metadata, ["team-budget"])
 
     assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+    assert {response["status_code"] for response in responses.values()} == {429}
 
 
 async def test_rows_are_still_refused_for_a_spent_budget_on_their_own_tag(monkeypatch: pytest.MonkeyPatch) -> None:

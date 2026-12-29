@@ -30,7 +30,7 @@ from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth, proxy_exception_status_code
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
@@ -406,7 +406,9 @@ def _status_code_of(error: Exception) -> int:
     if isinstance(error, ProxyException) and error.code.isdigit():
         return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
-    return status_code if isinstance(status_code, int) else 500
+    if isinstance(status_code, int):
+        return status_code
+    return int(proxy_exception_status_code(str(error), "500"))
 
 
 def _error_body(error: Exception) -> _ErrorBody:
