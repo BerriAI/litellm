@@ -183,6 +183,52 @@ async def test_update_database_attributes_router_rejected_failure_to_model_group
     assert payload["custom_llm_provider"] == "openai"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success_log_writes_the_row", [True, False])
+async def test_a_rejected_call_the_success_log_bills_leaves_the_spend_row_to_that_log(
+    success_log_writes_the_row: bool,
+):
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.db.db_spend_update_writer import SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY
+
+    db_writer = DBSpendUpdateWriter()
+    prisma: Final = _tool_usage_prisma()
+    with (
+        patch(
+            "litellm.proxy.proxy_server.disable_spend_logs", False
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.general_settings", {}
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+    ):
+        await db_writer.update_database(
+            token="test-token",
+            user_id="test-user",
+            end_user_id=None,
+            team_id=None,
+            org_id=None,
+            kwargs={
+                "model": "gpt-4",
+                "litellm_call_id": "rejected-call",
+                "litellm_params": {"metadata": {"user_api_key": "test-token", "status": "failure"}},
+                **({SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY: True} if success_log_writes_the_row else {}),
+            },
+            completion_response=ProxyException(message="too large", type="bad_request_error", param=None, code=400),
+            start_time=datetime(2026, 7, 25, 10, 0, tzinfo=timezone.utc),
+            end_time=datetime(2026, 7, 25, 10, 0, 1, tzinfo=timezone.utc),
+            response_cost=0.0,
+        )
+        await asyncio.sleep(0)
+
+    zero_cost_rows: Final = [row["spend"] for row in prisma.spend_log_transactions]
+    assert zero_cost_rows == ([] if success_log_writes_the_row else [0.0]), (
+        "spend rows are first write wins per request id, so a $0 failure row would hide the cost the success log bills"
+    )
+
+
 def _tool_call_response(*names: str) -> object:
     from types import SimpleNamespace
 

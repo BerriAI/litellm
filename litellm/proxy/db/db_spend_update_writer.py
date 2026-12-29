@@ -875,6 +875,22 @@ def debitable_model_access_groups(
     return tuple(group for group in ordered if group in served)
 
 
+SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY: Final = "_success_log_writes_the_spend_row"
+
+
+def _success_log_writes_this_row(
+    request_fields: Mapping[str, object], completion_response: object, billable_cost: float | None, use_ledger: bool
+) -> bool:
+    """A request the proxy rejected after queueing its success log gets its spend row, cost included, from that log.
+    Spend rows are first write wins per request id, so a $0 failure row written here could take the row instead."""
+    return (
+        isinstance(completion_response, Exception)
+        and not billable_cost
+        and not use_ledger
+        and request_fields.get(SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY) is True
+    )
+
+
 def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> float | None:
     billable_cost: Final = finite_cost(response_cost)
     if response_cost is not None and billable_cost is None:
@@ -1093,7 +1109,8 @@ class DBSpendUpdateWriter:
             if not await self._record_spend_log(
                 payload=_charged_under_its_delivery_id(payload) if reuses_creation_row_id else payload,
                 prisma_client=prisma_client,
-                disable_spend_logs=not keep_spend_logs,
+                disable_spend_logs=not keep_spend_logs
+                or _success_log_writes_this_row(request_fields, completion_response, billable_cost, use_ledger),
                 llm_router=llm_router,
             ):
                 return False

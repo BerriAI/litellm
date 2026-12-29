@@ -306,6 +306,7 @@ from litellm.proxy.db.create_views import (
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import (
+    SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY,
     DBSpendUpdateWriter,
     _is_settle_once_cost_row,  # pyright: ignore[reportPrivateUsage]  # mirror the legacy writer's settlement policy
     legacy_cost_receipt,
@@ -2620,6 +2621,7 @@ def _failure_fields_to_lift(
             if isinstance(_logging_obj, Logging) and _logging_obj.stream_success_bills_the_failure
             else None,
         ),
+        (SUCCESS_LOG_WRITES_THE_SPEND_ROW_KEY, True if _success_already_logged else None),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
         ("_accounting_finalized_cost", _logging_obj.finalized_cost if isinstance(_logging_obj, Logging) else None),
         (
