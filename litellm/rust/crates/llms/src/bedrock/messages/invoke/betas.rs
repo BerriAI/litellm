@@ -366,7 +366,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
 ) -> Result<(Vec<String>, Headers), Error> {
     let capabilities = &context.thinking.capabilities;
     let mut keep = model_specific_anthropic_betas(capabilities);
-    if carries_task_budget(body) {
+    if settings.keeps_task_budgets_beta_with_a_task_budget && carries_task_budget(body) {
         keep.insert(TASK_BUDGETS);
     }
     let headers = if settings.filters_caller_betas {
