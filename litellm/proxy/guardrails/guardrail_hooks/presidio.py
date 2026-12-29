@@ -21,6 +21,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -31,7 +32,7 @@ from datetime import datetime
 from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar, cast
 
 import aiohttp
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -45,7 +46,6 @@ from litellm.constants import (
     PRESIDIO_ANALYZE_CHUNK_CONCURRENCY,
     PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
 )
-from litellm.litellm_core_utils.asyncify import gathered_in_order
 from litellm.litellm_core_utils.core_helpers import (
     attribute_items,
     attribute_or_none,
@@ -150,6 +150,7 @@ def _write_attribute(target: object, name: str, value: object) -> None:
 
 
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
+_ScanT = TypeVar("_ScanT")
 _NumberedScanTails: TypeAlias = dict[tuple[asyncio.AbstractEventLoop, int], asyncio.Future[None]]
 
 
@@ -557,6 +558,31 @@ def _detections_in_parts(
 _Detections: TypeAlias = Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
 
 
+def _error_retrieved(scan: asyncio.Future[_ScanT]) -> None:
+    if not scan.cancelled():
+        scan.exception()
+
+
+async def _scanned_together(scans: Iterable[Awaitable[_ScanT]], *, in_order: bool) -> Sequence[_ScanT]:
+    """Every scan's result in the order given, all running at once.
+
+    With ``in_order``, raises the error of the earliest failed scan as soon as the scans before it have finished,
+    so the error does not depend on which Presidio call answers first. Otherwise raises the first error to arrive.
+    """
+    if not in_order:
+        return await asyncio.gather(*scans)
+    running: Final = tuple(map(asyncio.ensure_future, scans))
+    try:
+        return tuple([await scan for scan in running])
+    except asyncio.CancelledError:
+        for scan in running:
+            scan.cancel()
+        raise
+    finally:
+        for scan in running:
+            scan.add_done_callback(_error_retrieved)
+
+
 _ACCEPT_JSON: Final = MappingProxyType({"Accept": "application/json"})
 
 
@@ -583,7 +609,6 @@ async def _posted_to_presidio(
     url: str,
     payload: Mapping[str, object],
     timeout: aiohttp.ClientTimeout,
-    new_connection_session: Callable[[], aiohttp.ClientSession],
 ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
     """The response to the POST, sent once more on a new connection when Presidio drops the pooled one it went out on.
 
@@ -598,12 +623,16 @@ async def _posted_to_presidio(
         if pooled is not None:
             yield pooled
             return
-        fresh: Final = await stack.enter_async_context(new_connection_session())
+        fresh: Final = await stack.enter_async_context(_new_connection_session())
         yield await stack.enter_async_context(post(fresh))
 
 
 async def _with_cut_keys_detected(
-    parts: Sequence[_TextPart], analyze_results: _Detections, detect: Callable[[str], Awaitable[_Detections]]
+    parts: Sequence[_TextPart],
+    analyze_results: _Detections,
+    detect: Callable[[str], Awaitable[_Detections]],
+    *,
+    in_order: bool,
 ) -> _Detections:
     """The detections, with those of each JSON key that one of them covers together with text outside the key.
 
@@ -614,7 +643,7 @@ async def _with_cut_keys_detected(
     keys: Final = _cut_keys(parts, analyze_results)
     if not keys:
         return analyze_results
-    found: Final = zip(keys, await gathered_in_order(map(detect, keys)), strict=True)
+    found: Final = zip(keys, await _scanned_together(map(detect, keys), in_order=in_order), strict=True)
     in_keys: Final = MappingProxyType({key: results for key, results in found if not isinstance(results, dict)})
     return [*analyze_results, *_detections_in_keys(parts, in_keys)]
 
@@ -786,7 +815,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
         _callback_role: Literal["scan", "restore"] | None = None,
-        new_connection_session: Callable[[], aiohttp.ClientSession] = _new_connection_session,
+        presidio_concurrent_calls: bool = False,
         **kwargs,
     ):
         if logging_only is True:
@@ -803,7 +832,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self._callback_role = _callback_role
-        self._new_connection_session: Final = new_connection_session
+        self.presidio_concurrent_calls = presidio_concurrent_calls
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
@@ -900,7 +929,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         Logic:
         1. If running in the main thread (where the object was initialized/destined to live normally),
-           use the shared `self._http_session` (protected by a lock).
+           use the shared `self._http_session`. Its lock stays held while the caller uses the session, so this
+           guardrail sends Presidio one call at a time, unless `presidio_concurrent_calls` is on.
         2. If running in a background thread (e.g. logging hook), use a cached session for that loop.
         """
         current_loop: Final = asyncio.get_running_loop()
@@ -908,10 +938,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # Check if we are in the stored main thread
         if threading.get_ident() == self._main_thread_id:
             # Main thread -> use shared session
+            concurrent: Final = self.presidio_concurrent_calls
             async with self._session_lock:
                 if self._http_session is None or self._http_session.closed:
                     self._http_session = aiohttp.ClientSession()
                 session: Final = self._http_session
+                if not concurrent:
+                    yield session
+                    return
             yield session
         else:
             # Background thread/loop -> use loop-bound session cache
@@ -1085,7 +1119,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         if isinstance(self.timeout, (int, float))
                         else aiohttp.client.DEFAULT_TIMEOUT
                     ),
-                    self._new_connection_session,
                 ) as response:
                     # Validate HTTP status
                     if response.status >= 400:
@@ -1191,7 +1224,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # The semaphore is shared per event loop across every chunked call on
         # this instance, so many oversized blocks in one request (or many
         # concurrent requests) still hold at most this many analyzer calls in
-        # flight.
+        # flight. Unless presidio_concurrent_calls is on, the shared-session lock
+        # in _get_session_iterator additionally serializes the HTTP calls on the
+        # proxy's main thread; the bound matters for concurrent calls and for
+        # loop-bound sessions (background threads).
         analyze_semaphore: Final = self._get_chunk_semaphore()
 
         async def _analyze_chunk_bounded(
@@ -1374,7 +1410,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     if isinstance(self.timeout, (int, float))
                     else aiohttp.client.DEFAULT_TIMEOUT
                 ),
-                self._new_connection_session,
             ) as response:
                 if response.status >= 400:
                     error_body = await response.text()
@@ -1591,7 +1626,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
     ) -> tuple[str, ...]:
-        async with self._numbered_scan_turn(request_data, output_parse_pii):
+        async with self._numbered_scan_turn(request_data, output_parse_pii and self.presidio_concurrent_calls):
             return await self._scan_pii_parts(parts, output_parse_pii, presidio_config, request_data)
 
     async def _scan_pii_parts(
@@ -1630,7 +1665,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             else:
                 # First get analysis results
                 analyze_results = await _with_cut_keys_detected(
-                    parts, await detections("".join(part.before + part.text for part in parts)), detections
+                    parts,
+                    await detections("".join(part.before + part.text for part in parts)),
+                    detections,
+                    in_order=self.presidio_concurrent_calls,
                 )
 
                 # Then anonymize the text using the analysis results
@@ -1685,14 +1723,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         yield (msg_idx, content_idx, "style"), style
 
         slots_and_texts: Final = tuple(indexed_texts())
-        responses: Final = await gathered_in_order(
-            self.check_pii(
-                text=text,
-                output_parse_pii=output_parse_pii,
-                presidio_config=presidio_config,
-                request_data=request_data,
-            )
-            for _, text in slots_and_texts
+        responses: Final = await _scanned_together(
+            (
+                self.check_pii(
+                    text=text,
+                    output_parse_pii=output_parse_pii,
+                    presidio_config=presidio_config,
+                    request_data=request_data,
+                )
+                for _, text in slots_and_texts
+            ),
+            in_order=self.presidio_concurrent_calls,
         )
 
         for (mapping, _), r in zip(slots_and_texts, responses, strict=True):
@@ -2592,6 +2633,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self.presidio_score_thresholds = litellm_params.presidio_score_thresholds
         if litellm_params.presidio_entities_deny_list:
             self.presidio_entities_deny_list = litellm_params.presidio_entities_deny_list
+        if litellm_params.presidio_concurrent_calls is not None:
+            self.presidio_concurrent_calls = litellm_params.presidio_concurrent_calls
         if litellm_params.presidio_analyze_chunk_size_bytes is not None:
             # Same validation as __init__: a non-positive value from a guardrail
             # update must not silently disable detection via degenerate chunking.

@@ -9,7 +9,6 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
-from litellm.litellm_core_utils.asyncify import gathered_in_order
 from litellm.proxy.mcp_server.utils import (
     MAX_STRUCTURED_CONTENT_SCAN_DEPTH,
     JSONLeafPath,
@@ -125,7 +124,7 @@ async def scanned_request_tools(
             return tool.field, MappingProxyType({})
         return tool.field, MappingProxyType({path: new for (path, old), new in zip(leaves, masked) if new != old})
 
-    results: Final = await gathered_in_order(masked_leaves(tool) for tool in _request_tools(request_data))
+    results: Final = await asyncio.gather(*(masked_leaves(tool) for tool in _request_tools(request_data)))
     failure: Final = next((result for result in results if isinstance(result, _ToolNotScanned)), None)
     if failure is not None:
         _raise_public(failure)

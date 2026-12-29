@@ -243,6 +243,36 @@ def test_initialize_presidio_forwards_analyze_chunk_size_bytes():
     assert initialized[-1].presidio_analyze_chunk_size_bytes == 250_000
 
 
+@pytest.mark.parametrize("configured, expected", [({}, False), ({"presidio_concurrent_calls": True}, True)])
+def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict[str, bool], expected: bool) -> None:
+    import litellm
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    guardrail_name = f"test_presidio_concurrent_calls_{expected}"
+    InMemoryGuardrailHandler().initialize_guardrail(
+        guardrail={
+            "guardrail_name": guardrail_name,
+            "litellm_params": {
+                "guardrail": SupportedGuardrailIntegrations.PRESIDIO.value,
+                "mode": "pre_call",
+                "presidio_analyzer_api_base": "https://fakelink.com/v1/presidio/analyze",
+                "presidio_anonymizer_api_base": "https://fakelink.com/v1/presidio/anonymize",
+                **configured,
+            },
+        }
+    )
+
+    initialized = [
+        callback
+        for callback in litellm.callbacks
+        if isinstance(callback, OPTIONAL_PresidioPIIMasking) and callback.guardrail_name == guardrail_name
+    ]
+    assert initialized, "presidio guardrail was not registered as a callback"
+    assert initialized[-1].presidio_concurrent_calls is expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode, filter_scope, expect_output_scanned",

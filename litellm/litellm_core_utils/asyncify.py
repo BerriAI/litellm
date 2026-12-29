@@ -1,7 +1,7 @@
 import asyncio
 import functools
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Final, Protocol
 
@@ -68,29 +68,6 @@ def asyncify(
         )
 
     return wrapper
-
-
-def _error_retrieved(task: asyncio.Future[T_Retval]) -> None:
-    if not task.cancelled():
-        _ = task.exception()
-
-
-async def gathered_in_order(awaitables: Iterable[Awaitable[T_Retval]]) -> tuple[T_Retval, ...]:
-    """Every result in the order given, all running at once.
-
-    Raises the error of the earliest failed awaitable as soon as the ones before it have finished, so the error a
-    caller sees does not depend on which awaitable answers first.
-    """
-    running: Final = tuple(map(asyncio.ensure_future, awaitables))
-    try:
-        return tuple([await task for task in running])
-    except asyncio.CancelledError:
-        for task in running:
-            _ = task.cancel()
-        raise
-    finally:
-        for task in running:
-            task.add_done_callback(_error_retrieved)
 
 
 async def finish_even_if_cancelled(work: Awaitable[None]) -> None:

@@ -1,4 +1,3 @@
-import asyncio
 import copy
 from collections.abc import Callable, Mapping
 from typing import Final
@@ -10,8 +9,8 @@ from pydantic import TypeAdapter
 
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs.panw_prisma_airs import PanwPrismaAirsHandler
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
@@ -213,41 +212,6 @@ async def test_guardrail_returning_fewer_descriptions_than_it_was_given_rejects_
 
     assert blocked.value.status_code == 400
     assert "different number of tool descriptions" in str(blocked.value.detail)
-
-
-class _RejectsEachTool(CustomGuardrail):
-    """Rejects the first tool only after the second tool's scan has already failed."""
-
-    def __init__(self) -> None:
-        super().__init__(guardrail_name="rejects-each-tool")
-        self.scan_tool_descriptions_as_text = True
-        self.second_failed: Final = asyncio.Event()
-
-    async def apply_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],
-        input_type: str,
-        logging_obj: LiteLLMLoggingObj | None = None,
-    ) -> GenericGuardrailAPIInputs:
-        if any("first" in text for text in inputs.get("texts", [])):
-            await self.second_failed.wait()
-            raise HTTPException(status_code=400, detail="first tool rejected")
-        self.second_failed.set()
-        raise HTTPException(status_code=500, detail="second tool scan failed")
-
-
-@pytest.mark.asyncio
-async def test_the_first_tool_s_rejection_wins_even_when_a_later_tool_s_scan_fails_sooner() -> None:
-    tools: Final = [
-        {"type": "function", "function": {"name": "first", "description": "first tool", "parameters": _schema("a")}},
-        {"type": "function", "function": {"name": "second", "description": "second tool", "parameters": _schema("b")}},
-    ]
-
-    with pytest.raises(HTTPException) as raised:
-        await scanned_request_tools(_RejectsEachTool(), {**_CHAT, "tools": tools}, None)
-
-    assert (raised.value.status_code, raised.value.detail) == (400, "first tool rejected")
 
 
 _INPUT_ITEM_TYPES: Final = (
