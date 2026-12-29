@@ -6640,6 +6640,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
             "set-by-hook"
         ]
 
+    async def test_a_hook_header_replaces_a_proxy_one_that_carries_a_mixed_case_model_name(self) -> None:
+        metadata: Final = {"model_group": "GPT-4o", "litellm-key-remaining-requests-GPT-4o": 5}
+
+        proxy_exc: Final = await self._invoke(
+            ValueError("bad request"),
+            callback_headers={"x-litellm-key-remaining-requests-gpt-4o": "9"},
+            data={"metadata": metadata},
+        )
+
+        assert [value for name, value in proxy_exc.headers.items() if "remaining-requests" in name] == ["9"]
+
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
 

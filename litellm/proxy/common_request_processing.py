@@ -3905,7 +3905,9 @@ class ProxyBaseLLMRequestProcessing:
             verbose_proxy_logger.error("Error setting custom headers: %s", e)
             return {}
         return {
-            key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
+            key.lower(): sendable
+            for key, value in present.items()
+            if (sendable := _sendable_header_value(value)) is not None
         }
 
     async def common_processing_pre_call_logic(
