@@ -1313,10 +1313,9 @@ def test_stream_chunk_builder_tolerates_trailing_chunk_without_choices():
 
 
 def test_stream_chunk_builder_keeps_reasoning_details_from_every_chunk():
-    """A streamed `reasoning_details` list must rebuild into the same
-    `provider_specific_fields["reasoning_details"]` that a non-streaming
-    response carries: every entry, in arrival order, not merged by `index`
-    (Vercel AI Gateway sends whole entries that all have `index: 0`)."""
+    """Streamed `reasoning_details` rebuild into `provider_specific_fields["reasoning_details"]`,
+    where a non-streaming response keeps them: every streamed entry, in arrival order,
+    never merged by `index` (Vercel AI Gateway sends whole entries that all have `index: 0`)."""
     text_entry: Final = {"type": "reasoning.text", "text": "step one", "index": 0}
     encrypted_entry: Final = {"type": "reasoning.encrypted", "data": "ENC-TWO", "index": 0}
     chunks: Final = [
