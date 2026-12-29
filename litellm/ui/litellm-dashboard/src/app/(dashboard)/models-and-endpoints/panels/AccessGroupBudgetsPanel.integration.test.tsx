@@ -239,10 +239,17 @@ describe("AccessGroupBudgetsPanel", () => {
     expect(lastUrlUpdate()).toEqual({ url: "", history: "replace" });
   });
 
-  it("reopens the group and list named in the URL, so Back from a key page returns to them", async () => {
+  it("opens the group and list named in the URL", async () => {
     renderPanel("?access_group_usage=premium&access_group_usage_tab=keys");
 
     expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Keys/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("falls back to the teams list when the URL names a list that does not exist", async () => {
+    renderPanel("?access_group_usage=premium&access_group_usage_tab=bogus");
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Teams/ })).toHaveAttribute("aria-selected", "true");
   });
 });

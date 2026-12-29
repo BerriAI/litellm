@@ -103,7 +103,7 @@ function AccessGroupUsage({ accessGroup, tab, onTabChange }: AccessGroupUsagePro
   const keys = useKeys(keyPage.pageIndex + 1, keyPage.pageSize, keyQuery);
   const teamList = teams.isError ? undefined : teams.data;
   const keyList = keys.isError ? undefined : keys.data;
-  const { data: allTeams } = useTeams();
+  const { data: allTeams } = useTeams({ enabled: false });
 
   const columnsForTeams = useMemo(() => teamColumns(t), [t]);
   const columnsForKeys = useMemo(
@@ -133,7 +133,7 @@ function AccessGroupUsage({ accessGroup, tab, onTabChange }: AccessGroupUsagePro
             data={teamList?.teams ?? []}
             columns={columnsForTeams}
             getRowId={(team) => team.team_id}
-            isLoading={teams.isLoading || teams.isPlaceholderData}
+            isLoading={teams.isPending || teams.isPlaceholderData}
             isError={teams.isError}
             errorMessage={t("modelsAndEndpoints.accessGroupUsageSheet.error.teams")}
             onRetry={() => void teams.refetch()}
@@ -151,7 +151,7 @@ function AccessGroupUsage({ accessGroup, tab, onTabChange }: AccessGroupUsagePro
             data={keyList?.keys ?? []}
             columns={columnsForKeys}
             getRowId={(key) => key.token}
-            isLoading={keys.isLoading || keys.isPlaceholderData}
+            isLoading={keys.isPending || keys.isPlaceholderData}
             isError={keys.isError}
             errorMessage={t("modelsAndEndpoints.accessGroupUsageSheet.error.keys")}
             onRetry={() => void keys.refetch()}

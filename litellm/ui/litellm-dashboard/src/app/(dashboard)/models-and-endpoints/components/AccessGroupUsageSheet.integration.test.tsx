@@ -1,8 +1,10 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { teamKeys } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -35,6 +37,7 @@ const TEAMS: readonly TeamRow[] = [
   { team_id: "team-research", team_alias: "Research", models: ["prod-models"] },
   { team_id: "team-unnamed", team_alias: null, models: ["gpt", "prod-models"] },
   { team_id: "team-support", team_alias: "Support", models: ["staging-models"] },
+  { team_id: "team-platform", team_alias: "Platform", models: ["prod-models"] },
 ];
 
 const KEYS: readonly KeyRow[] = [
@@ -52,8 +55,8 @@ const KEYS: readonly KeyRow[] = [
     key_alias: null,
     key_name: "sk-...bbbb",
     team_id: null,
-    user_id: null,
-    user: null,
+    user_id: "user-2",
+    user: { user_id: "user-2", user_email: "ops@example.com", user_alias: "Ops Bot" },
     blocked: true,
     models: ["prod-models"],
   },
@@ -78,7 +81,11 @@ const page = <Row extends { readonly models: readonly string[] }>(
   const group = params.get("access_group");
   const size = Number(params.get(sizeName));
   const start = (Number(params.get("page")) - 1) * size;
-  const matching = rows.filter((row) => group === null || row.models.includes(group));
+  const direction = params.get("sort_order") === "asc" ? 1 : -1;
+  const sortValue = (row: Row) => String(Reflect.get(row, params.get("sort_by") ?? "") ?? "zzz");
+  const matching = rows
+    .filter((row) => group === null || row.models.includes(group))
+    .toSorted((a, b) => direction * sortValue(a).localeCompare(sortValue(b), "en", { numeric: true }));
   return { rows: matching.slice(start, start + size), total: matching.length };
 };
 
@@ -116,8 +123,13 @@ describe("AccessGroupUsageSheet", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     testQueryClient.clear();
+    testQueryClient.setQueryData(teamKeys.list({}), TEAMS);
     network.mockImplementation(serve(TEAMS, KEYS));
     vi.stubGlobal("fetch", network);
+  });
+
+  afterEach(() => {
+    onlineManager.setOnline(true);
   });
 
   it("lists only the teams that have the group in their models, each linked to its page", async () => {
@@ -129,7 +141,12 @@ describe("AccessGroupUsageSheet", () => {
     );
     expect(screen.getByRole("link", { name: "team-unnamed" })).toBeInTheDocument();
     expect(screen.queryByText("Support")).not.toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Teams 2" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Teams 3" })).toBeInTheDocument();
+    expect(screen.getAllByRole("link").map((link) => link.textContent)).toEqual([
+      expect.stringContaining("Platform"),
+      expect.stringContaining("Research"),
+      "team-unnamed",
+    ]);
   });
 
   it("lists only the keys that have the group in their models, with their team and owner", async () => {
@@ -141,11 +158,16 @@ describe("AccessGroupUsageSheet", () => {
       "href",
       expect.stringContaining("api-keys?key=hash-ci"),
     );
-    expect(await within(row).findByText("Support")).toBeInTheDocument();
+    expect(within(row).getByRole("link", { name: "Support" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("teams?team=team-support"),
+    );
     expect(within(row).getByText("dev@example.com")).toBeInTheDocument();
     expect(within(row).getByText("Active")).toBeInTheDocument();
     const unnamed = screen.getByRole("row", { name: /sk-\.\.\.bbbb/ });
     expect(within(unnamed).getByText("Blocked")).toBeInTheDocument();
+    expect(within(unnamed).getByText("Ops Bot")).toBeInTheDocument();
+    expect(row.compareDocumentPosition(unnamed)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(screen.queryByText("other-key")).not.toBeInTheDocument();
   });
 
@@ -182,6 +204,32 @@ describe("AccessGroupUsageSheet", () => {
     },
   );
 
+  it("does not claim nobody has the group while the browser is offline and nothing could be asked", async () => {
+    onlineManager.setOnline(false);
+    renderSheet("prod-models");
+
+    expect(await screen.findByRole("tab", { name: "Teams" })).toBeInTheDocument();
+    expect(screen.queryByText("No team has this group in its models")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Keys" }));
+    expect(screen.queryByText("No key has this group in its models")).not.toBeInTheDocument();
+
+    onlineManager.setOnline(true);
+    expect(await screen.findByRole("link", { name: /ci-key/ })).toBeInTheDocument();
+  });
+
+  it("names teams from the list the dashboard already holds instead of loading every team again", async () => {
+    testQueryClient.clear();
+    renderSheet("prod-models");
+    await userEvent.click(await screen.findByRole("tab", { name: "Keys 2" }));
+    expect(await screen.findByRole("link", { name: "team-support" })).toBeInTheDocument();
+
+    act(() => void testQueryClient.setQueryData(teamKeys.list({}), TEAMS));
+    expect(await screen.findByRole("link", { name: "Support" })).toBeInTheDocument();
+
+    const requested = network.mock.calls.map(([input]) => new URL(String(input), window.location.origin).pathname);
+    expect(new Set(requested)).toEqual(new Set(["/v2/team/list", "/key/list"]));
+  });
+
   it("drops the old rows and count when a refresh fails", async () => {
     const { refresh } = renderSheet("prod-models");
     await screen.findByRole("link", { name: /Research/ });
@@ -203,7 +251,7 @@ describe("AccessGroupUsageSheet", () => {
 
     expect(await screen.findByText(/staging-models/)).toBeInTheDocument();
     expect(screen.queryByText("Research")).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "Teams 2" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Teams 3" })).not.toBeInTheDocument();
   });
 
   it.each([
