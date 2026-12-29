@@ -6723,6 +6723,7 @@ def get_optional_params(
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
+    _litellm_responses_api_bridge_allowed: bool = True,
     *,
     best_effort: object = None,
     api_base: str | None = None,
@@ -6740,6 +6741,7 @@ def get_optional_params(
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
+    passed_params.pop("_litellm_responses_api_bridge_allowed")
     provider_config: Final = _chat_provider_config(model, custom_llm_provider, base_model)
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
@@ -6803,7 +6805,12 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        _bedrock_route_for_request(
+            model,
+            {**passed_params, "_litellm_responses_api_bridge_allowed": _litellm_responses_api_bridge_allowed},
+            additional_drop_params,
+            model_info,
+        )
         if custom_llm_provider == "bedrock"
         else None
     )
