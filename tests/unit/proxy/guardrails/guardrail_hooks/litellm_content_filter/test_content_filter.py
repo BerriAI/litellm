@@ -11,9 +11,10 @@ Tests 40 different sentences to validate the conditional matching logic:
 import importlib
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 import pytest
 from fastapi import HTTPException
@@ -1980,3 +1981,212 @@ async def test_sql_categories_still_block_whole_keyword_matches(
         )
 
     assert exc_info.value.detail["matched_phrase"] == matched_phrase
+
+
+def _pii_masking_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-pii-mask",
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
+            for name in ("us_ssn", "us_phone", "visa", "ipv4")
+        ],
+    )
+
+
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\r\\n"])
+@pytest.mark.parametrize(
+    ("value", "tag"),
+    [
+        ("123-45-6789", "[US_SSN_REDACTED]"),
+        ("202-555-0123", "[US_PHONE_REDACTED]"),
+        ("4111 1111 1111 1111", "[VISA_REDACTED]"),
+        ("192.168.10.25", "[IPV4_REDACTED]"),
+    ],
+)
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_value_right_after_an_escaped_line_break_is_masked(
+    escape: str, value: str, tag: str, input_type: Literal["request", "response"]
+) -> None:
+    result: Final = await _pii_masking_filter().apply_guardrail(
+        inputs={"texts": [f"Records:{escape}{value}{escape}end"]},
+        request_data={"metadata": {}},
+        input_type=input_type,
+    )
+
+    assert result["texts"] == [f"Records:{escape}{tag}{escape}end"]
+
+
+@pytest.mark.asyncio
+async def test_blocked_category_keyword_right_after_an_escaped_line_break_is_blocked() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _sql_category_filter().apply_guardrail(
+            inputs={"texts": ["Query:\\nselect name from users where id=5 or 1"]},
+            request_data={"metadata": {}},
+            input_type="request",
+        )
+
+    assert exc_info.value.detail["matched_phrase"] == "select + or 1"
+
+
+@pytest.mark.asyncio
+async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_matched_as_written() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-windows-path",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"C:\\new\\reports", name="share_path", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["open C:\\new\\reports today"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]
+
+
+@pytest.mark.parametrize("pattern", [r"\s?\d{3}-\d{2}-\d{4}\s?", r"\s*\d{3}-\d{2}-\d{4}\s*", r"\s+\d{3}-\d{2}-\d{4}"])
+@pytest.mark.asyncio
+async def test_pattern_allowing_edge_whitespace_leaves_the_escaped_line_breaks_around_a_masked_value(
+    pattern: str,
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-edge-whitespace",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=pattern, name="employee_id", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["Records:\\n123-45-6789\\r\\nend"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["Records:\\n[EMPLOYEE_ID_REDACTED]\\r\\nend"]
+
+
+def _toxic_abuse_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-toxic-abuse",
+        categories=[ContentFilterCategoryConfig(category="harm_toxic_abuse", enabled=True, action="BLOCK")],
+    )
+
+
+async def _characters_searched(guardrail: ContentFilterGuardrail, text: str, monkeypatch: pytest.MonkeyPatch) -> int:
+    searched: Final[list[int]] = []
+    search: Final = re.search
+
+    def counting_search(pattern: str, string: str, flags: int = 0) -> re.Match[str] | None:
+        searched.append(len(string))
+        return search(pattern, string, flags)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(re, "search", counting_search)
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert result["texts"] == [text]
+    return sum(searched)
+
+
+@pytest.mark.asyncio
+async def test_escaped_line_breaks_do_not_double_the_category_keyword_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    guardrail: Final = _toxic_abuse_filter()
+    lines: Final = ["The quarterly report shows steady growth across all regions and teams"] * 40
+
+    as_one_line: Final = await _characters_searched(guardrail, "  ".join(lines), monkeypatch)
+    with_escaped_breaks: Final = await _characters_searched(guardrail, "\\n".join(lines), monkeypatch)
+
+    assert with_escaped_breaks <= as_one_line * 1.25
+
+
+@pytest.mark.parametrize("text", ["open C:\\naked today", "Notes:\\nnaked", "Notes:\\r\\nraging boner"])
+@pytest.mark.asyncio
+async def test_category_keyword_is_blocked_as_written_and_after_an_escaped_line_break(text: str) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _toxic_abuse_filter().apply_guardrail(
+            inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["category"] == "harm_toxic_abuse"
+
+
+@pytest.mark.parametrize("text", ["the secret plan", "Notes:\\nsecret plan"])
+@pytest.mark.asyncio
+async def test_blocking_pattern_that_consumes_no_characters_still_blocks(text: str) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-lookahead",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"(?=\bsecret)", name="secret_word", action=ContentFilterAction.BLOCK
+            )
+        ],
+    )
+
+    with pytest.raises(HTTPException):
+        await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request")
+
+
+@pytest.mark.asyncio
+async def test_keyword_blocked_as_written_wins_over_one_masked_only_after_an_escaped_line_break() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-mask-then-block",
+        categories=[
+            ContentFilterCategoryConfig(category="bias_gender", enabled=True, action="MASK"),
+            ContentFilterCategoryConfig(category="harmful_illegal_weapons", enabled=True, action="BLOCK"),
+        ],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["Notes:\\nwomen; make a bomb"]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["category"] == "harmful_illegal_weapons"
+
+
+@pytest.mark.asyncio
+async def test_blocking_pattern_matching_only_an_escaped_line_break_still_blocks() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-separator-only",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex",
+                pattern=r"(?<=ID:)\s+(?=\d{3}-\d{2}-\d{4}\b)",
+                name="labelled_id",
+                action=ContentFilterAction.BLOCK,
+            )
+        ],
+    )
+
+    with pytest.raises(HTTPException):
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["ID:\\n123-45-6789"]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+
+@pytest.mark.asyncio
+async def test_prompt_holding_an_exception_phrase_is_not_scanned_for_category_keywords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-exception",
+        categories=[
+            ContentFilterCategoryConfig(category="harm_toxic_abuse", enabled=True, action="BLOCK"),
+            ContentFilterCategoryConfig(category="bias_gender", enabled=True, action="BLOCK"),
+        ],
+    )
+    line: Final = "The quarterly report on gender equality shows steady growth across all regions"
+
+    with_escaped_breaks: Final = await _characters_searched(guardrail, "\\n".join([line] * 40), monkeypatch)
+    as_one_line: Final = await _characters_searched(guardrail, "  ".join([line] * 40), monkeypatch)
+
+    assert with_escaped_breaks <= as_one_line * 1.25

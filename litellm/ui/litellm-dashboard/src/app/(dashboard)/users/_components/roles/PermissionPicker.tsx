@@ -3,20 +3,22 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import type { PermissionOption } from "@/lib/http/rolesPaths";
+import type { PermissionOption } from "@/app/(dashboard)/hooks/roles/types";
+
+import type { PermissionName } from "@/utils/permissions";
 
 import { areaOf, groupByArea } from "./permissionAreas";
 
 interface PermissionPickerProps extends Pick<ComponentProps<"div">, "ref" | "aria-invalid" | "aria-describedby"> {
   readonly id: string;
   readonly options: readonly PermissionOption[];
-  readonly value: readonly string[];
-  readonly onChange: (next: string[]) => void;
+  readonly value: readonly PermissionName[];
+  readonly onChange: (next: PermissionName[]) => void;
 }
 
 export const PermissionPicker = ({ id, options, value, onChange, ...group }: PermissionPickerProps) => {
   const { t } = useTranslation();
-  const toggle = (name: string, checked: boolean) =>
+  const toggle = (name: PermissionName, checked: boolean) =>
     onChange(checked ? [...value, name] : value.filter((held) => held !== name));
   return (
     <div
@@ -27,7 +29,7 @@ export const PermissionPicker = ({ id, options, value, onChange, ...group }: Per
       aria-label={t("users.roles.editor.permissions")}
       className="max-h-[40dvh] overflow-y-auto rounded-lg border border-border text-foreground"
     >
-      <p className="border-b border-border px-3 py-2 text-xs text-muted-foreground">{t("users.roles.trustedHint")}</p>
+      <p className="border-b border-border px-3 py-2 text-xs text-muted-foreground">{t("users.roles.sensitiveHint")}</p>
       {groupByArea(options, ({ name }) => areaOf(name)).map(({ area, items }) => (
         <div
           key={area}
@@ -46,12 +48,12 @@ export const PermissionPicker = ({ id, options, value, onChange, ...group }: Per
               })}
             </span>
           </div>
-          {items.map(({ name, description, trusted }) => (
+          {items.map(({ name, description, sensitive }) => (
             <div key={name} className="flex items-start gap-3 px-3 py-2">
               <Checkbox
                 id={`${id}-${name}`}
                 className="mt-0.5"
-                aria-describedby={trusted ? `${id}-${name}-about ${id}-${name}-trusted` : `${id}-${name}-about`}
+                aria-describedby={sensitive ? `${id}-${name}-about ${id}-${name}-sensitive` : `${id}-${name}-about`}
                 checked={value.includes(name)}
                 onCheckedChange={(checked) => toggle(name, checked)}
               />
@@ -60,11 +62,11 @@ export const PermissionPicker = ({ id, options, value, onChange, ...group }: Per
                   <label htmlFor={`${id}-${name}`} className="cursor-pointer text-sm">
                     {description}
                   </label>
-                  {trusted && (
+                  {sensitive && (
                     <>
                       {" "}
-                      <Badge id={`${id}-${name}-trusted`} variant="outline" className="align-middle">
-                        {t("users.roles.trusted")}
+                      <Badge id={`${id}-${name}-sensitive`} variant="outline" className="align-middle">
+                        {t("users.roles.sensitive")}
                       </Badge>
                     </>
                   )}

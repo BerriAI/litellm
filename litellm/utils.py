@@ -84,11 +84,13 @@ from litellm.constants import (
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     MODEL_INFO_CACHE_SIZE,
     NON_INFERENCE_CALL_TYPES,
+    OLLAMA_PROVIDERS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -141,7 +143,6 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
-    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -157,6 +158,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import turns_reasoning_off
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -984,7 +986,7 @@ class _GoogleTokenFetch:
     in_flight: asyncio.Future[str | UnresolvableSecretReference] | None = None
 
     def start_or_join(self) -> asyncio.Future[str | UnresolvableSecretReference]:
-        if self.in_flight is not None:
+        if self.in_flight is not None and not self.in_flight.done():
             return self.in_flight
         caller_context: Final = contextvars.copy_context()
         fetch: Final = asyncio.get_running_loop().run_in_executor(
@@ -994,8 +996,9 @@ class _GoogleTokenFetch:
         self.in_flight = fetch
         return fetch
 
-    def _land(self, _fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
-        self.in_flight = None
+    def _land(self, fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
+        if self.in_flight is fetch:
+            self.in_flight = None
 
 
 @lru_cache(maxsize=256)
@@ -1477,6 +1480,22 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
     if not runs_unstreamed or not isinstance(result, TranscriptionResponse):
         return result
     return GuardedTranscriptionReplay(result)
+
+
+def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    if call_type != CallTypes.atext_completion.value or not isinstance(result, CustomStreamWrapper):
+        return result
+    return TextCompletionStreamWrapper(
+        completion_stream=result,
+        cached_stream=result,
+        custom_llm_provider=result.custom_llm_provider,
+        model=kwargs.get("model"),
+        stream_options=as_str_mapping(kwargs.get("stream_options")),
+        usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+    )
 
 
 def _is_converted_stream_result(result: object) -> bool:
@@ -3035,8 +3054,12 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
-                    return _replayed_when_run_unstreamed(
-                        _caching_handler_response.cached_result, transcription_runs_unstreamed
+                    return _cached_text_completion_stream(
+                        _replayed_when_run_unstreamed(
+                            _caching_handler_response.cached_result, transcription_runs_unstreamed
+                        ),
+                        call_type,
+                        modified_kwargs,
                     )
 
                 elif _caching_handler_response.embedding_all_elements_cache_hit is True:
@@ -4128,7 +4151,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None:
+            if bare_model_key is not None and _reads_bare_row_capabilities(model, custom_llm_provider):
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -4977,7 +5000,7 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_read_price(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add %s to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none), and a higher rate for a 1-hour cache write unless cache writes are priced at 0. To price them separately, add %s to model_info",
                 warning_display_name or key,
                 _unset_cache_prices(registration),
             )
@@ -6541,14 +6564,6 @@ _DROP_UNREAD_OUTPUT_CONFIG_WARNING: Final = (
 )
 
 
-def _turns_reasoning_off(value: object) -> bool:
-    match value:
-        case "none" | {"effort": "none"} | {"type": "disabled"}:
-            return True
-        case _:
-            return False
-
-
 def is_known_non_reasoning_model(model: str, custom_llm_provider: str | None) -> bool:
     info: Final = lookup_catalog_model_info(model, custom_llm_provider)
     if isinstance(info, ModelInfoLookupMiss) or info.get("supports_reasoning") is True:
@@ -6579,7 +6594,7 @@ def _dropped_reasoning_warning(model: str, custom_llm_provider: str | None) -> s
 
 
 def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: str | None) -> bool:
-    return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
+    return not (turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
 def _params_supported_at_api_base(
@@ -6773,7 +6788,7 @@ def get_optional_params(
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider
                     ):
-                        verbose_logger.warning(
+                        _litellm_reasoning_drop_logger.warning(
                             _dropped_reasoning_warning(base_model or model, custom_llm_provider),
                             reasoning_param,
                             unsupported_params[reasoning_param],
@@ -7224,6 +7239,8 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
@@ -8153,8 +8170,8 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-def _model_cost_row_read(model_info: ModelInfoBase) -> int:
-    return row_fingerprint(model_info["key"])
+def _model_cost_row_key(model_info: ModelInfoBase) -> str:
+    return model_info["key"]
 
 
 def _uncached_get_model_info_helper(
@@ -8174,7 +8191,7 @@ def _uncached_get_model_info_helper(
     )
 
 
-cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, row_key=_model_cost_row_key)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8309,7 +8326,7 @@ def _look_up_model_info(
             if callable(provider_get_model_info):
                 try:
                     provider_model_info: Final = provider_get_model_info(
-                        model=model,
+                        model=ollama_routed_model(model, custom_llm_provider),
                         api_base=api_base,
                         api_key=api_key,
                     )
@@ -8777,6 +8794,13 @@ def _look_up_model_info(
                 token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
                 token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
+                token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
+                token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
+                token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
+                token_count_thinking_switches=_model_info.get("token_count_thinking_switches", None),
+                token_count_responses_thinking_switches=_model_info.get(
+                    "token_count_responses_thinking_switches", None
+                ),
                 token_count_model=_model_info.get("token_count_model", None),
                 token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
                 vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),
@@ -8834,6 +8858,20 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
+def _reads_bare_row_capabilities(model: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider not in OLLAMA_PROVIDERS:
+        return True
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    return OllamaModelInfo.is_in_loaded_cost_map(model)
+
+
+def ollama_routed_model(model: str, custom_llm_provider: object) -> str:
+    if custom_llm_provider not in OLLAMA_PROVIDERS or model.partition("/")[0] in OLLAMA_PROVIDERS:
+        return model
+    return f"{custom_llm_provider}/{model}"
+
+
 def _model_info_comes_from_a_server(model: str | None, custom_llm_provider: str | None) -> bool:
     provider: Final = custom_llm_provider or (model or "").partition("/")[0]
     return provider in PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER
@@ -8877,12 +8915,19 @@ def _uncached_get_model_info(
 
 
 _cached_get_model_info: Final = VersionCached(
-    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
+_cached_get_server_derived_model_info: Final = VersionCached(
+    _uncached_get_model_info,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
-_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+_cached_server_model_info: Final = VersionCached(
+    _build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE, row_key=_model_cost_row_key
+)
 
 
 def _uncached_get_catalog_model_info(
@@ -8896,7 +8941,7 @@ def _uncached_get_catalog_model_info(
 
 
 get_catalog_model_info: Final = VersionCached(
-    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
 
 
@@ -8910,9 +8955,14 @@ def _uncached_model_info_with_batch_rates(
 
 
 _cached_model_info_with_batch_rates: Final = VersionCached(
-    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, row_key=_model_cost_row_key
 )
-_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(
+    _uncached_model_info_with_batch_rates,
+    maxsize=MODEL_INFO_CACHE_SIZE,
+    row_key=_model_cost_row_key,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
 def get_model_info(
@@ -9017,6 +9067,16 @@ def get_model_info_for_call(
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_server_derived_model_info(model, custom_llm_provider)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+
+
+def get_base_model_info_for_call(
+    model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
+) -> ModelInfo:
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    if custom_llm_provider in OLLAMA_PROVIDERS and OllamaModelInfo.is_named_in_price_map(model):
+        return _cached_server_model_info(model, custom_llm_provider, catalog_only=True)
+    return get_model_info_for_call(model, custom_llm_provider, api_base, api_key)
 
 
 def _clear_model_info_caches() -> None:
@@ -11218,6 +11278,7 @@ class ProviderConfigManager:
             LlmProviders.XAI: (lambda: litellm.XAIChatConfig(), False),
             LlmProviders.ZAI: (lambda: litellm.ZAIChatConfig(), False),
             LlmProviders.BIGMODEL: (ProviderConfigManager._get_bigmodel_chat_config, False),
+            LlmProviders.OPENCODE: (ProviderConfigManager.get_opencode_config, True),
             LlmProviders.OPENCODE_GO: (ProviderConfigManager.get_opencode_go_config, True),
             LlmProviders.LAMBDA_AI: (lambda: litellm.LambdaAIChatConfig(), False),
             LlmProviders.INCEPTION: (lambda: litellm.InceptionChatConfig(), False),
@@ -11416,6 +11477,12 @@ class ProviderConfigManager:
         from litellm.llms.bigmodel.chat.transformation import BigModelChatConfig
 
         return BigModelChatConfig()
+
+    @staticmethod
+    def get_opencode_config(model: str) -> BaseConfig:
+        from litellm.llms.opencode.chat.transformation import opencode_chat_config
+
+        return opencode_chat_config(model, "opencode")
 
     @staticmethod
     def get_opencode_go_config(model: str) -> BaseConfig:
@@ -11621,6 +11688,17 @@ class ProviderConfigManager:
             return litellm.PerplexityEmbeddingConfig()
         elif litellm.LlmProviders.EDENAI == provider:
             return litellm.EdenAIEmbeddingConfig()
+        elif provider in (litellm.LlmProviders.OPENCODE, litellm.LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.embeddings.transformation import (
+                OpenCodeEmbeddingConfig,
+                OpenCodeGoEmbeddingConfig,
+            )
+
+            return (
+                OpenCodeGoEmbeddingConfig()
+                if provider == litellm.LlmProviders.OPENCODE_GO
+                else OpenCodeEmbeddingConfig()
+            )
         return None
 
     @staticmethod
@@ -11689,10 +11767,17 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
+        if provider in (
+            LlmProviders.GEMINI,
+            LlmProviders.PERPLEXITY,
+            LlmProviders.OPENCODE,
+            LlmProviders.OPENCODE_GO,
+        ):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
+                LlmProviders.OPENCODE: litellm.OpenCodeDecisionsConfig,
+                LlmProviders.OPENCODE_GO: litellm.OpenCodeGoDecisionsConfig,
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
@@ -11771,11 +11856,16 @@ class ProviderConfigManager:
             from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
 
             return BigModelMessagesConfig()
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.common_utils import go_endpoint
-            from litellm.llms.opencode.messages.transformation import OpenCodeGoMessagesConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.messages.transformation import (
+                OpenCodeGoMessagesConfig,
+                OpenCodeMessagesConfig,
+            )
 
-            return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
+            if opencode_endpoint(model, provider.value) != "/v1/messages":
+                return None
+            return OpenCodeGoMessagesConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeMessagesConfig()
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
@@ -11897,6 +11987,12 @@ class ProviderConfigManager:
             from litellm.llms.xai.audio_transcription.transformation import XAIAudioTranscriptionConfig
 
             return XAIAudioTranscriptionConfig()
+        elif provider == litellm.LlmProviders.OPENCODE:
+            from litellm.llms.opencode.audio_transcription.transformation import (
+                OpenCodeAudioTranscriptionConfig,
+            )
+
+            return OpenCodeAudioTranscriptionConfig()
         elif litellm.LlmProviders.OPENAI == provider:
             if "gpt-transcribe" in (model, base_model):
                 from litellm.llms.openai.transcriptions.gpt_transformation import (
@@ -12031,11 +12127,16 @@ class ProviderConfigManager:
             from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
 
             return BigModelResponsesAPIConfig()
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.common_utils import go_endpoint
-            from litellm.llms.opencode.responses.transformation import OpenCodeGoResponsesConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.responses.transformation import (
+                OpenCodeGoResponsesConfig,
+                OpenCodeResponsesConfig,
+            )
 
-            return OpenCodeGoResponsesConfig() if go_endpoint(model or "") == "/v1/responses" else None
+            if opencode_endpoint(model or "", provider.value) != "/v1/responses":
+                return None
+            return OpenCodeGoResponsesConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeResponsesConfig()
         if litellm.LlmProviders.OPENAI == provider:
             return litellm.OpenAIResponsesAPIConfig()
         elif litellm.LlmProviders.AZURE == provider:
@@ -12199,10 +12300,10 @@ class ProviderConfigManager:
         model: str | None,
         provider: LlmProviders,
     ) -> BaseLLMModelInfo | None:
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.chat.transformation import OpenCodeChatConfig, OpenCodeGoChatConfig
 
-            return OpenCodeGoChatConfig()
+            return OpenCodeGoChatConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeChatConfig()
         if LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIConfig()
         elif LlmProviders.BASETEN == provider:
@@ -12231,7 +12332,7 @@ class ProviderConfigManager:
             # Dynamic model listing for Ollama server
             from litellm.llms.ollama.common_utils import OllamaModelInfo
 
-            return OllamaModelInfo()
+            return OllamaModelInfo(custom_llm_provider=provider.value)
         elif LlmProviders.VLLM == provider:
             from litellm.llms.vllm.common_utils import VLLMModelInfo
 
@@ -12726,6 +12827,12 @@ class ProviderConfigManager:
         )
 
     @staticmethod
+    def get_custom_provider_decisions_config(model: str, provider: str | None) -> BaseDecisionsConfig | None:
+        """The Decisions config the `CustomLLM` registered for `provider` serves `model` with, if it has one."""
+        handler: Final = ProviderConfigManager.get_custom_llm_handler(provider)
+        return None if handler is None else handler.decisions_config(model)
+
+    @staticmethod
     def get_custom_provider_video_config(provider: str) -> BaseVideoConfig | None:
         """The `BaseVideoConfig` registered for `provider` in `litellm.custom_provider_map`, if its handler is one."""
         from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
@@ -13138,10 +13245,14 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
-        elif litellm.LlmProviders.OPENROUTER == provider:
+        elif provider in (litellm.LlmProviders.OPENROUTER, litellm.LlmProviders.OPENCODE):
+            from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
             from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
 
-            return OpenRouterTextToSpeechConfig()
+            return {
+                litellm.LlmProviders.OPENROUTER: OpenRouterTextToSpeechConfig,
+                litellm.LlmProviders.OPENCODE: OpenCodeTextToSpeechConfig,
+            }[provider]()
         return None
 
     @staticmethod
@@ -13165,6 +13276,18 @@ class ProviderConfigManager:
             if not uses_vertex_gemini_api(model, litellm_params):
                 return None
             return VertexAIGoogleGenAIConfig()
+        elif provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.google_genai.transformation import (
+                OpenCodeGoGoogleGenAIConfig,
+                OpenCodeGoogleGenAIConfig,
+            )
+
+            if opencode_endpoint(model, provider.value) != "/v1beta/models":
+                return None
+            return (
+                OpenCodeGoGoogleGenAIConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeGoogleGenAIConfig()
+            )
         return None
 
 
