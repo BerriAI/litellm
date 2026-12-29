@@ -17244,8 +17244,13 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
     )
 
 
-_LINKED_BUDGET: Final = LiteLLM_BudgetTable(
-    budget_id="budget-1", model_max_budget={"model-a": {"budget_limit": 10, "time_period": "1d"}}
+_LINKED_BUDGETS: Final = MappingProxyType(
+    {
+        "daily": LiteLLM_BudgetTable(
+            budget_id="daily", model_max_budget={"model-a": {"budget_limit": 10, "time_period": "1d"}}
+        ),
+        "total": LiteLLM_BudgetTable(budget_id="total", max_budget=10, soft_budget=5, budget_duration="1d"),
+    }
 )
 
 
@@ -17266,9 +17271,9 @@ async def _regenerate_team_key(
     )
     database: Final = _make_regenerate_mock_prisma()
     database.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=stored)
-    budgets: Final = MappingProxyType({_LINKED_BUDGET.budget_id: _LINKED_BUDGET})
-    database.db.litellm_budgettable.find_unique = AsyncMock(
-        side_effect=lambda where, **_: budgets.get(where["budget_id"])
+    database.db.litellm_budgettable.find_unique = AsyncMock(return_value=None)
+    database.writer_db.litellm_budgettable.find_unique = AsyncMock(
+        side_effect=lambda where, **_: _LINKED_BUDGETS.get(where["budget_id"])
     )
     stores: Final = RustAuthStores(team=FakeTeamStore({"team-1": _regenerate_team(permissions)}))
     if object_permission is not None:
@@ -17388,13 +17393,21 @@ _DAILY_BUDGET: Final = MappingProxyType({"budget_limits": [{"budget_duration": "
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stored", [_DAILY_BUDGET, MappingProxyType({"budget_id": "budget-1"})], ids=["own_budget", "linked_budget"]
+    "stored", [_DAILY_BUDGET, MappingProxyType({"budget_id": "daily"})], ids=["own_budget", "linked_budget"]
 )
 async def test_member_cannot_restart_an_ownerless_keys_budget_by_rotating_it(stored: Mapping[str, object]) -> None:
     with pytest.raises(ProxyException) as exc:
         await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
     assert exc.value.code == "403"
-    assert "budget that starts over" in exc.value.message
+    assert "starts over when the key is regenerated" in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_id", ["total", "deleted"])
+async def test_member_rotates_an_ownerless_key_whose_linked_budget_carries_over(budget_id: str) -> None:
+    stored: Final = MappingProxyType({"budget_id": budget_id})
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
+    assert written["token"] not in ("hashed-shared", None)
 
 
 @pytest.mark.asyncio

@@ -1126,6 +1126,11 @@ def is_enforced_budget_entry(raw_budget_config: object) -> bool:
     return _usable_budget_config(raw_budget_config) is not None
 
 
+def is_spend_capped_budget_entry(raw_budget_config: object) -> bool:
+    budget_config: Final = _usable_budget_config(raw_budget_config)
+    return budget_config is not None and _spend_gated(budget_config)
+
+
 def _usable_budget_config(raw_budget_config: object) -> BudgetConfig | None:
     try:
         budget_config: Final = BudgetConfig.model_validate(raw_budget_config)
