@@ -56771,32 +56771,6 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
-    "moonshot/kimi-k3.2-flash": {
-        "cache_creation_input_token_cost": 3e-07,
-        "cache_creation_input_token_cost_above_1hr": 6e-07,
-        "cache_read_input_token_cost": 6e-09,
-        "input_cost_per_token": 3e-07,
-        "litellm_provider": "moonshot",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
-        "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "source": "https://platform.kimi.ai/docs/pricing/chat",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_video_input": true,
-        "supports_vision": true
-    },
     "moonshot/kimi-k3": {
         "cache_creation_input_token_cost": 3e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
@@ -98645,20 +98619,6 @@
         },
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
         "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
-    },
-    "perplexity/anthropic/claude-sonnet-5-6": {
-        "cache_creation_input_token_cost": 2.5e-06,
-        "cache_read_input_token_cost": 1e-07,
-        "input_cost_per_token": 2e-06,
-        "litellm_provider": "perplexity",
-        "mode": "responses",
-        "output_cost_per_token": 1e-05,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models",
-        "supports_adaptive_thinking": true,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_web_search": true,
-        "thinking_always_on": true
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -155678,9 +155638,6 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
-    },
-    "fireworks_ai/accounts/fireworks/models/minimax-m4-1209": {
-        "alias_of": "fireworks_ai/accounts/fireworks/models/minimax-m4"
     },
     "databricks/system.ai.typesafeai-jev-1-16-0": {
         "cache_creation_input_token_cost": 2.1e-08,
