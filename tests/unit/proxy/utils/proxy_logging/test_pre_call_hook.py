@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -170,8 +170,9 @@ async def test_pre_call_hook_processes_guardrail_metadata_when_no_overrides(prox
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     invoked = {}
 
-    def fake_process(d):
+    def fake_process(d: object, *, skip_guardrails: bool) -> None:
         invoked["data"] = d
+        invoked["skip_guardrails"] = skip_guardrails
 
     proxy_logging._process_guardrail_metadata = fake_process  # type: ignore[assignment]
     out = await proxy_logging.pre_call_hook(
@@ -180,7 +181,7 @@ async def test_pre_call_hook_processes_guardrail_metadata_when_no_overrides(prox
         call_type="completion",
     )
     assert out is data
-    assert invoked["data"] is data
+    assert invoked == {"data": data, "skip_guardrails": False}
 
 
 @pytest.mark.asyncio
@@ -446,13 +447,13 @@ def test_every_pre_call_customlogger_is_deliberately_classified():
         "ENTERPRISE_BlockedUserList",
     }
     counts_or_shapes_the_request = {
-        "_PROXY_MaxParallelRequestsHandler_v3",
         "_PROXY_MaxIterationsHandler",
         "_PROXY_MaxBudgetPerSessionHandler",
         "_PROXY_CacheControlCheck",
         "_PROXY_BatchRedisRequests",
         "_PROXY_SensitiveDataRoutingHandler",
         "ResponsesIDSecurity",
+        "MessageThreadOwnership",
         "SkillsInjectionHook",
         "_PROXY_LiteLLMManagedFiles",
         "_PROXY_LiteLLMManagedVectorStores",
@@ -462,8 +463,8 @@ def test_every_pre_call_customlogger_is_deliberately_classified():
 
     registered = dict(PROXY_HOOKS)
     for name, cls in (
-        ("banned_keywords", _load("enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords")),
-        ("blocked_user_check", _load("enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList")),
+        ("banned_keywords", _load("litellm.enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords")),
+        ("blocked_user_check", _load("litellm.enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList")),
         ("detect_prompt_injection", _load("litellm.proxy.hooks.prompt_injection_detection", "OPTIONAL_PromptInjectionDetection")),
         ("azure_content_safety", _load("litellm.proxy.hooks.azure_content_safety", "PROXY_AzureContentSafety")),
     ):
@@ -995,3 +996,218 @@ async def test_guardrails_only_and_skip_guardrails_are_mutually_exclusive(
             guardrails_only=True,
             skip_guardrails=True,
         )
+
+
+@pytest.mark.parametrize(
+    "request_data, expected",
+    [
+        ({"metadata": {"_guardrail_pipelines": ["p1"]}}, True),
+        ({"metadata": {"user_id": "u"}, "litellm_metadata": {"_guardrail_pipelines": ["p1"]}}, True),
+        ({"metadata": {"_guardrail_pipelines": 5}}, True),
+        ({"metadata": {"user_id": "u"}}, False),
+    ],
+    ids=["pipeline-in-metadata", "pipeline-in-litellm-metadata", "non-list-pipeline-value", "no-pipeline"],
+)
+def test_request_has_pre_call_guardrails_reads_pipelines_from_both_metadata_buckets(
+    proxy_logging, monkeypatch, request_data, expected
+):
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert proxy_logging.request_has_pre_call_guardrails(request_data) is expected
+
+
+@pytest.mark.asyncio
+async def test_stored_prompt_on_responses_logs_role_less_input_items(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="weather_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="weather_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: gpt-4o\n---\nSystem: Answer in one short sentence",
+            ),
+        )
+    )
+    client_input: Final = [
+        {"role": "user", "content": "What is the weather in Bogota?"},
+        {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+    ]
+    data: Final = {"model": "gpt-4o", "input": list(client_input)}
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=list(client_input),
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=logging_obj,
+        prompt_id="weather_prompt",
+        prompt_version=None,
+        call_type="aresponses",
+    )
+
+    expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
+    assert data["input"] == expected
+    assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "front_matter, call_type, route, body_fields, is_allowed",
+    [
+        ("model: pinned-bedrock", "acompletion", "/v1/chat/completions", {"aws_region_name": "us-west-2"}, False),
+        (
+            "model: pinned-bedrock",
+            "acompletion",
+            "/v1/chat/completions",
+            {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_session_token": None},
+            False,
+        ),
+        ("model: pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, False),
+        ("model: region-optin", "acompletion", "/v1/chat/completions", {"aws_region_name": "us-west-2"}, True),
+        ("model: pinned-bedrock\naws_region_name: us-west-2", "acompletion", "/v1/chat/completions", {}, True),
+        (
+            "model: region-optin,pinned-bedrock",
+            "acompletion",
+            "/v1/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            False,
+        ),
+        (
+            "model: region-optin,pinned-bedrock",
+            "acompletion",
+            "/v1/chat/completions",
+            {"aws_region_name": "us-west-2", "api_key": ""},
+            False,
+        ),
+        ("model: region-optin,pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, True),
+        (
+            "model: region-optin,pinned-bedrock",
+            "aresponses",
+            "/cursor/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            True,
+        ),
+        (
+            "model: region-optin,pinned-bedrock",
+            "acompletion",
+            "/queue/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            True,
+        ),
+    ],
+    ids=[
+        "template_swaps_in_pinned_group_with_body_region",
+        "template_swaps_in_pinned_group_with_null_body_keys",
+        "responses_template_swaps_in_pinned_group",
+        "template_swaps_in_opted_in_group",
+        "template_sets_its_own_region",
+        "chat_batches_a_comma_template_model_into_a_pinned_member",
+        "chat_batches_a_comma_template_model_when_the_body_api_key_is_blank",
+        "responses_serves_a_comma_named_opted_in_group_whole",
+        "cursor_responses_body_serves_a_comma_named_opted_in_group_whole",
+        "queued_chat_serves_a_comma_named_opted_in_group_whole",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    front_matter: str,
+    call_type: CallTypesLiteral,
+    route: str,
+    body_fields: dict[str, object],
+    is_allowed: bool,
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {
+                    "model_name": "region-optin,pinned-bedrock",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {"model_name": "openai-chat", "litellm_params": {"model": "openai/gpt-6-luna"}},
+            ]
+        ),
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="swap_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="swap_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content=f"---\n{front_matter}\n---\nSystem: Answer in one short sentence",
+            ),
+        )
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+    prompt_input: Final = {"input": "hi"} if call_type == "aresponses" else {"messages": list(messages)}
+    data: Final = {
+        "model": "openai-chat",
+        **prompt_input,
+        "prompt_id": "swap_prompt",
+        "litellm_logging_obj": Logging(
+            model="openai-chat",
+            messages=list(messages),
+            stream=False,
+            call_type=call_type,
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="function-id",
+        ),
+        **body_fields,
+    }
+
+    if is_allowed:
+        result: Final = await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(request_route=route), data=data, call_type=call_type
+        )
+        assert result is not None and result["model"] != "openai-chat"
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(request_route=route), data=data, call_type=call_type
+        )
+    assert int(rejection.value.code) == 401
+    assert next(iter(body_fields)) in str(rejection.value)

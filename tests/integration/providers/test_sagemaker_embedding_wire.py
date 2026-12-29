@@ -29,6 +29,9 @@ from integration._support.sagemaker_embedding import (
     embedding_value,
     endpoint,
     invocations_target,
+    jumpstart_invalid_key,
+    jumpstart_route,
+    text_embedding_undocumented,
     openai_deployment,
     openai_route,
     plain_route,
@@ -37,13 +40,15 @@ from integration._support.sagemaker_embedding import (
 from integration._support.wire import Request, Wire, wire_server
 from pydantic import JsonValue
 
+from litellm.utils import token_counter
+
 pytestmark: Final = [pytest.mark.timeout(240), pytest.mark.shares_worker_state]
 
 _NO_CACHE: Final[dict[str, JsonValue]] = {"no-cache": True}
 _SPEND_ROW: Final = 'SELECT status, call_type, model_group FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s'
 
 
-def _model_list(health_endpoint: str) -> list[JsonValue]:
+def _model_list(health_endpoint: str, jumpstart_health_endpoint: str) -> list[JsonValue]:
     return [
         openai_deployment("sm-openai", "openai"),
         deployment(
@@ -101,12 +106,22 @@ def _model_list(health_endpoint: str) -> list[JsonValue]:
         deployment("sm-plain-err424", plain_route("err424"), model_id=COMPONENT),
         deployment("sm-voyage", plain_route("voyage"), model_id=COMPONENT),
         deployment("sm-cohere", plain_route("cohere"), model_id=COMPONENT),
+        deployment("sm-jumpstart", jumpstart_route("jumpstart")),
+        deployment("sm-jumpstart-cohere", jumpstart_route("jumpstart-cohere")),
+        deployment("sm-plain-jumpstart", plain_route("jumpstart")),
+        deployment("sm-jumpstart-textembed", jumpstart_route("textembed")),
+        deployment("sm-jumpstart-no-mode", jumpstart_route("textembed"), additional_drop_params=["mode"]),
+        deployment(
+            "sm-jumpstart-health",
+            f"sagemaker/jumpstart/{jumpstart_health_endpoint}",
+            model_info={"mode": "embedding"},
+        ),
     ]
 
 
-def _config(directory: Path, health_endpoint: str) -> Path:
+def _config(directory: Path, health_endpoint: str, jumpstart_health_endpoint: str) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    config["model_list"] = _model_list(health_endpoint)
+    config["model_list"] = _model_list(health_endpoint, jumpstart_health_endpoint)
     path: Final = directory / "sagemaker-embedding.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
@@ -135,12 +150,22 @@ def health_endpoint() -> str:
 
 
 @pytest.fixture(scope="module")
+def jumpstart_health_endpoint() -> str:
+    return endpoint(f"jumpstart-health-{uuid.uuid4().hex[:8]}")
+
+
+@pytest.fixture(scope="module")
 def proxy(
-    rig: Gateway, wire: Wire, health_endpoint: str, tmp_path_factory: pytest.TempPathFactory
+    rig: Gateway,
+    wire: Wire,
+    health_endpoint: str,
+    jumpstart_health_endpoint: str,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[Gateway]:
     directory: Final = tmp_path_factory.mktemp("sagemaker-embedding")
     overrides: Final = {"AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME": wire.url, "AWS_MAX_ATTEMPTS": "2"}
-    with owned_proxy(rig, directory, overrides, config=_config(directory, health_endpoint), workers=2) as owned:
+    config: Final = _config(directory, health_endpoint, jumpstart_health_endpoint)
+    with owned_proxy(rig, directory, overrides, config=config, workers=2) as owned:
         yield owned
 
 
@@ -406,14 +431,14 @@ def test_openai_route_sends_a_custom_deployment_key_at_the_top_level_of_the_body
     assert _body(request) == {"input": [text], "input_type": "query", "model": SERVED_MODEL}, request.body
 
 
-def test_deployment_extra_body_wins_over_the_callers_encoding_format(proxy: Gateway, wire: Wire) -> None:
+def test_callers_encoding_format_wins_over_deployment_extra_body(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
     created: Final = _sdk(proxy).embeddings.create(
         model="sm-openai-pinned", input=[text], extra_body={"cache": _NO_CACHE}
     )
     assert [row.embedding for row in created.data] == [[0.25, -0.5, 1.0]], created
     request: Final = _only_request(wire)
-    assert _body(request) == {"input": [text], "encoding_format": "float", "model": SERVED_MODEL}, request.body
+    assert _body(request) == {"input": [text], "encoding_format": "base64", "model": SERVED_MODEL}, request.body
 
 
 def test_openai_route_returns_the_base64_string_a_raw_caller_asked_for_unchanged(proxy: Gateway, wire: Wire) -> None:
@@ -533,7 +558,8 @@ def test_container_outage_errors_reach_the_caller_and_every_attempt_carries_the_
     attempts: Final = wire.drain()
     assert len(attempts) >= 1, attempts
     assert {attempt.headers[COMPONENT_HEADER] for attempt in attempts} == {COMPONENT}, attempts
-    assert {attempt.body for attempt in attempts} == {json.dumps({"input": [text], "model": SERVED_MODEL}).encode()}
+    for attempt in attempts:
+        assert _body(attempt) == {"input": [text], "model": SERVED_MODEL}, attempt.body
     assert _spend_row(response)["status"] == "failure"
 
 
@@ -668,12 +694,12 @@ def test_an_extra_body_that_is_not_a_populated_object_adds_nothing_to_the_body(
     assert _body(request) == {"input": [text]}, request.body
 
 
-def test_a_caller_sent_model_id_overrides_the_deployments_inference_component(proxy: Gateway, wire: Wire) -> None:
+def test_a_caller_sent_model_id_cannot_override_the_deployments_inference_component(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
     response: Final = _embed(proxy, "sm-openai", [text], model_id="caller-chosen-component")
     assert response.status_code == 200, response.text
     request: Final = _only_request(wire)
-    assert request.headers[COMPONENT_HEADER] == "caller-chosen-component", dict(request.headers)
+    assert request.headers[COMPONENT_HEADER] == COMPONENT, dict(request.headers)
     assert _body(request) == {"input": [text], "model": SERVED_MODEL}, request.body
 
 
@@ -740,3 +766,145 @@ def test_health_check_reaches_the_container_with_the_inference_component_header(
     body: Final = _body(request)
     assert body["model"] == SERVED_MODEL, request.body
     assert isinstance(body["input"], list) and len(body["input"]) == 1, request.body
+
+
+def test_jumpstart_route_sends_text_inputs_in_embedding_mode_and_reads_the_container_vectors(
+    proxy: Gateway, wire: Wire
+) -> None:
+    texts: Final = [_text(), _text()]
+    response: Final = _embed(proxy, "sm-jumpstart", texts)
+    assert response.status_code == 200, response.text
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    assert payload["data"] == [
+        {"object": "embedding", "index": 0, "embedding": [0.25, -0.5, 1.0]},
+        {"object": "embedding", "index": 1, "embedding": [0.25, -0.5, 2.0]},
+    ], response.text
+    assert payload["model"] == "sm-jumpstart", response.text
+    tokens: Final = sum(token_counter(text=text) for text in texts)
+    assert _usage(payload) == (tokens, 0, tokens), response.text
+    request: Final = _only_request(wire)
+    assert request.target == invocations_target(endpoint("jumpstart")), request
+    assert COMPONENT_HEADER not in request.headers, dict(request.headers)
+    assert _body(request) == {"text_inputs": texts, "mode": "embedding"}, request.body
+    assert _spend_row(response)["status"] == "success"
+
+
+def test_jumpstart_route_sends_a_single_string_input_as_a_one_item_list(proxy: Gateway, wire: Wire) -> None:
+    text: Final = _text()
+    response: Final = _embed(proxy, "sm-jumpstart", text)
+    assert response.status_code == 200, response.text
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    assert payload["data"] == [{"object": "embedding", "index": 0, "embedding": [0.25, -0.5, 1.0]}], response.text
+    assert _body(_only_request(wire)) == {"text_inputs": [text], "mode": "embedding"}
+
+
+@pytest.mark.parametrize("encoding_format", ["float", "base64"])
+def test_jumpstart_route_serves_the_encoding_format_without_sending_it_to_the_container(
+    proxy: Gateway, wire: Wire, encoding_format: str
+) -> None:
+    text: Final = _text()
+    response: Final = _embed(proxy, "sm-jumpstart", [text], encoding_format=encoding_format)
+    assert response.status_code == 200, response.text
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    assert payload["data"] == [{"object": "embedding", "index": 0, "embedding": embedding_value(0, encoding_format)}], (
+        response.text
+    )
+    assert _body(_only_request(wire)) == {"text_inputs": [text], "mode": "embedding"}
+    assert _spend_row(response)["status"] == "success"
+
+
+def test_openai_sdk_default_client_reads_the_jumpstart_vectors(proxy: Gateway, wire: Wire) -> None:
+    text: Final = _text()
+    raw: Final = _sdk(proxy).embeddings.with_raw_response.create(
+        model="sm-jumpstart", input=[text], extra_body={"cache": _NO_CACHE}
+    )
+    created: Final = raw.parse()
+    assert [row.embedding for row in created.data] == [[0.25, -0.5, 1.0]], created
+    assert created.model == "sm-jumpstart", created
+    tokens: Final = token_counter(text=text)
+    assert (created.usage.prompt_tokens, created.usage.total_tokens) == (tokens, tokens), created
+    assert _body(_only_request(wire)) == {"text_inputs": [text], "mode": "embedding"}
+    call_id: Final = raw.headers["x-litellm-call-id"]
+    rows: Final = eventually(lambda: read_rows(_SPEND_ROW, (call_id,)), lambda found: len(found) == 1, seconds=70)
+    assert rows[0]["status"] == "success", rows
+
+
+def test_jumpstart_route_forwards_caller_extras_in_embedding_mode(proxy: Gateway, wire: Wire) -> None:
+    text: Final = _text()
+    response: Final = _embed(proxy, "sm-jumpstart", [text], top_k=3, mode="embedding")
+    assert response.status_code == 200, response.text
+    assert _body(_only_request(wire)) == {"top_k": 3, "text_inputs": [text], "mode": "embedding"}
+
+
+@pytest.mark.parametrize(
+    ("text", "fields", "reason"),
+    [
+        ([], {}, "input cannot be an empty list"),
+        (["hello"], {"mode": "nn_corpus"}, "only serves mode 'embedding'"),
+        (["hello"], {"extra_body": {"mode": "nn_corpus"}}, "only serves mode 'embedding'"),
+    ],
+)
+def test_jumpstart_route_rejects_a_request_the_container_cannot_embed_before_calling_it(
+    proxy: Gateway, wire: Wire, text: JsonValue, fields: dict[str, JsonValue], reason: str
+) -> None:
+    response: Final = _embed(proxy, "sm-jumpstart", text, **fields)
+    assert response.status_code == 400, response.text
+    assert reason in response.text, response.text
+    assert wire.drain() == (), response.text
+
+
+def test_jumpstart_route_wins_over_a_provider_name_in_the_endpoint(proxy: Gateway, wire: Wire) -> None:
+    text: Final = _text()
+    response: Final = _embed(proxy, "sm-jumpstart-cohere", [text])
+    assert response.status_code == 200, response.text
+    request: Final = _only_request(wire)
+    assert request.target == invocations_target(endpoint("jumpstart-cohere")), request
+    assert _body(request) == {"text_inputs": [text], "mode": "embedding"}, request.body
+
+
+def test_jumpstart_route_rejects_an_unsupported_openai_param_without_drop_params(proxy: Gateway, wire: Wire) -> None:
+    response: Final = _embed(proxy, "sm-jumpstart", [_text()], dimensions=3)
+    assert response.status_code == 400, response.text
+    assert "does not support parameters: {'dimensions': 3}" in response.text, response.text
+    assert wire.drain() == (), response.text
+
+
+def test_text_embedding_container_rejects_the_default_mode_and_takes_the_body_once_mode_is_dropped(
+    proxy: Gateway, wire: Wire
+) -> None:
+    rejected: Final = _embed(proxy, "sm-jumpstart-textembed", [_text()])
+    assert rejected.status_code == 424, rejected.text
+    assert text_embedding_undocumented(("mode",)) in rejected.text, rejected.text
+    wire.drain()
+
+    texts: Final = [_text(), _text()]
+    response: Final = _embed(proxy, "sm-jumpstart-no-mode", texts, mode="nn_corpus")
+    assert response.status_code == 200, response.text
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    assert payload["data"] == [
+        {"object": "embedding", "index": 0, "embedding": [0.25, -0.5, 1.0]},
+        {"object": "embedding", "index": 1, "embedding": [0.25, -0.5, 2.0]},
+    ], response.text
+    assert _body(_only_request(wire)) == {"text_inputs": texts}, response.text
+    assert _spend_row(response)["status"] == "success"
+
+
+def test_plain_route_body_is_rejected_by_a_jumpstart_container(proxy: Gateway, wire: Wire) -> None:
+    text: Final = _text()
+    response: Final = _embed(proxy, "sm-plain-jumpstart", [text])
+    assert response.status_code == 424, response.text
+    assert jumpstart_invalid_key("inputs") in response.text, response.text
+    assert _body(_only_request(wire)) == {"inputs": [text]}
+    assert _spend_row(response)["status"] == "failure"
+
+
+def test_health_check_reaches_the_jumpstart_container_in_embedding_mode(
+    proxy: Gateway, wire: Wire, jumpstart_health_endpoint: str
+) -> None:
+    report: Final = proxy.get("/health", {"model": "sm-jumpstart-health"})
+    assert (report["healthy_count"], report["unhealthy_count"]) == (1, 0), report
+    request: Final = _only_request(wire)
+    assert request.target == invocations_target(jumpstart_health_endpoint), request
+    body: Final = _body(request)
+    assert body["mode"] == "embedding", request.body
+    assert isinstance(body["text_inputs"], list) and len(body["text_inputs"]) == 1, request.body

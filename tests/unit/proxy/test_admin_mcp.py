@@ -1,22 +1,24 @@
 import asyncio
 import json
 import sys
+from types import SimpleNamespace
 from typing import Final
 
 import httpx2
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.testclient import TestClient
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_UserTable, ProxyException, SpecialHeaders
-from litellm.proxy.admin_mcp import admin_mcp_lifespan
-from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header
+from litellm.proxy._lazy_features import attach_lazy_features
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, SpecialHeaders, UserAPIKeyAuth
+from litellm.proxy.admin_mcp import admin_mcp_lifespan, get_admin_mcp_permissions
+from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header, user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.management_endpoints import internal_user_endpoints
+from litellm.proxy.management_endpoints import internal_user_endpoints, team_callback_endpoints
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     AdmissionControlSettings,
@@ -24,6 +26,8 @@ from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlStats,
 )
 from litellm.proxy.middleware.per_request_root_path_middleware import PerRequestRootPathMiddleware
+from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
+from litellm.redis.stores.auth_cache import AuthObject
 
 
 class KeyRequest(BaseModel):
@@ -66,15 +70,26 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
         if credential not in {"admin-a", "admin-b", "admin-b-limited", "member", "viewer"}:
             raise HTTPException(status_code=401)
         user_id: Final = "admin-b" if credential == "admin-b-limited" else credential
+        role: Final = {"member": LitellmUserRoles.INTERNAL_USER, "viewer": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY}.get(
+            user_id, LitellmUserRoles.PROXY_ADMIN
+        )
+        auth: Final = UserAPIKeyAuth(
+            user_id=user_id, user_role=role,
+            allowed_routes=["/user/info"] if credential == "admin-b-limited" else None,
+        )
+        permissions: Final = await get_admin_mcp_permissions(
+            auth, request, request.query_params.get("mcp_tool"), request.query_params.get("mcp_path")
+        )
         return {
             "user_id": user_id,
             "user_info": {
                 "user_id": user_id,
-                "user_role": {"member": "internal_user", "viewer": "proxy_admin_viewer"}.get(user_id, "proxy_admin"),
+                "user_role": role.value,
             },
+            "admin_mcp_permissions": permissions.model_dump(mode="json"),
         }
 
-    @app.get("/key/list", operation_id="list_keys_key_list_get")
+    @app.get("/key/list", operation_id="list_keys_key_list_get", openapi_extra=route_category(RouteCategory.MANAGEMENT))
     async def list_keys(request: Request, large: bool = False) -> dict[str, object]:
         credential: Final = _native_credential(request)
         if credential == "admin-b-limited":
@@ -98,7 +113,7 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 
     app.state.created_aliases = []
 
-    @app.post("/key/generate", operation_id="generate_key_fn_key_generate_post")
+    @app.post("/key/generate", operation_id="generate_key_fn_key_generate_post", openapi_extra=route_category(RouteCategory.MANAGEMENT))
     async def create_key(payload: KeyRequest) -> dict[str, str]:
         app.state.created_aliases.append(payload.key_alias)
         if payload.key_alias == "fail-after-write":
@@ -119,7 +134,7 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 @pytest.mark.parametrize("enabled", [None, "false", "0", "off", "No"])
 def test_disabled_preserves_existing_admin_namespace(monkeypatch: pytest.MonkeyPatch, enabled: str | None) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", False)
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     if enabled is None:
         monkeypatch.delenv("LITELLM_ENABLE_ADMIN_MCP", raising=False)
     else:
@@ -139,7 +154,7 @@ def test_disabled_preserves_existing_admin_namespace(monkeypatch: pytest.MonkeyP
 def test_enabled_without_connector_explains_installation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setenv("LITELLM_ENABLE_ADMIN_MCP", "true")
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     with pytest.raises(RuntimeError, match="admin-mcp dependency group"):
         with TestClient(FastAPI(lifespan=admin_mcp_lifespan)):
             pytest.fail("Enabling the connector without its dependency must fail startup")
@@ -151,7 +166,7 @@ def test_unlicensed_opt_in_fails_before_loading_connector(
 ) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", False)
     monkeypatch.setenv("LITELLM_ENABLE_ADMIN_MCP", enabled)
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     with pytest.raises(HTTPException) as exc:
         with TestClient(management_app):
             pytest.fail("An unlicensed deployment must not serve the hosted admin connector")
@@ -400,6 +415,22 @@ def test_invalid_public_origin_fails_startup(
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_loopback_http_public_origin_starts(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MCP_PUBLIC_URL", "http://localhost:4000")
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={
+                "Authorization": "Bearer " + "admin-a",
+                "Accept": "application/json, text/event-stream",
+                "Origin": "http://localhost:4000",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_public_host_and_origin_are_checked(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example.com")
     headers: Final = {"Authorization": "Bearer admin-a", "Accept": "application/json, text/event-stream"}
@@ -522,6 +553,9 @@ async def test_oauth2_proxy_auth_preserves_native_identity_and_peer_trust(
         litellm_teamtable: Final = EmptyTable()
         litellm_teammembership: Final = EmptyTable()
 
+        async def query_raw(self, *_: object) -> list[object]:
+            return []
+
     class UserInfoDatabase:
         db: Final = DatabaseTables()
 
@@ -532,7 +566,7 @@ async def test_oauth2_proxy_auth_preserves_native_identity_and_peer_trust(
 
     cache: Final = UserApiKeyCache()
     for user_id, user in users.items():
-        cache.set_cache(user_id, user)
+        cache.set_cache(AuthObject.user(user_id), user)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", UserInfoDatabase())
     monkeypatch.setattr(proxy_server, "general_settings", {
@@ -565,3 +599,362 @@ async def test_oauth2_proxy_auth_preserves_native_identity_and_peer_trust(
     assert response.status_code == status, response.text
     if status == 200:
         assert "list_keys" in {tool["name"] for tool in response.json()["result"]["tools"]}
+
+
+@pytest.fixture
+def user_info_http_app(monkeypatch: pytest.MonkeyPatch, grant: str) -> FastAPI:
+    class EmptyDatabase:
+        async def query_raw(self, _: str) -> tuple[dict[str, None], ...]:
+            return ({"teams": None, "keys": None},)
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=EmptyDatabase()))
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", grant])
+    app: Final = FastAPI()
+    app.include_router(internal_user_endpoints.router)
+    include_router(app, team_callback_endpoints.router, RouteCategory.MANAGEMENT)
+    app.dependency_overrides[user_api_key_auth] = lambda: auth
+    return app
+
+
+@pytest.fixture
+def permissions_request() -> Request:
+    return Request({"type": "http", "method": "GET", "path": "/user/info", "headers": [], "app": proxy_server.app})
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize("tool", ["get_fallback", "delete_fallback"])
+async def test_fallback_permission_checks_the_full_qualified_name(tool: str, permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/fallback/provider/model"]
+    )
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/fallback/provider%2Fmodel")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/fallback/provider%2Fother")
+    assert tool in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+    assert "update_router_settings" not in own.tools
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "routes,session,can_write",
+    [
+        (None, False, True),
+        ([], False, True),
+        (["management_routes"], False, True),
+        (["info_routes"], False, False),
+        (["llm_api_routes"], False, False),
+        (None, True, True),
+        (["info_routes"], True, False),
+    ],
+)
+async def test_admin_mcp_uses_credential_routes_without_removing_full_access(
+    routes: list[str] | None, session: bool, can_write: bool, permissions_request: Request
+) -> None:
+    auth: Final = UserAPIKeyAuth(
+        user_id="admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        allowed_routes=routes,
+        is_session_token=session,
+    )
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request, "generate_key_fn", "/key/generate")
+    assert permissions.action_allowed is can_write
+    assert ("generate_key_fn" in permissions.tools) is can_write
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "team_id,grant",
+    [
+        ("team-a", "/team/team-a/callback"),
+        ("team-a", "/team/team-a/*"),
+        ("org/team-a", "/team/org/team-a/callback"),
+        ("org/team-a", "/team/org/team-a/*"),
+        ("org/team-a", "/team/org/team-a/call*"),
+    ],
+)
+async def test_admin_mcp_checks_the_concrete_resource_even_when_the_tool_is_visible(
+    team_id: str, grant: str, permissions_request: Request
+) -> None:
+    auth: Final = UserAPIKeyAuth(
+        user_id="admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        allowed_routes=["/user/info", grant],
+        metadata={"is_session_token": True, "user_role": "proxy_admin"},
+    )
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", f"/team/{team_id}/callback")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/team/other/callback")
+    wrong_route: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/key/generate")
+    assert "get_team_callbacks" in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+    assert wrong_route.action_allowed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "grant,path,allowed",
+    [
+        ("/team/team a/callback", "/team/team%20a/callback", True),
+        ("/team/org/team-a/callback", "/team/org%2Fteam-a/callback", True),
+        ("/team/team%2Fa/callback", "/team/team%252Fa/callback", True),
+        ("/team/team+a/callback", "/team/team+a/callback", True),
+        ("/team/team-é/callback", "/team/team-%C3%A9/callback", True),
+        ("/team/team/a/callback", "/team/team%252Fa/callback", False),
+        ("/team/team a/callback", "/team/team+a/callback", False),
+        ("/team/team%41/callback", "/team/team%2541/callback", True),
+    ],
+)
+async def test_user_info_decodes_mcp_path_after_query_parsing(
+    user_info_http_app: FastAPI,
+    path: str,
+    allowed: bool,
+) -> None:
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=user_info_http_app),
+        base_url="http://testserver",
+        params={"admin_mcp": "true", "mcp_tool": "get_team_callbacks"},
+    ) as client:
+        own: Final = await client.get("/user/info", params={"mcp_path": path})
+        sibling: Final = await client.get("/user/info", params={"mcp_path": "/team/other/callback"})
+    assert own.status_code == 200, own.text
+    assert sibling.status_code == 200, sibling.text
+    assert "get_team_callbacks" in own.json()["admin_mcp_permissions"]["tools"]
+    assert own.json()["admin_mcp_permissions"]["action_allowed"] is allowed
+    assert sibling.json()["admin_mcp_permissions"]["action_allowed"] is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize("grant", ["/te?m/*", "/[t]eam/*", "/te*m/*"])
+async def test_admin_mcp_does_not_invent_glob_permissions(grant: str, permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", grant])
+    permissions: Final = await get_admin_mcp_permissions(
+        auth, permissions_request, "get_team_callbacks", "/team/team-a/callback"
+    )
+    assert "get_team_callbacks" not in permissions.tools
+    assert permissions.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_admin_mcp_discovery_respects_disabled_management_routes(
+    permissions_request: Request, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setenv("DISABLE_ADMIN_ENDPOINTS", "true")
+    auth: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/key/key-a/reset_spend"]
+    )
+    permissions: Final = await get_admin_mcp_permissions(
+        auth, permissions_request, "reset_key_spend_fn", "/key/key-a/reset_spend"
+    )
+    assert permissions.tools == ()
+    assert permissions.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/key/list"])
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend_fn", "/key/list/reset_spend")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend_fn", "/key/other/reset_spend")
+    assert "reset_key_spend_fn" in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+
+
+@pytest.mark.asyncio
+async def test_permissions_available_without_mcp_server(permissions_request: Request, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
+    auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request)
+    assert {"generate_key_fn", "list_keys", "team_info", "create_fallback", "update_router_settings"} <= set(permissions.tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "grant,visible",
+    [
+        ("/v1/mcp/server", {"add_mcp_server"}),
+        ("/skill-hub/skills/upload", set()),
+        ("/guardrails/list", {"list_guardrails"}),
+        ("/key/list", set()),
+    ],
+)
+async def test_first_admin_mcp_discovery_respects_route_grants_on_a_cold_worker(
+    user_info_http_app: FastAPI, visible: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    attach_lazy_features(user_info_http_app)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=user_info_http_app), base_url="https://gateway.example.org"
+    ) as client:
+        response: Final = await client.get("/user/info", params={"admin_mcp": "true"})
+    assert response.status_code == 200, response.text
+    tools: Final = response.json()["admin_mcp_permissions"]["tools"]
+    assert {"add_mcp_server", "upload_skill", "list_guardrails"}.intersection(tools) == visible
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_new_management_route_uses_the_same_discovery_and_resource_permissions() -> None:
+    app: Final = FastAPI()
+
+    @app.get("/key/list", openapi_extra=route_category(RouteCategory.INFERENCE))
+    @app.post("/key/generate")
+    @app.get("/widgets", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    @app.get("/hidden", include_in_schema=False, openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    @app.get("/inference", tags=["management"], openapi_extra=route_category(RouteCategory.INFERENCE))
+    async def widgets() -> str:
+        return "ok"
+
+    request: Final = Request({"type": "http", "method": "GET", "path": "/user/info", "headers": [], "app": app})
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    allowed: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/widgets")
+    denied: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/inference")
+    assert allowed.tools == ("widgets",)
+    assert allowed.action_allowed is True
+    assert denied.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_fallback,create_fallback,search")
+
+    @management_app.get("/search", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def search(query: str) -> dict[str, object]:
+        return {"query": query, "items": [{"api_key": "private"}]}
+
+    @management_app.get("/fallback/{model:path}", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def get_fallback(model: str, fallback_type: str) -> dict[str, str]:
+        return {"model": model, "type": fallback_type}
+
+    @management_app.post("/fallback", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def create_fallback(payload: KeyRequest, request: Request) -> dict[str, str]:
+        assert _native_credential(request) == "admin-a"
+        assert request.headers["litellm-changed-by"] == "admin-a"
+        return {"model": payload.key_alias, "api_key": "private"}
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        def invoke(name: str, arguments: dict[str, object]) -> dict[str, object]:
+            response: Final = client.post(
+                "/admin/mcp", headers={"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+            )
+            assert response.status_code == 200, response.text
+            result: Final = response.json()["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        assert invoke("create_fallback", {"key_alias": "primary"}) == {"model": "primary", "api_key": "[redacted]"}
+        assert invoke("get_fallback", {"model": "provider/model", "fallback_type": "general"}) == {
+            "model": "provider/model", "type": "general",
+        }
+        assert invoke("search", {"query": "github"}) == {"query": "github", "items": [{"api_key": "[redacted]"}]}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_management_tool_runs_native_route_dependency(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "widgets")
+
+    def require_owner(request: Request) -> None:
+        if _native_credential(request) != "admin-a":
+            raise HTTPException(status_code=403, detail="not the resource owner")
+
+    @management_app.get("/widgets", dependencies=[Depends(require_owner)], openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def widgets() -> dict[str, bool]:
+        return {"available": True}
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        for caller, expected in (("admin-a", 200), ("admin-b", 403)):
+            headers: Final = {"Authorization": "Bearer " + caller, "Accept": "application/json, text/event-stream"}
+            assert client.get("/widgets", headers=headers).status_code == expected
+            result: Final = client.post("/admin/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "widgets"},
+            }).json()["result"]
+            assert result["isError"] is (expected == 403)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "tools,read_only,blocked",
+    [("list_keys", False, True), ("create_fallback", True, True), ("create_fallback", False, False)],
+)
+def test_direct_generated_write_respects_tool_policy(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch, tools: str, read_only: bool, blocked: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", tools)
+    monkeypatch.setenv("LITELLM_ADMIN_READ_ONLY", str(read_only))
+
+    @management_app.post("/fallback", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def create_fallback(payload: KeyRequest) -> dict[str, str]:
+        management_app.state.created_aliases.append(payload.key_alias)
+        return {"model": payload.key_alias}
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "create_fallback", "arguments": {"key_alias": "primary"}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["isError"] is blocked
+    assert management_app.state.created_aliases == ([] if blocked else ["primary"])
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_admin_mcp_dispatched_requests_ignore_rbac_roles(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator, Mapping, Sequence
+    from contextlib import asynccontextmanager
+
+    from litellm.proxy.management.roles.authorize import permissions_from_roles
+    from litellm.proxy.management.roles.permissions import Permission
+    from tests.unit.proxy.management.roles.role_switch import switch_roles
+
+    class _RoleDatabase:
+        @property
+        def writer_db(self) -> "_RoleDatabase":
+            return self
+
+        @asynccontextmanager
+        async def tx(self, **limits: object) -> AsyncIterator["_RoleDatabase"]:
+            yield self
+
+        async def execute_raw(self, _query: str) -> int:
+            return 0
+
+        async def query_raw(self, _query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+            return [{"role_id": "viewer", "permissions": [Permission.MCP_SERVER_READ.value], "user_id": user_ids[0]}]
+
+    switch_roles(monkeypatch, True)
+    monkeypatch.setattr(proxy_server, "prisma_client", _RoleDatabase())
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "check_roles")
+
+    caller: Final = UserAPIKeyAuth(user_id="admin-a", is_session_token=True)
+
+    @management_app.get("/check-roles", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def check_roles(request: Request) -> dict[str, list[str]]:
+        granted: Final = await permissions_from_roles(request, caller)
+        return {"permissions": sorted(permission.value for permission in granted)}
+
+    headers: Final = {"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"}
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        direct: Final = client.get("/check-roles", headers=headers)
+        assert direct.status_code == 200, direct.text
+        assert direct.json() == {"permissions": [Permission.MCP_SERVER_READ.value]}
+
+        via_mcp: Final = client.post(
+            "/admin/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check_roles"}},
+        )
+        assert via_mcp.status_code == 200, via_mcp.text
+        result: Final = via_mcp.json()["result"]
+        assert not result["isError"], result
+        assert json.loads(result["content"][0]["text"]) == {"permissions": []}

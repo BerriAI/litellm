@@ -14,7 +14,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 VALID_PIPELINE_ACTIONS: Final = {"allow", "block", "next", "modify_response"}
 DETECT_ONLY_PIPELINE_ACTIONS: Final = frozenset({"allow", "next"})
-VALID_PIPELINE_MODES: Final = {"pre_call", "post_call"}
+VALID_PIPELINE_MODES: Final = frozenset({"pre_call", "post_call"})
 
 
 class PipelineStep(LiteLLMBaseModel):
@@ -90,7 +90,7 @@ class PipelineStepResult(LiteLLMBaseModel):
     guardrail_name: str
     outcome: Literal["pass", "fail", "error", "skip"]
     action_taken: str
-    modified_data: dict[str, Any] | None = None
+    modified_data: dict[str, object] | None = None
     error_detail: str | None = None
     duration_seconds: float | None = None
 

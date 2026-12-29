@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Daily Claude Code compatibility-matrix populator.
 #
-# Runs daily as the Render cron job `litellm-compat-matrix`, built from
-# the Dockerfile in this directory (see README.md). The flow is:
+# README.md says how it is scheduled. The flow is:
 #
 #   1. Resolve the latest LiteLLM final release tag from the GitHub
 #      Releases API.
 #   2. Update a long-lived worktree at $WORKTREE to that tag and `uv sync` it.
 #   3. Resolve the Claude Code CLI version under test (the newest npm
-#      release at least 3 days old, via pr_gate_version_resolver.py, or
+#      release at least 3 days old, via cli_harness/npm_version_resolver.py, or
 #      $CLAUDE_CODE_VERSION when set) and download that release's
 #      linux-x64 binary into the run's scratch dir, checksum-verified
 #      against the vendor's release manifest (install_claude_code.sh).
@@ -122,8 +121,8 @@ for cmd in git uv gh jq curl; do
 done
 
 # Publishing pushes the branch straight to BerriAI/litellm-docs and opens
-# the PR as mateo-berri, who has write access on the docs repo. On
-# Render the PAT arrives as a secret file under ${CREDENTIALS_DIRECTORY},
+# the PR as mateo-berri, who has write access on the docs repo. A
+# service can hand the PAT over as a secret file under ${CREDENTIALS_DIRECTORY},
 # NOT via an env var: several suite cells let the model-driven claude CLI
 # read arbitrary files as this user, and /proc/<pid>/environ of the
 # script, pytest, and the proxy would hand an env-borne token to any
@@ -302,18 +301,19 @@ fi
 # actually serve. `--group proxy-dev` brings in pytest and the rest of
 # what tests/e2e/claude_code/ needs. `--python` pins the venv to
 # ${CRON_PYTHON_VERSION}; the first run after a version bump recreates
-# the venv from scratch (a one-time cold sync). `--no-install-project`
-# leaves litellm itself out: the tag builds a Rust extension through
-# maturin, which needs a C and Rust toolchain the image does not carry,
-# so the published PyPI wheel (what users install) goes in right after,
-# and every later `uv run` passes `--no-sync` so uv never tries to put
-# the source build back.
+# the venv from scratch (a one-time cold sync).
 export UV_PYTHON_INSTALL_DIR="${WORKTREE}/.uv-python"
-log "uv sync --frozen --group proxy-dev --extra proxy --no-install-project --python ${CRON_PYTHON_VERSION} (uv ${PINNED_UV_VERSION:-system})"
-(cd "${WORKTREE}" && "${WORKTREE_UV}" sync --frozen --group proxy-dev --extra proxy --no-install-project --python "${CRON_PYTHON_VERSION}")
 LITELLM_WHEEL_VERSION="${LITELLM_VERSION#v}"
-log "installing the published litellm==${LITELLM_WHEEL_VERSION} wheel from PyPI"
-"${WORKTREE_UV}" pip install --python "${WORKTREE}/.venv/bin/python" --no-deps --no-build "litellm==${LITELLM_WHEEL_VERSION}"
+sync_args=(--frozen --group proxy-dev --extra proxy --no-install-project --python "${CRON_PYTHON_VERSION}")
+wheels=("litellm==${LITELLM_WHEEL_VERSION}")
+if grep -q '"litellm-runtime==' "${WORKTREE}/pyproject.toml"; then
+  sync_args+=(--no-install-package litellm-runtime)
+  wheels+=("litellm-runtime==${LITELLM_WHEEL_VERSION}")
+fi
+log "uv sync ${sync_args[*]} (uv ${PINNED_UV_VERSION:-system})"
+(cd "${WORKTREE}" && "${WORKTREE_UV}" sync "${sync_args[@]}")
+log "installing published wheels from PyPI for ${wheels[*]}"
+"${WORKTREE_UV}" pip install --python "${WORKTREE}/.venv/bin/python" --no-deps --no-build "${wheels[@]}"
 
 PROXY_CONFIG="${WORKTREE}/tests/e2e/claude_code/test_config.yaml"
 [[ -f "${PROXY_CONFIG}" ]] || die "proxy config not found at ${PROXY_CONFIG} (shim incomplete?)"
@@ -329,7 +329,7 @@ PROXY_CONFIG="${WORKTREE}/tests/e2e/claude_code/test_config.yaml"
 if [[ -z "${CLAUDE_CODE_VERSION}" ]]; then
   CLAUDE_CODE_VERSION="$(
     cd "${WORKTREE}" \
-      && "${WORKTREE_UV}" run --no-sync python "${POPULATOR_DIR}/../pr_gate_version_resolver.py"
+      && "${WORKTREE_UV}" run --no-sync python "${POPULATOR_DIR}/../../cli_harness/npm_version_resolver.py" @anthropic-ai/claude-code
   )" || die "could not resolve the Claude Code version to test"
   log "resolved claude code: ${CLAUDE_CODE_VERSION}"
 else

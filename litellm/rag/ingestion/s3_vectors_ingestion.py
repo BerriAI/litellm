@@ -18,7 +18,9 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypedDict
+
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -27,8 +29,15 @@ from litellm.constants import (
     S3_VECTORS_DEFAULT_DISTANCE_METRIC,
     S3_VECTORS_DEFAULT_NON_FILTERABLE_METADATA_KEYS,
 )
+from litellm.litellm_core_utils.core_helpers import (
+    int_of,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.web_identity_session_policy import (
+    S3_VECTORS_INGESTION_SESSION_POLICY,
+    WebIdentitySessionPolicy,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -62,8 +71,13 @@ class S3VectorsQueryMatch(TypedDict, total=False):
     metadata: Mapping[str, str]
 
 
-class S3VectorsQueryResponse(TypedDict, total=False):
-    vectors: Sequence[S3VectorsQueryMatch]
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _configured_dimension(config: Mapping[str, object]) -> int | None:
+    if "dimension" in config:
+        return int_of(config["dimension"])
+    return None
 
 
 class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
@@ -84,6 +98,8 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
     - distance_metric: "cosine" or "euclidean" (default: S3_VECTORS_DEFAULT_DISTANCE_METRIC)
     - non_filterable_metadata_keys: List of metadata keys to exclude from filtering
     """
+
+    _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = S3_VECTORS_INGESTION_SESSION_POLICY
 
     def __init__(
         self,
@@ -161,10 +177,7 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
 
         Returns None if dimension should be auto-detected.
         """
-        if "dimension" in self.vector_store_config:
-            configured_dimension: Final[int] = self.vector_store_config["dimension"]
-            return int(configured_dimension)
-        return None
+        return _configured_dimension(self.vector_store_config)
 
     async def _ensure_config_initialized(self):
         """Lazily initialize S3 Vectors infrastructure."""
@@ -364,29 +377,16 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
             verbose_logger.exception("Error creating vector index: %s", e)
             raise
 
+    async def vector_request(
+        self, operation: Literal["PutVectors", "QueryVectors", "DeleteVectors"], payload: Mapping[str, object]
+    ) -> httpx.Response:
+        body: Final = {"vectorBucketName": self.vector_bucket_name, "indexName": self.index_name, **payload}
+        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/{operation}"
+        return await self._sign_and_execute_request("POST", url, data=safe_dumps(body))
+
     async def _put_vectors(self, vectors: Sequence[S3VectorEntry]):
-        """
-        Call PutVectors API to store vectors in S3 Vectors.
-
-        Args:
-            vectors: List of vector objects with keys: "key", "data", "metadata"
-        """
-        verbose_logger.debug("Storing %s vectors in %s/%s", len(vectors), self.vector_bucket_name, self.index_name)
-
-        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/PutVectors"
-
-        # Prepare request body per AWS API docs
-        request_body: Final = {
-            "vectorBucketName": self.vector_bucket_name,
-            "indexName": self.index_name,
-            "vectors": vectors,
-        }
-
         try:
-            response: Final[httpx.Response] = await self._sign_and_execute_request(
-                "POST", url, data=safe_dumps(request_body)
-            )
-
+            response: Final = await self.vector_request("PutVectors", {"vectors": vectors})
             if response.status_code in (200, 201):
                 verbose_logger.info("Successfully stored %s vectors in index %s", len(vectors), self.index_name)
             else:
@@ -491,69 +491,3 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         # Return vector_store_id in format bucket_name:index_name for S3 Vectors search compatibility
         vector_store_id: Final = f"{self.vector_bucket_name}:{self.index_name}"
         return vector_store_id, filename
-
-    async def query_vector_store(
-        self, vector_store_id: str, query: str, top_k: int = 5
-    ) -> S3VectorsQueryResponse | None:
-        """
-        Query S3 Vectors using QueryVectors API.
-
-        Args:
-            vector_store_id: Index name
-            query: Query text
-            top_k: Number of results to return
-
-        Returns:
-            Query results with vectors and metadata
-        """
-        verbose_logger.debug("Querying index %s with query: %s", vector_store_id, query)
-
-        # Generate query embedding
-        if not self.embedding_config:
-            self.embedding_config = {"model": "text-embedding-3-small"}
-
-        embedding_model: Final = self.embedding_config.get("model", "text-embedding-3-small")
-
-        response = await litellm.aembedding(model=embedding_model, input=[query])
-        query_embedding: Final[Sequence[float]] = response.data[0]["embedding"]
-
-        # Call QueryVectors API
-        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/QueryVectors"
-
-        request_body: Final = {
-            "vectorBucketName": self.vector_bucket_name,
-            "indexName": vector_store_id,
-            "queryVector": {"float32": query_embedding},
-            "topK": top_k,
-            "returnDistance": True,
-            "returnMetadata": True,
-        }
-
-        try:
-            query_response: Final[httpx.Response] = await self._sign_and_execute_request(
-                "POST", url, data=safe_dumps(request_body)
-            )
-
-            if query_response.status_code == 200:
-                results: Final[S3VectorsQueryResponse] = query_response.json()
-                matches: Final = results.get("vectors")
-                verbose_logger.debug("Query returned %s results", len(results.get("vectors", [])))
-
-                # Check if query terms appear in results
-                if matches:
-                    for result in matches:
-                        metadata = result.get("metadata", {})
-                        source_text = metadata.get("source_text", "")
-                        if query.lower() in source_text.lower():
-                            return results
-
-                # Return results even if exact match not found
-                return results
-            else:
-                verbose_logger.error(
-                    "QueryVectors failed with status %s: %s", query_response.status_code, query_response.text
-                )
-                return None
-        except Exception as e:
-            verbose_logger.exception("Error querying vectors: %s", e)
-            return None

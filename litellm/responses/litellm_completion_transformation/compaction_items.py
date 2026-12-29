@@ -11,13 +11,14 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
 from .tool_search import chat_config_builds_anthropic_request, provider_chat_config
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
-_Item: Final = TypeVar("_Item")
+_Item = TypeVar("_Item")
 _INSTRUCTION_ROLES: Final = frozenset(("system", "developer"))
 
 
@@ -160,8 +161,24 @@ def compaction_summary(item: object) -> str | None:
     return None if block is None else block.summary
 
 
+def summary_only_compaction_block(summary: str) -> Mapping[str, object]:
+    return MappingProxyType({"type": "compaction", "content": summary})
+
+
+def _item_field(item: object, field: str) -> object:
+    fields: Final = _json_object(item)
+    return getattr(item, field, None) if fields is None else fields.get(field)
+
+
+def output_compaction_summary(item: object) -> str | None:
+    if _item_field(item, "type") != "compaction":
+        return None
+    block: Final = decode_compaction_item(_item_field(item, "encrypted_content"))
+    return None if block is None else block.summary
+
+
 def summary_only_compaction_content(summary: str) -> str:
-    return json.dumps({"type": "compaction", "content": summary}, separators=(",", ":"))
+    return json.dumps(dict(summary_only_compaction_block(summary)), separators=(",", ":"))
 
 
 def with_compaction_summary(encrypted_content: str, summary: str) -> str:
@@ -310,6 +327,14 @@ def billable_input_since_newest_compaction(input: object) -> object:
     return [_summary_or_item(item) for item in _items_from_newest_compaction(items)]
 
 
+def without_gemini_web_search_calls_since_newest_compaction(input: object) -> object:
+    try:
+        items: Final = _OBJECT_LIST.validate_python(input)
+    except ValidationError:
+        return input
+    return [item for item in _items_from_newest_compaction(items) if not is_gemini_web_search_call(item)]
+
+
 def _as_summary_message(item: _Item) -> _Item | EasyInputMessageParam:
     summary: Final = compaction_summary(item)
     return item if summary is None else EasyInputMessageParam(role="user", content=summary, type="message")
@@ -326,4 +351,8 @@ def messages_since_newest_compaction(input: object) -> object:
         items: Final = _OBJECT_LIST.validate_python(input)
     except ValidationError:
         return input
-    return [_as_summary_message(item) for item in _items_from_newest_compaction(items)]
+    return [
+        _as_summary_message(item)
+        for item in _items_from_newest_compaction(items)
+        if not is_gemini_web_search_call(item)
+    ]

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Mapping
 from typing import Final
 
@@ -38,6 +39,19 @@ def test_azure_gpt5_allows_tool_choice_for_deployment_names():
     # gpt-5-chat* should not be treated as a GPT-5 reasoning model
     assert "reasoning_effort" not in supported_params
     assert "temperature" in supported_params
+
+
+@pytest.mark.parametrize(
+    ("model", "forwards_user"), [("gpt-chat-latest", True), ("my-gpt-5-deployment", False)]
+)
+def test_azure_gpt5_deployment_off_the_openai_catalog_forwards_user_only_for_chat_latest(
+    model: str, forwards_user: bool
+):
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure", max_tokens=5, user="end-user-1"
+    )
+    assert ("user" in params) is forwards_user
+    assert params["max_completion_tokens"] == 5
 
 
 def test_azure_gpt5_maps_max_tokens(config: AzureOpenAIGPT5Config):
@@ -277,6 +291,29 @@ def test_azure_gpt5_reasoning_effort_none_dropped(config: AzureOpenAIGPT5Config)
         api_version="2024-05-01-preview",
     )
     assert "reasoning_effort" not in params or params.get("reasoning_effort") != "none"
+
+
+@pytest.mark.parametrize(("model", "names_base_model"), [("azure/litellm-qa-sol-alias", True), ("azure/gpt-5", False)])
+def test_azure_dropped_effort_warning_suggests_base_model_only_for_a_name_the_map_lacks(
+    config: AzureOpenAIGPT5Config, caplog: pytest.LogCaptureFixture, model: str, names_base_model: bool
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        params: Final = config.map_openai_params(
+            non_default_params={"reasoning_effort": "none"},
+            optional_params={},
+            model=model,
+            drop_params=True,
+            api_version="2025-04-01-preview",
+            declared_reasoning_efforts=(),
+        )
+
+    assert "reasoning_effort" not in params
+    drop_warnings: Final = [
+        record.getMessage() for record in caplog.records if "Dropping reasoning_effort='none'" in record.getMessage()
+    ]
+    assert len(drop_warnings) == 1
+    assert "model_info.reasoning_effort_levels" in drop_warnings[0]
+    assert ("model_info.base_model" in drop_warnings[0]) is names_base_model
 
 
 # Logprobs support tests for Azure GPT-5.2

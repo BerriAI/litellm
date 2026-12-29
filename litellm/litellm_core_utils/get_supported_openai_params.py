@@ -4,6 +4,7 @@ import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import refuses_tool_choice_when_listed_without_it
 from litellm.types.utils import LlmProviders, LlmProvidersSet
 
 
@@ -27,6 +28,8 @@ def get_supported_openai_params(
             friendly Bedrock alias). It is additive: the result is the union of the
             params supported by ``model`` and by ``base_model``, so a hint can only
             add capabilities, never strip ones the real model already supports.
+            The exception is a gpt-5-family base_model on a custom-named azure_ai
+            deployment, which sets the request shape, so its params are the whole answer.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -56,8 +59,13 @@ def get_supported_openai_params(
         provider_config = None
 
     if provider_config and request_type == "chat_completion":
-        supported_params = provider_config.get_supported_openai_params(model=model)
-        if base_model and base_model != model:
+        azure_ai_gpt_5_base_model: Final = (
+            provider_config.gpt_5_base_model(model, base_model)
+            if isinstance(provider_config, litellm.AzureAIStudioConfig)
+            else None
+        )
+        supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
+        if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
             base_model_params: Final = provider_config.get_supported_openai_params(model=base_model)
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
         return supported_params
@@ -127,7 +135,11 @@ def get_supported_openai_params(
                 return transcription_provider_config.get_supported_openai_params(model=model)
             else:
                 raise ValueError(f"Unsupported provider config: {transcription_provider_config} for model: {model}")
-        return litellm.OpenAIConfig().get_supported_openai_params(model=model)
+        return list(
+            litellm.OpenAIConfig().supported_openai_params(
+                model, gpt_5_refuses_tool_choice=refuses_tool_choice_when_listed_without_it
+            )
+        )
     elif custom_llm_provider == "sap":
         if request_type == "chat_completion":
             return litellm.GenAIHubOrchestrationConfig().get_supported_openai_params(model=model)
@@ -150,7 +162,7 @@ def get_supported_openai_params(
         if request_type == "chat_completion":
             return litellm.MistralConfig().get_supported_openai_params(model=model)
         elif request_type == "embeddings":
-            return litellm.MistralEmbeddingConfig().get_supported_openai_params()
+            return litellm.MistralEmbeddingConfig().get_supported_openai_params(model=model)
         elif request_type == "transcription":
             from litellm.llms.mistral.audio_transcription.transformation import (
                 MistralAudioTranscriptionConfig,
@@ -280,6 +292,10 @@ def get_supported_openai_params(
             )
 
             return ElevenLabsAudioTranscriptionConfig().get_supported_openai_params(model=model)
+    elif custom_llm_provider == "gnani" and request_type == "transcription":
+        from litellm.llms.gnani.audio_transcription.transformation import GnaniAudioTranscriptionConfig
+
+        return GnaniAudioTranscriptionConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "soniox":
         if request_type == "transcription":
             from litellm.llms.soniox.audio_transcription.transformation import (
@@ -287,6 +303,13 @@ def get_supported_openai_params(
             )
 
             return SonioxAudioTranscriptionConfig().get_supported_openai_params(model=model)
+    elif custom_llm_provider == "zoom_ai":
+        if request_type == "transcription":
+            from litellm.llms.zoom_ai.audio_transcription.transformation import (
+                ZoomAIAudioTranscriptionConfig,
+            )
+
+            return ZoomAIAudioTranscriptionConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider in litellm._custom_providers:
         if request_type == "chat_completion":
             provider_config = litellm.ProviderConfigManager.get_provider_chat_config(

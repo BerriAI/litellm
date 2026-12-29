@@ -1,8 +1,12 @@
 import json
 from typing import Final
 
+from pydantic import ConfigDict, TypeAdapter
+
 import litellm
 from litellm import verbose_logger
+from litellm.llms.base_llm.base_model_iterator import raise_on_upstream_abort
+from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -21,6 +25,9 @@ def _usage_block(usage: Usage) -> ChatCompletionUsageBlock:
             usage.completion_tokens_details.model_dump() if usage.completion_tokens_details else None
         ),
     )
+
+
+_JSON_CHUNK: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 
 
 class ModelResponseIterator:
@@ -99,7 +106,8 @@ class ModelResponseIterator:
             self.response_iterator = self.streaming_response
         chunk: Final = self._next_sse_data()
         try:
-            json_chunk: Final = json.loads(chunk)
+            json_chunk: Final = _JSON_CHUNK.validate_python(json.loads(chunk))
+            raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
             verbose_logger.debug(
@@ -126,7 +134,8 @@ class ModelResponseIterator:
         if chunk == "[DONE]":
             raise StopAsyncIteration
         try:
-            json_chunk: Final = json.loads(chunk)
+            json_chunk: Final = _JSON_CHUNK.validate_python(json.loads(chunk))
+            raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
             verbose_logger.debug(
@@ -139,12 +148,14 @@ class ModelResponseIterator:
             async for raw_chunk in self.async_response_iterator:
                 if sse_data := _sse_data(raw_chunk):
                     return sse_data
-        except Exception as e:
+        except ValueError as e:
             raise RuntimeError(f"Error receiving chunk from stream: {e}")
         raise StopAsyncIteration
 
 
 def _sse_data(raw_chunk: str) -> str:
+    if not is_sse_payload_line(raw_chunk):
+        return ""
     return (litellm.CustomStreamWrapper.strip_sse_data_from_chunk(raw_chunk) or "").strip()
 
 

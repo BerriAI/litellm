@@ -10,29 +10,32 @@ GET /router/fields - Get router settings field definitions without values (for U
 import inspect
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Final, get_args
+from typing import Annotated, Final, Protocol, get_args
 
-from fastapi import APIRouter, Depends
-from pydantic import Field
+from fastapi import APIRouter, Depends, Request
+from pydantic import ConfigDict, Field
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ConfigYAML, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.router import Router
+from litellm.router_api import SETTING_FIELDS
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints import (
     ROUTER_SETTINGS_FIELDS,
     ROUTING_STRATEGY_DESCRIPTIONS,
     RouterSettingsField,
 )
+from litellm.types.router import UpdateRouterConfig
 
 router: Final = APIRouter()
 
 
 class RouterSettingsResponse(LiteLLMBaseModel):
     fields: list[RouterSettingsField] = Field(description="List of all configurable router settings with metadata")
-    current_values: dict[str, Any] = Field(description="Current values of router settings")
+    current_values: dict[str, object] = Field(description="Current values of router settings")
     routing_strategy_descriptions: dict[str, str] = Field(description="Descriptions for each routing strategy option")
     routing_group_strategies: tuple[str, ...] = Field(
         description="Strategies supported when constructing a routing group"
@@ -62,16 +65,26 @@ def _router_setting_source(
     return "default" if current_value is not None else "unset"
 
 
+class _AnnotatedParameter(Protocol):
+    @property
+    def annotation(self) -> object: ...
+
+
+def _parameter_annotation(parameter: _AnnotatedParameter) -> object:
+    return parameter.annotation
+
+
 def _get_routing_strategies_from_router_class() -> list[str]:
     """
-    Dynamically extract routing strategies from the Router class __init__ method.
+    Dynamically extract routing strategies from the Router constructor's signature.
     """
-    # Get the __init__ signature
-    sig: Final = inspect.signature(Router.__init__)
+    sig: Final = inspect.signature(Router)
 
     # Get the routing_strategy parameter
     routing_strategy_param: Final = sig.parameters.get("routing_strategy")
-    routing_strategy_annotation: Final[object] = routing_strategy_param.annotation if routing_strategy_param else None
+    routing_strategy_annotation: Final[object] = (
+        _parameter_annotation(routing_strategy_param) if routing_strategy_param else None
+    )
 
     if routing_strategy_param and routing_strategy_annotation:
         # Extract Literal values using get_args
@@ -80,6 +93,33 @@ def _get_routing_strategies_from_router_class() -> list[str]:
             return list(literal_values)
 
     raise ValueError("Unable to extract routing strategies from Router class")
+
+
+class RouterSettingsUpdateRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    router_settings: UpdateRouterConfig = Field(description="Router settings to merge into the saved configuration")
+
+
+@router.patch(
+    "/router/settings",
+    tags=["Router Settings"],
+    operation_id="update_router_settings_router_settings_patch",
+    openapi_extra={**route_category(RouteCategory.DATAPLANE_LOCAL), "x-litellm-admin-mcp": True},
+)
+async def update_router_settings(
+    data: RouterSettingsUpdateRequest,
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Mapping[str, str]:
+    """Update saved router settings as a proxy admin. Omitted settings stay unchanged."""
+    from litellm.proxy.proxy_server import update_config
+
+    return await update_config(
+        config_info=ConfigYAML.model_validate({"router_settings": data.router_settings}),
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+    )
 
 
 @router.get(
@@ -124,12 +164,18 @@ async def get_router_settings(
             # generic `hasattr` loop below would miss them.
             current_values["routing_groups"] = [
                 group.model_dump(exclude=frozenset(("model_priorities",)) if group.model_priorities is None else None)
-                for group in llm_router.routing_groups.values()
+                for group in llm_router.registry().routing_groups().values()
             ]
+            router_settings: Final = llm_router.settings()
             for field in router_fields:
                 if field.field_name == "routing_groups":
                     continue
-                if hasattr(llm_router, field.field_name):
+                if field.field_name in SETTING_FIELDS:
+                    if router_settings.is_set(field.field_name):
+                        current_values[field.field_name] = getattr(router_settings, field.field_name)
+                elif field.field_name == "model_group_alias":
+                    current_values[field.field_name] = llm_router.registry().aliases()
+                elif hasattr(llm_router, field.field_name):
                     current_values[field.field_name] = getattr(llm_router, field.field_name, None)
 
         # Merge with config values (config takes precedence)

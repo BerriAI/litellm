@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.llms.edenai.audio_transcription.transformation import EdenAIAudioTranscriptionConfig
 from litellm.llms.edenai.common_utils import EdenAIException
 from litellm.types.utils import LlmProviders, TranscriptionResponse

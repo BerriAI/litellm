@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from openai import AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 from openai.types import CreateEmbeddingResponse, Embedding
@@ -14,10 +15,12 @@ from openai.types.create_embedding_response import Usage
 
 import litellm
 from litellm import completion
+from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.litellm_proxy.chat.transformation import LiteLLMProxyChatConfig
 from tests._vcr_conftest_common import rewound_new_episodes_cassette
 from tests.capturing_transport import CapturingTransport
+from tests.thinking_after_text import FORWARDED_TURN, MESSAGES, TURN, WRITTEN, assistant_turn_sent_upstream
 
 _GATEWAY_EMBEDDING_RESPONSE: Final = CreateEmbeddingResponse(
     object="list",
@@ -25,6 +28,31 @@ _GATEWAY_EMBEDDING_RESPONSE: Final = CreateEmbeddingResponse(
     model="my-vllm-model",
     usage=Usage(prompt_tokens=2, total_tokens=2),
 )
+
+
+@pytest.mark.parametrize(
+    ("base_path", "models_path"),
+    [
+        ("", "/v1/models"),
+        ("/", "/v1/models"),
+        ("/v1", "/v1/models"),
+        ("/v1/", "/v1/models"),
+        ("/gateway/v1", "/gateway/v1/models"),
+        ("/gateway/v1/", "/gateway/v1/models"),
+    ],
+)
+@respx.mock
+def test_proxy_model_discovery_preserves_the_api_base_path_and_upstream_namespaces(
+    base_path: str, models_path: str
+) -> None:
+    respx.get(
+        f"http://upstream-listing.test:4000{models_path}",
+        headers={"Authorization": "Bearer test-proxy-key"},
+    ).mock(return_value=httpx.Response(200, json={"data": [{"id": "chat-model"}, {"id": "vendor/chat-model"}]}))
+
+    assert LiteLLMProxyChatConfig().get_models(
+        api_base=f"http://upstream-listing.test:4000{base_path}", api_key="test-proxy-key"
+    ) == ["litellm_proxy/chat-model", "litellm_proxy/vendor/chat-model"]
 
 
 async def _gateway_embedding_via_injected_client(
@@ -639,3 +667,34 @@ def test_litellm_gateway_from_sdk_with_thinking_param(respx_mock):
         )
     e = exc_info.value
     assert "Connection error." in str(e)
+
+
+def test_translate_developer_role_leaves_a_later_developer_message_in_place_for_the_downstream_proxy() -> None:
+    translated: Final = LiteLLMProxyChatConfig().translate_developer_role_to_system_role(
+        messages=[
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": "Hi there"},
+            {"role": "developer", "content": "Answer with exactly one word."},
+            {"role": "user", "content": "What is the capital of France?"},
+        ],
+        model="fireworks-qwen",
+        custom_llm_provider="litellm_proxy",
+        api_base="http://inner-proxy:4000",
+        model_info=None,
+    )
+
+    assert list(translated) == [
+        {"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "Hi there"},
+        {"role": "system", "content": "Answer with exactly one word."},
+        {"role": "user", "content": "What is the capital of France?"},
+    ]
+
+
+@pytest.mark.parametrize("turn", [TURN, FORWARDED_TURN], ids=["text_offset", "already_forwarded"])
+def test_litellm_proxy_gets_plain_thinking_blocks_and_can_restore_the_order(turn: dict[str, object]) -> None:
+    sent: Final = assistant_turn_sent_upstream("litellm_proxy/claude", turn)
+
+    assert sent == FORWARDED_TURN
+    replayed: Final = anthropic_messages_pt([MESSAGES[0], sent, MESSAGES[2]], "claude-opus-5-6", "anthropic")
+    assert replayed[1] == {"role": "assistant", "content": WRITTEN}

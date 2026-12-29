@@ -4,8 +4,7 @@ import {
   type Page as PlaywrightPage,
 } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
-import { Page } from "../../fixtures/pages";
-import { navigateToPage } from "../../helpers/navigation";
+import { openModelDetail } from "../../helpers/models";
 import { captureRequestBody, readBack } from "../../helpers/roundTrip";
 import { masterKey, sendChatCompletion } from "../../helpers/traffic";
 
@@ -27,7 +26,7 @@ async function readStoredParams(
 }
 
 function paramsEditor(page: PlaywrightPage) {
-  return page.getByPlaceholder('"rpm": 100');
+  return page.getByRole("textbox", { name: "LiteLLM Params", exact: true });
 }
 
 async function editParams(
@@ -124,16 +123,7 @@ test.describe("Edit LiteLLM Params on a deployment", () => {
     request,
     deployment: { modelName, createdModelId },
   }) => {
-    await navigateToPage(page, Page.Models);
-    const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
-    await expect(
-      modelIdCell,
-      `the Models table lists ${modelName}`,
-    ).toBeVisible({ timeout: 15_000 });
-    await modelIdCell.click();
-    await expect(page.getByText("Back to Models").first()).toBeVisible({
-      timeout: 15_000,
-    });
+    await openModelDetail(page, { modelId: createdModelId, modelName });
 
     await editParams(page, (params) => ({
       ...params,

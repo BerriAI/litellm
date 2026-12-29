@@ -10,7 +10,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
-from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
@@ -66,6 +66,13 @@ def get_cached_authenticator(auth_file: str) -> "Authenticator":
     return Authenticator(auth_file=auth_file)
 
 
+def resolve_chatgpt_authenticator(
+    litellm_params: "Mapping[str, object] | GenericLiteLLMParams | None", default: "Authenticator"
+) -> "Authenticator":
+    auth_file: Final = get_chatgpt_auth_file(litellm_params)
+    return get_cached_authenticator(auth_file) if auth_file else default
+
+
 def _token_refresh_timeout() -> httpx.Timeout:
     configured: Final = get_configured_request_timeout()
     seconds: Final = (
@@ -114,14 +121,20 @@ class Authenticator:
 
         cooldown_remaining: Final = self._get_device_code_cooldown_remaining(auth_data)
         if cooldown_remaining > 0:
-            token: Final = self._wait_for_access_token(cooldown_remaining)
+            token: Final = wait_for_a_human(lambda: self._wait_for_access_token(cooldown_remaining))
             if token:
                 return token
 
-        tokens: Final = self._login_device_code()
+        tokens: Final = wait_for_a_human(self._login_device_code)
         return tokens["access_token"]
 
     def get_account_id(self, access_token: str | None = None) -> str | None:
+        return self._account_id(access_token, persist_derived=True)
+
+    def read_account_id(self, access_token: str | None = None) -> str | None:
+        return self._account_id(access_token, persist_derived=False)
+
+    def _account_id(self, access_token: str | None, persist_derived: bool) -> str | None:
         auth_data: Final = self._read_auth_file()
         if access_token and (not auth_data or auth_data.get("access_token") != access_token):
             return extract_chatgpt_account_id(access_token)
@@ -133,7 +146,7 @@ class Authenticator:
         id_token: Final = auth_data.get("id_token")
         saved_access_token: Final = auth_data.get("access_token")
         derived: Final = extract_chatgpt_account_id(_optional_str(id_token or saved_access_token))
-        if derived:
+        if derived and persist_derived:
             self._write_auth_file({**auth_data, "account_id": derived})
         return derived
 

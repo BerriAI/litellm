@@ -21,11 +21,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.constants import REDIS_SPEND_LOGS_BUFFER_KEY
+from litellm.proxy.db.autorouter_session_rollup import (
+    UPSERT_AUTOROUTER_SESSION_SQL,
+    UPSERT_AUTOROUTER_USER_SESSION_SQL,
+    AutoRouterTurnTransaction,
+)
 from litellm.proxy.utils import (
     MAX_SPEND_LOG_DRAIN_ITERATIONS,
+    drain_spend_logs_queue,
     monitor_spend_logs_queue,
     raise_failed_update_spend_exception,
-    drain_spend_logs_queue,
     recover_parked_spend_logs,
     update_daily_tag_spend,
     update_spend,
@@ -838,6 +843,123 @@ async def test_drain_spend_logs_queue_keeps_rows_in_memory_when_redis_is_down(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disable_spend", "disable_errors", "status", "expected_details"),
+    [(True, False, "success", 0), (False, True, "failure", 0), (False, True, "success", 1)],
+)
+async def test_redis_replay_applies_current_policy_and_keeps_the_delivery(
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_logging_with_redis: MagicMock,
+    disable_spend: bool,
+    disable_errors: bool,
+    status: str,
+    expected_details: int,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    row = {
+        **make_spend_log_row(request_id="parked"),
+        "status": status,
+        "accounting_delivery_id": "parked-delivery",
+        "accounting_payload": {"spend": 0.25},
+    }
+    buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
+    assert await buffer.store_spend_logs_in_redis([row])
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": disable_errors})
+    mock_prisma_client.writer_db = mock_prisma_client.db
+    query = AsyncMock(side_effect=[[{"delivery_id": "parked-delivery"}], []])
+    mock_prisma_client.db.query_raw = query
+
+    await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
+
+    delivery_sql, delivery_json = query.await_args_list[0].args
+    assert '"LiteLLM_SpendLogDelivery"' in delivery_sql
+    assert json.loads(delivery_json) == [
+        {
+            "delivery_id": "parked-delivery",
+            "request_id": "parked",
+            "accounting_payload": {"spend": 0.25},
+            "is_batch": False,
+        }
+    ]
+    assert sum('INSERT INTO "LiteLLM_SpendLogs"' in call.args[0] for call in query.await_args_list) == expected_details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_spend", [True, False], ids=["receipt-only", "full-row"])
+async def test_redis_replay_keeps_only_the_legacy_settlement_receipt_when_logging_is_disabled(
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_logging_with_redis: MagicMock,
+    disable_spend: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    receipt = {
+        "request_id": "job_batch_cost",
+        "call_type": "aretrieve_batch",
+        "status": "success",
+        "spend": 0.25,
+        "startTime": "2026-06-02T00:00:00Z",
+        "endTime": "2026-06-02T00:00:01Z",
+    }
+    row = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
+    buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
+    assert await buffer.store_spend_logs_in_redis([row])
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    create_many = AsyncMock()
+    mock_prisma_client.db.litellm_spendlogs.create_many = create_many
+
+    await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
+
+    assert create_many.await_args.kwargs["data"] == ((receipt if disable_spend else row),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_spend", [True, False], ids=["receipt-only", "full-row"])
+async def test_failed_python_flush_replays_legacy_settlement_row(
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_logging_with_redis: MagicMock,
+    disable_spend: bool,
+) -> None:
+    from prisma.errors import TableNotFoundError
+
+    from litellm.proxy import proxy_server
+
+    receipt = {
+        "request_id": "job_batch_cost",
+        "call_type": "aretrieve_batch",
+        "status": "success",
+        "spend": 0.25,
+        "startTime": "2026-06-02T00:00:00Z",
+        "endTime": "2026-06-02T00:00:01Z",
+    }
+    row = make_spend_log_row(**receipt, messages=[{"content": "request detail"}])
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_spend)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    mock_prisma_client.spend_log_transactions = [row]
+    mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_table_gone_error())
+
+    with pytest.raises(TableNotFoundError):
+        await update_spend_logs_job(mock_prisma_client, None, proxy_logging_with_redis)
+
+    assert mock_prisma_client.spend_log_transactions == []
+    create_many = AsyncMock()
+    mock_prisma_client.db.litellm_spendlogs.create_many = create_many
+
+    await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
+
+    create_many.assert_awaited_once_with(data=((receipt if disable_spend else row),), skip_duplicates=True)
+
+
+@pytest.mark.asyncio
 async def test_update_spend_writes_rows_parked_in_redis_by_a_previous_pod(
     mock_prisma_client: Any,
     make_spend_log_row: Any,
@@ -983,6 +1105,91 @@ async def test_update_spend_logs_job_requeues_whole_batch_when_postgres_is_out_o
         "queue_after": [row["request_id"] for row in mock_prisma_client.spend_log_transactions],
         "backoff_sleeps": sleeps,
     } == {"create_many_calls": 1, "queue_after": ["r1", "r2", "r3"], "backoff_sleeps": []}
+
+
+def _postgres_restarting() -> Exception:
+    """prisma's shape for Postgres SQLSTATE 57P03 while the server runs crash recovery after
+    a restart: a base ``DataError`` carrying only the connector message."""
+    from prisma.errors import DataError
+
+    return DataError(
+        data={
+            "user_facing_error": {
+                "is_panic": False,
+                "message": "Error in connector: Error querying the database: FATAL: the database system is starting up",
+                "backtrace": None,
+            }
+        }
+    )
+
+
+def _client_not_connected() -> Exception:
+    from prisma.errors import ClientNotConnectedError
+
+    return ClientNotConnectedError()
+
+
+def _postgres_unreachable() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(
+        data={
+            "user_facing_error": {
+                "is_panic": False,
+                "message": "Can't reach database server at `db.internal`:`5432`",
+                "error_code": "P1001",
+            }
+        }
+    )
+
+
+def _postgres_terminated_session() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(
+        data={
+            "user_facing_error": {
+                "is_panic": False,
+                "message": "Error in connector: Error querying the database: FATAL: terminating connection due to "
+                "administrator command",
+                "meta": {"code": "57P01", "message": "terminating connection due to administrator command"},
+            }
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [_postgres_restarting(), _postgres_terminated_session()], ids=["57P03", "57P01"])
+async def test_update_spend_logs_job_keeps_every_row_while_postgres_restarts(
+    error: Exception,
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restarting server refuses or cuts every statement, so the batch is not bisected
+    into per-row drops: it is retried whole and then goes back to the queue head."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    proxy_logging: Final = MagicMock()
+    proxy_logging.failure_handler = AsyncMock()
+    mock_prisma_client.spend_log_transactions = [
+        make_spend_log_row(request_id="r1"),
+        make_spend_log_row(request_id="r2"),
+        make_spend_log_row(request_id="r3"),
+        make_spend_log_row(request_id="r4"),
+    ]
+    mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=error)
+
+    with suppress(Exception):
+        await update_spend_logs_job(
+            prisma_client=mock_prisma_client,
+            db_writer_client=None,
+            proxy_logging_obj=proxy_logging,
+        )
+
+    assert {
+        "create_many_calls": mock_prisma_client.db.litellm_spendlogs.create_many.await_count,
+        "queue_after": [row["request_id"] for row in mock_prisma_client.spend_log_transactions],
+    } == {"create_many_calls": 4, "queue_after": ["r1", "r2", "r3", "r4"]}
 
 
 def _tool_usage_transaction(request_id: str) -> object:
@@ -1175,6 +1382,123 @@ async def test_model_usage_flush_requeues_and_stops_the_job_when_postgres_is_out
         "queue_after": mock_prisma_client.model_usage_transactions,
         "autorouter_queue_after": len(mock_prisma_client.autorouter_turn_transactions),
     } == {"queue_after": [first, second], "autorouter_queue_after": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [_postgres_restarting(), _postgres_unreachable(), _client_not_connected()],
+    ids=["57P03", "P1001", "client-not-connected"],
+)
+async def test_rollups_requeue_and_stop_the_job_while_postgres_cannot_take_writes(
+    error: Exception,
+    mock_prisma_client: MagicMock,
+) -> None:
+    """A server that is restarting or unreachable never saw the rollup batch, so the tool
+    usage increments are kept for the next flush, and the job stops before draining the
+    auto-router queue into the same outage."""
+    mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=error)
+    mock_prisma_client.spend_log_transactions = []
+    first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
+    mock_prisma_client.tool_usage_transactions = [first, second]
+    mock_prisma_client.autorouter_turn_transactions = [MagicMock(name="autorouter_turn")]
+
+    with suppress(Exception):
+        await update_spend_logs_job(
+            prisma_client=mock_prisma_client,
+            db_writer_client=None,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert {
+        "queue_after": mock_prisma_client.tool_usage_transactions,
+        "autorouter_queue_after": len(mock_prisma_client.autorouter_turn_transactions),
+    } == {"queue_after": [first, second], "autorouter_queue_after": 1}
+
+
+def _autorouter_turn(second: int) -> AutoRouterTurnTransaction:
+    return AutoRouterTurnTransaction(
+        api_key="k1",
+        session_id="s1",
+        router_name="live-auto",
+        router_type="complexity",
+        model="bedrock/haiku",
+        turn_at=datetime(2026, 10, 2, 12, 0, second),
+        total_tokens=10,
+        spend=0.01,
+        saved_spend=0.0,
+        classifier_cost=0.0,
+        covered=False,
+        cache_hit=False,
+        cache_ttl_seconds=None,
+        cache_touched=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_unsent_autorouter_turns_go_back_ahead_of_newer_turns_and_stop_the_job(
+    mock_prisma_client: MagicMock,
+) -> None:
+    """A turn the client could not send is kept with the session turns after it, ahead of a turn
+    queued while the flush ran, and the turn already written is not queued again."""
+    written, unsent, dependent, newer = (_autorouter_turn(second) for second in range(4))
+    error: Final = _client_not_connected()
+    turn_statements: Final = frozenset({UPSERT_AUTOROUTER_SESSION_SQL, UPSERT_AUTOROUTER_USER_SESSION_SQL})
+
+    async def execute_raw(sql: str, *params: object) -> int:
+        if sql not in turn_statements:
+            return 0
+        if params[5] == unsent.turn_at.isoformat():
+            raise error
+        mock_prisma_client.autorouter_turn_transactions = [*mock_prisma_client.autorouter_turn_transactions, newer]
+        return 1
+
+    mock_prisma_client.db.execute_raw = AsyncMock(side_effect=execute_raw)
+    mock_prisma_client._autorouter_turn_transactions_lock = asyncio.Lock()
+    mock_prisma_client.autorouter_turn_transactions = [dependent, unsent, written]
+
+    with pytest.raises(type(error)) as raised:
+        await update_spend_logs_job(
+            prisma_client=mock_prisma_client,
+            db_writer_client=None,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert {
+        "raised": raised.value,
+        "turn_writes": [
+            (awaited.args[0], awaited.args[6])
+            for awaited in mock_prisma_client.db.execute_raw.await_args_list
+            if awaited.args[0] in turn_statements
+        ],
+        "queue_after": mock_prisma_client.autorouter_turn_transactions,
+    } == {
+        "raised": error,
+        "turn_writes": [
+            (UPSERT_AUTOROUTER_SESSION_SQL, written.turn_at.isoformat()),
+            (UPSERT_AUTOROUTER_SESSION_SQL, unsent.turn_at.isoformat()),
+        ],
+        "queue_after": [unsent, dependent, newer],
+    }
+
+
+@pytest.mark.asyncio
+async def test_rollups_drop_a_batch_whose_session_the_server_terminated(
+    mock_prisma_client: MagicMock,
+) -> None:
+    """A terminated session (57P01) may have committed before it was cut, and the rollup
+    increments are not idempotent, so the batch is dropped rather than counted twice."""
+    mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=_postgres_terminated_session())
+    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1")]
+
+    await update_spend_logs_job(
+        prisma_client=mock_prisma_client,
+        db_writer_client=None,
+        proxy_logging_obj=MagicMock(),
+    )
+
+    assert mock_prisma_client.tool_usage_transactions == []
 
 
 @pytest.mark.asyncio

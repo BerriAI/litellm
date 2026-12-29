@@ -589,3 +589,79 @@ def test_compact_credential_fields_and_reflected_values_are_redacted(field, enco
     detail = describe_upstream_http_failure(httpx.HTTPStatusError("failed", request=request, response=response))
     assert detail is not None and "invalid_client" in detail
     assert "REDACTED" in detail and secret not in detail
+
+
+OUTBOUND_URL_HEADER: Final = "x-mcp-debug-outbound-url"
+PATH_SEGMENT: Final = "segment-a"
+FULL_URL: Final = f"https://mcp.example.com/mcp/s/{PATH_SEGMENT}?param={PATH_SEGMENT}"
+
+
+@pytest.mark.parametrize(
+    ("server_url", "expected"),
+    [
+        ("https://mcp.example.com", "https://mcp.example.com"),
+        ("http://10.0.0.5:3000", "http://10.0.0.5:3000"),
+        (FULL_URL, "https://mcp.example.com"),
+        ("https://mcp.example.com/mcp", "https://mcp.example.com"),
+        ("https://mcp.example.com:8443/mcp", "https://mcp.example.com:8443"),
+        (f"https://user-a@mcp.example.com/mcp#{PATH_SEGMENT}", "https://mcp.example.com"),
+        (f"http://[::1]:3000/{PATH_SEGMENT}?param={PATH_SEGMENT}", "http://[::1]:3000"),
+        (None, "(unknown)"),
+        ("", "(unknown)"),
+        ("http://host:notaport/mcp", "(unknown)"),
+    ],
+    ids=[
+        "origin-only",
+        "origin-only-ip-port",
+        "path-and-query",
+        "path",
+        "port-and-path",
+        "userinfo-and-fragment",
+        "ipv6-path-and-query",
+        "no-url",
+        "empty-url",
+        "unparseable-url",
+    ],
+)
+def test_outbound_url_header_reports_the_origin_of_the_server_url(server_url: str | None, expected: str):
+    headers: Final = MCPDebug.build_debug_headers(
+        inbound_headers={},
+        oauth2_headers=None,
+        litellm_api_key=None,
+        auth_resolution="no-auth",
+        server_url=server_url,
+        server_auth_type=None,
+    )
+
+    assert headers[OUTBOUND_URL_HEADER] == expected
+
+
+def test_request_debug_headers_report_the_origin_of_the_resolved_server(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy._types import MCPTransport
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setattr(
+        global_mcp_server_manager,
+        "registry",
+        {
+            "server-a": MCPServer(
+                server_id="server-a",
+                name="server-a",
+                server_name="server-a",
+                url=FULL_URL,
+                transport=MCPTransport.http,
+            )
+        },
+    )
+
+    headers: Final = MCPDebug.maybe_build_debug_headers(
+        raw_headers={MCP_DEBUG_REQUEST_HEADER: "true"},
+        scope={"type": "http", "headers": []},
+        mcp_servers=["server-a"],
+        oauth2_headers=None,
+        client_ip=None,
+    )
+
+    assert headers[OUTBOUND_URL_HEADER] == "https://mcp.example.com"
+    assert PATH_SEGMENT not in "".join(headers.values())
