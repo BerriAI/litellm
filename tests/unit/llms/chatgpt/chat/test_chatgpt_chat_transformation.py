@@ -636,3 +636,36 @@ async def test_requests_preserve_gateway_token_and_selected_workspace(
                 else await litellm.aresponses(**params, input=[{"role": "user", "content": "Hello"}])
             )
             assert response.output[0].content[0].text == expected_account
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.asyncio
+async def test_a_login_file_deployment_with_its_own_key_keeps_its_own_api_base(
+    auth_files: tuple[Path, Path], endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    relay: Final = "https://relay.example/backend-api/codex"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "relayed",
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6.1-sol",
+                    "chatgpt_auth_file": str(auth_files[0]),
+                    "api_key": "relay-key",
+                    "api_base": relay,
+                },
+            }
+        ]
+    )
+
+    with respx.mock as transport:
+        relayed: Final = transport.post(f"{relay}/responses").mock(side_effect=_subscription_response)
+        if endpoint == "chat":
+            result: Final = await router.acompletion(model="relayed", messages=[{"role": "user", "content": "Hello"}])
+            assert result.choices[0].message.content == "acct-a"
+        else:
+            response: Final = await router.aresponses(model="relayed", input=[{"role": "user", "content": "Hello"}])
+            assert response.output[0].content[0].text == "acct-a"
+
+    assert relayed.call_count == 1

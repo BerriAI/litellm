@@ -2586,3 +2586,35 @@ async def test_aresponses_with_use_litellm_proxy_sends_the_callers_key_to_the_ca
     request: Final = upstream.calls.last.request
     assert upstream.call_count == 1
     assert (request.url.host.split(".")[0], request.headers["authorization"]) == expected_call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_switch", "module_switch"), [("True", False), ("False", True)], ids=["env-var", "module-flag"]
+)
+@pytest.mark.parametrize(
+    "provider_credentials",
+    [{"api_key": "provider-key"}, {"api_key": "provider-key", "api_base": "http://provider.example/v1"}],
+    ids=["provider-key", "provider-key-and-base"],
+)
+async def test_aresponses_under_the_global_litellm_proxy_switch_keeps_the_env_proxy_pair(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env_switch: str,
+    module_switch: bool,
+    provider_credentials: dict[str, str],
+) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "http://env-proxy.example")
+    monkeypatch.setenv("USE_LITELLM_PROXY", env_switch)
+    monkeypatch.setattr(litellm, "use_litellm_proxy", module_switch)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(url__regex=r"^http://env-proxy\.example/.*responses$").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_proxy", "gpt-5.4"))
+    )
+
+    await litellm.aresponses(model="openai/gpt-5.4", input="hi", **provider_credentials)
+
+    assert upstream.call_count == 1
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer env-key"

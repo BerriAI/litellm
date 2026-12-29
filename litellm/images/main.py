@@ -168,6 +168,12 @@ def _chatgpt_image_params(kwargs: Mapping[str, object]) -> GenericLiteLLMParams:
     return GenericLiteLLMParams.model_validate({**kwargs, "extra_headers": headers})
 
 
+def _provider_lookup_api_key(api_key: str | None, chatgpt_params: GenericLiteLLMParams | None) -> str | None:
+    from litellm.llms.chatgpt.authenticator import get_chatgpt_auth_file
+
+    return None if get_chatgpt_auth_file(chatgpt_params) else api_key
+
+
 def _chatgpt_image_headers(model: str, params: GenericLiteLLMParams, headers: Mapping[str, str]) -> Mapping[str, str]:
     from litellm.llms.chatgpt.common_utils import get_chatgpt_request_credential
     from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
@@ -241,17 +247,18 @@ async def aimage_generation(*args, **kwargs: object) -> ImageResponse | AsyncIma
         ctx: Final = contextvars.copy_context()
         func_with_context: Final = partial(ctx.run, func)
 
+        chatgpt_lookup_params: Final = (
+            _chatgpt_image_params(_OBJECT_DICT_ADAPTER.validate_python(kwargs))
+            if provider_hints.get("custom_llm_provider") == "chatgpt"
+            or (isinstance(model, str) and model.startswith("chatgpt/"))
+            else None
+        )
         _, custom_llm_provider, _, _ = get_llm_provider(
             model=require_attributes(model, str, "startswith"),
             custom_llm_provider=provider_hints.get("custom_llm_provider"),
             api_base=provider_hints.get("api_base"),
-            api_key=str_param(kwargs, "api_key"),
-            litellm_params=(
-                _chatgpt_image_params(_OBJECT_DICT_ADAPTER.validate_python(kwargs))
-                if provider_hints.get("custom_llm_provider") == "chatgpt"
-                or (isinstance(model, str) and model.startswith("chatgpt/"))
-                else None
-            ),
+            api_key=_provider_lookup_api_key(str_param(kwargs, "api_key"), chatgpt_lookup_params),
+            litellm_params=chatgpt_lookup_params,
         )
 
         # Await normally
@@ -390,7 +397,7 @@ def image_generation(
             model=model,
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
-            api_key=api_key,
+            api_key=_provider_lookup_api_key(api_key, chatgpt_params),
             litellm_params=chatgpt_params,
         )
         model_response.hidden_params["model"] = model

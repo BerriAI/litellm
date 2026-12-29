@@ -86,7 +86,9 @@ def _litellm_proxy_credentials(
     litellm_params: GenericLiteLLMParams | None,
 ) -> tuple[str | None, str | None]:
     passed_explicitly: Final = custom_llm_provider is not None or api_key is not None or api_base is not None
-    if passed_explicitly or litellm_params is None or not litellm_params.api_key:
+    if passed_explicitly or litellm_params is None or litellm_params.use_litellm_proxy is not True:
+        return api_key, api_base
+    if not litellm_params.api_key:
         return api_key, api_base
     return litellm_params.api_key, litellm_params.api_base
 
