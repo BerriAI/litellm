@@ -107,6 +107,10 @@ pub enum Provider {
     VertexAi,
     #[strum(serialize = "azure_ai")]
     AzureAi,
+    #[strum(serialize = "minimax")]
+    Minimax,
+    #[strum(serialize = "tencent")]
+    Tencent,
     #[strum(default, transparent)]
     Other(String),
 }
@@ -433,6 +437,8 @@ mod tests {
     #[case::bedrock("bedrock", Provider::Bedrock)]
     #[case::vertex("vertex_ai", Provider::VertexAi)]
     #[case::azure_ai("azure_ai", Provider::AzureAi)]
+    #[case::minimax("minimax", Provider::Minimax)]
+    #[case::tencent("tencent", Provider::Tencent)]
     #[case::bedrock_mantle("bedrock_mantle", Provider::BedrockMantle)]
     #[case::other("openai", Provider::Other("openai".to_owned()))]
     fn a_provider_parses_its_custom_llm_provider_spelling(
