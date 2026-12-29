@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 
+from litellm.decisions.caller_request import UnmodeledFields, unmodeled_fields
 from litellm.decisions.google_format import (
     GOOGLE_REQUEST_KEY,
     GoogleDecisionsCarry,
@@ -21,7 +22,7 @@ from litellm.proxy.mcp_server.utils import (
     json_unrewritable_labels,
     with_json_string_leaves,
 )
-from litellm.types.decisions import decision_input_item_kind
+from litellm.types.decisions import QUESTION_OPTION_LIST_FIELDS, decision_input_item_kind
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -31,8 +32,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _SCANNED_REQUEST_FIELDS: Final = ("state", "input", "questions")
-_FREE_FORM_QUESTION_FIELDS: Final = ("instructions", "criteria")
-_OPTION_LIST_QUESTION_FIELDS: Final = ("choices", "levels")
+_QUESTION_STRUCTURE_FIELDS: Final = frozenset(("type", "name"))
 _IMAGE_SUBTYPE_BY_ASSET_FORMAT: Final[Mapping[str, str]] = {"jpg": "jpeg"}
 _ITEM_TEXT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -112,13 +112,11 @@ def _input_scan(decision_input: object) -> _Scan:
 def _option_scan(option: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(option) or {}
     value: Final = entries.get("value")
-    return _Scan(
-        leaves=tuple(
-            ((*path, key), text)
-            for key in ("label", "description")
-            if isinstance(text := entries.get(key), str) and text
-        ),
-        labels=(value,) if isinstance(value, str) and value else (),
+    return _merged(
+        (
+            *(_free_form_scan(field, (*path, key)) for key, field in entries.items() if key != "value"),
+            _Scan(labels=(value,) if isinstance(value, str) and value else ()),
+        )
     )
 
 
@@ -128,14 +126,21 @@ def _options_scan(options: object, path: JSONLeafPath) -> _Scan:
     )
 
 
+def _question_field_scan(key: str, value: object, path: JSONLeafPath) -> _Scan:
+    return _options_scan(value, path) if key in QUESTION_OPTION_LIST_FIELDS else _free_form_scan(value, path)
+
+
 def _question_scan(question: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(question) or {}
     name: Final = entries.get("name")
     return _merged(
         (
             _Scan(labels=(name,) if isinstance(name, str) and name else ()),
-            *(_free_form_scan(entries.get(field), (*path, field)) for field in _FREE_FORM_QUESTION_FIELDS),
-            *(_options_scan(entries.get(field), (*path, field)) for field in _OPTION_LIST_QUESTION_FIELDS),
+            *(
+                _question_field_scan(key, value, (*path, key))
+                for key, value in entries.items()
+                if key not in _QUESTION_STRUCTURE_FIELDS
+            ),
         )
     )
 
@@ -154,6 +159,28 @@ def _questions_scan(questions: object) -> _Scan:
             _question_scan(question, ("questions", index))
             for index, question in enumerate(as_object_list(questions) or ())
         )
+    )
+
+
+def _unmodeled_scan(data: Mapping[str, object], unmodeled: UnmodeledFields | None) -> _Scan:
+    if unmodeled is None:
+        return _Scan()
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return _merged(
+        (
+            *(_free_form_scan(data[name], (name,)) for name in unmodeled.top_level),
+            *(_free_form_scan(extra_body[name], ("extra_body", name)) for name in unmodeled.in_extra_body),
+        )
+    )
+
+
+def _rewritable_fields(unmodeled: UnmodeledFields | None) -> tuple[str, ...]:
+    if unmodeled is None:
+        return _SCANNED_REQUEST_FIELDS
+    return (
+        *_SCANNED_REQUEST_FIELDS,
+        *unmodeled.top_level,
+        *(("extra_body",) if unmodeled.in_extra_body else ()),
     )
 
 
@@ -256,6 +283,7 @@ class DecisionsHandler(BaseTranslation):
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
         carried: Final = unchanged_google_carry(data)
+        unmodeled: Final = unmodeled_fields(data)
         scan: Final = (
             _google_scan(carried)
             if carried is not None
@@ -264,6 +292,7 @@ class DecisionsHandler(BaseTranslation):
                     _free_form_scan(data.get("state"), ("state",)),
                     _input_scan(data.get("input")),
                     _questions_scan(data.get("questions")),
+                    _unmodeled_scan(data, unmodeled),
                 )
             )
         )
@@ -306,7 +335,7 @@ class DecisionsHandler(BaseTranslation):
             return data
         if carried is not None:
             return _with_google_request(data, with_json_string_leaves(carried.body, replacements))
-        scanned_fields: Final = {field: data[field] for field in _SCANNED_REQUEST_FIELDS if field in data}
+        scanned_fields: Final = {field: data[field] for field in _rewritable_fields(unmodeled) if field in data}
         return {**data, **(as_str_mapping(with_json_string_leaves(scanned_fields, replacements)) or {})}
 
     async def process_output_response(

@@ -15,7 +15,12 @@ from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KE
 from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.router_attempt import ROUTING_KEYS
-from litellm.types.decisions import MAX_DECISION_QUESTIONS, OpenAIDecisionQuestion, OpenAIDecisionRequestBody
+from litellm.types.decisions import (
+    MAX_DECISION_QUESTIONS,
+    OpenAIDecisionQuestion,
+    OpenAIDecisionRequest,
+    OpenAIDecisionRequestBody,
+)
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import DynamicPromptManagementParamLiteral, is_litellm_owned_kwarg
 
@@ -54,6 +59,8 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
     )
 )
 _FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "extra_query"))
+FIELDS_OPENAI_DECISIONS_CANNOT_TAKE: Final = ("images", "assets", "state", "stream", "tools")
+_MODELED_FIELDS: Final = frozenset((*OpenAIDecisionRequest.model_fields, *FIELDS_OPENAI_DECISIONS_CANNOT_TAKE))
 _FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET: Final = frozenset(("stream", "tools"))
 _CHAT_FIELDS_DECISIONS_CANNOT_TAKE: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OpenAIDecisionRequestBody.model_fields
@@ -87,6 +94,12 @@ class TranslatedQuestions:
     questions: object
 
 
+@dataclass(frozen=True, slots=True)
+class UnmodeledFields:
+    top_level: tuple[str, ...]
+    in_extra_body: tuple[str, ...]
+
+
 def _recorded_names(value: object) -> frozenset[str]:
     try:
         return frozenset(_RECORDED_NAMES_ADAPTER.validate_python(value, strict=True))
@@ -117,6 +130,23 @@ def _sent_field_names(kwargs: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def _forwarded_names(sent: frozenset[str]) -> frozenset[str]:
+    return frozenset(name for name in sent if not _is_litellm_only(name))
+
+
+def unmodeled_fields(request: Mapping[str, object]) -> UnmodeledFields | None:
+    proxy_request: Final = as_str_mapping(request.get("proxy_server_request")) or MappingProxyType({})
+    if PROXY_CALLER_FIELDS_KEY not in proxy_request:
+        return None
+    sent: Final = _sent_field_names(request)
+    forwarded: Final = _forwarded_names(sent) - _MODELED_FIELDS
+    extra_body: Final = (as_str_mapping(request.get("extra_body")) if "extra_body" in sent else None) or {}
+    return UnmodeledFields(
+        top_level=tuple(name for name in request if name in forwarded),
+        in_extra_body=tuple(name for name in extra_body if name not in _MODELED_FIELDS | _FIELDS_EXTRA_BODY_CANNOT_SET),
+    )
+
+
 def _json_default(value: object) -> object:
     if isinstance(value, BaseModel):
         model_fields: Final = _OBJECT_ADAPTER.validate_python(dict(value))
@@ -133,7 +163,7 @@ def json_value(value: object) -> object:
 def caller_body(kwargs: Mapping[str, object], named_fields: Mapping[str, object]) -> Mapping[str, object]:
     sent: Final = _sent_field_names(kwargs)
     dropped: Final = _CHAT_FIELDS_DECISIONS_CANNOT_TAKE if drop_policy(kwargs).drop_params else frozenset[str]()
-    names: Final = frozenset(name for name in sent if not _is_litellm_only(name) and name not in dropped)
+    names: Final = _forwarded_names(sent) - dropped
     extra_body: Final = _EXTRA_BODY_ADAPTER.validate_python(kwargs.get("extra_body")) or MappingProxyType({})
     unsettable: Final = (
         _FIELDS_EXTRA_BODY_CANNOT_SET

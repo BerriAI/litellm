@@ -13,12 +13,14 @@ import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import count
-from typing import Final
+from functools import partial
+from itertools import chain, count
+from typing import Final, TypeAlias
 
 from pydantic import JsonValue, TypeAdapter
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.decisions.caller_request import UnmodeledFields, unmodeled_fields
 from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -31,6 +33,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     input_items,
     with_visited_compaction_summary,
 )
+from litellm.types.decisions import QUESTION_OPTION_LIST_FIELDS
 
 # Call types whose body carries free-form chat / prompt text that
 # text-content guardrails (banned keywords, content moderation, secret
@@ -377,15 +380,23 @@ def _iter_inspection_messages(data: Mapping[str, object]) -> Iterator[object]:
 
 
 def iter_message_text(data: Mapping[str, object]) -> Iterator[str]:
-    """Yield every text fragment from ``messages`` AND ``input``.
+    """Yield every text fragment from ``messages`` AND ``input``, plus, on a Decisions request, every
+    string in its question text and in the fields it forwards that LiteLLM does not model.
 
     Walks every role (user, assistant, system, …) — guardrails inspect
     the entire conversation, not just user turns.
     """
-    for message in _iter_inspection_messages(data):
+    unmodeled: Final = unmodeled_fields(data)
+    conversation: Final = (
+        data
+        if unmodeled is None or "messages" not in unmodeled.top_level
+        else {name: value for name, value in data.items() if name != "messages"}
+    )
+    for message in _iter_inspection_messages(conversation):
         if not is_str_keyed_dict(message):
             continue
         yield from _iter_text_parts_in_content(message.get("content"))
+    yield from _iter_decisions_text(data, unmodeled)
 
 
 def _is_tool_message(message: object) -> bool:
@@ -412,6 +423,127 @@ def _call_payload_texts(payload: object) -> tuple[str, ...]:
     return tuple(iter_tool_json_text(parsed)) if isinstance(parsed, (dict, list)) else (payload,)
 
 
+_UNREAD_QUESTION_FIELDS: Final = frozenset(("type", "name"))
+_FreeFormRewrite: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
+
+
+def _is_content(value: object) -> bool:
+    return isinstance(value, (str, list))
+
+
+def _question_free_form(question: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in question.items()
+        if key not in _UNREAD_QUESTION_FIELDS
+        and key not in QUESTION_OPTION_LIST_FIELDS
+        and not (key == "instructions" and _is_content(value))
+    }
+
+
+def _option_free_form(option: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in option.items() if key != "value"}
+
+
+def _question_entries(questions: object) -> tuple[object, ...]:
+    named: Final = _text_object(questions)
+    return tuple(named.values()) if named is not None else tuple(_object_list(questions) or ())
+
+
+def _question_options(question: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    options: Final = chain.from_iterable(
+        _object_list(question.get(field)) or () for field in QUESTION_OPTION_LIST_FIELDS
+    )
+    return tuple(option for option in map(_text_object, options) if option is not None)
+
+
+def _question_texts(question: object) -> Iterator[str]:
+    fields: Final = _text_object(question)
+    if fields is None:
+        return
+    instructions: Final = fields.get("instructions")
+    if _is_content(instructions):
+        yield from _iter_text_parts_in_content(instructions)
+    for free_form in (_question_free_form(fields), *map(_option_free_form, _question_options(fields))):
+        yield from iter_tool_json_text(free_form)
+
+
+def _forwarded_free_forms(
+    data: Mapping[str, object], unmodeled: UnmodeledFields
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    extra_body: Final = _text_object(data.get("extra_body")) or {}
+    return (
+        {name: data[name] for name in unmodeled.top_level},
+        {name: extra_body[name] for name in unmodeled.in_extra_body},
+    )
+
+
+def _iter_decisions_text(data: Mapping[str, object], unmodeled: UnmodeledFields | None) -> Iterator[str]:
+    if unmodeled is None:
+        return
+    yield from chain.from_iterable(map(_question_texts, _question_entries(data.get("questions"))))
+    for free_form in _forwarded_free_forms(data, unmodeled):
+        yield from iter_tool_json_text(free_form)
+
+
+def _rewritten_option(option: object, rewrite: _FreeFormRewrite) -> object:
+    fields: Final = _text_object(option)
+    return option if fields is None else {**fields, **rewrite(_option_free_form(fields))}
+
+
+def _rewritten_options(options: object, rewrite: _FreeFormRewrite) -> object:
+    listed: Final = _object_list(options)
+    return options if listed is None else [_rewritten_option(option, rewrite) for option in listed]
+
+
+def _rewritten_question(
+    question: object, rewrite: _FreeFormRewrite, rewrite_content: Callable[[object], object]
+) -> object:
+    fields: Final = _text_object(question)
+    if fields is None:
+        return question
+    instructions: Final = fields.get("instructions")
+    return {
+        **fields,
+        **({"instructions": rewrite_content(instructions)} if _is_content(instructions) else {}),
+        **rewrite(_question_free_form(fields)),
+        **{
+            field: _rewritten_options(fields[field], rewrite)
+            for field in QUESTION_OPTION_LIST_FIELDS
+            if field in fields
+        },
+    }
+
+
+def _rewritten_questions(
+    questions: object, rewrite: _FreeFormRewrite, rewrite_content: Callable[[object], object]
+) -> object:
+    rewritten: Final = partial(_rewritten_question, rewrite=rewrite, rewrite_content=rewrite_content)
+    named: Final = _text_object(questions)
+    if named is not None:
+        return {name: rewritten(question) for name, question in named.items()}
+    listed: Final = _object_list(questions)
+    return questions if listed is None else [rewritten(question) for question in listed]
+
+
+def _rewritten_decisions_fields(
+    data: Mapping[str, object],
+    unmodeled: UnmodeledFields,
+    rewrite: _FreeFormRewrite,
+    rewrite_content: Callable[[object], object],
+) -> Mapping[str, object]:
+    top_level, in_extra_body = _forwarded_free_forms(data, unmodeled)
+    extra_body: Final = _text_object(data.get("extra_body"))
+    questions: Final = data.get("questions")
+    return {
+        **({"questions": _rewritten_questions(questions, rewrite, rewrite_content)} if "questions" in data else {}),
+        **rewrite(top_level),
+        **(
+            {"extra_body": {**extra_body, **rewrite(in_extra_body)}} if extra_body is not None and in_extra_body else {}
+        ),
+    }
+
+
 def walk_user_text(
     data: dict[str, object],
     visit: Callable[[str], str],
@@ -423,12 +555,15 @@ def walk_user_text(
     """Rewrite every text fragment in place via ``visit``.
 
     Mutates ``data["messages"]`` and ``data["input"]`` (including tool payloads), ``data["system"]`` and
-    ``data["instructions"]``. ``skip_tool_message`` leaves ``role: tool`` messages and ``tool_result``
+    ``data["instructions"]``, and on a Decisions request its question text and the fields it forwards
+    that LiteLLM does not model. ``skip_tool_message`` leaves ``role: tool`` messages and ``tool_result``
     blocks as sent. Returns the number
     of fragments visited so callers can short-circuit when nothing was
     inspected.
     """
     visited = 0
+    unmodeled: Final = unmodeled_fields(data)
+    forwarded_as_is: Final = frozenset(unmodeled.top_level if unmodeled is not None else ())
 
     def _rewrite_tool(value: object) -> JsonValue:
         nonlocal visited
@@ -517,7 +652,10 @@ def walk_user_text(
             if is_str_keyed_dict(function) and "arguments" in function:
                 function["arguments"] = _rewrite_arguments(function["arguments"])
 
-    messages: Final = _object_list(data.get("messages")) or ()
+    def _rewrite_free_form(fields: Mapping[str, object]) -> Mapping[str, object]:
+        return _text_object(_rewrite_tool(fields)) or fields
+
+    messages: Final = () if "messages" in forwarded_as_is else (_object_list(data.get("messages")) or ())
     server_tool_calls_before: Final = tuple(anthropic_server_tool_call_params(message) for message in messages)
     for message in messages:
         if (skip_tool_message and _is_tool_message(message)) or not is_str_keyed_dict(message):
@@ -533,10 +671,12 @@ def walk_user_text(
             message, changed_server_tool_call_arguments(original, anthropic_server_tool_call_params(message))
         )
 
-    if "system" in data:
+    if "system" in data and "system" not in forwarded_as_is:
         data["system"] = _rewrite_content(data["system"])  # rebind-ok: preserve the native hook's in-place contract
-    if "instructions" in data:
+    if "instructions" in data and "instructions" not in forwarded_as_is:
         data["instructions"] = _rewrite_content(data["instructions"])  # rebind-ok: Responses system prompt, in place
+    if unmodeled is not None:
+        data.update(_rewritten_decisions_fields(data, unmodeled, _rewrite_free_form, _rewrite_content))
 
     input_value: Final = data.get("input")
     if isinstance(input_value, str):

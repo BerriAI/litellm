@@ -17,6 +17,7 @@ from litellm.constants import NATIVE_DECISIONS_RESPONSE
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
 from litellm.decisions.caller_request import (
+    FIELDS_OPENAI_DECISIONS_CANNOT_TAKE,
     NothingLeftAfterDrop,
     UnsupportedParams,
     caller_body,
@@ -167,7 +168,6 @@ _PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
 ] = TypeAdapter(ProviderSpecificHeader | tuple[ProviderSpecificHeader, ...] | None)
 _HANDLER: Final = BaseLLMHTTPHandler()
 _NATIVE_PROVIDERS: Final = frozenset((LlmProviders.OPENAI.value, LlmProviders.AZURE.value))
-_FIELDS_OPENAI_DECISIONS_CANNOT_TAKE: Final = ("images", "assets", "state", "stream", "tools")
 _FIELDS_REFUSED_EVEN_EMPTY: Final = frozenset(("stream", "tools"))
 _BASE64_MARKER: Final = ";base64,"
 
@@ -1420,7 +1420,7 @@ def _supported_body(
         *(() if support.audio else ("audio",)),
         *(() if support.videos else ("videos",)),
         *(() if support.pdf else ("documents",)),
-        *_FIELDS_OPENAI_DECISIONS_CANNOT_TAKE,
+        *FIELDS_OPENAI_DECISIONS_CANNOT_TAKE,
     )
     unsupported: Final = (
         *(("box questions",) if dropped else ()),

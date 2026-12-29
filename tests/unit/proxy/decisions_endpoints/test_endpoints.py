@@ -3287,6 +3287,58 @@ def test_a_field_litellm_does_not_know_reaches_openai_as_sent(
     assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
 
 
+def _hide_secrets() -> CustomGuardrail:
+    from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
+
+    return _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+
+
+def _request_quoting(text: str) -> Mapping[str, object]:
+    return _native_request(
+        input=f"The refund desk got {text}.",
+        questions=[
+            {**_PREDICATE, "instructions": f"Is {text} a defect report?", "notes": {"seen_in": f"ticket from {text}"}}
+        ],
+        context=f"Forwarded by {text}",
+        extra_body={"routing_hint": f"desk of {text}"},
+    )
+
+
+_AWS_ACCESS_KEY_ID: Final = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
+@pytest.mark.parametrize(
+    ("guardrail", "sent_text", "masked_text"),
+    (
+        (_hide_secrets, _AWS_ACCESS_KEY_ID, "[REDACTED]"),
+        (lambda: _RequestEmailMasker("billing@acme.example"), "billing@acme.example", "[EMAIL]"),
+    ),
+    ids=("hide_secrets", "unified_guardrail"),
+)
+def test_a_guardrail_masks_every_field_openai_gets_from_a_decisions_request(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrail: Callable[[], CustomGuardrail],
+    sent_text: str,
+    masked_text: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail()])
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post("/v1/decisions", json=_request_quoting(sent_text))
+
+    assert response.status_code == 200, response.text
+    masked_request: Final = _request_quoting(masked_text)
+    assert json.loads(upstream.calls[0].request.content) == {
+        **{name: value for name, value in masked_request.items() if name != "extra_body"},
+        "routing_hint": f"desk of {masked_text}",
+        "model": "gpt-6-luna",
+    }
+
+
 _QUESTIONS_ONLY_OPENAI_CAN_TAKE: Final[Mapping[str, list[Mapping[str, object]]]] = {
     "unknown_field": [{**_PREDICATE, "rubric": {"weight": None, "note": "visible damage"}}],
     "unknown_type": [{"type": "ranking", "name": "remedy", "options": ["refund", "replace"]}],

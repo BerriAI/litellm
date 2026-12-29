@@ -24,6 +24,7 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
 NoulCriteria: TypeAlias = Mapping[Literal["true", "false"], DecisionsJSON | None]
 MAX_DECISION_QUESTIONS: Final = 128
+QUESTION_OPTION_LIST_FIELDS: Final = ("choices", "levels")
 MAX_ASSET_REFERENCE_BYTES: Final = 1024
 
 

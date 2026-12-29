@@ -292,6 +292,58 @@ async def test_assistant_and_tool_items_are_scanned_and_masked_on_a_decision_req
     ]
 
 
+_DECISION_REQUEST_WITH_FIELDS_LITELLM_DOES_NOT_MODEL: Final[dict[str, object]] = {
+    "model": "decider",
+    "input": "Where is order 4411?",
+    "questions": [
+        {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Who owns order 4411?",
+            "notes": {"hint": "order 4411 was refunded once"},
+            "choices": [{"value": "billing", "description": "Billing", "examples": ["refund for 4411"]}],
+        }
+    ],
+    "context": "Customer quoted order 4411",
+    "extra_body": {"routing_hint": "order 4411"},
+    "service_tier": "flex",
+}
+
+
+@pytest.mark.asyncio
+async def test_every_field_a_decision_request_forwards_is_scanned_and_masked() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+    request_body: Final = _DECISION_REQUEST_WITH_FIELDS_LITELLM_DOES_NOT_MODEL
+
+    result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/decisions"),
+        cache=DualCache(),
+        data={
+            **copy.deepcopy(request_body),
+            "proxy_server_request": {"caller_fields": tuple(request_body)},
+            "guardrail_to_apply": guardrail,
+        },
+        call_type="adecisions",
+    )
+
+    assert isinstance(result, dict)
+    assert {name: result[name] for name in request_body} == {
+        **request_body,
+        "input": "Where is order [MASKED]?",
+        "questions": [
+            {
+                "type": "choice",
+                "name": "team",
+                "instructions": "Who owns order [MASKED]?",
+                "notes": {"hint": "order [MASKED] was refunded once"},
+                "choices": [{"value": "billing", "description": "Billing", "examples": ["refund for [MASKED]"]}],
+            }
+        ],
+        "context": "Customer quoted order [MASKED]",
+        "extra_body": {"routing_hint": "order [MASKED]"},
+    }
+
+
 @pytest.mark.asyncio
 async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
     guardrail: Final = _RecordingGuardrail()

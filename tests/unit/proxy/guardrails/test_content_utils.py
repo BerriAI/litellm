@@ -1,11 +1,18 @@
 """Tests for the shared guardrail content extraction helpers."""
 
+import copy
 import json
+from collections.abc import Mapping
 from functools import reduce
 from typing import Final
+from unittest.mock import MagicMock
 
 import pytest
+from fastapi import Request
 from pydantic import JsonValue
+
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
 from litellm.proxy.guardrails._content_utils import (
     apply_redacted_messages_back,
@@ -1236,3 +1243,104 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
             "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
         }
     ]
+
+
+_FIELDS_OUTSIDE_THE_CONVERSATION: Final[Mapping[str, object]] = {
+    "questions": [
+        {
+            "type": "choice",
+            "name": "desk",
+            "instructions": [{"type": "input_text", "text": "Which desk owns ticket 4411?"}],
+            "notes": {"seen_in": "ticket 4411"},
+            "choices": [{"value": "refunds", "description": "Refunds for 4411"}],
+        }
+    ],
+    "context": "Forwarded with ticket 4411",
+    "extra_body": {"routing_hint": "desk of ticket 4411"},
+}
+
+
+async def _proxy_request_data(route_type: str, body: Mapping[str, object]) -> dict[str, object]:
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/requests",
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 1),
+            "server": ("localhost", 80),
+            "scheme": "http",
+        }
+    )
+    return await add_litellm_data_to_request(
+        data=copy.deepcopy(dict(body)),
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        route_type=route_type,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "conversation", "conversation_texts"),
+    (
+        ("acompletion", {"messages": [{"role": "user", "content": "Where is ticket 4411?"}]}, ["Where is ticket 4411?"]),
+        ("aresponses", {"input": "Where is ticket 4411?"}, ["Where is ticket 4411?"]),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": "Where is ticket 4411?"}], "system": "Answer for ticket 4411"},
+            ["Where is ticket 4411?"],
+        ),
+    ),
+    ids=("chat", "responses", "messages"),
+)
+async def test_guardrails_read_only_the_conversation_of_chat_responses_and_messages_requests(
+    route_type: str, conversation: Mapping[str, object], conversation_texts: list[str]
+):
+    data: Final = await _proxy_request_data(route_type, {"model": "gpt-5", **conversation, **_FIELDS_OUTSIDE_THE_CONVERSATION})
+
+    assert list(iter_message_text(data)) == conversation_texts
+
+    walk_user_text(data, lambda text: text.replace("4411", "[MASKED]"))
+
+    assert {name: data[name] for name in _FIELDS_OUTSIDE_THE_CONVERSATION} == _FIELDS_OUTSIDE_THE_CONVERSATION
+
+
+@pytest.mark.asyncio
+async def test_guardrails_read_and_rewrite_every_field_a_decisions_request_forwards():
+    data: Final = await _proxy_request_data(
+        "adecisions", {"model": "decider", "input": "Where is ticket 4411?", **_FIELDS_OUTSIDE_THE_CONVERSATION}
+    )
+    internal_fields: Final = copy.deepcopy(
+        {name: value for name, value in data.items() if name not in ("input", *_FIELDS_OUTSIDE_THE_CONVERSATION)}
+    )
+
+    assert list(iter_message_text(data)) == [
+        "Where is ticket 4411?",
+        "Which desk owns ticket 4411?",
+        "ticket 4411",
+        "Refunds for 4411",
+        "Forwarded with ticket 4411",
+        "desk of ticket 4411",
+    ]
+
+    walk_user_text(data, lambda text: text.replace("4411", "[MASKED]"))
+
+    assert {name: data[name] for name in ("input", *_FIELDS_OUTSIDE_THE_CONVERSATION)} == {
+        "input": "Where is ticket [MASKED]?",
+        "questions": [
+            {
+                "type": "choice",
+                "name": "desk",
+                "instructions": [{"type": "input_text", "text": "Which desk owns ticket [MASKED]?"}],
+                "notes": {"seen_in": "ticket [MASKED]"},
+                "choices": [{"value": "refunds", "description": "Refunds for [MASKED]"}],
+            }
+        ],
+        "context": "Forwarded with ticket [MASKED]",
+        "extra_body": {"routing_hint": "desk of ticket [MASKED]"},
+    }
+    assert {name: value for name, value in data.items() if name in internal_fields} == internal_fields
