@@ -2676,6 +2676,17 @@ def client(original_function):
 
     @wraps(original_function)
     def wrapper(*args, **kwargs):
+        named_request: Final = cast("dict[str, object]", kwargs)  # cast-ok: Python keyword names are strings
+        if named_request.get("litellm_credential_name"):
+            from litellm.llms.claude_subscription_preference import subscription_with_api_key
+
+            subscription_first: Final = subscription_with_api_key(named_request)
+            if subscription_first is not None:
+
+                def attempt(request: Mapping[str, object]) -> object:
+                    return wrapper(*args, **request)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # wrapper forwards the untyped wrapped call
+
+                return subscription_first.run(attempt)
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
@@ -2960,6 +2971,17 @@ def client(original_function):
 
     @wraps(original_function)
     async def wrapper_async(*args, **kwargs):
+        named_request: Final = cast("dict[str, object]", kwargs)  # cast-ok: Python keyword names are strings
+        if named_request.get("litellm_credential_name"):
+            from litellm.llms.claude_subscription_preference import subscription_with_api_key
+
+            subscription_first: Final = subscription_with_api_key(named_request)
+            if subscription_first is not None:
+
+                async def attempt(request: Mapping[str, object]) -> object:
+                    return await wrapper_async(*args, **request)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # wrapper_async forwards the untyped wrapped call
+
+                return await subscription_first.arun(attempt)
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
