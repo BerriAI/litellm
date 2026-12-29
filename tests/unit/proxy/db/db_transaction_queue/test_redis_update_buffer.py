@@ -1,7 +1,9 @@
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from functools import reduce
+from itertools import chain
 from types import ModuleType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +18,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, conflict_key, merge_by_conflict_key
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
@@ -92,6 +95,74 @@ async def test_daily_tag_spend_restored_after_rpush_failure_is_pushed_once_on_ne
     assert redis_key == REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
     assert json.loads(values[0]) == json.loads(safe_dumps(original_transactions))
     assert await queue.flush_and_get_aggregated_daily_spend_update_transactions() == {}
+
+
+def _one_tagged_request(user_id: str) -> dict[str, DailyTagSpendTransaction]:
+    (row,) = _daily_tag_spend_update_transactions().values()
+    return {json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], row)): {**row, "user_id": user_id}}
+
+
+def _added_up_by_an_older_release(
+    batches: list[dict[str, dict[str, object]]],
+) -> Mapping[str, Mapping[str, object]]:
+    return reduce(
+        lambda merged, entry: {
+            **merged,
+            entry[0]: {**merged[entry[0]], "api_requests": merged[entry[0]]["api_requests"] + entry[1]["api_requests"]}
+            if entry[0] in merged
+            else entry[1],
+        },
+        chain.from_iterable(batch.items() for batch in batches),
+        {},
+    )
+
+
+async def _stored_tag_rows(buffer: RedisUpdateBuffer) -> list[tuple[object, object]]:
+    drained: Final = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+    assert drained is not None
+    return [
+        (row["user_id"], row["api_requests"])
+        for _, row in merge_by_conflict_key(DAILY_SPEND_TABLES["tag"], tuple(drained.values()))
+    ]
+
+
+@pytest.mark.parametrize(("users", "stored"), [(("alice", "bob"), ("", 2)), (("alice", "alice"), ("alice", 2))])
+@pytest.mark.asyncio
+async def test_tag_usage_an_older_release_drained_and_put_back_is_not_moved_to_another_user(
+    users: tuple[str, ...], stored: tuple[str, int]
+):
+    redis: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
+    for user in users:
+        queue = DailySpendUpdateQueue()
+        await queue.add_update(_one_tagged_request(user))
+        await buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
+
+    drained_by_the_older_release: Final = [
+        json.loads(batch) for batch in await redis.pop(REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY, 10)
+    ]
+    await redis.push(
+        REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
+        [json.dumps(_added_up_by_an_older_release(drained_by_the_older_release))],
+    )
+
+    assert await _stored_tag_rows(buffer) == [stored]
+
+
+@pytest.mark.asyncio
+async def test_tag_usage_put_back_while_redis_was_down_is_added_to_what_came_after():
+    redis: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
+    queue: Final = DailySpendUpdateQueue()
+    await queue.add_update(_one_tagged_request("alice"))
+    redis.down = True
+    await buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
+
+    redis.down = False
+    await queue.add_update(_one_tagged_request("alice"))
+    await buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
+
+    assert await _stored_tag_rows(buffer) == [("alice", 2)]
 
 
 async def _spend_queue_with_one_update() -> SpendUpdateQueue:

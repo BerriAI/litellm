@@ -1,5 +1,6 @@
 import asyncio
 import json
+from itertools import chain
 
 import pytest
 from fastapi.testclient import TestClient
@@ -643,12 +644,10 @@ def _tag_update(usage: dict[str, int], spend: float = 0.0, **user: str | None) -
 def test_queued_tag_usage_keeps_a_user_only_while_all_of_it_is_theirs(
     updates: tuple[dict[str, dict[str, object]], ...], user_id: str
 ) -> None:
+    queued: Final = tuple(chain.from_iterable(update.values() for update in updates))
+
     merged: Final = DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(list(updates))
 
     assert [(row["user_id"], row["api_requests"], row["prompt_tokens"]) for row in merged.values()] == [
-        (
-            user_id,
-            sum(row["api_requests"] for update in updates for row in update.values()),
-            sum(row["prompt_tokens"] for update in updates for row in update.values()),
-        )
+        (user_id, sum(row["api_requests"] for row in queued), sum(row["prompt_tokens"] for row in queued))
     ]
