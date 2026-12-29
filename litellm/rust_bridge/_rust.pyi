@@ -263,6 +263,8 @@ class RustReceipt:
     @property
     def margin_total_amount(self) -> float: ...
     @property
+    def guardrail_unit_costs(self) -> list[tuple[str, float]]: ...
+    @property
     def cache_read_cost(self) -> float: ...
     @property
     def cache_creation_cost(self) -> float: ...
@@ -344,6 +346,9 @@ class ModelCostMap:
     @property
     def provenance(self) -> RustProvenance: ...
     def price(self, document: Mapping[str, object], row: Mapping[str, object] | None = None) -> RustReceipt | None: ...
+    def price_query(
+        self, document: Mapping[str, object], rows: Sequence[tuple[str, Mapping[str, object]]] | None = None
+    ) -> RustReceipt | None: ...
     def bound(
         self, document: Mapping[str, object], rows: Sequence[Mapping[str, object]]
     ) -> tuple[float | None, float | None]: ...
@@ -2286,10 +2291,29 @@ class Budgets:
         /,
     ) -> Execution: ...
 
+def azure_prompt_shield_cost(
+    text_records: float, cost_tier: str | None, price_per_1000_text_records: float | None
+) -> float | None: ...
+def provider_tool_fee(fee: Mapping[str, object]) -> float: ...
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
 def cost_per_second(
     model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
 ) -> tuple[float, float]: ...
+def cost_per_token_custom_pricing_helper(
+    prompt_tokens: float = 0,
+    completion_tokens: float = 0,
+    response_time_ms: float | None = 0.0,
+    cached_tokens: float = 0,
+    cache_creation_tokens: float = 0,
+    custom_cost_per_token: Mapping[str, float] | None = None,
+    custom_cost_per_second: float | None = None,
+) -> tuple[float, float] | None: ...
+def per_second_pricing_cost_from_info(
+    model_info: Mapping[str, object],
+    response_time_ms: float | None,
+    audio_seconds: float = 0.0,
+    bills_audio_seconds: bool = False,
+) -> tuple[float, float] | None: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2956,6 +2980,7 @@ __all__ = [
     "auth_route_matches_denied",
     "auth_route_matches_prefix",
     "auth_route_matches_wildcard",
+    "azure_prompt_shield_cost",
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
@@ -2967,6 +2992,7 @@ __all__ = [
     "claude_code_read_back",
     "completion",
     "cost_per_second",
+    "cost_per_token_custom_pricing_helper",
     "drain_post_call_redis_batches",
     "embedding",
     "fips_build",
@@ -2981,7 +3007,9 @@ __all__ = [
     "ocr",
     "ocr_health_check_document",
     "ocr_passthrough_response",
+    "per_second_pricing_cost_from_info",
     "process_state_started",
+    "provider_tool_fee",
     "redis_breaker_states",
     "reserve_process_for_forking",
     "responses",

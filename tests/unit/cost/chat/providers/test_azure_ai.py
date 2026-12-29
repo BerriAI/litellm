@@ -15,11 +15,23 @@ from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.cost.chat.providers.azure_ai import (
     calculate_azure_model_router_flat_cost,
-    cost_per_token,
     is_azure_model_router,
 )
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 from litellm.utils import get_model_info
+
+
+def cost_per_token(
+    model: str, usage: Usage, request_model: str | None = None, service_tier: str | None = None
+) -> tuple[float, float]:
+    return litellm.cost_per_token(
+        model=model,
+        custom_llm_provider="azure_ai",
+        usage_object=usage,
+        request_model=request_model,
+        service_tier=service_tier,
+    )
+
 
 # Get the flat cost from model_prices_and_context_window.json
 _model_info = get_model_info(model="model_router", custom_llm_provider="azure_ai")

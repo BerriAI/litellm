@@ -28,6 +28,14 @@ def test_ocr_cost_prefers_credit_pricing_when_pages_processed_is_none():
     assert cost == 0.03
 
 
+def test_ocr_cost_bills_a_fraction_of_a_credit():
+    cost: Final = _ocr_cost(
+        "reducto", {"ocr_cost_per_credit": 0.004}, OCRUsageInfo(pages_processed=1, credits=0.5)
+    )
+
+    assert cost == 0.002
+
+
 def test_ocr_cost_prefers_zero_credit_pricing_over_page_pricing():
     cost: Final = _ocr_cost(
         "reducto",

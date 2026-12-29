@@ -18,15 +18,27 @@ import pytest
 
 # Add the project root to Python path
 import litellm
-from litellm.cost.chat.providers.perplexity import (
-    cost_per_token as perplexity_cost_per_token,
-)
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     OffPeakPricing,
     PromptTokensDetailsWrapper,
     Usage,
 )
+from contextlib import nullcontext
+from litellm._internal_context import pinned_billing_time
+
+
+def perplexity_cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "perplexity",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
 
 
 class TestPerplexityCostCalculator:
@@ -76,15 +88,14 @@ class TestPerplexityCostCalculator:
 
         usage.citation_tokens = 25
 
-        # Mock get_model_info to return incomplete model info
-        with patch("litellm.cost.chat.providers.perplexity.get_model_info") as mock_get_model_info:
-            mock_get_model_info.return_value = {
-                "input_cost_per_token": 2e-6,
-                "output_cost_per_token": 8e-6,
-                # Missing search_queries_cost_per_query
-            }
-
-            prompt_cost, completion_cost = perplexity_cost_per_token(model="sonar-deep-research", usage=usage)
+        row: Final = {
+            "litellm_provider": "perplexity",
+            "mode": "chat",
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 8e-6,
+        }
+        with patch.dict(litellm.model_cost, {"perplexity/sonar-probe-no-fees": row}):
+            prompt_cost, completion_cost = perplexity_cost_per_token(model="sonar-probe-no-fees", usage=usage)
 
             # Should only calculate basic costs when fields are missing
             expected_prompt_cost = 100 * 2e-6

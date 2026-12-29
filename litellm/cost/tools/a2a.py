@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Final, SupportsFloat, SupportsIndex
 
 from typing_extensions import Buffer
 
+from litellm.cost.shared.rust_routes import rust_a2a_cost
+
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LitellmLoggingObject,
@@ -25,6 +27,37 @@ def _custom_response_cost(model_call_details: Mapping[str, object]) -> float | N
     if isinstance(response_cost, (str, Buffer, SupportsFloat, SupportsIndex)):
         return float(response_cost)
     raise TypeError(f"float() argument must be a string or a real number, not {type(response_cost).__name__!r}")
+
+
+_NOT_A_RATE: Final = float("nan")
+
+
+def _plain_rate(rate: object) -> float | None:
+    """A configured rate as a float, None when unset, and ``_NOT_A_RATE`` when it is not a plain number."""
+    if rate is None:
+        return None
+    return float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) else _NOT_A_RATE
+
+
+def _rust_a2a_cost(model_call_details: Mapping[str, object], litellm_params: Mapping[str, object]) -> float | None:
+    """The agent's configured price from the Rust cost core. None when a rate is not a plain number."""
+    rates: Final = tuple(
+        _plain_rate(litellm_params.get(name))
+        for name in ("cost_per_query", "input_cost_per_token", "output_cost_per_token")
+    )
+    if any(rate is _NOT_A_RATE for rate in rates):
+        return None
+    usage: Final = model_call_details.get("usage")
+    prompt_tokens: Final[object] = getattr(usage, "prompt_tokens", 0) or 0
+    completion_tokens: Final[object] = getattr(usage, "completion_tokens", 0) or 0
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return None
+    return rust_a2a_cost(
+        cost_per_query=None if rates[0] is None else float(rates[0]),
+        input_cost_per_token=None if rates[1] is None else float(rates[1]),
+        output_cost_per_token=None if rates[2] is None else float(rates[2]),
+        tokens=None if usage is None else (prompt_tokens, completion_tokens),
+    )
 
 
 class A2ACostCalculator:
@@ -63,6 +96,13 @@ class A2ACostCalculator:
 
         # Get litellm_params for cost parameters
         litellm_params: Final = model_call_details.get("litellm_params", {}) or {}
+
+        rust_priced: Final = _rust_a2a_cost(
+            model_call_details,
+            litellm_params,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is an untyped dict
+        )
+        if rust_priced is not None:
+            return rust_priced
 
         # Check for cost_per_query (fixed cost per query)
         if litellm_params.get("cost_per_query") is not None:

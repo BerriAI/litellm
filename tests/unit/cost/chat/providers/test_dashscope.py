@@ -22,15 +22,27 @@ from litellm.cost.shared.token_cost import (
     get_billed_token_rates,
     get_token_type_cost_breakdown,
 )
-from litellm.cost.chat.providers.dashscope import (
-    cost_per_token as dashscope_cost_per_token,
-)
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     ModelInfo,
     PromptTokensDetailsWrapper,
     Usage,
 )
+from contextlib import nullcontext
+from litellm._internal_context import pinned_billing_time
+
+
+def dashscope_cost_per_token(
+    model: str,
+    usage: Usage,
+    custom_llm_provider: str = "dashscope",
+    current_time: datetime | None = None,
+    service_tier: str | None = None,
+) -> tuple[float, float]:
+    with pinned_billing_time(current_time) if current_time is not None else nullcontext():
+        return litellm.cost_per_token(
+            model=model, custom_llm_provider=custom_llm_provider, usage_object=usage, service_tier=service_tier
+        )
 
 
 class TestDashscopeCostCalculator:

@@ -101,7 +101,7 @@ A new `N`, image size or resolution in an existing key shape parses with no Rust
   - The flat text token prices the tiers replace are dropped, and `BilledPrices::for_prompt(0)` is the only reader of them, since Python picks no tier for an empty prompt
   - A tier's missing cache-read and cache-write rates are that tier's input rate, and its missing reasoning rate is that tier's output rate
   - A token tier starts where the one before it ends, so a ladder written `[0, 128000], [128001, ...]` bills the second tier from token 128001
-- Result tiers are left out, since the search calculator prices them
+- Result tiers are kept beside the flat prices, since the search calculator picks one by the result count
 - A modality input token price that does not parse is 0, where a missing one borrows the text rate
 - Any other contradiction keeps the price read first
 

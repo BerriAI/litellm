@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::call::{InferenceGeo, Speed};
+use crate::call::{CompletionWindow, InferenceGeo, Speed};
 use crate::money::UnitPrice;
 use crate::price::{CacheReadMode, CacheTtl, Residency, SearchContextSize, ServiceTier, TokenKind};
 use crate::row::RowRef;
@@ -22,20 +22,26 @@ use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, Web
 )]
 pub enum PriceQuery {
     Tokens(Box<TokensQuery>),
-    Image(Header),
-    Speech(Header),
-    Transcription(Header),
-    Ocr(Header),
-    Rerank(Header),
-    Search(Header),
-    VectorStoreSearch(Header),
-    Video(Header),
+    /// A token call on a row the caller passed as an override, which Python prices with `generic_cost_per_token`
+    /// whatever the provider
+    GenericTokens(Box<TokensQuery>),
+    /// A decisions or systemone call, a token call priced off the row's `_decisions` prices
+    Decisions(Box<TokensQuery>),
+    Image(Box<crate::image::ImageQuery>),
+    Speech(Box<crate::speech::SpeechQuery>),
+    Transcription(Box<crate::transcription::TranscriptionQuery>),
+    Ocr(Box<crate::ocr::OcrQuery>),
+    Rerank(Box<crate::rerank::RerankQuery>),
+    Search(Box<crate::search::SearchQuery>),
+    VectorStoreSearch(Box<crate::vector_store::VectorStoreSearchQuery>),
+    AssistantTools(Box<crate::assistant_tools::AssistantToolsQuery>),
+    Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
-    Session(Header),
-    BatchLine(Header),
-    Guardrail(Header),
-    A2a(Header),
-    Mcp(Header),
+    Session(Box<crate::session::SessionQuery>),
+    BatchLine(Box<TokensQuery>),
+    Guardrail(Box<crate::guardrail::GuardrailQuery>),
+    A2a(Box<crate::tools::A2aQuery>),
+    Mcp(Box<crate::tools::McpQuery>),
 }
 
 /// The kind of a query, named in `Unpriced::NotPorted`
@@ -43,6 +49,8 @@ pub enum PriceQuery {
 pub enum Kind {
     #[strum(serialize = "tokens")]
     Tokens,
+    #[strum(serialize = "decisions")]
+    Decisions,
     #[strum(serialize = "image")]
     Image,
     #[strum(serialize = "speech")]
@@ -57,6 +65,8 @@ pub enum Kind {
     Search,
     #[strum(serialize = "vector_store_search")]
     VectorStoreSearch,
+    #[strum(serialize = "assistant_tools")]
+    AssistantTools,
     #[strum(serialize = "video")]
     Video,
     #[strum(serialize = "session")]
@@ -149,15 +159,49 @@ pub struct FlatRates {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct Basis {
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "named::service_tier")
+    )]
     pub service_tier: ServiceTier,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "named::data_residency")
+    )]
     pub data_residency: Option<DataResidency>,
     /// The Vertex AI location that served the call
     #[cfg_attr(feature = "serde", serde(default))]
     pub vertex_location: Option<Box<str>>,
+    /// OpenAI background `completion_window` as the request wrote it, which only the OpenAI rule and a
+    /// caller-given row read
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub completion_window: Option<Box<str>>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
+}
+
+/// The tier and residency of a call as the caller wrote them, in any case, read the way Python's uplift helpers do
+#[cfg(feature = "serde")]
+mod named {
+    use serde::{Deserialize, Deserializer};
+
+    use super::DataResidency;
+    use crate::candidates::{data_residency_named, service_tier_named};
+    use crate::price::ServiceTier;
+
+    pub(super) fn service_tier<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ServiceTier, D::Error> {
+        let written = Option::<String>::deserialize(deserializer)?;
+        Ok(service_tier_named(written.as_deref()))
+    }
+
+    pub(super) fn data_residency<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DataResidency>, D::Error> {
+        let written = Option::<String>::deserialize(deserializer)?;
+        Ok(data_residency_named(written.as_deref()))
+    }
 }
 
 /// `data_residency`, lowercased by the caller
@@ -211,6 +255,17 @@ pub struct TokensQuery {
     /// The model the client asked for, which decides the Azure AI Model Router fee
     #[cfg_attr(feature = "serde", serde(default))]
     pub requested_model: Option<Box<str>>,
+    /// Asks for the Azure AI Model Router fee in the prompt cost, as the public `cost_per_token` returns it.
+    /// `completion_cost` leaves it out, since it adds the fee as an additional cost
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub model_router_fee: Option<ModelRouterFee>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct ModelRouterFee {
+    /// The model the client asked for, a Model Router name when the call was routed
+    pub request_model: Option<Box<str>>,
 }
 
 /// Billed quantities of a token call, with the overlap between cached and per-modality counts already removed
@@ -226,15 +281,39 @@ pub struct TokenUsage {
     /// Completion tokens, reasoning excluded
     pub output: Modalities,
     pub reasoning: u64,
+    /// `usage.total_tokens`, which tells xAI whether the completion count already holds the reasoning tokens
+    pub total_tokens: Option<u64>,
+    /// `usage.completion_tokens` as reported, which the xAI, Perplexity, and DashScope rules bill whatever the
+    /// details beside it add up to
+    pub completion_tokens: Option<u64>,
+    /// Perplexity citation tokens
+    pub citation: u64,
     pub input_characters: u64,
     pub input_images: u64,
     pub input_audio_seconds: f64,
     pub input_video_seconds: f64,
     pub queries: u64,
+    /// `None` when the host did not count them, which leaves a Vertex AI model billed by character to Python
+    pub vertex_characters: Option<VertexCharacters>,
+    /// The songs a Gemini response carries, which the host counts off the response
+    pub generated_songs: u64,
     /// `server_tool_use.web_search_requests` when the usage reports it, zero included
     pub web_search: Option<WebSearchUse>,
     pub speed: Option<Speed>,
     pub inference_geo: Option<InferenceGeo>,
+}
+
+/// Characters of the formatted prompt and of the response text, which Vertex AI bills a model `cost_router` does
+/// not price by token by. A side the host has no count for bills by token
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct VertexCharacters {
+    pub prompt: Option<f64>,
+    pub completion: Option<f64>,
+    /// `usage.completion_tokens` as reported, which the rule bills past 128k tokens
+    pub completion_tokens: u64,
+    /// A deployment's own row bills by character whatever the model is named
+    pub any_model: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,9 +354,32 @@ pub struct WebSearchUse {
 }
 
 impl PriceQuery {
+    pub fn header(&self) -> &Header {
+        match self {
+            Self::Tokens(query)
+            | Self::GenericTokens(query)
+            | Self::Decisions(query)
+            | Self::BatchLine(query) => &query.header,
+            Self::Image(query) => &query.header,
+            Self::Speech(query) => &query.header,
+            Self::Transcription(query) => &query.header,
+            Self::Ocr(query) => &query.header,
+            Self::Rerank(query) => &query.header,
+            Self::Search(query) => &query.header,
+            Self::VectorStoreSearch(query) => &query.header,
+            Self::AssistantTools(query) => &query.header,
+            Self::Video(query) => &query.header,
+            Self::Session(query) => &query.header,
+            Self::Guardrail(query) => &query.header,
+            Self::A2a(query) => &query.header,
+            Self::Mcp(query) => &query.header,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
-            Self::Tokens(_) => Kind::Tokens,
+            Self::Tokens(_) | Self::GenericTokens(_) => Kind::Tokens,
+            Self::Decisions(_) => Kind::Decisions,
             Self::Image(_) => Kind::Image,
             Self::Speech(_) => Kind::Speech,
             Self::Transcription(_) => Kind::Transcription,
@@ -285,6 +387,7 @@ impl PriceQuery {
             Self::Rerank(_) => Kind::Rerank,
             Self::Search(_) => Kind::Search,
             Self::VectorStoreSearch(_) => Kind::VectorStoreSearch,
+            Self::AssistantTools(_) => Kind::AssistantTools,
             Self::Video(_) => Kind::Video,
             Self::Session(_) => Kind::Session,
             Self::BatchLine(_) => Kind::BatchLine,
@@ -303,6 +406,12 @@ impl Basis {
             DataResidency::Us => Some(Residency::Us),
             DataResidency::Fedramp => None,
         }
+    }
+
+    pub fn window(&self) -> Option<CompletionWindow> {
+        self.completion_window
+            .as_deref()
+            .and_then(CompletionWindow::named)
     }
 
     pub fn fedramp(&self) -> bool {
@@ -362,7 +471,7 @@ impl TokenUsage {
                 .collect(),
                 output: nonzero(self.output.by_kind()),
                 reasoning: self.reasoning,
-                citation: 0,
+                citation: self.citation,
             },
             characters: Characters {
                 prompt: self.input_characters,
@@ -404,6 +513,12 @@ impl TokenUsage {
     /// Completion tokens, reasoning included
     pub fn completion_total(&self) -> u64 {
         self.output.total() + self.reasoning
+    }
+
+    /// The completion count the usage reported, or the sum of its parts when the caller sent none
+    pub fn reported_completion(&self) -> u64 {
+        self.completion_tokens
+            .unwrap_or_else(|| self.completion_total())
     }
 }
 
@@ -455,6 +570,7 @@ mod tests {
             service_tier: ServiceTier::Standard,
             data_residency: None,
             vertex_location: location.map(Into::into),
+            completion_window: None,
             at: jiff::Timestamp::UNIX_EPOCH,
         };
         assert_eq!(basis.non_global_endpoint(), expected);

@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from litellm.cost.image.providers.bedrock import cost_calculator
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.image_generation.amazon_stability1_transformation import (
     AmazonStabilityConfig,
@@ -12,6 +12,18 @@ from litellm.llms.bedrock.image_generation.amazon_stability3_transformation impo
 )
 from litellm.llms.bedrock.image_generation.image_handler import BedrockImageGeneration
 from litellm.types.utils import ImageObject, ImageResponse
+
+
+def cost_calculator(
+    model: str, image_response: ImageResponse, size: str | None = None, optional_params: dict[str, object] | None = None
+) -> float:
+    return CostCalculatorUtils.route_image_generation_cost_calculator(
+        model=model,
+        completion_response=image_response,
+        custom_llm_provider="bedrock",
+        size=size,
+        optional_params=optional_params,
+    )
 
 
 @pytest.fixture

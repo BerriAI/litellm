@@ -102,6 +102,34 @@ pub(super) fn price<S: RowSource>(
     apply_adjustments(source, query, candidate, receipt).into()
 }
 
+/// `custom_cost_per_token` on the counts a caller passes to `cost_per_token`, which need not be whole. Returns the
+/// input and output cost. `prompt_tokens` includes the cache reads and writes
+pub fn flat_token_cost(rates: &FlatAmounts, counts: FlatCounts) -> (f64, f64) {
+    let uncached = counts.prompt_tokens - counts.cached_tokens - counts.cache_creation_tokens;
+    let uncached = if uncached < 0.0 { 0.0 } else { uncached };
+    let input = uncached * rates.input
+        + counts.cached_tokens * rates.cache_read.unwrap_or(rates.input)
+        + counts.cache_creation_tokens * rates.cache_write.unwrap_or(rates.input);
+    (input, counts.completion_tokens * rates.output)
+}
+
+/// The caller's per-token rates as written, signed and unchecked, as Python multiplies them
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatAmounts {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlatCounts {
+    pub prompt_tokens: f64,
+    pub completion_tokens: f64,
+    pub cached_tokens: f64,
+    pub cache_creation_tokens: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -153,5 +181,43 @@ mod tests {
         assert_eq!((receipt.prompt.get(), receipt.completion.get()), expected);
         assert_eq!(receipt.total, expected.0 + expected.1);
         assert_eq!(receipt.breakdown.reasoning, 15.0);
+    }
+
+    const WRITTEN: FlatAmounts = FlatAmounts {
+        input: 1.0,
+        output: 2.0,
+        cache_read: None,
+        cache_write: None,
+    };
+    const COUNTED: FlatCounts = FlatCounts {
+        prompt_tokens: 100.0,
+        completion_tokens: 10.0,
+        cached_tokens: 30.0,
+        cache_creation_tokens: 20.0,
+    };
+
+    #[rstest]
+    #[case::missing_cache_rates_are_the_input_rate(WRITTEN, COUNTED, (100.0, 20.0))]
+    #[case::cache_rates_bill_their_tokens(
+        FlatAmounts { cache_read: Some(0.5), cache_write: Some(4.0), ..WRITTEN },
+        COUNTED,
+        (145.0, 20.0)
+    )]
+    #[case::cache_tokens_beyond_the_prompt_leave_no_uncached_input(
+        WRITTEN,
+        FlatCounts { prompt_tokens: 10.0, ..COUNTED },
+        (50.0, 20.0)
+    )]
+    #[case::a_fractional_count_bills_its_fraction(
+        WRITTEN,
+        FlatCounts { prompt_tokens: 0.5, completion_tokens: 0.25, ..FlatCounts::default() },
+        (0.5, 0.5)
+    )]
+    fn flat_rates_bill_the_counts_a_caller_passes(
+        #[case] rates: FlatAmounts,
+        #[case] counts: FlatCounts,
+        #[case] expected: (f64, f64),
+    ) {
+        assert_eq!(flat_token_cost(&rates, counts), expected);
     }
 }

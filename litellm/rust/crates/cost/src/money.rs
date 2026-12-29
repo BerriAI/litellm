@@ -19,6 +19,8 @@ pub struct Multiplier(f64);
 pub struct DiscountMultiplier(f64);
 
 impl UnitPrice {
+    pub const FREE: Self = Self(0.0);
+
     pub fn new(usd_per_unit: f64) -> Option<Self> {
         (usd_per_unit.is_finite() && usd_per_unit >= 0.0).then_some(Self(usd_per_unit))
     }
@@ -34,6 +36,11 @@ impl UnitPrice {
 }
 
 impl Usd {
+    /// This amount billed `count` times over
+    pub(crate) fn times(self, count: u64) -> Self {
+        Self(self.0 * count as f64)
+    }
+
     pub const ZERO: Self = Self(0.0);
 
     pub fn new(amount: f64) -> Option<Self> {
@@ -76,6 +83,7 @@ impl Mul<Quantity> for UnitPrice {
         match quantity {
             Quantity::Count(units) => Usd(self.0 * units as f64),
             Quantity::Duration(duration) => Usd(self.0 * duration.as_secs_f64()),
+            Quantity::Fraction(units) => Usd(self.0 * units),
         }
     }
 }
@@ -101,6 +109,29 @@ impl Add for Usd {
 
     fn add(self, other: Usd) -> Usd {
         Usd(self.0 + other.0)
+    }
+}
+
+impl Usd {
+    /// Python's `sum()` over floats, which CPython 3.12 and later adds with Neumaier compensation, so the last bit
+    /// can differ from adding left to right. python-compat has the same sum and depends on this crate through
+    /// litellm-host, so it cannot be called from here
+    pub(crate) fn python_sum(amounts: impl Iterator<Item = Usd>) -> Usd {
+        let (total, compensation) =
+            amounts.fold((0.0_f64, 0.0_f64), |(total, compensation), Usd(amount)| {
+                let next = total + amount;
+                let lost = if total.abs() >= amount.abs() {
+                    (total - next) + amount
+                } else {
+                    (amount - next) + total
+                };
+                (next, compensation + lost)
+            });
+        if compensation != 0.0 && compensation.is_finite() {
+            Usd(total + compensation)
+        } else {
+            Usd(total)
+        }
     }
 }
 

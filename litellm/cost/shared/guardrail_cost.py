@@ -12,6 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     redact_nested_match_and_regex_keys,  # pyright: ignore[reportUnknownVariableType]  # signature uses bare dict
 )
+from litellm.rust_bridge._rust import azure_prompt_shield_cost
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CostBreakdown, GuardrailStatus, StandardLoggingGuardrailInformation
@@ -65,20 +66,17 @@ def billed_guardrail_cost_by_unit(raw: object) -> Mapping[str, float | None] | N
     return None if entry.guardrail_cost_in_spend is False else entry.guardrail_cost_by_unit
 
 
-def _bedrock_guardrail_pricing(aws_region_name: str | None) -> GuardrailPricing | None:
+def _bedrock_guardrail_pricing(aws_region_name: str | None) -> tuple[str, GuardrailPricing] | None:
+    """The cost map key that prices a Bedrock guardrail in the region, and its entry."""
     regional_key: Final = f"bedrock/{aws_region_name}/guardrails" if aws_region_name else None
     for key in (regional_key, BEDROCK_GUARDRAIL_PRICING_KEY):
         if key is None or key not in litellm.model_cost:
             continue
         try:
-            return GuardrailPricing.model_validate(litellm.model_cost[key])
+            return key, GuardrailPricing.model_validate(litellm.model_cost[key])
         except ValidationError as e:
             verbose_logger.warning("Ignoring malformed guardrail pricing entry %s: %s", key, e)
     return None
-
-
-def _priced_units(units: int, price_per_unit: float | None) -> float | None:
-    return None if price_per_unit is None else units * price_per_unit
 
 
 def bedrock_guardrail_cost_by_unit(
@@ -86,23 +84,23 @@ def bedrock_guardrail_cost_by_unit(
 ) -> Mapping[str, float | None] | None:
     """USD per counter, keyed like ``usage_units``; None when no pricing entry exists,
     and None for a counter the entry has no price for, since only an explicit 0.0 means free."""
-    pricing: Final = _bedrock_guardrail_pricing(aws_region_name)
-    if pricing is None:
+    priced: Final = _bedrock_guardrail_pricing(aws_region_name)
+    if priced is None:
         return None
-    return {
-        counter: _priced_units(units, pricing.guardrail_cost_per_unit.get(counter))
-        for counter, units in usage_units.items()
-    }
+    pricing_key, pricing = priced
+    from litellm.cost.shared.rust_routes import (  # noqa: PLC0415  # litellm.utils imports this module
+        rust_guardrail_cost_by_unit,
+    )
+
+    return rust_guardrail_cost_by_unit(
+        pricing_key, usage_units, {"guardrail_cost_per_unit": dict(pricing.guardrail_cost_per_unit)}
+    )
 
 
 def guardrail_cost_total(cost_by_unit: Mapping[str, float | None] | None) -> float:
     """The scalar the spend path bills: unknown-priced counters count as 0 here, the
     rollup keeps them unknown."""
     return sum(cost for cost in cost_by_unit.values() if cost is not None) if cost_by_unit is not None else 0.0
-
-
-def bedrock_guardrail_cost(usage_units: Mapping[str, int], aws_region_name: str | None) -> float:
-    return guardrail_cost_total(bedrock_guardrail_cost_by_unit(usage_units, aws_region_name))
 
 
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -287,11 +285,9 @@ def azure_prompt_shield_guardrail_cost(
     Returns 0.0 on the free tier, ``text_records * price / 1000`` when a price is
     configured, and None when pricing is not configured (usage-only tracking).
     """
-    if cost_tier == "free":
-        return 0.0
-    if price_per_1000_text_records is None:
-        return None
-    return usage_units.get(AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0) * price_per_1000_text_records / 1000.0
+    return azure_prompt_shield_cost(
+        usage_units.get(AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0), cost_tier, price_per_1000_text_records
+    )
 
 
 def _billable_entry_cost(entry: GuardrailCostEntry) -> float:

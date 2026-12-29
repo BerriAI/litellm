@@ -54,29 +54,6 @@ def get_regional_uplift_multiplier(model_info: ModelInfo, data_residency: str | 
 _get_regional_uplift_multiplier = get_regional_uplift_multiplier
 
 
-def get_fedramp_uplift_multiplier(model_info: ModelInfo, data_residency: str | None) -> float:
-    """
-    Resolve the per-model uplift multiplier for the OpenAI FedRAMP endpoint.
-
-    OpenAI applies a flat percentage uplift (e.g. +10%) on all token costs for
-    requests served from gov.api.openai.com. The multiplier is stored on the
-    model entry as ``fedramp_uplift_multiplier`` (e.g. 1.10).
-
-    Returns 1.0 (no uplift) unless ``data_residency`` is ``"fedramp"`` and the
-    model has a multiplier configured.
-    """
-    if data_residency is None or data_residency.lower() != DataResidency.FEDRAMP.value:
-        return 1.0
-    multiplier: Final = model_info.get("fedramp_uplift_multiplier")
-    if multiplier is None:
-        return 1.0
-    try:
-        return float(multiplier)
-    except (TypeError, ValueError):
-        verbose_logger.exception("Invalid fedramp_uplift_multiplier for model; defaulting to 1.0")
-        return 1.0
-
-
 def get_vertex_regional_endpoint_uplift(model_info: Mapping[str, object], vertex_location: str | None) -> float:
     """
     Resolve the per-model uplift multiplier for Vertex AI non-global (regional and

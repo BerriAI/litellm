@@ -47,10 +47,23 @@ pub enum OutputUnit {
     ReasoningToken,
     Character,
     Image(Option<ImageSize>),
+    /// One image at a resolution tier, `provider_specific_entry.runwayml_image.output_cost_per_image_720p`
+    ImageAt(Resolution),
+    /// One image of a size tier listed under `provider_specific_entry.volcengine_image`, where `layer` is the
+    /// `layer_output_cost_per_image_<size>` price of a layer decomposition
+    EntryImage {
+        size: ImageSize,
+        layer: bool,
+    },
     Pixel,
     Second(Option<Resolution>),
     VideoSecond,
     Video,
+    /// One clip of a listed length and resolution, `output_cost_per_video_clip`
+    VideoClip {
+        seconds: u64,
+        resolution: Resolution,
+    },
     BillableUnit,
 }
 
@@ -81,6 +94,16 @@ pub enum Feature {
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes
     AdditionalResult,
+    /// `vector_store_cost_per_gb_per_day`, Azure Assistants storage
+    VectorStoreGbDay,
+    /// `computer_use_input_cost_per_1k_tokens`, a price per thousand tokens
+    ComputerUseInputKiloToken,
+    /// `computer_use_output_cost_per_1k_tokens`, a price per thousand tokens
+    ComputerUseOutputKiloToken,
+    /// `file_search_cost_per_1k_calls`, which main bills once for a call that searched files
+    FileSearch,
+    /// `file_search_cost_per_gb_per_day`, Azure file search storage
+    FileSearchGbDay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

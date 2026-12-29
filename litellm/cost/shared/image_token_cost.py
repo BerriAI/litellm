@@ -3,9 +3,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm._internal_context import current_billing_time
-from litellm.cost.shared.rate_keys import get_cost_per_unit
-from litellm.cost.shared.token_cost import TokenTypeCostBreakdown, generic_cost_per_token, get_token_type_cost_breakdown
+from litellm.cost.shared.token_cost import TokenTypeCostBreakdown
 from litellm.cost.shared.token_details import token_detail_value
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import CachedTokensDetails
@@ -34,15 +32,6 @@ def prices_tokens(model_info: ModelInfo) -> bool:
     return any(model_info.get(key) is not None for key in _IMAGE_TOKEN_RATE_KEYS)
 
 
-def flat_image_cost(model_info: ModelInfo | None, image_response: ImageResponse) -> float:
-    """The per-image price times the images returned; 0.0 when the table sets no per-image price."""
-    if model_info is None:
-        return 0.0
-    output_cost_per_image: Final = get_cost_per_unit(model_info, "output_cost_per_image", default_value=None) or 0.0
-    num_images: Final = len(image_response.data) if image_response.data else 0
-    return output_cost_per_image * num_images
-
-
 def resolve_image_model_info(model: str, custom_llm_provider: str, model_info: ModelInfo | None) -> ModelInfo:
     """The price table an image cost calculator consults for ``model``.
 
@@ -60,42 +49,6 @@ def resolve_image_model_info(model: str, custom_llm_provider: str, model_info: M
 
 
 ImageTokenCostReporter = Callable[[float, float, TokenTypeCostBreakdown | None], None]
-
-
-def calculate_image_token_cost(
-    model: str,
-    usage: Usage,
-    custom_llm_provider: str,
-    model_info: ModelInfo | None,
-    report_token_cost: ImageTokenCostReporter | None,
-    vertex_location: str | None = None,
-    service_tier: str | None = None,
-) -> float:
-    pricing: Final = (
-        get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
-    )
-    billing_time: Final = current_billing_time()
-    input_cost, output_cost = generic_cost_per_token(
-        model=model,
-        usage=usage,
-        custom_llm_provider=custom_llm_provider,
-        model_info=pricing,
-        vertex_location=vertex_location,
-        service_tier=service_tier,
-        current_time=billing_time,
-    )
-    if report_token_cost is not None:
-        breakdown: Final = get_token_type_cost_breakdown(
-            model=model,
-            usage=usage,
-            custom_llm_provider=custom_llm_provider,
-            model_info=pricing,
-            vertex_location=vertex_location,
-            service_tier=service_tier,
-            current_time=billing_time,
-        )
-        report_token_cost(input_cost, output_cost, breakdown)
-    return input_cost + output_cost
 
 
 def _image_cache_details(
@@ -122,24 +75,11 @@ def _image_cache_details(
     return supplied
 
 
-def calculate_image_response_cost_from_usage(
-    model: str,
-    image_response: ImageResponse,
-    custom_llm_provider: str,
-    model_info: ModelInfo | None = None,
-    vertex_location: str | None = None,
-    service_tier: str | None = None,
-    *,
-    report_token_cost: ImageTokenCostReporter | None = None,
-    infer_full_cache_split: bool = False,
-) -> float | None:
-    """
-    Calculate image generation cost from usage metadata when available.
-
-    Returns:
-        Optional[float]: total cost from token usage, or None when usage metadata
-        is missing/incomplete and caller should fall back to flat per-image pricing.
-    """
+def normalized_image_usage(
+    image_response: ImageResponse, model_info: ModelInfo | None = None, *, infer_full_cache_split: bool = False
+) -> Usage | None:
+    """The token usage an image response is billed on, each count itemized by modality. None when the response
+    reports no usage, or the price table prices no tokens, so the caller falls back to the per-image price."""
     usage: Final = image_response.usage
     if usage is None:
         return None
@@ -214,22 +154,12 @@ def calculate_image_response_cost_from_usage(
         audio_tokens=audio_tokens,
     )
 
-    normalized_usage: Final = Usage(
+    return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         prompt_tokens_details=prompt_tokens_details,
         completion_tokens_details=completion_tokens_details,
-    )
-
-    return calculate_image_token_cost(
-        model=model,
-        usage=normalized_usage,
-        custom_llm_provider=custom_llm_provider,
-        model_info=model_info,
-        vertex_location=vertex_location,
-        service_tier=service_tier,
-        report_token_cost=report_token_cost,
     )
 
 

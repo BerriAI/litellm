@@ -1,6 +1,7 @@
 //! A Rust-priced receipt as Python's logging reads it: the totals and the token-type breakdown Python stores on the
 //! logging object, in Python's field names. Both the pricing bridge and the route hand-off give Python this one object
 
+use litellm_cost::price::Meter;
 use litellm_cost::receipt::{BilledRates, Receipt};
 use pyo3::prelude::*;
 
@@ -28,6 +29,9 @@ pub struct RustReceipt {
     reasoning_cost: f64,
     rates: Option<Py<PyBilledRates>>,
     cache_savings: Option<f64>,
+    /// What each guardrail usage counter the row prices was billed, in the order the guardrail reported them. A
+    /// counter the row has no price for is absent
+    guardrail_unit_costs: Vec<(String, f64)>,
     total: f64,
 }
 
@@ -75,6 +79,14 @@ impl RustReceipt {
             reasoning_cost: receipt.breakdown.reasoning,
             rates,
             cache_savings: receipt.cache_savings,
+            guardrail_unit_costs: receipt
+                .lines
+                .iter()
+                .filter_map(|line| match &line.meter {
+                    Meter::Guardrail(unit) => Some((unit.as_str().to_owned(), line.amount.get())),
+                    _ => None,
+                })
+                .collect(),
             total: receipt.total,
         })
     }

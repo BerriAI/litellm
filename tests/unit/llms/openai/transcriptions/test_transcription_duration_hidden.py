@@ -7,7 +7,6 @@ deserialization" into thinking a plain Transcription is a
 TranscriptionVerbose/Diarized type.
 """
 
-from unittest.mock import patch
 
 import pytest
 
@@ -126,11 +125,9 @@ class TestTranscriptionDurationNotInResponseBody:
 class TestCostCalculatorReadsDurationFromHiddenParams:
     """The cost calculator should read duration from _hidden_params via completion_cost()."""
 
-    @patch(  # test-quality-ok: isolates duration selection from the model pricing table
-        "litellm.cost.shared.audio.cost_per_second"
-    )
-    def test_completion_cost_prefers_provider_usage_duration_over_measured_duration(self, mock_cost_fn):
-        mock_cost_fn.return_value = (0.001, 0.0)
+    def test_completion_cost_prefers_provider_usage_duration_over_measured_duration(self, monkeypatch):
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
         response = TranscriptionResponse(
             text="test",
             usage={"type": "duration", "seconds": 60.0},
@@ -140,15 +137,13 @@ class TestCostCalculatorReadsDurationFromHiddenParams:
             "custom_llm_provider": "openai",
         }
 
-        completion_cost(
+        actual = completion_cost(
             completion_response=response,
             model="gpt-transcribe",
             call_type="atranscription",
         )
 
-        mock_cost_fn.assert_called_once()
-        _, kwargs = mock_cost_fn.call_args
-        assert kwargs["duration"] == 60.0
+        assert actual == pytest.approx(60.0 * litellm.model_cost["gpt-transcribe"]["input_cost_per_second"])
 
     @pytest.mark.parametrize(
         ("model", "provider"),
@@ -181,73 +176,32 @@ class TestCostCalculatorReadsDurationFromHiddenParams:
 
         assert actual == pytest.approx(60.0 * 0.0125)
 
-    @patch("litellm.cost.shared.audio.cost_per_second")
-    def test_completion_cost_uses_hidden_params_duration(self, mock_cost_fn):
-        """
-        completion_cost() should pass the duration from _hidden_params to
-        openai_cost_per_second when calculating transcription costs.
-        """
-        mock_cost_fn.return_value = (0.001, 0.0)
-
+    @pytest.mark.parametrize(
+        ("hidden_duration", "response_duration", "billed_seconds"),
+        [
+            pytest.param(17.5, None, 17.5, id="hidden-params-duration"),
+            pytest.param(None, 42.7, 42.7, id="falls-back-to-response-duration"),
+            pytest.param(None, None, 0.0, id="defaults-to-zero-duration"),
+        ],
+    )
+    def test_completion_cost_bills_the_duration_it_finds(
+        self, monkeypatch, hidden_duration: float | None, response_duration: float | None, billed_seconds: float
+    ):
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
         response = TranscriptionResponse(text="test")
         response._hidden_params = {
-            "audio_transcription_duration": 17.5,
             "model": "whisper-1",
             "custom_llm_provider": "openai",
+            **({"audio_transcription_duration": hidden_duration} if hidden_duration is not None else {}),
         }
+        if response_duration is not None:
+            response.duration = response_duration  # type: ignore
 
-        completion_cost(
+        actual = completion_cost(
             completion_response=response,
             model="whisper-1",
             call_type="atranscription",
         )
 
-        mock_cost_fn.assert_called_once()
-        _, kwargs = mock_cost_fn.call_args
-        assert kwargs["duration"] == 17.5
-
-    @patch("litellm.cost.shared.audio.cost_per_second")
-    def test_completion_cost_falls_back_to_response_duration(self, mock_cost_fn):
-        """
-        When _hidden_params doesn't have duration (e.g. verbose_json response
-        where the provider returned it), fall back to response.duration.
-        """
-        mock_cost_fn.return_value = (0.001, 0.0)
-
-        response = TranscriptionResponse(text="test")
-        response._hidden_params = {
-            "model": "whisper-1",
-            "custom_llm_provider": "openai",
-        }
-        response.duration = 42.7  # type: ignore
-
-        completion_cost(
-            completion_response=response,
-            model="whisper-1",
-            call_type="atranscription",
-        )
-
-        mock_cost_fn.assert_called_once()
-        _, kwargs = mock_cost_fn.call_args
-        assert kwargs["duration"] == 42.7
-
-    @patch("litellm.cost.shared.audio.cost_per_second")
-    def test_completion_cost_defaults_to_zero_duration(self, mock_cost_fn):
-        """When neither hidden params nor response has duration, use 0.0."""
-        mock_cost_fn.return_value = (0.0, 0.0)
-
-        response = TranscriptionResponse(text="test")
-        response._hidden_params = {
-            "model": "whisper-1",
-            "custom_llm_provider": "openai",
-        }
-
-        completion_cost(
-            completion_response=response,
-            model="whisper-1",
-            call_type="atranscription",
-        )
-
-        mock_cost_fn.assert_called_once()
-        _, kwargs = mock_cost_fn.call_args
-        assert kwargs["duration"] == 0.0
+        assert actual == pytest.approx(billed_seconds * litellm.model_cost["whisper-1"]["output_cost_per_second"])

@@ -1,4 +1,4 @@
-from litellm.cost.image.providers.gemini_edit import cost_calculator
+from litellm.cost.image.dispatch import gemini_image_cost as cost_calculator
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 
 from .transformation import GeminiImageEditConfig

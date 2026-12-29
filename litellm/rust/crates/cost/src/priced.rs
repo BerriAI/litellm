@@ -47,10 +47,12 @@ pub struct Line {
 }
 
 /// A billed amount of one meter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quantity {
     Count(u64),
     Duration(Duration),
+    /// A count a provider reports with a fraction, such as OCR credits
+    Fraction(f64),
 }
 
 /// Meters Python bills as one total (video, Replicate, Amazon Transcribe) take a fixed side, chosen in 09
@@ -58,4 +60,21 @@ pub enum Quantity {
 pub enum Side {
     Prompt,
     Completion,
+}
+
+/// A length of time in seconds as the caller measured it. A `Duration` rounds to the nanosecond, which moves the
+/// last bits of the amount a per-second rate bills
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(transparent))]
+pub struct Seconds(pub f64);
+
+impl Seconds {
+    /// The time a rate bills: nothing for a length below zero or one that is not a number
+    pub fn billed(self) -> Quantity {
+        Quantity::Fraction(if self.0.is_finite() {
+            self.0.max(0.0)
+        } else {
+            0.0
+        })
+    }
 }

@@ -91,6 +91,7 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|annotation_cost_per_page|citation_cost_per_token|code_interpreter_cost_per_session",
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
     r"|browser_open_cost_per_request|cost_per_additional_result",
+    r"|file_search_cost_per_1k_calls|file_search_cost_per_gb_per_day",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
 );
 

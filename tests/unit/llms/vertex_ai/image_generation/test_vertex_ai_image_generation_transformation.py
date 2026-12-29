@@ -11,7 +11,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.cost.image.providers.vertex_ai import cost_calculator
+from litellm.cost.image.dispatch import vertex_ai_image_cost as cost_calculator
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -575,7 +575,6 @@ class TestGetVertexAIImageGenerationConfig:
 
 class TestVertexAIImageGenerationIntegration:
     """Integration tests for Vertex AI image generation"""
-
 
     def test_gemini_get_complete_url(self):
         """Test Gemini config URL generation"""

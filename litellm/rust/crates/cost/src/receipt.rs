@@ -113,6 +113,7 @@ impl Receipt {
                 service_tier: crate::price::ServiceTier::default(),
                 data_residency: None,
                 vertex_location: None,
+                completion_window: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
             },
             total,

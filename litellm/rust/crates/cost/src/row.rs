@@ -71,6 +71,10 @@ pub struct RowFacts {
     /// How Python's `float()` read `provider_specific_entry` for the speed and geo uplifts
     pub provider_entry: ProviderEntry,
     pub declared: Declared,
+    /// `provider_specific_entry.volcengine_image.free_input_images`, the input images a call is not billed for
+    pub free_input_images: u64,
+    /// `supported_output_modalities` lists audio and no image, so `output_cost_per_image` is Lyria's price per song
+    pub bills_each_song: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

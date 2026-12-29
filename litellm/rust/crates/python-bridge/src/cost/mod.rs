@@ -5,9 +5,13 @@ mod query;
 mod shared;
 
 pub(crate) use query::{
-    AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, price_query,
+    rates,
 };
-pub(crate) use shared::cost_per_second;
+pub(crate) use shared::{
+    azure_prompt_shield_cost, cost_per_second, cost_per_token_custom_pricing_helper,
+    per_second_pricing_cost_from_info, provider_tool_fee,
+};
 
 use std::time::Duration;
 
