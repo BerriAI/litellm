@@ -224,6 +224,8 @@ def test_only_claude_on_vertex_ai_messages_is_served_by_rust(model: str, target:
         ("minimax", Target.CHAT_COMPLETIONS, Decision.PYTHON),
         ("tencent", Target.MESSAGES, Decision.RUST_REQUIRED),
         ("tencent", Target.CHAT_COMPLETIONS, Decision.PYTHON),
+        ("edenai", Target.MESSAGES, Decision.RUST_REQUIRED),
+        ("edenai", Target.CHAT_COMPLETIONS, Decision.PYTHON),
         ("openai", Target.MESSAGES, Decision.PYTHON),
     ),
 )

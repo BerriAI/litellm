@@ -20,7 +20,7 @@
           "Bearer <api-key>"
         ],
         "content-length": [
-          "262"
+          "247"
         ],
         "content-type": [
           "application/json"
@@ -51,7 +51,6 @@
           }
         },
         "output_config": {
-          "effort": "low",
           "format": {
             "type": "replaced"
           }
