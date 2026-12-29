@@ -227,6 +227,20 @@ def _mcp_gateway_count_refusal(
     )
 
 
+def _runtime_count_refusal(tools: Sequence[Mapping[str, object]] | None) -> ChatCountTranslationError | None:
+    servers: Final = tuple(
+        f"`{tool.get('server_label') or 'unlabeled'}`" for tool in tools or () if _is_hosted_mcp(tool)
+    )
+    if not servers:
+        return None
+    return ChatCountTranslationError(
+        message=(
+            f"LiteLLM cannot count the hosted MCP tool {', '.join(servers)} for this model, since Bedrock's count API "
+            "takes no hosted MCP tools."
+        )
+    )
+
+
 def _has_role(message: Mapping[str, object]) -> bool:
     return isinstance(message.get("role"), str)
 
@@ -410,6 +424,9 @@ class BedrockTokenCounter(BaseTokenCounter):
         if isinstance(sent, ChatCountTranslationError):
             return sent.response(request_model, model_to_use, primary_tokenizer)
         claude: Final = is_mantle_claude_model(resolved_model)
+        runtime_refusal: Final = None if use_mantle or claude else _runtime_count_refusal(sent.tools)
+        if runtime_refusal is not None:
+            return runtime_refusal.response(request_model, model_to_use, primary_tokenizer)
         deployment_config: Final = _deployment_chat_config(litellm_params) if claude else None
         chat_config: Final = deployment_config if isinstance(deployment_config, AnthropicConfig) else None
         converse_config: Final = (

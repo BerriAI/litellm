@@ -2551,3 +2551,75 @@ async def test_a_count_refuses_an_mcp_path_tool_with_a_400_when_the_gateway_cata
     assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
     assert "`deepwiki`" in (result.error_message or "")
     assert bedrock.posted_hosts() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "model_to_use"),
+    (
+        ("bedrock/openai/openai.gpt-oss-120b-1:0", "openai.gpt-oss-120b-1:0"),
+        ("bedrock/qwen3/qwen.qwen3-coder-30b-a3b-v1:0", "qwen.qwen3-coder-30b-a3b-v1:0"),
+        ("bedrock/invoke/meta.llama3-3-70b-instruct-v1:0", "meta.llama3-3-70b-instruct-v1:0"),
+    ),
+    ids=("bedrock_openai", "bedrock_qwen3", "invoke_llama"),
+)
+@pytest.mark.parametrize("drop_params", (True, False), ids=("drop_params", "no_drop_params"))
+async def test_count_refuses_a_hosted_mcp_tool_its_route_forwards_instead_of_sending_bedrock_a_nameless_tool(
+    deployment_model: str, model_to_use: str, drop_params: bool
+) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 31}), mantle=(200, {"input_tokens": 31}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": drop_params}},
+        request_model=model_to_use,
+        tools=[_HOSTED_MCP_TOOL, _WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True} if drop_params else {},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert "`deepwiki`" in (result.error_message or "")
+    assert bedrock.posted_hosts() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (True, False), ids=("drop_params", "no_drop_params"))
+async def test_count_of_a_forced_mcp_tool_choice_without_an_mcp_tool_answers_the_400_inference_raises(
+    drop_params: bool,
+) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    deployment_model: Final = "bedrock/converse/us.amazon.nova-2-lite-v1:0"
+    inference: Final = _Bedrock(runtime=(200, _CONVERSE_REPLY), mantle=(200, _CONVERSE_REPLY))
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(
+            model=deployment_model,
+            messages=MESSAGES,
+            tools=[_WEATHER_TOOL],
+            tool_choice=_FORCED_MCP_CHOICE,
+            max_tokens=8,
+            drop_params=drop_params,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+            **credentials,
+        )
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 31}), mantle=(200, {"input_tokens": 31}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="us.amazon.nova-2-lite-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": drop_params}},
+        request_model="us.amazon.nova-2-lite-v1:0",
+        tools=[_WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"tool_choice": _FORCED_MCP_CHOICE, **({"drop_params": True} if drop_params else {})},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert result.error_message == raised.value.message
+    assert bedrock.posted_hosts() == () and inference.requests == ()
