@@ -697,6 +697,47 @@ async fn a_second_router_cannot_claim_a_probe_another_router_holds(
 }
 
 #[rstest]
+#[case::still_cooling(fixture_clock(), false)]
+#[case::ended(std::sync::Arc::new(|| Duration::from_secs(1_730_000_100)), true)]
+#[tokio::test]
+async fn a_claim_is_refused_while_redis_holds_a_cooldown_this_router_missed(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] now: litellm_redis_store::Clock,
+    #[case] claimed: bool,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let [probing, stale] = [(), ()].map(|()| {
+        std::sync::Arc::new(RouterCooldowns::with_clock(
+            Some(remote(connect(&deployment))),
+            POLICY,
+            now.clone(),
+        ))
+    });
+    let case = &cooldowns()[0];
+    let ttl = Duration::from_secs(60);
+    let models = [case.model_id.to_owned()];
+
+    let held = probing.claim_probe(case.model_id, ttl).await.unwrap();
+    let before = read_active(&stale, &models).await;
+    probing
+        .put(case.model_id, &case.cooldown, ttl)
+        .await
+        .unwrap();
+    probing
+        .release_probe(case.model_id, held.unwrap())
+        .await
+        .unwrap();
+    let throttled = read_active(&stale, &models).await;
+    let token = stale.claim_probe(case.model_id, ttl).await.unwrap();
+
+    let probe_key = format!("deployment:{}:probe", case.model_id);
+    let left: Option<String> = raw.send(commands::get(&probe_key)).await.unwrap();
+    assert_eq!((before.len(), throttled.len()), (0, 0));
+    assert_eq!((token.is_some(), left.is_some()), (claimed, claimed));
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_probe_claim_lapses_after_its_ttl(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,

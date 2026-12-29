@@ -130,7 +130,8 @@ impl RouterCooldowns {
     }
 
     /// The one probe of a deployment whose cooldown ended: the claim's token for the single caller across
-    /// every pod sharing Redis that took it, held until `release_probe` with that token or `ttl`.
+    /// every pod sharing Redis that took it, held until `release_probe` with that token or `ttl`. None also
+    /// when Redis holds a new cooldown, which this router's throttled reads can miss for a second.
     pub async fn claim_probe(&self, model_id: &str, ttl: Duration) -> Result<Option<i64>, Error> {
         let key = keys::probe(model_id);
         let token = (uuid::Uuid::new_v4().as_u128() as i64) & i64::MAX;
@@ -145,7 +146,25 @@ impl RouterCooldowns {
         let claimed = client
             .send(commands::set_nx(&key, token, whole_seconds))
             .await?;
-        Ok(claimed.then_some(token))
+        if !claimed {
+            return Ok(None);
+        }
+        let cooldown = self
+            .cooldowns
+            .get(None, &keys::cooldown(model_id), None)
+            .await?;
+        if let Some(cooldown) = cooldown
+            && self.correct(model_id, &cooldown, self.cooldowns.now())?
+        {
+            if let Err(error) = self.release_probe(model_id, token).await {
+                crate::failure_log::redis_failure!(
+                    &error,
+                    "a refused probe claim was not released and lapses at its ttl"
+                );
+            }
+            return Ok(None);
+        }
+        Ok(Some(token))
     }
 
     /// Frees the claim only while it is still `token`'s, so a claim that expired and was taken again stays.
