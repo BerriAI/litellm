@@ -30,7 +30,6 @@ from litellm.constants import (
     BEDROCK_MAX_POLICY_SIZE,
     STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS,
 )
-from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.aws_partition import (
     contains_bedrock_arn,
     get_aws_dns_suffix,
@@ -141,21 +140,6 @@ class Boto3CredentialsInfo(BedrockRequestTarget):
 
 class BearerRequestTarget(BedrockRequestTarget):
     credentials: None = None
-
-
-def bearer_only_rejection(
-    service_label: str, llm_provider: str, api_key: str | None, optional_params: Mapping[str, object]
-) -> BadRequestError | None:
-    if not api_key or AwsAuthParams.model_validate(optional_params).names_sigv4_identity():
-        return None
-    return BadRequestError(
-        message=(
-            f"{service_label} does not accept a Bedrock API key (api_key). Pass AWS credentials "
-            "such as aws_access_key_id and aws_secret_access_key instead."
-        ),
-        model=None,
-        llm_provider=llm_provider,
-    )
 
 
 def bedrock_bearer_token(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
@@ -1772,6 +1756,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         stream: bool | None = None,
         fake_stream: bool | None = None,
         api_key: str | None = None,
+        supports_bearer_token: bool = True,
     ) -> tuple[dict, bytes | None]:
         """
         Sign a request for Bedrock or Sagemaker
@@ -1780,7 +1765,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             Tuple[dict, Optional[str]]: A tuple containing the headers and the json str body of the request
         """
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_bearer_token: Final = bedrock_bearer_token(api_key, auth_params)
+        aws_bearer_token: Final = bedrock_bearer_token(api_key, auth_params) if supports_bearer_token else None
 
         if aws_bearer_token is not None:
             headers = headers or {}

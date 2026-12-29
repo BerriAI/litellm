@@ -1049,7 +1049,7 @@ class AwsAuthParams(LiteLLMBaseModel):
 
     def names_sigv4_identity(self) -> bool:
         return bool(self.aws_access_key_id and self.aws_secret_access_key) or any(
-            (self.aws_web_identity_token, self.aws_role_name, self.aws_profile_name)
+            (self.aws_role_name, self.aws_profile_name)
         )
 
 

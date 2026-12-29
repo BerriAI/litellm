@@ -518,11 +518,12 @@ async def _search_sync_or_async(is_async: bool, search_kwargs: Mapping[str, obje
     [
         (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
         ({"api_key": "caller-token", **CALLER_AWS_KEYS}, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
-        ({}, "Bearer env-token"),
+        ({}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+        ({"api_key": "caller-token"}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
     ],
-    ids=["call_carries_keys", "call_carries_api_key_and_keys", "call_carries_none"],
+    ids=["call_carries_keys", "call_carries_api_key_and_keys", "call_carries_none", "call_carries_only_an_api_key"],
 )
-async def test_search_signs_with_the_call_s_aws_keys_before_the_env_bearer_token(
+async def test_search_signs_with_aws_keys_and_never_sends_a_bedrock_api_key(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     is_async: bool,
@@ -531,6 +532,8 @@ async def test_search_signs_with_the_call_s_aws_keys_before_the_env_bearer_token
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
     retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
         return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
     )
@@ -545,30 +548,6 @@ async def test_search_signs_with_the_call_s_aws_keys_before_the_env_bearer_token
     await _search_sync_or_async(is_async, search_kwargs)
 
     assert retrieve_route.calls.last.request.headers["authorization"].startswith(expected_authorization)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-async def test_search_with_only_an_api_key_is_refused_without_calling_aws(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
-    retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
-        return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
-    )
-    search_kwargs: Final = {
-        "vector_store_id": "T37J8R4WTM",
-        "query": "vacation policy",
-        "custom_llm_provider": "bedrock",
-        "aws_region_name": "us-east-1",
-        "api_key": "caller-token",
-    }
-
-    with pytest.raises(litellm.BadRequestError, match="does not accept a Bedrock API key"):
-        await _search_sync_or_async(is_async, search_kwargs)
-
-    assert retrieve_route.call_count == 0
 
 
 async def _search_with_filters(respx_mock: respx.MockRouter, filters: object, **kwargs: object) -> respx.Route:

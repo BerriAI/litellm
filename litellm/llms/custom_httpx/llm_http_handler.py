@@ -11318,7 +11318,6 @@ class BaseLLMHTTPHandler:
                 optional_params={**dict(litellm_params), **(params or {})},
                 request_data=request_body,
                 api_base=url,
-                api_key=litellm_params.api_key,
             )
 
             logging_obj.pre_call(
@@ -11509,7 +11508,6 @@ class BaseLLMHTTPHandler:
                 optional_params={**dict(litellm_params), **(params or {})},
                 request_data=request_body,
                 api_base=url,
-                api_key=litellm_params.api_key,
             )
 
             logging_obj.pre_call(
