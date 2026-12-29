@@ -11905,6 +11905,32 @@ def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.Monk
     )
 
 
+def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_sent() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    replies: Final = tuple(
+        {**_upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1}), "model": "claude-haiku-4-5"}
+        for tokens in (10, 200, 3000)
+    )
+    logging_obj: Final = _logging_obj_answered_by(replies[0], False, "opencode")
+    logging_obj.model = "claude-haiku-4-5"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for reply in replies:
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(
+            200, json=reply, request=httpx.Request("POST", "https://upstream.test/v1/messages")
+        )
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    price: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="opencode")
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [tokens * price["input_cost_per_token"] + price["output_cost_per_token"] for tokens in (10, 200, 3000)]
+    )
+
+
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
     from litellm.utils import _schedule_async_success_logging
 

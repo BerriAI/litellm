@@ -431,6 +431,7 @@ class _ServedReply(NamedTuple):
     route_cost: float | None
     breakdown: CostBreakdown | None
     bridged: ModelResponse | None
+    httpx_response: object
     cache_hit: bool
 
 
@@ -4430,6 +4431,7 @@ class Logging(LiteLLMLoggingBaseClass):
             route_cost=self._route_priced_cost,
             breakdown=self.cost_breakdown,
             bridged=self.bridged_model_response,
+            httpx_response=self._model_call_details_view.get("httpx_response"),
             cache_hit=self._model_call_details_view.get("cache_hit") is True,
         )
 
@@ -4454,6 +4456,8 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
+        if discarded.httpx_response is not None:
+            self.model_call_details["httpx_response"] = discarded.httpx_response
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
             price: Final = self._price_without_recording(
