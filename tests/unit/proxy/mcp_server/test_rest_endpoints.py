@@ -5354,3 +5354,59 @@ async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_o
     )
     assert "zqmarker" not in caplog.text
     assert "Could not list tools of MCP server failing for management: upstream_error" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("upstream", "tool_name", "expected_status", "expected_detail"),
+    [
+        pytest.param(
+            ProfileUpstream(),
+            "no-such-tool",
+            404,
+            {"error": "tool_not_found", "message": "Tool no-such-tool not found"},
+            id="the-upstream-does-not-list-it",
+        ),
+        pytest.param(
+            ProfileUpstream(fails_with=503),
+            "no-such-tool",
+            500,
+            {
+                "error": "internal_server_error",
+                "message": "An unexpected error occurred: Tool no-such-tool not found",
+            },
+            id="the-upstream-cannot-list",
+        ),
+        pytest.param(
+            ProfileUpstream(),
+            "github-sync",
+            500,
+            {
+                "error": "internal_server_error",
+                "message": "An unexpected error occurred: Tool github-sync not found",
+            },
+            id="only-the-server-its-name-starts-with-was-listed",
+        ),
+    ],
+)
+async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_listed_its_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    upstream: ProfileUpstream,
+    tool_name: str,
+    expected_status: int,
+    expected_detail: dict[str, str],
+) -> None:
+    manager: Final = profile_manager(plain_server(), upstream, warm=False)
+    github: Final = plain_server().model_copy(
+        update={"server_id": "github", "name": "github", "alias": "github", "url": "https://github.example.com/mcp"}
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": github}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    route: Final = ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": tool_name})
+
+    response: Final = await _rest(stored_caller_granted(None), route)
+
+    assert (response.status_code, response.json()) == (expected_status, {"detail": expected_detail})
+    assert upstream.authorizations("tools/call") == ()

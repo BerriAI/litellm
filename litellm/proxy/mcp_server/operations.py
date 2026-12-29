@@ -110,6 +110,7 @@ from litellm.proxy.mcp_server.contracts import (
 )
 from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 from litellm.proxy.mcp_server.exceptions import (
+    MCPToolNotFoundError,
     MCPToolResultError,
     MCPUpstreamAuthError,
 )
@@ -2327,6 +2328,16 @@ def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: Serve
         response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
 
 
+def _guardrails_for_listed_call(server_name: str, tool_name: str, listing: ServerOutcome | None) -> tuple[str, ...]:
+    """A failed listing cannot prove the tool is missing, so only a successful one reports it as not found."""
+    try:
+        return global_mcp_server_manager.guardrails_for_tool_call(server_name, tool_name)
+    except ValueError as e:
+        if isinstance(listing, ServerListOk):
+            raise MCPToolNotFoundError(str(e)) from e
+        raise
+
+
 async def execute_mcp_tool(
     name: str,
     arguments: Mapping[str, object],
@@ -2598,7 +2609,13 @@ async def _execute_mcp_tool(
     local_tool: Final = global_mcp_tool_registry.get_tool(name)
     checked_server: Final = mcp_server or _server_named(allowed_mcp_servers, server_name)
     call_guardrails: Final = (
-        global_mcp_server_manager.guardrails_for_tool_call(server_name, original_tool_name)
+        _guardrails_for_listed_call(
+            server_name,
+            original_tool_name,
+            first_call_outcome
+            if first_call_target is not None and first_call_target.server_id == mcp_server.server_id
+            else None,
+        )
         if mcp_server and not local_tool
         else tuple(checked_server.guardrails or ())
         if checked_server is not None

@@ -196,6 +196,10 @@ class MCPToolResultError(Exception):
         self.answered_to_model: Final = answered_to_model
 
 
+class MCPToolNotFoundError(ValueError):
+    """The upstream listed its tools and the called one is not among them."""
+
+
 class MCPServerListError(Exception):
     """Carrier for a classified per-server listing fault (``faults.list_outcomes.ServerListFault``).
 

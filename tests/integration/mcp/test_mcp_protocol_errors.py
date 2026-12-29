@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 from integration._support.client import Gateway
-from integration._support.mcp import McpCaller, McpPeer, call_tool, register_mcp, tool_names
+from integration._support.mcp import McpCaller, McpPeer, call_tool, mcp_peer, register_mcp, tool_calls, tool_names
 from integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -105,6 +105,30 @@ def test_jsonrpc_error_and_malformed_tool_result_remain_errors(gateway: Gateway)
             control: Final = call_tool(gateway, key, identity, names["add"], {"a": 3, "b": 5})
             assert control.status_code == 200 and control.json()["isError"] is False, control.text
             assert control.json()["content"][0]["text"] == "8"
+
+
+def test_rest_call_naming_an_unknown_tool_answers_404_and_never_reaches_the_server(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, "unknown" + uuid.uuid4().hex[:8])
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        refused: Final = call_tool(gateway, key, identity, "no-such-tool", {})
+        assert (refused.status_code, refused.json()) == (
+            404,
+            {"detail": {"error": "tool_not_found", "message": "Tool no-such-tool not found"}},
+        ), refused.text
+        assert tool_calls(peer.drain()) == ()
+        known: Final = call_tool(gateway, key, identity, "add", {"a": 3, "b": 5})
+        assert known.status_code == 200 and known.json()["content"][0]["text"] == "8", known.text
+
+
+def test_rest_call_to_a_server_that_cannot_list_its_tools_stays_a_server_error(gateway: Gateway) -> None:
+    with wire_server(lambda _: Reply(status=503)) as upstream, gateway.scenario() as scenario:
+        identity: Final = register_mcp(
+            scenario, McpPeer(upstream.url + "/mcp", queue.Queue()), "down" + uuid.uuid4().hex[:8]
+        )
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        failed: Final = call_tool(gateway, key, identity, "add", {"a": 3, "b": 5})
+        assert failed.status_code == 500 and failed.json()["detail"]["error"] == "internal_server_error", failed.text
 
 
 def test_upstream_url_elicitation_required_reaches_mcp_client_as_jsonrpc_error(gateway: Gateway) -> None:

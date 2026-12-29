@@ -50,6 +50,7 @@ from litellm.proxy.mcp_server.exceptions import (
     MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
+    MCPToolNotFoundError,
     MCPUpstreamAuthError,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
@@ -1409,28 +1410,31 @@ if MCP_AVAILABLE:
             else None
         )
         tool_start_time: Final = datetime.now()
-        executed: Final = await execute_mcp_tool(
-            name=tool_name,
-            arguments=TypeAdapter(dict[str, object]).validate_python(tool_arguments),
-            allowed_mcp_servers=list(allowed_mcp_servers),
-            start_time=tool_start_time,
-            user_api_key_auth=TypeAdapter(UserAPIKeyAuth | None).validate_python(
-                execution_data.get("user_api_key_auth")
-            ),
-            mcp_auth_header=TypeAdapter(str | None).validate_python(execution_data.get("mcp_auth_header")),
-            mcp_server_auth_headers=TypeAdapter(dict[str, dict[str, str]] | None).validate_python(
-                execution_data.get("mcp_server_auth_headers")
-            ),
-            oauth2_headers=user_oauth_extra_headers or caller_oauth2_headers,
-            raw_headers=TypeAdapter(dict[str, str] | None).validate_python(execution_data.get("raw_headers")),
-            client_ip=IPAddressUtils.get_mcp_client_ip(request),
-            litellm_logging_obj=logging_obj,
-            guardrail_context=MCPRequestContext.resolve_guardrail_context(execution_data),
-            requested_server_id=canonical_server_id,
-            incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, user_api_key_dict),
-            guardrail_auth=guardrail_auth,
-            flatten_url_elicitation=True,
-        )
+        try:
+            executed: Final = await execute_mcp_tool(
+                name=tool_name,
+                arguments=TypeAdapter(dict[str, object]).validate_python(tool_arguments),
+                allowed_mcp_servers=list(allowed_mcp_servers),
+                start_time=tool_start_time,
+                user_api_key_auth=TypeAdapter(UserAPIKeyAuth | None).validate_python(
+                    execution_data.get("user_api_key_auth")
+                ),
+                mcp_auth_header=TypeAdapter(str | None).validate_python(execution_data.get("mcp_auth_header")),
+                mcp_server_auth_headers=TypeAdapter(dict[str, dict[str, str]] | None).validate_python(
+                    execution_data.get("mcp_server_auth_headers")
+                ),
+                oauth2_headers=user_oauth_extra_headers or caller_oauth2_headers,
+                raw_headers=TypeAdapter(dict[str, str] | None).validate_python(execution_data.get("raw_headers")),
+                client_ip=IPAddressUtils.get_mcp_client_ip(request),
+                litellm_logging_obj=logging_obj,
+                guardrail_context=MCPRequestContext.resolve_guardrail_context(execution_data),
+                requested_server_id=canonical_server_id,
+                incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, user_api_key_dict),
+                guardrail_auth=guardrail_auth,
+                flatten_url_elicitation=True,
+            )
+        except MCPToolNotFoundError as e:
+            raise HTTPException(status_code=404, detail={"error": "tool_not_found", "message": str(e)}) from e
         return executed, tool_start_time
 
     async def _rest_tool_call_server_and_auth(
