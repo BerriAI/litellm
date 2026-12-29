@@ -5356,6 +5356,12 @@ async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_o
     assert "Could not list tools of MCP server failing for management: upstream_error" in caplog.text
 
 
+def _github_server() -> MCPServer:
+    return plain_server().model_copy(
+        update={"server_id": "github", "name": "github", "alias": "github", "url": "https://github.example.com/mcp"}
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
 @pytest.mark.parametrize(
@@ -5398,10 +5404,7 @@ async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_liste
     expected_detail: dict[str, str],
 ) -> None:
     manager: Final = profile_manager(plain_server(), upstream, warm=False)
-    github: Final = plain_server().model_copy(
-        update={"server_id": "github", "name": "github", "alias": "github", "url": "https://github.example.com/mcp"}
-    )
-    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": github}
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": _github_server()}
     install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
     route: Final = ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": tool_name})
@@ -5432,7 +5435,10 @@ async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_publ
     monkeypatch: pytest.MonkeyPatch, server_fields: dict[str, object], expected: tuple[int, str]
 ) -> None:
     server: Final = plain_server().model_copy(update=server_fields)
-    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream(), warm=False))
+    manager: Final = profile_manager(server, ProfileUpstream(), warm=False)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": _github_server()}
+    manager.tool_name_to_mcp_server_name_mapping = {"search": "github", "github-search": "github"}
+    install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
 
     response: Final = await _rest(
@@ -5440,3 +5446,24 @@ async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_publ
     )
 
     assert (response.status_code, response.json()["detail"]["error"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_an_unknown_tool_stays_a_server_error_when_the_grants_cannot_be_read_again_to_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), ProfileUpstream(), warm=False))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        mcp_operations, "_get_allowed_mcp_servers", AsyncMock(side_effect=HTTPException(503, "database unavailable"))
+    )
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
+    )
+
+    assert (response.status_code, response.json()["detail"]) == (
+        500,
+        {"error": "internal_server_error", "message": "An unexpected error occurred: Tool getpet not found"},
+    )
