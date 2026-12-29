@@ -2140,7 +2140,7 @@
         "embeddings": false,
         "image_generations": false,
         "image_edits": false,
-        "audio_transcriptions": false,
+        "audio_transcriptions": true,
         "audio_speech": true,
         "rerank": false,
         "ocr": false,
@@ -5874,7 +5874,7 @@
         "batches": false,
         "messages": true,
         "interactions": true,
-        "systemone": false,
+        "systemone": true,
         "a2a": true,
         "generateContent": true
       }

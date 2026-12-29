@@ -46,6 +46,7 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.event_loop_lag import start_event_loop_lag_sampler
 from litellm.integrations.prometheus_helpers.metrics_export_mode import (
     DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
     metrics_export_mode,
@@ -1329,6 +1330,12 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_deployment_cooled_down"),
             )
 
+            self.litellm_deployment_pod_cooled_down = self._counter_factory(
+                "litellm_deployment_pod_cooled_down",
+                "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
+                labelnames=self.get_labels_for_metric("litellm_deployment_pod_cooled_down"),
+            )
+
             self.litellm_deployment_success_responses = self._counter_factory(
                 name="litellm_deployment_success_responses",
                 documentation="LLM Deployment Analytics - Total number of successful LLM API calls via litellm",
@@ -1568,6 +1575,8 @@ class PrometheusLogger(CustomLogger):
                 documentation="Total spend on MCP tool calls, segmented by tool and server name",
                 labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_spend_metric"),
             )
+
+            self._event_loop_lag_sampler: Final = start_event_loop_lag_sampler(self._gauge_factory)
 
         except Exception as e:
             print_verbose(f"Got exception on init prometheus client {e}")
@@ -1876,6 +1885,8 @@ class PrometheusLogger(CustomLogger):
         return metric_name in self.enabled_metrics
 
     async def async_close_proxy(self) -> None:
+        if self._event_loop_lag_sampler is not None:
+            self._event_loop_lag_sampler.cancel()
         if self.otlp_metrics_pusher is not None:
             await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 
@@ -4848,6 +4859,26 @@ class PrometheusLogger(CustomLogger):
             ),
         )
         self.litellm_deployment_cooled_down.labels(**_labels).inc()
+
+    def increment_deployment_pod_cooled_down(
+        self,
+        litellm_model_name: str,
+        model_id: str,
+        api_base: str,
+        api_provider: str,
+        exception_status: str,
+    ) -> None:
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_pod_cooled_down"),
+            enum_values=UserAPIKeyLabelValues(
+                litellm_model_name=litellm_model_name,
+                model_id=model_id,
+                api_base=api_base,
+                api_provider=api_provider,
+                exception_status=exception_status,
+            ),
+        )
+        self.litellm_deployment_pod_cooled_down.labels(**labels).inc()
 
     def set_dynamic_limiter_share(
         self,

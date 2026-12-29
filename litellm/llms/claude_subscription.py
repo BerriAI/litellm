@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from litellm._version import version as litellm_version
 from litellm.exceptions import (
     AuthenticationError,
     BadRequestError,
@@ -22,14 +23,17 @@ from litellm.exceptions import (
 )
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import claude_code_billing_header_text
 from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
 from litellm.types.completion import CompletionDispatchContext
-from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, AnthropicSystemMessageContent
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse, Usage
 
 PROVIDER: Final = "anthropic"
 MESSAGES_URL: Final = "https://api.anthropic.com/v1/messages"
+_SYSTEM_BLOCKS: Final = TypeAdapter(tuple[object, ...])
 
 
 def validate_anthropic_auth_type(mode: object, model: str, provider: str | None) -> None:
@@ -64,6 +68,32 @@ def subscription_url(api_base: str | None, model: str) -> str:
             model=model,
         )
     return MESSAGES_URL
+
+
+def _billing_cc_version() -> str:
+    version: Final = re.match(r"\d+\.\d+\.\d+", litellm_version)
+    return version.group(0) if version else "0.0.0"
+
+
+def subscription_billing_attribution() -> AnthropicSystemMessageContent:
+    return AnthropicSystemMessageContent(
+        type="text",
+        text=f"x-anthropic-billing-header: cc_version={_billing_cc_version()}; cc_entrypoint=litellm;",
+    )
+
+
+def with_subscription_billing_attribution(system: object) -> object:
+    blocks: Final[object] = [*_SYSTEM_BLOCKS.validate_python(system)] if isinstance(system, tuple) else system
+    if claude_code_billing_header_text(blocks) is not None:
+        return blocks
+    attribution: Final = subscription_billing_attribution()
+    if isinstance(blocks, str):
+        if not blocks.strip():
+            return [attribution]
+        return [attribution, AnthropicSystemMessageContent(type="text", text=blocks)]
+    if isinstance(blocks, list):
+        return [attribution, *_SYSTEM_BLOCKS.validate_python(blocks)]
+    return [attribution] if blocks is None else blocks
 
 
 class ClaudeSubscriptionConfig(AnthropicConfig):
@@ -107,6 +137,27 @@ class ClaudeSubscriptionMessagesConfig(AnthropicMessagesConfig):
             litellm_params=dict(litellm_params),
             api_key=token,
             api_base=subscription_url(api_base, model),
+        )
+
+    def transform_anthropic_messages_request(
+        self,
+        model: str,
+        messages: list[dict[str, object]],  # mutable-ok: mirrors override contract
+        anthropic_messages_optional_request_params: dict[str, object],  # mutable-ok: mirrors override contract
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> dict[str, object]:  # mutable-ok: mirrors override contract
+        return super().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # base takes unparameterized dicts
+            model=model,
+            messages=messages,
+            anthropic_messages_optional_request_params={
+                **anthropic_messages_optional_request_params,
+                "system": with_subscription_billing_attribution(
+                    anthropic_messages_optional_request_params.get("system")
+                ),
+            },
+            litellm_params=litellm_params,
+            headers=headers,
         )
 
 

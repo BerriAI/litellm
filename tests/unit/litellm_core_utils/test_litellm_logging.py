@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import contextvars
 import datetime
 import functools
 import gc
@@ -119,6 +120,7 @@ from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
+    ChoiceLogprobs,
     CostBreakdown,
     Delta,
     GenericStreamingChunk,
@@ -129,6 +131,7 @@ from litellm.types.utils import (
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
+    RebuiltStreamLogprobs,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
     StandardLoggingMetadata,
@@ -6357,11 +6360,9 @@ def _phone_masked(text: str) -> str:
     return text.replace(_PHONE, "<PHONE_NUMBER>")
 
 
-def _chat_reply(content: str) -> ModelResponse:
-    return ModelResponse(
-        model="gpt-4o",
-        choices=[{"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}],
-    )
+def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None) -> ModelResponse:
+    choice: Final = {"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}
+    return ModelResponse(model="gpt-4o", choices=[choice if logprobs is None else {**choice, "logprobs": logprobs}])
 
 
 def _reply_text(response: object) -> object:
@@ -6474,6 +6475,7 @@ async def _log_through_a_logging_only_guardrail(
     reply: str = _REPLY_WITH_PHONE,
     served_reply: str | None = None,
     prompt_content: object = _PROMPT_WITH_PHONE,
+    reply_logprobs: ChoiceLogprobs | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
     from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
 
@@ -6491,7 +6493,7 @@ async def _log_through_a_logging_only_guardrail(
             logged.append(_LoggedSuccess(kwargs, response_obj))
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
-    client_response: Final = _chat_reply(reply)
+    client_response: Final = _chat_reply(reply, reply_logprobs)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
@@ -6567,6 +6569,37 @@ async def test_a_logging_only_guardrail_that_masks_nothing_leaves_the_standard_l
 
     assert logged.standard_logging_object["messages"] == [{"role": "user", "content": _PROMPT_WITH_PHONE}]
     assert _reply_text(logged.standard_logging_object["response"]) == served_reply
+
+
+_REPLY_TOKENS_SPELLING_THE_PHONE: Final = ("Your phone number is ", "(212) 555", "-0187")
+
+
+def _logged_logprob_tokens(response: object) -> object:
+    logprobs: Final = ModelResponse.model_validate(response).choices[0].model_dump().get("logprobs")
+    return None if logprobs is None else [entry["token"] for entry in logprobs["content"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_logs_a_rebuilt_streams_logprobs_only_when_it_masks_none_of_the_reply(
+    is_async: bool, masks: bool
+) -> None:
+    rebuilt_logprobs: Final = RebuiltStreamLogprobs(
+        content=[
+            {"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}
+            for token in _REPLY_TOKENS_SPELLING_THE_PHONE
+        ]
+    )
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(
+        is_async, True, _phone_masking_guardrail(masks), reply_logprobs=rebuilt_logprobs
+    )
+
+    expected: Final = None if masks else list(_REPLY_TOKENS_SPELLING_THE_PHONE)
+    assert _logged_logprob_tokens(logged.response_obj) == expected
+    assert _logged_logprob_tokens(logged.standard_logging_object["response"]) == expected
+    assert client_response.choices[0].logprobs is rebuilt_logprobs
 
 
 @pytest.mark.asyncio
@@ -11618,6 +11651,84 @@ def test_handle_anthropic_messages_response_logging_reparses_the_served_body_wit
     assert isinstance(logged, ModelResponse)
     assert logged.id == "msg_native"
     assert logged.usage.completion_tokens == 7  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_its_own_usage() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    blocked: Final = ModelResponse(
+        id="chatcmpl-blocked",
+        model="gemini-2.5-flash",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "content_filter"}],
+        usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9),
+    )
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    _schedule_async_success_logging(logging_obj, blocked, now, now, False)
+    logging_obj.record_bridged_model_response(blocked)
+
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logged: Final = logging_obj._handle_anthropic_messages_response_logging(
+        result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rescued")
+    )
+
+    assert (logged.id, logged.choices[0].finish_reason) == ("msg_rescued", "stop")
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 7)
+    assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
+
+
+def _messages_call_after_a_discarded_reply(
+    *, route_cost: float | None, content_policy_fallback: bool
+) -> LitellmLogging:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    if route_cost is not None:
+        logging_obj.record_route_cost(route_cost)
+    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
+    logging_obj.model_call_details.pop("response_cost", None)
+    return logging_obj
+
+
+def test_a_cost_the_route_already_set_is_billed_once_with_the_discarded_reply_it_rescued() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
+    logging_obj.model_call_details["response_cost"] = 0.25
+    reply: Final = _upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rescued")
+
+    for _ in range(2):
+        logging_obj._success_handler_helper_fn(result=dict(reply))
+        payload = logging_obj.model_call_details["standard_logging_object"]
+        assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
+        assert payload["response_cost"] == pytest.approx(0.75)
+
+
+def test_a_cost_the_route_already_set_stays_as_is_after_an_ordinary_error_fallback() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=None, content_policy_fallback=False)
+    logging_obj.model_call_details["response_cost"] = 0.25
+
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (12, 7, 0.25)
+
+
+def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_replaces_it() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
+    answer: Final = ModelResponse(model="gemini-2.5-flash", usage=Usage(prompt_tokens=9, total_tokens=9))
+    answer._hidden_params = {"custom_llm_provider": "gemini"}
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.5]
+    assert logging_obj.response_cost_calculator(result=answer) != 0.5
 
 
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
@@ -20818,6 +20929,35 @@ async def test_a_no_log_request_skips_a_v2_observer_that_honors_no_log(
 
     assert _ran(journal, "success") == []
     assert "v2" not in journal
+
+
+@pytest.mark.parametrize("scope_bound_by_the_proxy", [True, False], ids=["proxy-route", "route-without-a-v2-scope"])
+async def test_redact_mode_still_skips_a_v2_observer_that_honors_no_log_for_a_no_log_request(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, scope_bound_by_the_proxy: bool
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import bind_v2_request_scope
+
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    journal: Final[list[object]] = []
+    observer: Final = _NoLogObserver(journal)
+    _plane_lists(monkeypatch, _async_success_callback=[_Entry("legacy", journal), observer])
+    logging_obj.stream = False
+    rewritten: Final = {
+        "no-log": False,
+        "turn_off_message_logging": True,
+        "proxy_server_request": {"body": {"no-log": True}},
+    }
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True, **rewritten}, optional_params={})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj.start_time = now
+    if scope_bound_by_the_proxy:
+        _ = contextvars.copy_context().run(
+            bind_v2_request_scope, {**rewritten, "litellm_logging_obj": logging_obj}, UserAPIKeyAuth(), {}
+        )
+
+    await logging_obj.async_success_handler(result=ModelResponse(id="served"), start_time=now, end_time=now)
+
+    assert (len(_ran(journal, "success")), "v2" in journal) == (1, False)
 
 
 async def test_a_logged_request_still_reaches_a_v2_observer_that_honors_no_log(
