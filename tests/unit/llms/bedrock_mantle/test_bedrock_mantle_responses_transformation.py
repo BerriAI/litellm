@@ -730,7 +730,7 @@ class TestBedrockMantleReasoningSummary:
         cfg = BedrockMantleResponsesAPIConfig()
         params = cfg.map_openai_params(
             response_api_optional_params={"reasoning": {"effort": "medium", "summary": summary}},
-            model="openai.gpt-5.6-sol",
+            model="xai.grok-4.3",
             drop_params=True,
         )
         assert params["reasoning"] == {"effort": "medium"}
@@ -739,7 +739,7 @@ class TestBedrockMantleReasoningSummary:
         cfg = BedrockMantleResponsesAPIConfig()
         params = cfg.map_openai_params(
             response_api_optional_params={"reasoning": {"summary": "detailed"}},
-            model="openai.gpt-5.6-sol",
+            model="xai.grok-4.3",
             drop_params=True,
         )
         assert "reasoning" not in params
@@ -750,12 +750,32 @@ class TestBedrockMantleReasoningSummary:
         with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
             cfg.map_openai_params(
                 response_api_optional_params={"reasoning": {"effort": "medium", "summary": summary}},
-                model="openai.gpt-5.6-sol",
+                model="xai.grok-4.3",
                 drop_params=False,
             )
         assert summary in str(excinfo.value)
         assert "reasoning.summary" in str(excinfo.value)
         assert "drop_params" in str(excinfo.value)
+
+    @pytest.mark.parametrize("model", ["openai.gpt-5.5", "openai.gpt-6.1-sol", "us-east-1/openai.gpt-5.6-sol"])
+    @pytest.mark.parametrize("summary", ["auto", "concise", "detailed"])
+    @pytest.mark.parametrize("drop_params", [True, False])
+    def test_gpt_model_keeps_every_reasoning_summary_level(self, model, summary, drop_params):
+        params = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "medium", "summary": summary}},
+            model=model,
+            drop_params=drop_params,
+        )
+        assert params["reasoning"] == {"effort": "medium", "summary": summary}
+
+    def test_gpt_model_rejects_a_reasoning_summary_level_outside_the_spec(self):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            BedrockMantleResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": "medium", "summary": "verbose"}},
+                model="openai.gpt-5.5",
+                drop_params=False,
+            )
+        assert "reasoning.summary='verbose'" in str(excinfo.value)
 
     def test_unhashable_reasoning_summary_raises_unsupported_params_error(self):
         cfg = BedrockMantleResponsesAPIConfig()
@@ -782,7 +802,7 @@ class TestBedrockMantleReasoningSummary:
         cfg = BedrockMantleResponsesAPIConfig()
         params = cfg.map_openai_params(
             response_api_optional_params={"reasoning": {"effort": "medium", "summary": "detailed"}},
-            model="openai.gpt-5.6-sol",
+            model="xai.grok-4.3",
             drop_params=True,
         )
         assert params["reasoning"] == {"effort": "medium"}
@@ -793,7 +813,7 @@ class TestBedrockMantleReasoningSummary:
         with pytest.raises(litellm.UnsupportedParamsError):
             cfg.map_openai_params(
                 response_api_optional_params={"reasoning": {"effort": "medium", "summary": "detailed"}},
-                model="openai.gpt-5.6-sol",
+                model="xai.grok-4.3",
                 drop_params=False,
             )
 
@@ -832,7 +852,7 @@ class TestBedrockMantleReasoningSummary:
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
             cfg.map_openai_params(
                 response_api_optional_params={"reasoning": {"effort": "medium", "summary": "detailed"}},
-                model="openai.gpt-5.6-sol",
+                model="xai.grok-4.3",
                 drop_params=True,
             )
         warnings = [

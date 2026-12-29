@@ -144,3 +144,58 @@ def test_max_output_tokens_below_mantle_minimum_is_raised_to_16_before_reaching_
             }
         ], response.text
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/openai/v1/responses")]
+
+
+def _mantle_peer_recording_reasoning(marker: str) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        assert request.method == "POST" and request.target == "/openai/v1/responses", request.target
+        body: Final = _JSON_OBJECT.validate_json(request.body)
+        assert body["input"] == f"summary probe {marker}", request.body.decode()
+        return Reply(body=_RESPONSE)
+
+    return respond
+
+
+@pytest.mark.parametrize("summary", ["auto", "concise", "detailed"])
+def test_gpt_reasoning_summary_level_reaches_mantle_as_the_client_sent_it(gateway: Gateway, summary: str) -> None:
+    marker: Final = uuid4().hex
+    with wire_server(_mantle_peer_recording_reasoning(marker)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=_MODEL, api_base=wire.url, api_key=_TOKEN, aws_region_name="us-east-1")
+        response: Final = gateway.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": model,
+                "input": f"summary probe {marker}",
+                "reasoning": {"effort": "medium", "summary": summary},
+                "stream": False,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert [_JSON_OBJECT.validate_json(request.body)["reasoning"] for request in wire.drain()] == [
+            {"effort": "medium", "summary": summary}
+        ]
+
+
+@pytest.mark.parametrize("summary", ["concise", "detailed"])
+def test_grok_reasoning_summary_level_other_than_auto_is_rejected_before_reaching_mantle(
+    gateway: Gateway, summary: str
+) -> None:
+    marker: Final = uuid4().hex
+    with wire_server(_mantle_peer_recording_reasoning(marker)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="bedrock_mantle/xai.grok-4.3", api_base=wire.url, api_key=_TOKEN, aws_region_name="us-east-1"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": model,
+                "input": f"summary probe {marker}",
+                "reasoning": {"effort": "medium", "summary": summary},
+                "stream": False,
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert f"reasoning.summary={summary!r}" in response.text, response.text
+        assert wire.drain() == ()

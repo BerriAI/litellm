@@ -43,6 +43,7 @@ from litellm.llms.bedrock_mantle.common_utils import (
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
     mantle_url_region,
+    split_mantle_region_prefix,
     with_values_gemma_4_accepts,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -76,6 +77,15 @@ _JSON_ARRAY: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS: Final = frozenset({"auto", "default"})
 _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES: Final = frozenset({"auto"})
+_BEDROCK_MANTLE_GPT_SUPPORTED_REASONING_SUMMARIES: Final = frozenset({"auto", "concise", "detailed"})
+
+
+def _supported_reasoning_summaries(model: str) -> frozenset[str]:
+    return (
+        _BEDROCK_MANTLE_GPT_SUPPORTED_REASONING_SUMMARIES
+        if split_mantle_region_prefix(model)[1].startswith("openai.gpt-")
+        else _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES
+    )
 
 
 def _prompt_cache_breakpoint_as_sent_or_none(marker: object) -> object:
@@ -251,16 +261,15 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         if not self.use_openai_path or not isinstance(reasoning, dict):
             return params
         summary: Final = reasoning.get("summary")
-        if summary is None or (
-            isinstance(summary, str) and summary in _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES
-        ):
+        supported: Final = _supported_reasoning_summaries(model)
+        if summary is None or (isinstance(summary, str) and summary in supported):
             return params
         if not drop_params:
             raise litellm.utils.UnsupportedParamsError(
                 status_code=400,
                 message=(
                     f"bedrock_mantle does not support reasoning.summary={summary!r} for {model!r}; the Bedrock Mantle "
-                    "OpenAI Responses path only accepts 'auto'. Set `drop_params: true` (litellm_settings or this "
+                    f"OpenAI Responses path only accepts {sorted(supported)} for it. Set `drop_params: true` (litellm_settings or this "
                     'deployment\'s litellm_params) to have LiteLLM drop it, or set `model_reasoning_summary = "auto"` '
                     "in the client (Codex CLI: ~/.codex/config.toml)."
                 ),
@@ -268,7 +277,7 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         verbose_logger.warning(
             "Bedrock Mantle Responses API: dropping unsupported reasoning.summary %r (supported: %s).",
             summary,
-            sorted(_BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES),
+            sorted(supported),
         )
         stripped: Final = {key: value for key, value in reasoning.items() if key != "summary"}
         return (
