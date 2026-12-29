@@ -1530,7 +1530,10 @@ async def test_log_whose_create_reply_was_lost_is_written_into_the_empty_file_th
 async def test_retry_that_finds_another_workers_upload_in_progress_does_not_replace_it(data_lake):
     """The other worker has made the file and not written to it yet, so the retry finds it empty. By the next retry
     that upload has finished, the file is no longer the one that was read, and the older log is dropped"""
-    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    now: Final = [1_000.0]
+    worker: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    worker.azure_auth_token, worker.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    other_worker: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
     data_lake.busy_once.append("call-1.json")
     worker.log_queue.append(older)
@@ -1539,9 +1542,8 @@ async def test_retry_that_finds_another_workers_upload_in_progress_does_not_repl
     data_lake.before_append_once.append(worker.flush_queue)
 
     await other_worker.flush_queue()
-    for _ in range(3):
-        await asyncio.sleep(0.01)
-        await worker.flush_queue()
+    now[0] += 5
+    await worker.flush_queue()
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert worker.log_queue == []
