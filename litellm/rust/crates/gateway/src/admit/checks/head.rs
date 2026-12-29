@@ -6,11 +6,15 @@ use axum::http::{
     request::Parts,
 };
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
+use litellm_gateway_auth::LITELLM_API_KEY;
 use litellm_gateway_inference::{
     call_controls::{self, NUM_RETRIES_HEADER, STREAM_TIMEOUT_HEADER, TIMEOUT_HEADER},
     client_headers,
     messages::INCLUDE_COST_HEADER,
-    record::{self, SESSION_HEADER, SPEND_LOGS_METADATA_HEADER, SpendLogsMetadata, TRACE_HEADER},
+    record::{
+        self, MESSAGE_REDACTION_HEADER, SESSION_HEADER, SPEND_LOGS_METADATA_HEADER,
+        SpendLogsMetadata, TRACE_HEADER,
+    },
 };
 
 use super::{
@@ -28,8 +32,19 @@ const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
+/// `TOTAL_TIMEOUT_HEADER`, which the body check decides on, since only a streamed call may carry it.
+pub(super) const TOTAL_TIMEOUT_HEADER: &str = "x-litellm-total-timeout";
+/// The headers beside which `x-litellm-api-key` leaves a request to Python. Each can carry the
+/// caller's own credential for the provider then, which Python may send on.
+const OTHER_CREDENTIAL_HEADERS: [&str; 5] = [
+    "authorization",
+    "api-key",
+    "x-api-key",
+    "x-goog-api-key",
+    "ocp-apim-subscription-key",
+];
 /// The proxy headers the Rust call reads as Python does.
-const SERVED_PROXY_HEADERS: [&str; 9] = [
+const SERVED_PROXY_HEADERS: [&str; 12] = [
     CALL_ID,
     TEAM_HEADER,
     INCLUDE_COST_HEADER,
@@ -39,6 +54,9 @@ const SERVED_PROXY_HEADERS: [&str; 9] = [
     TRACE_HEADER,
     SESSION_HEADER,
     SPEND_LOGS_METADATA_HEADER,
+    MESSAGE_REDACTION_HEADER,
+    TOTAL_TIMEOUT_HEADER,
+    LITELLM_API_KEY,
 ];
 const NOT_JSON: [&str; 4] = [
     "application/x-www-form-urlencoded",
@@ -46,6 +64,8 @@ const NOT_JSON: [&str; 4] = [
     "application/x-protobuf",
     "application/protobuf",
 ];
+/// The scheme of a signed AWS request, which Python looks for a key inside.
+const AWS_SIGNATURE: &str = "AWS4-HMAC-SHA256";
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
@@ -153,6 +173,7 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
                 .get(TEAM_HEADER)
                 .is_some_and(|team| team.to_str().is_err()),
         ),
+        (LITELLM_API_KEY, holds_unread_litellm_key(headers)),
         (
             "customer_header",
             CUSTOMER_HEADERS
@@ -190,6 +211,27 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     .into_iter()
     .find(|(_, found)| *found)
     .map(|(over, _)| Reason::new(Refused::Headers, over))
+}
+
+/// Whether `headers` hold an `x-litellm-api-key` beside another credential, or one the extractor
+/// does not read as `_get_bearer_token_or_received_api_key` does: only a token, alone or after
+/// `Bearer `, is read the same.
+fn holds_unread_litellm_key(headers: &HeaderMap) -> bool {
+    let mut keys = headers.get_all(LITELLM_API_KEY).iter();
+    let Some(key) = keys.next() else {
+        return false;
+    };
+    let is_read = key.to_str().is_ok_and(|key| {
+        let token = key.strip_prefix("Bearer ").unwrap_or(key);
+        !token.is_empty()
+            && !token.contains(char::is_whitespace)
+            && !token.starts_with(AWS_SIGNATURE)
+    });
+    !is_read
+        || keys.next().is_some()
+        || OTHER_CREDENTIAL_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
 }
 
 /// With `forward_client_headers_to_llm_api` on, a header the call would forward holding a value
@@ -284,6 +326,44 @@ mod tests {
         assert_eq!(
             messages(DROP_PARAMS, MESSAGES, &[(TEAM_HEADER, "équipe")]).as_deref(),
             Some(TEAM_HEADER)
+        );
+    }
+
+    #[rstest]
+    #[case::alone(&[("x-litellm-api-key", "gateway-key")], None)]
+    #[case::as_a_bearer(&[("x-litellm-api-key", "Bearer gateway-key")], None)]
+    #[case::empty(&[("x-litellm-api-key", "")], Some(LITELLM_API_KEY))]
+    #[case::another_scheme(&[("x-litellm-api-key", "Basic gateway-key")], Some(LITELLM_API_KEY))]
+    #[case::a_lowercase_bearer(&[("x-litellm-api-key", "bearer gateway-key")], Some(LITELLM_API_KEY))]
+    #[case::a_signature(&[("x-litellm-api-key", "AWS4-HMAC-SHA256,Credential=gateway-key")], Some(LITELLM_API_KEY))]
+    #[case::twice(&[("x-litellm-api-key", "gateway-key"), ("x-litellm-api-key", "gateway-key")], Some(LITELLM_API_KEY))]
+    #[case::not_ascii(&[("x-litellm-api-key", "clé")], Some(LITELLM_API_KEY))]
+    fn the_proxys_key_header_is_served_with_a_plain_token(
+        #[case] sent: &[(&str, &str)],
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(messages(DROP_PARAMS, MESSAGES, sent).as_deref(), over);
+    }
+
+    #[rstest]
+    fn the_proxys_key_header_beside_another_credential_stays_with_python(
+        #[values(
+            "authorization",
+            "api-key",
+            "x-api-key",
+            "x-goog-api-key",
+            "ocp-apim-subscription-key"
+        )]
+        name: &str,
+    ) {
+        assert_eq!(
+            messages(
+                DROP_PARAMS,
+                MESSAGES,
+                &[("x-litellm-api-key", "gateway-key"), (name, "")]
+            )
+            .as_deref(),
+            Some(LITELLM_API_KEY)
         );
     }
 

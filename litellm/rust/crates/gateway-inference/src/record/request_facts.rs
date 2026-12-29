@@ -101,16 +101,21 @@ impl RequestFacts {
                 SpendLogsMetadata::Logged(metadata) => Some(metadata),
                 SpendLogsMetadata::Unset | SpendLogsMetadata::Unread => None,
             },
-            asks_for_redaction: headers
+            asks_for_redaction: ENABLE_MESSAGE_REDACTION
                 .iter()
-                .any(|(name, value)| name == ENABLE_MESSAGE_REDACTION && !value.is_empty()),
+                .flat_map(|name| request.headers().get_all(*name))
+                .any(|value| !value.is_empty()),
         }
     }
 }
 
-/// The header that takes a request's prompt and answer out of its logs. Its `x-` spelling is an
-/// `x-litellm-` header, which `admit` sends to Python.
-const ENABLE_MESSAGE_REDACTION: &str = "litellm-enable-message-redaction";
+/// The spelling of [`ENABLE_MESSAGE_REDACTION`] that is one of the proxy's own headers.
+pub const MESSAGE_REDACTION_HEADER: &str = "x-litellm-enable-message-redaction";
+
+/// The headers that take a request's prompt and answer out of its logs
+/// (`MESSAGE_REDACTION_ENABLE_HEADERS`).
+const ENABLE_MESSAGE_REDACTION: [&str; 2] =
+    ["litellm-enable-message-redaction", MESSAGE_REDACTION_HEADER];
 
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
@@ -315,7 +320,13 @@ mod tests {
     #[rstest]
     #[case::neither(&[], false)]
     #[case::enabled(&[("litellm-enable-message-redaction", "true")], true)]
+    #[case::enabled_by_the_proxys_own_spelling(&[("x-litellm-enable-message-redaction", "true")], true)]
+    #[case::enabled_by_either(
+        &[("litellm-enable-message-redaction", ""), ("x-litellm-enable-message-redaction", "0")],
+        true
+    )]
     #[case::any_text_enables_it(&[("Litellm-Enable-Message-Redaction", "false")], true)]
+    #[case::text_that_is_not_ascii_enables_it(&[("x-litellm-enable-message-redaction", "é")], true)]
     #[case::empty_text_does_not(&[("litellm-enable-message-redaction", "")], false)]
     #[case::a_caller_cannot_opt_out(
         &[("litellm-enable-message-redaction", "true"), ("litellm-disable-message-redaction", "1")],

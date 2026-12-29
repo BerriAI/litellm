@@ -52,3 +52,22 @@ requests:
     expect: python
     reason: body
     over: unread_key
+
+  - name: a whole-call timeout python ignores on a streamed call
+    headers: {authorization: Bearer gateway-key, x-litellm-total-timeout: soon}
+    body: {model: claude, max_tokens: 16, messages: [], stream: true}
+    expect: rust
+
+  - name: a whole-call timeout that bounds the call
+    headers: {authorization: Bearer gateway-key, x-litellm-total-timeout: "30"}
+    body: {model: claude, max_tokens: 16, messages: [], stream: false}
+    expect: python
+    reason: headers
+    over: x-litellm-total-timeout
+
+  - name: a whole-call timeout on a call that does not say whether it streams
+    headers: {authorization: Bearer gateway-key, x-litellm-total-timeout: "30"}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: x-litellm-total-timeout

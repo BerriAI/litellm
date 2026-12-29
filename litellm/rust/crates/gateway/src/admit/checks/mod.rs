@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) use body::fields as body_fields;
+pub(super) use body::{fields as body_fields, total_timeout};
 pub(super) use end_user::{end_user_id, user_from_header};
 pub(super) use head::is_messages;
 pub(super) use model::model;

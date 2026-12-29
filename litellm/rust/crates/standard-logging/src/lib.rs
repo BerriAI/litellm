@@ -27,7 +27,9 @@ pub use failure::{
     provider_request_id,
 };
 pub use hidden_params::HiddenParams;
-pub use messages::{MAX_BASE64_LENGTH_FOR_LOGGING, truncate_base64, with_system_prompt};
+pub use messages::{
+    MAX_BASE64_LENGTH_FOR_LOGGING, strip_file_parts, truncate_base64, with_system_prompt,
+};
 pub use metadata::{ClaudeSubscriptionUsage, Metadata};
 pub use model_parameters::messages_model_parameters;
 pub use payload::{ClassifierAudit, ModelInformation, StandardLoggingPayload};

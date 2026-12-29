@@ -36,9 +36,14 @@ requests:
     reason: headers
     over: general_settings.forward_client_headers_to_llm_api
 
-  - name: the litellm key header python reads first
+  - name: the litellm key header beside a credential of the caller
     headers: {authorization: Bearer gateway-key, x-litellm-api-key: gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: headers
-    over: proxy_header
+    over: x-litellm-api-key
+
+  - name: the litellm key header alone
+    headers: {x-litellm-api-key: gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

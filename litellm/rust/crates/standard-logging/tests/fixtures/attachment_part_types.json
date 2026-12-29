@@ -1,0 +1,20 @@
+[
+  "image_url",
+  "input_image",
+  "image",
+  "image_file",
+  "file",
+  "input_file",
+  "document",
+  "container_upload",
+  "input_audio",
+  "audio",
+  "audio_url",
+  "video",
+  "video_url",
+  "input_video",
+  "media",
+  "document_url",
+  "computer_screenshot",
+  "image_generation_call"
+]

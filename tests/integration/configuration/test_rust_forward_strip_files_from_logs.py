@@ -59,16 +59,16 @@ def _logged_messages(
 
 
 @pytest.mark.parametrize(
-    ("settings", "served_by", "logged_types"),
+    ("settings", "logged_types"),
     [
-        ({_SETTING: True}, "python;", ["text"]),
-        ({_SETTING: False}, "rust", ["text", "image", "document"]),
-        ({}, "rust", ["text", "image", "document"]),
+        ({_SETTING: True}, ["text"]),
+        ({_SETTING: False}, ["text", "image", "document"]),
+        ({}, ["text", "image", "document"]),
     ],
     ids=["setting-on", "setting-false", "setting-absent"],
 )
-def test_rust_first_hands_messages_to_python_only_when_the_log_drops_attachments(
-    tmp_path: Path, settings: dict[str, JsonValue], served_by: str, logged_types: list[str]
+def test_rust_first_logs_messages_without_their_attachments_when_the_setting_drops_them(
+    tmp_path: Path, settings: dict[str, JsonValue], logged_types: list[str]
 ) -> None:
     marker: Final = "mark" + uuid.uuid4().hex
     blob: Final = (marker * 100)[:4000]
@@ -101,7 +101,7 @@ def test_rust_first_hands_messages_to_python_only_when_the_log_drops_attachments
         )
 
         assert response.status_code == 200, response.text
-        assert response.headers["x-litellm-gateway"].startswith(served_by), response.headers
+        assert response.headers["x-litellm-gateway"].startswith("rust"), response.headers
         assert [json.loads(request.body)["messages"] for request in provider.drain()] == [messages]
         (logged,) = eventually(
             lambda: _logged_messages(bucket, uploads, marker), lambda found: len(found) == 1, seconds=45
