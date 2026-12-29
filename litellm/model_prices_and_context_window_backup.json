@@ -629,6 +629,189 @@
         ],
         "supports_vision": true
     },
+    "ainestra/claude-fable-5": {
+        "input_cost_per_token": 1.944444e-06,
+        "output_cost_per_token": 9.722222e-06,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "cache_read_input_token_cost": 1.94444e-07,
+        "cache_creation_input_token_cost": 2.430556e-06
+    },
+    "ainestra/claude-opus-4-8": {
+        "input_cost_per_token": 2.77778e-07,
+        "output_cost_per_token": 1.388889e-06,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "cache_read_input_token_cost": 2.7778e-08,
+        "cache_creation_input_token_cost": 3.47222e-07
+    },
+    "ainestra/deepseek-v4-pro": {
+        "input_cost_per_token": 3.6667e-08,
+        "output_cost_per_token": 1.1e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 1.222e-09
+    },
+    "ainestra/glm-5.2": {
+        "input_cost_per_token": 3.8111e-08,
+        "output_cost_per_token": 1.19778e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 7.078e-09
+    },
+    "ainestra/gpt-5.6-luna": {
+        "input_cost_per_token": 5.556e-09,
+        "output_cost_per_token": 3.3333e-08,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 5.56e-10,
+        "cache_creation_input_token_cost": 6.944e-09
+    },
+    "ainestra/gpt-5.6-sol": {
+        "input_cost_per_token": 6.9444e-08,
+        "output_cost_per_token": 4.16667e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 6.944e-09,
+        "cache_creation_input_token_cost": 8.6806e-08
+    },
+    "ainestra/gpt-5.6-terra": {
+        "input_cost_per_token": 2.7778e-08,
+        "output_cost_per_token": 1.66667e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 2.778e-09,
+        "cache_creation_input_token_cost": 3.4722e-08
+    },
+    "ainestra/kimi-k3": {
+        "input_cost_per_token": 7.5e-08,
+        "output_cost_per_token": 3.75e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 7.5e-09,
+        "cache_creation_input_token_cost": 7.5e-08
+    },
     "us.writer.palmyra-x4-v1:0": {
         "successor_model": "us.writer.palmyra-x5-v1:0",
         "deprecation_date": "2027-03-09",
@@ -51013,16 +51196,19 @@
     },
     "gradium/default": {
         "input_cost_per_character": 7e-05,
+        "input_cost_per_second": 0.00011,
         "litellm_provider": "gradium",
         "metadata": {
-            "calculation": "1 credit per character synthesized; $7 per 100k add-on credits (XS plan) = $0.00007/char. Larger plans are cheaper (down to $3.8/100k on L), and Pro Voice Clone voices bill 1.2 credits per character.",
-            "notes": "Gradium TTS bills per character of input text, not per second of audio."
+            "calculation": "TTS: 1 credit per character synthesized; $7 per 100k add-on credits (XS plan) = $0.00007/char. Larger plans are cheaper (down to $3.8/100k on L), and Pro Voice Clone voices bill 1.2 credits per character. STT: 2 credits per second Gradium processes (the audio plus its end-of-stream flush), rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.00011/s. Larger plans are cheaper.",
+            "notes": "Gradium TTS bills per character of input text, STT per second of processed audio."
         },
         "mode": "audio_speech",
         "output_cost_per_character": 0.0,
+        "output_cost_per_second": 0.0,
         "source": "https://gradium.ai/pricing",
         "supported_endpoints": [
-            "/v1/audio/speech"
+            "/v1/audio/speech",
+            "/v1/audio/transcriptions"
         ]
     },
     "gradium/gradium-tts-202602": {
@@ -51051,6 +51237,20 @@
         "source": "https://gradium.ai/pricing",
         "supported_endpoints": [
             "/v1/audio/speech"
+        ]
+    },
+    "gradium/stt-translate": {
+        "input_cost_per_second": 0.000165,
+        "litellm_provider": "gradium",
+        "metadata": {
+            "calculation": "3 credits per second Gradium processes, rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.000165/s. Gradium confirmed 3 and its meter charged 3 on 2026-12-04. Larger plans are cheaper.",
+            "notes": "Gradium translating STT model. It transcribes into the target_language set in json_config."
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://gradium.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
         ]
     },
     "lemonade/Qwen3-Coder-30B-A3B-Instruct-GGUF": {
@@ -163143,187 +163343,61 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-    "ainestra/claude-fable-5": {
-        "input_cost_per_token": 1.944444e-06,
-        "output_cost_per_token": 9.722222e-06,
-        "litellm_provider": "ainestra",
+    "databricks/system.ai.claude-fable-5-1-pre-efs-zdr": {
+        "cache_creation_input_token_cost": 1.249997e-05,
+        "cache_creation_input_token_cost_above_1hr": 1.999998e-05,
+        "cache_read_input_token_cost": 2.4997e-07,
+        "input_cost_per_token": 9.99999e-06,
+        "input_dbu_cost_per_token": 0.00014286,
+        "litellm_provider": "databricks",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
+        "metadata": {"notes":"Zero data retention version of Claude Fable 5.1 on Databricks for customers approved for Anthropic's Enterprise Frontier Safeguards program, called with the model name system.ai.claude-fable-5-1-pre-efs-zdr. The Databricks pricing page prices Claude Fable 5.1 by model name and lists no separate rate or surcharge for the zero data retention model, so every cost per token is the published Global DBU rate for Claude Fable 5.1 times $0.070 per DBU, the same as databricks/databricks-claude-fable-5-1. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "output_cost_per_token": 5.000002e-05,
+        "output_dbu_cost_per_token": 0.00071429,
+        "prompt_cache_min_tokens": 512.0,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supports_adaptive_thinking": true,
+        "supports_anthropic_thinking_payload": true,
+        "supports_assistant_prefill": false,
+        "supports_forced_tool_use": false,
         "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
+        "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "cache_read_input_token_cost": 1.94444e-07,
-        "cache_creation_input_token_cost": 2.430556e-06
+        "thinking_always_on": true
     },
-    "ainestra/claude-opus-4-8": {
-        "input_cost_per_token": 2.77778e-07,
-        "output_cost_per_token": 1.388889e-06,
-        "litellm_provider": "ainestra",
+    "databricks/system.ai.claude-fable-5-2-pre-efs-zdr": {
+        "cache_creation_input_token_cost": 9.99999e-06,
+        "cache_creation_input_token_cost_above_1hr": 1.599997e-05,
+        "cache_read_input_token_cost": 1.9999e-07,
+        "input_cost_per_token": 8.00002e-06,
+        "input_dbu_cost_per_token": 0.000114286,
+        "litellm_provider": "databricks",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
+        "metadata": {"notes":"Zero data retention version of Claude Fable 5.2 on Databricks for customers approved for Anthropic's Enterprise Frontier Safeguards program, called with the model name system.ai.claude-fable-5-2-pre-efs-zdr. The Databricks pricing page prices Claude Fable 5.2 by model name and lists no separate rate or surcharge for the zero data retention model, so every cost per token is the published Global DBU rate for Claude Fable 5.2 times $0.070 per DBU, the same as databricks/system.ai.claude-fable-5-2. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "output_cost_per_token": 4.000003e-05,
+        "output_dbu_cost_per_token": 0.000571429,
+        "prompt_cache_min_tokens": 512.0,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supports_adaptive_thinking": true,
+        "supports_anthropic_thinking_payload": true,
+        "supports_assistant_prefill": false,
+        "supports_forced_tool_use": false,
         "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
+        "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "cache_read_input_token_cost": 2.7778e-08,
-        "cache_creation_input_token_cost": 3.47222e-07
-    },
-    "ainestra/deepseek-v4-pro": {
-        "input_cost_per_token": 3.6667e-08,
-        "output_cost_per_token": 1.1e-07,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 393216,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": false,
-        "reasoning_effort_levels": [
-            "low",
-            "high",
-            "max"
-        ],
-        "cache_read_input_token_cost": 1.222e-09
-    },
-    "ainestra/glm-5.2": {
-        "input_cost_per_token": 3.8111e-08,
-        "output_cost_per_token": 1.19778e-07,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 200000,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "reasoning_effort_levels": [
-            "high",
-            "max"
-        ],
-        "cache_read_input_token_cost": 7.078e-09
-    },
-    "ainestra/gpt-5.6-luna": {
-        "input_cost_per_token": 5.556e-09,
-        "output_cost_per_token": 3.3333e-08,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 1050000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "reasoning_effort_levels": [
-            "none",
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-        ],
-        "cache_read_input_token_cost": 5.56e-10,
-        "cache_creation_input_token_cost": 6.944e-09
-    },
-    "ainestra/gpt-5.6-sol": {
-        "input_cost_per_token": 6.9444e-08,
-        "output_cost_per_token": 4.16667e-07,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 1050000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "reasoning_effort_levels": [
-            "none",
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-        ],
-        "cache_read_input_token_cost": 6.944e-09,
-        "cache_creation_input_token_cost": 8.6806e-08
-    },
-    "ainestra/gpt-5.6-terra": {
-        "input_cost_per_token": 2.7778e-08,
-        "output_cost_per_token": 1.66667e-07,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 1050000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "reasoning_effort_levels": [
-            "none",
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-        ],
-        "cache_read_input_token_cost": 2.778e-09,
-        "cache_creation_input_token_cost": 3.4722e-08
-    },
-    "ainestra/kimi-k3": {
-        "input_cost_per_token": 7.5e-08,
-        "output_cost_per_token": 3.75e-07,
-        "litellm_provider": "ainestra",
-        "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
-        "mode": "chat",
-        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "reasoning_effort_levels": [
-            "low",
-            "high",
-            "max"
-        ],
-        "cache_read_input_token_cost": 7.5e-09,
-        "cache_creation_input_token_cost": 7.5e-08
+        "thinking_always_on": true
     }
 }
