@@ -157,6 +157,30 @@ def _reject_clientside_row_tags(general_settings: Mapping[str, object], body: Ma
     )
 
 
+def _metadata_tags(metadata: object) -> frozenset[str]:
+    tags: Final = as_object_list((as_str_mapping(metadata) or _NO_FIELDS).get("tags")) or ()
+    return frozenset(tag for tag in tags if isinstance(tag, str))
+
+
+class _PolicyTagSources(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: Mapping[str, object] | None = None
+    team_metadata: Mapping[str, object] | None = None
+    project_metadata: Mapping[str, object] | None = None
+
+
+def _tags_a_direct_call_budgets(
+    batch_tags: Sequence[str], own_tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+) -> tuple[str, ...]:
+    sources: Final = _PolicyTagSources.model_validate(user_api_key_dict)
+    team_and_project_only: Final = (
+        _metadata_tags(sources.team_metadata) | _metadata_tags(sources.project_metadata)
+    ) - _metadata_tags(sources.metadata)
+    budgeted_batch_tags: Final = (tag for tag in batch_tags if tag not in team_and_project_only)
+    return tuple(dict.fromkeys((*budgeted_batch_tags, *own_tags)))
+
+
 def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
     own: Final = as_str_mapping(params.get("litellm_metadata"))
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
@@ -719,13 +743,13 @@ class LiteLLMExecutedBatchRunner:
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = _without_proxy_owned_metadata(line.body)
         _reject_clientside_row_tags(self.general_settings, body)
-        row_tags: Final = tuple(
-            dict.fromkeys(
-                (*run.request_tags, *get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata"))
-            )
+        budget_tags: Final = _tags_a_direct_call_budgets(
+            run.request_tags,
+            get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata"),
+            run.user_api_key_dict,
         )
-        if row_tags:
-            await self.check_tag_budgets(row_tags, run.user_api_key_dict, run.model, run.endpoint)
+        if budget_tags:
+            await self.check_tag_budgets(budget_tags, run.user_api_key_dict, run.model, run.endpoint)
         params: Final = MappingProxyType(
             _with_batch_request_tags(
                 {

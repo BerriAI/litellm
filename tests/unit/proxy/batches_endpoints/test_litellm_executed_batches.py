@@ -1524,6 +1524,49 @@ async def test_rows_are_refused_once_a_tag_the_batch_carries_runs_over_its_tag_b
     assert harness.router.acompletion.await_count == 0
 
 
+TEAM_AND_PROJECT_TAGGED_KEY: Final = UserAPIKeyAuth(
+    api_key="<API_KEY>",
+    team_id="team-1",
+    metadata={"tags": ["key-tag", "shared-tag"]},
+    team_metadata={"tags": ["team-tag", "shared-tag"]},
+    project_metadata={"tags": ["project-tag"]},
+)
+
+
+@pytest.mark.parametrize(
+    ("spent_tag", "row_metadata", "refused"),
+    [
+        ("team-tag", None, False),
+        ("project-tag", {"tags": ["fast"]}, False),
+        ("key-tag", None, True),
+        ("shared-tag", None, True),
+        ("create-tag", None, True),
+        ("team-tag", {"tags": ["team-tag"]}, True),
+    ],
+    ids=["team-tag", "project-tag", "key-tag", "tag-on-key-and-team", "batch-create-tag", "row-names-team-tag"],
+)
+async def test_rows_check_tag_max_budgets_on_the_tags_a_direct_call_from_the_key_checks(
+    spent_tag: str, row_metadata: object, refused: bool
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", litellm_metadata=row_metadata)),
+        tag_budgets=FakeTagBudgets(spent=frozenset({spent_tag})),
+    )
+    await harness.runner.create(
+        create_request=batch_request(CHAT_ENDPOINT),
+        unified_input_file_id=INPUT_FILE_ID,
+        model=BATCH_MODEL,
+        provider="hosted_vllm",
+        user_api_key_dict=TEAM_AND_PROJECT_TAGGED_KEY,
+        request_tags=["key-tag", "shared-tag", "team-tag", "project-tag", "create-tag"],
+    )
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert (f"Budget has been exceeded! Tag={spent_tag}" in str(response)) is refused
+    assert harness.router.acompletion.await_count == (0 if refused else 1)
+
+
 @pytest.mark.parametrize("litellm_metadata", [[], 5, True, "not json", '["fast"]'])
 async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_with_a_direct_calls_400_before_the_provider(
     litellm_metadata: object,
