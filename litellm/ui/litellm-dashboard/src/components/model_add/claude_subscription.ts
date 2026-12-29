@@ -40,8 +40,8 @@ export const newSetupTokenInfo = (
   now: Date,
 ): Pick<CredentialItem["credential_info"], "claude_subscription_expires_at"> => {
   const token = credentialValues.api_key;
-  const pasted =
-    typeof token === "string" && token !== "" && !isMaskedSecret(token) && !token.startsWith("os.environ/");
+  const isReference = typeof token === "string" && (isMaskedSecret(token) || token.startsWith("os.environ/"));
+  const pasted = typeof token === "string" && token !== "" && !isReference;
   if (!pasted || inferAuthMethod(credentialValues) !== "claude_subscription") return {};
   return { claude_subscription_expires_at: new Date(now.getTime() + SETUP_TOKEN_LIFETIME_MS).toISOString() };
 };
