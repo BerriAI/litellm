@@ -26,7 +26,7 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, reduce
-from itertools import accumulate, chain, count, groupby, takewhile
+from itertools import accumulate, chain, count, groupby, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -4649,7 +4649,7 @@ class SafeRouteAdder:
         return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
 
     @staticmethod
-    def remove_unregistered_routes(app: FastAPI) -> None:
+    def remove_unregistered_routes(app: FastAPI, keep: AbstractSet[tuple[str, str]] = frozenset()) -> None:
         def registered_route_path(route_info: Mapping[str, object]) -> str | None:
             path: Final = route_info.get("path")
             if not isinstance(path, str):
@@ -4668,7 +4668,7 @@ class SafeRouteAdder:
                 return ()
             return tuple((starlette_path, method.upper()) for method in methods)
 
-        registered: Final = frozenset(
+        registered: Final = keep | frozenset(
             chain.from_iterable(map(registered_route_methods, _registered_pass_through_routes.values()))
         )
         app.router.routes[:] = [  # rebind-ok: the app owns its route table
@@ -5526,7 +5526,6 @@ async def initialize_pass_through_endpoints(
                 registered_routes[endpoint_key], served_methods
             )
     _put_routes_in_order(combined_pass_through_endpoints)
-    _put_app_routes_in_registry_order(app)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
@@ -5552,29 +5551,19 @@ def _put_routes_in_order(ordered: Sequence[Mapping[str, object] | PassThroughGen
     _registered_pass_through_routes.update(in_order)
 
 
-def _put_app_routes_in_registry_order(app: FastAPI) -> None:
-    starlette_paths: Final = tuple(
-        route["path"] if route["type"] == "exact" else f"{route['path']}/{{subpath:path}}"
-        for route in _registered_pass_through_routes.values()
-    )
-    rank: Final = MappingProxyType({path: index for index, path in reversed(tuple(enumerate(starlette_paths)))})
-    routes: Final = tuple(app.router.routes)
-    positions: Final = tuple(index for index, route in enumerate(routes) if _is_pass_through_route(route))
-    in_order: Final = sorted(
-        (routes[position] for position in positions), key=lambda route: rank.get(_route_path(route), len(rank))
-    )
-    placed: Final = MappingProxyType(dict(zip(positions, in_order)))
-    app.router.routes[:] = [  # rebind-ok: the app owns its route table
-        placed.get(index, route) for index, route in enumerate(routes)
-    ]
+def _config_file_route_slots() -> frozenset[tuple[str, str]]:
+    from litellm.proxy.proxy_server import config_passthrough_endpoints
+
+    return frozenset(chain.from_iterable(map(_route_slots, config_passthrough_endpoints or ())))
 
 
-def _is_pass_through_route(route: BaseRoute) -> bool:
-    return isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
-
-
-def _route_path(route: BaseRoute) -> str:
-    return route.path if isinstance(route, Route) else ""
+def _route_slots(endpoint: object) -> tuple[tuple[str, str], ...]:
+    served: Final = _route_served(endpoint)
+    if served is None:
+        return ()
+    path, methods, include_subpath = served
+    paths: Final = (path, f"{path}/{{subpath:path}}") if include_subpath else (path,)
+    return tuple(product(paths, methods))
 
 
 def _own_or_previous_place(previous: int, own: int | None) -> int:
@@ -6097,7 +6086,7 @@ async def delete_pass_through_endpoints(
     # Remove routes from registry
     InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
     if not builtin_pass_through_routes_first():
-        SafeRouteAdder.remove_unregistered_routes(app)
+        SafeRouteAdder.remove_unregistered_routes(app, keep=_config_file_route_slots())
 
     ## Update db
     updated_data: Final = ConfigFieldUpdate(

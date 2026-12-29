@@ -1609,10 +1609,10 @@ async def test_paths_under_a_config_subpath_parent_follow_its_saved_replacement_
 ) -> None:
     import respx
 
+    from litellm.proxy._types import ConfigFieldInfo
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
-        InitPassThroughEndpointHelpers,
-        SafeRouteAdder,
         _registered_pass_through_routes,
+        delete_pass_through_endpoints,
         initialize_pass_through_endpoints,
     )
 
@@ -1651,9 +1651,25 @@ async def test_paths_under_a_config_subpath_parent_follow_its_saved_replacement_
             await initialize_pass_through_endpoints(pass_through_endpoints=[config_parent, config_child])
             await worker_config.reload_pass_through_endpoints_from_db()
             while_replaced: Final = client.get("/team-a/fam/models").json()
-            InitPassThroughEndpointHelpers.remove_endpoint_routes(saved_parent["id"])
-            SafeRouteAdder.remove_unregistered_routes(worker_app)
-            await worker_config.reload_pass_through_endpoints_from_db()
+            monkeypatch.setattr(
+                proxy_server_module,
+                "get_config_general_settings",
+                AsyncMock(
+                    return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[dict(saved_parent)])
+                ),
+            )
+
+            async def serve_what_the_delete_saved(**_: object) -> None:
+                await worker_config.reload_pass_through_endpoints_from_db()
+
+            monkeypatch.setattr(
+                proxy_server_module,
+                "update_config_general_settings",
+                AsyncMock(side_effect=serve_what_the_delete_saved),
+            )
+            await delete_pass_through_endpoints(
+                endpoint_id=str(saved_parent["id"]), user_api_key_dict=UserAPIKeyAuth(api_key="sk-virtual")
+            )
             after_its_delete: Final = client.get("/team-a/fam/models").json()
     finally:
         _registered_pass_through_routes.clear()
