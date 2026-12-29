@@ -1770,7 +1770,7 @@ async def test_a_file_id_naming_a_model_the_proxy_lacks_is_refused_as_an_invalid
 
 
 @pytest.mark.asyncio
-async def test_a_file_its_provider_serves_back_is_read_without_the_managed_file_table(
+async def test_a_file_its_provider_serves_back_is_still_read_when_the_managed_file_table_is_down(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
@@ -1793,7 +1793,6 @@ async def test_a_file_its_provider_serves_back_is_read_without_the_managed_file_
 
     assert content_route.call_count == 1
     assert usage.total_tokens == _token_counter_total(rows)
-    unreachable_table.db.litellm_managedfiletable.find_first.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2782,3 +2781,34 @@ async def test_a_counted_file_behind_another_litellm_proxy_is_charged_from_its_r
 
     assert refused.value.status_code == 429
     assert f"Batch requires {charged} tokens" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_another_callers_raw_file_at_a_provider_that_serves_it_is_denied_before_it_is_read(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorded_id: Final = "file-owned-openai"
+    await _install_gemini_managed_file(
+        openai_files,
+        monkeypatch,
+        recorded_id,
+        None,
+        model_mappings={"_provider_upload_openai": recorded_id},
+    )
+    read_at_openai: Final = openai_files.get(f"https://api.openai.com/v1/files/{recorded_id}/content").mock(
+        return_value=httpx.Response(200, content=_rows_jsonl(_batch_rows(("Hello",))))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-outsider"), user_id="outsider", team_id="team-other", tpm_limit=5
+            ),
+            cache=DualCache(),
+            data={"input_file_id": recorded_id},
+            call_type="acreate_batch",
+        )
+
+    assert denied.value.status_code == 403
+    assert not read_at_openai.called

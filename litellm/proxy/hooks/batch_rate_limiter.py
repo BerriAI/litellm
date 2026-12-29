@@ -281,6 +281,18 @@ async def _recorded_rows(file_id: str, parent_otel_span: "Span | None") -> Seque
     return await managed_files_obj.managed_file_rows_for_provider_file_id(file_id)
 
 
+async def _recorded_rows_if_reachable(
+    file_id: str, parent_otel_span: "Span | None"
+) -> Sequence[LiteLLM_ManagedFileTable]:
+    """The ownership rows of a file its provider serves back, or none when the file table cannot be read, since such
+    a file is counted from the provider and never needed the table."""
+    try:
+        return await _recorded_rows(file_id, parent_otel_span)
+    except Exception as e:  # noqa: BLE001  # an unreachable file table must not refuse a file the provider serves
+        verbose_proxy_logger.warning("Could not read the recorded owner of batch input file %s: %s", file_id, e)
+        return ()
+
+
 def _estimated_when_unread(readabilities: Sequence[UploadReadability]) -> bool:
     return bool(readabilities) and "served" not in readabilities
 
@@ -1468,10 +1480,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         )
         fetch_provider: Final = fetch_kwargs.get("custom_llm_provider")
         readability: Final = uploaded_file_readability(fetch_provider if isinstance(fetch_provider, str) else None)
+        parent_span: Final = user_api_key_dict.parent_otel_span if user_api_key_dict else None
         rows: Final = (
-            ()
+            await _recorded_rows_if_reachable(file_id, parent_span)
             if readability == "served"
-            else await _recorded_rows(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None)
+            else await _recorded_rows(file_id, parent_span)
         )
         for recorded in rows:
             _ensure_recorded_owner(recorded, file_id, user_api_key_dict)

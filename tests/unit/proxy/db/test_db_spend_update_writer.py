@@ -889,6 +889,38 @@ async def test_update_daily_spend_sorting():
 
 
 @pytest.mark.asyncio
+async def test_update_daily_spend_writes_rows_whose_provider_is_not_a_string():
+    prisma_client = _RecordingPrisma()
+    daily_spend_transactions = {
+        f"test_key_{index}": {
+            "user_id": "user0",
+            "date": "2024-01-01",
+            "api_key": "test-api-key",
+            "model": "gpt-4",
+            "custom_llm_provider": provider,
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "spend": 0.1,
+            "api_requests": 1,
+            "successful_requests": 0,
+            "failed_requests": 1,
+        }
+        for index, provider in enumerate(("openai", 123, ["azure"]))
+    }
+
+    await DBSpendUpdateWriter._update_daily_spend(
+        n_retry_times=1,
+        prisma_client=prisma_client,
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=daily_spend_transactions,
+        entity_type="user",
+        entity_id_field="user_id",
+    )
+
+    assert _row_values(prisma_client.db.statements[0], "user_id") == ["user0", "user0", "user0"]
+
+
+@pytest.mark.asyncio
 async def test_update_daily_spend_drains_all_batches_over_batch_size():
     """
     Regression for #30281: >BATCH_SIZE (100) unique entities in one flush must all
