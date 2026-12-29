@@ -25387,6 +25387,7 @@ async def _stream_mcp_asgi_response(
 
     headers_ready: Final[asyncio.Future] = asyncio.get_running_loop().create_future()
     body_queue: Final[asyncio.Queue] = asyncio.Queue(maxsize=1024)
+    eof_sent: Final = asyncio.Event()
 
     async def bridging_send(message: Mapping[str, object]) -> None:
         if message["type"] == "http.response.start":
@@ -25398,10 +25399,11 @@ async def _stream_mcp_asgi_response(
                 await body_queue.put(chunk)
             if not message.get("more_body", False):
                 await body_queue.put(None)  # EOF sentinel
+                eof_sent.set()
 
     handler_task: Final = asyncio.create_task(handle_fn(scope, receive, bridging_send))
 
-    # If the handler task dies (exception or cancellation) without sending the EOF
+    # If the handler task ends (return, exception or cancellation) without sending the EOF
     # sentinel, body_iter() would block forever on body_queue.get().  The callback
     # below guarantees the queue gets unblocked regardless of how the task ends.
     # When this happens before response headers, propagate the original exception
@@ -25412,9 +25414,9 @@ async def _stream_mcp_asgi_response(
             return
 
         task_exception: Final = task.exception()
-        if task_exception is not None:
-            if not headers_ready.done():
-                headers_ready.set_exception(task_exception)
+        if task_exception is not None and not headers_ready.done():
+            headers_ready.set_exception(task_exception)
+        if task_exception is not None or not eof_sent.is_set():
             body_queue.put_nowait(None)
 
     handler_task.add_done_callback(_ensure_eof)

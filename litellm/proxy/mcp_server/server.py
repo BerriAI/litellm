@@ -1181,6 +1181,7 @@ if MCP_AVAILABLE:
         async with _legacy_operation_context(ctx, trace=False) as context:
             return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
 
+    from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
     from mcp.types import (
         EmptyResult,
         NotificationParams,
@@ -1253,9 +1254,11 @@ if MCP_AVAILABLE:
             result: Final = await _serve_until_exit_signal(
                 subscriptions.listen(ctx, params, authorization, authorization.owner)
             )
-        if result is None:
-            raise MCPError(code=-32603, message="The proxy is shutting down")
-        return result
+        return (
+            result
+            if result is not None
+            else SubscriptionsListenResult(_meta={SUBSCRIPTION_ID_META_KEY: ctx.request_id})
+        )
 
     async def legacy_notifications(ctx: ServerRequestContext, params: NotificationParams) -> None:
         if _mcp_proxy_mode.get():
