@@ -57,14 +57,19 @@ function buildEffectiveParams(
     org_id: scopeType === "org" ? normalizedScopeId : teamOrg ?? undefined,
     team_id: scopeType === "team" ? normalizedScopeId : undefined,
     user_id: scopeType === "user" ? normalizedScopeId : undefined,
-    harness: harness === "claude_code" ? "claude_code" : undefined,
+    harness: harness === "claude_code" ? ("claude_code" as const) : undefined,
   };
 }
 
-function getScopeInputLabel(scopeType: AgentPolicyScopeType, t: (key: string) => string): string {
-  if (scopeType === "org") return t("agentPolicies.scope.orgId");
-  if (scopeType === "user") return t("agentPolicies.scope.userId");
-  return t("agentPolicies.rules.teamIdLabel");
+type ScopeInputLabelKey =
+  | "agentPolicies.scope.orgId"
+  | "agentPolicies.scope.userId"
+  | "agentPolicies.rules.teamIdLabel";
+
+function getScopeInputLabelKey(scopeType: AgentPolicyScopeType): ScopeInputLabelKey {
+  if (scopeType === "org") return "agentPolicies.scope.orgId";
+  if (scopeType === "user") return "agentPolicies.scope.userId";
+  return "agentPolicies.rules.teamIdLabel";
 }
 
 function EffectiveProvenanceCard({ effective }: { effective: EffectiveAgentPolicyResponse }) {
@@ -138,7 +143,7 @@ function ScopeSelectorsRow({
   onHarnessChange,
 }: ScopeSelectorsRowProps) {
   const { t } = useTranslation();
-  const scopeInputLabel = getScopeInputLabel(scopeType, t);
+  const scopeInputLabel = t(getScopeInputLabelKey(scopeType));
   const isManualTeam = scopeType === "team" && teams.length === 0;
   const showManualScopeInput = scopeType === "org" || scopeType === "user" || isManualTeam;
 
@@ -210,7 +215,7 @@ interface EffectivePreviewOpts {
   scopeType: AgentPolicyScopeType;
   normalizedScopeId: string;
   harness: AgentPolicyHarness;
-  updatedAt: string | undefined;
+  updatedAt: string | null | undefined;
   teams: readonly ScopeTeamOption[];
 }
 
@@ -319,14 +324,24 @@ export default function NativeConfigTab({
   const { effective, loadingEffective, loadEffective } = useEffectivePreview(previewOpts);
 
   const handleSave = async () => {
-    const parsed = parseHarnessJsonInput(rawJson);
-    if (parsed.error || !parsed.value) {
-      setJsonError(parsed.error ?? t("agentPolicies.fixJsonError"));
-      return;
+    const editedEntries: Array<[AgentPolicyHarness, string]> = Object.entries(
+      activeDraft?.rawJsonByHarness ?? {},
+    ).filter((entry): entry is [AgentPolicyHarness, string] => typeof entry[1] === "string");
+    if (!editedEntries.some(([entryHarness]) => entryHarness === harness)) {
+      editedEntries.push([harness, rawJson]);
     }
+
+    let nextConfig: Record<string, unknown> = storedPolicy?.config ?? {};
+    for (const [entryHarness, entryText] of editedEntries) {
+      const parsed = parseHarnessJsonInput(entryText);
+      if (parsed.error || !parsed.value) {
+        setJsonError(`${entryHarness}: ${parsed.error ?? t("agentPolicies.fixJsonError")}`);
+        return;
+      }
+      nextConfig = setHarnessSection(nextConfig, entryHarness, parsed.value);
+    }
+
     setJsonError(null);
-    const baseConfig = storedPolicy?.config ?? {};
-    const nextConfig = setHarnessSection(baseConfig, harness, parsed.value);
     const lockedKeys = parseLineList(lockedText);
     await onSaveScope(scopeType, normalizedScopeId, nextConfig, lockedKeys);
   };

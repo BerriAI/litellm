@@ -235,7 +235,11 @@ const RULE_PATCHERS: Record<PolicyRuleId, (claude: Record<string, unknown>, valu
         delete claude.allowedMcpServers;
       }
     } else {
+      const wasManagedOnly = claude.allowManagedMcpServersOnly === true;
       delete claude.allowManagedMcpServersOnly;
+      if (wasManagedOnly && Array.isArray(claude.allowedMcpServers) && claude.allowedMcpServers.length === 0) {
+        delete claude.allowedMcpServers;
+      }
     }
   },
   disableBypassMode: (claude, value) => {
