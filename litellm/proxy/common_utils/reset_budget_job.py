@@ -110,6 +110,7 @@ from litellm.repositories.unit_of_work import (
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
@@ -1022,11 +1023,11 @@ class ResetBudgetJob:
                 for counter_key, spend_after_reset in counter_resets
             )
         )
-        try:
-            from litellm.proxy.proxy_server import spend_counter_store
+        from litellm.proxy.proxy_server import spend_counter_store
 
+        try:
             await spend_counter_store.delete_after_reset((*counter_resets, *twins))
-        except Exception as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.warning(
                 "Failed to invalidate %d spend counter entries: %s. Budgets may be over-enforced until they expire.",
                 len(counter_resets),

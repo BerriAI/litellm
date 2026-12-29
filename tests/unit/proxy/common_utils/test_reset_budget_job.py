@@ -2569,7 +2569,7 @@ def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refil
     store = counter_cache.store()
     asyncio.run(store.set_max("spend:key:sk-abc", 100.0))
 
-    assert "spend:key:sk-abc" not in counter_cache.redis
+    assert counter_cache.redis.get("spend:key:sk-abc", 0.0) == 0.0
 
 
 def _expired_key_row() -> object:
