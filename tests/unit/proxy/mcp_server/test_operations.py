@@ -2357,6 +2357,7 @@ async def test_tools_listing_preserves_explicit_spend_log_policy(log_enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_reader")
 @pytest.mark.parametrize(("listing_kwargs", "recorded"), [({}, False), ({"record_listing": True}, True)])
 async def test_list_mcp_tools_records_the_catalog_only_when_asked(
     listing_kwargs: dict[str, bool], recorded: bool

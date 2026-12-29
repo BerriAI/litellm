@@ -2595,6 +2595,9 @@ async def _execute_mcp_tool(
         # security checks pass.
         from litellm.proxy.proxy_server import proxy_logging_obj
 
+        listed_caller: Final = listed_tools_caller_for(
+            mcp_server, user_api_key_auth, client_auth_header, mcp_server_auth_headers, raw_headers, oauth2_headers
+        )
         hook_result = await global_mcp_server_manager.pre_call_tool_check(
             name=original_tool_name,
             arguments=arguments or {},
@@ -2605,18 +2608,7 @@ async def _execute_mcp_tool(
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
             guardrail_context=guardrail_context,
-            tool=global_mcp_server_manager.get_listed_tool(
-                mcp_server,
-                original_tool_name,
-                listed_tools_caller_for(
-                    mcp_server,
-                    user_api_key_auth,
-                    client_auth_header,
-                    mcp_server_auth_headers,
-                    raw_headers,
-                    oauth2_headers,
-                ),
-            ),
+            listed_caller=listed_caller,
             incoming_bearer_token=incoming_bearer_token,
             guardrail_auth=effective_guardrail_auth,
             mcp_auth_header=mcp_auth_header,
@@ -2746,6 +2738,14 @@ async def _execute_mcp_tool(
         )
         from litellm.proxy.proxy_server import proxy_logging_obj
 
+        prefix_listed_caller: Final = listed_tools_caller_for(
+            effective_prefix_server,
+            user_api_key_auth,
+            client_auth_header,
+            mcp_server_auth_headers,
+            raw_headers,
+            oauth2_headers,
+        )
         hook_result = await global_mcp_server_manager.pre_call_tool_check(
             name=original_tool_name,
             arguments=arguments,
@@ -2756,18 +2756,7 @@ async def _execute_mcp_tool(
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
             guardrail_context=guardrail_context,
-            tool=global_mcp_server_manager.get_listed_tool(
-                effective_prefix_server,
-                original_tool_name,
-                listed_tools_caller_for(
-                    effective_prefix_server,
-                    user_api_key_auth,
-                    client_auth_header,
-                    mcp_server_auth_headers,
-                    raw_headers,
-                    oauth2_headers,
-                ),
-            ),
+            listed_caller=prefix_listed_caller,
             incoming_bearer_token=incoming_bearer_token,
             guardrail_auth=effective_guardrail_auth,
             mcp_auth_header=mcp_auth_header,
