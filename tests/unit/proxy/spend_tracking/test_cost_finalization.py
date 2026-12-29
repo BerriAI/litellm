@@ -648,8 +648,9 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_cost", [0.0, 0.2])
 async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_once(
-    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, guardrail_cost: float
 ) -> None:
     from unittest.mock import create_autospec
 
@@ -684,6 +685,17 @@ async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_onc
         "custom_llm_provider": "vertex_ai",
         "messages": [{"role": "user", "content": "hello"}],
         "mock_response": response(),
+        "metadata": {
+            "standard_logging_guardrail_information": [
+                proxy_recorded(
+                    {
+                        "guardrail_name": "charged-guardrail",
+                        "guardrail_cost": guardrail_cost,
+                        "guardrail_status": "success",
+                    }
+                )
+            ]
+        },
         "litellm_logging_obj": logging_obj,
         "litellm_call_id": logging_obj.litellm_call_id,
     }

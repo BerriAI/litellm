@@ -2146,7 +2146,7 @@ def _without_the_cost_the_success_log_bills(logged: object) -> object:
     if not isinstance(logged, dict):
         return logged
     payload: Final = _REQUEST_FIELDS.validate_python(logged)
-    return {**payload, "cost_finalized": False} if payload.get("cost_finalized") is True else payload
+    return {**payload, "response_cost": 0.0} if payload.get("cost_finalized") is True else payload
 
 
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
