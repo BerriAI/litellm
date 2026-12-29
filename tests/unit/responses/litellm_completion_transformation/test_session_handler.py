@@ -3332,6 +3332,95 @@ async def test_previous_response_refuses_a_cut_file_or_image_on_any_bedrock_conv
     assert bedrock.called is not refused
 
 
+_CUT_TOOL_RESULT_IMAGE_TURN: Final = [
+    {"role": "user", "content": "Open my notes."},
+    _NOTES_LOOKUP,
+    {
+        "type": "function_call_output",
+        "call_id": "call_notes",
+        "output": [{"type": "input_image", "image_url": _PNG_DATA_URL}],
+    },
+]
+_OPEN_NOTES_TOOL: Final = {
+    "type": "function",
+    "name": "open_notes",
+    "parameters": {"type": "object", "properties": {}},
+}
+_CONVERSE_ANSWER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "Friday."}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 12, "outputTokens": 1, "totalTokens": 13},
+    "metrics": {"latencyMs": 5},
+}
+
+
+def _bedrock_turn_with_a_cut_tool_result_image() -> tuple[str, _StoredSpendLogs]:
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    return response_id, _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, _CUT_TOOL_RESULT_IMAGE_TURN),))
+
+
+async def test_previous_response_without_tools_replays_a_cut_tool_result_image_bedrock_converse_sends_as_text(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _bedrock_turn_with_a_cut_tool_result_image()
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        bedrock: Final = respx.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=_CONVERSE_ANSWER)
+        )
+        response: Final = await litellm.aresponses(
+            model="bedrock/converse/qa-unlisted-converse-model",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+        )
+        sent_body: Final = json.loads(bedrock.calls.last.request.content)
+
+    assert response.output_text == "Friday."
+    assert "image" not in json.dumps(sent_body["messages"])
+    assert "tool result for call_notes" in json.dumps(sent_body["messages"])
+
+
+@pytest.mark.parametrize(
+    ("tools", "neutralizes_tool_blocks"),
+    [
+        pytest.param([_OPEN_NOTES_TOOL], True, id="tools_sent"),
+        pytest.param([], False, id="tool_block_neutralizing_turned_off"),
+    ],
+)
+async def test_previous_response_refuses_a_cut_tool_result_image_bedrock_converse_would_send(
+    tools: list[dict[str, object]], neutralizes_tool_blocks: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", neutralizes_tool_blocks)
+    response_id, stored = _bedrock_turn_with_a_cut_tool_result_image()
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
+        assert_all_called=False
+    ) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=_CONVERSE_ANSWER)
+        )
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed") as refusal:
+            await litellm.aresponses(
+                model="bedrock/converse/qa-unlisted-converse-model",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                tools=tools,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+            )
+
+    assert refusal.value.param == "previous_response_id"
+    assert not bedrock.called
+
+
 async def test_previous_response_refused_for_a_cut_file_falls_back_to_a_model_that_never_reads_files(
     monkeypatch: pytest.MonkeyPatch,
 ):

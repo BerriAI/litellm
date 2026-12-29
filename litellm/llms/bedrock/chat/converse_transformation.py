@@ -1019,6 +1019,19 @@ class AmazonConverseConfig(BaseConfig):
             return False
         return bool(mapped.get("tools"))
 
+    def keeps_tool_blocks(
+        self,
+        tools: Sequence[object] | None,
+        chat_params: Mapping[str, object],
+        model: str,
+        model_info: Mapping[str, object] | None,
+    ) -> bool:
+        return (
+            not litellm.bedrock_neutralize_orphaned_tool_blocks
+            or bool(tools)
+            or self._response_format_adds_tools(chat_params, model, model_info)
+        )
+
     def chat_messages_as_sent(
         self,
         messages: Sequence[Mapping[str, object]],
@@ -1042,9 +1055,7 @@ class AmazonConverseConfig(BaseConfig):
         )
         tool_blocks_placed: Final = (
             system_placed
-            if not litellm.bedrock_neutralize_orphaned_tool_blocks
-            or tools
-            or self._response_format_adds_tools(chat_params, model, model_info)
+            if self.keeps_tool_blocks(tools, chat_params, model, model_info)
             else self._orphaned_tool_blocks_as_text(
                 system_placed,
                 guards_tool_results=False,

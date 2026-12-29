@@ -1547,6 +1547,7 @@ class ChatCompletionSession(TypedDict, total=False):
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
     cut_media_kinds: ReadOnly[frozenset[str]]
+    cut_tool_result_media_kinds: ReadOnly[frozenset[str]]
     replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
@@ -1607,6 +1608,23 @@ def _target_reads_cut_media(
             model=capability_model, custom_llm_provider=custom_llm_provider, key=_CUT_MEDIA_CAPABILITIES[kind]
         )
         for kind in cut_media_kinds
+    )
+
+
+def _route_sends_tool_result_media(
+    model: str, custom_llm_provider: str | None, chat_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> bool:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+    from litellm.llms.bedrock.common_utils import bedrock_capability_model, strip_bedrock_routing_prefix
+
+    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+    if not isinstance(chat_config, AmazonConverseConfig):
+        return True
+    return chat_config.keeps_tool_blocks(
+        _OBJECT_LIST_ADAPTER.validate_python(chat_params.get("tools") or []),
+        chat_params,
+        bedrock_capability_model(strip_bedrock_routing_prefix(model), _routed_base_model(request_kwargs)),
+        routed_model_info(request_kwargs.get("model_info")),
     )
 
 
@@ -2287,7 +2305,15 @@ class LiteLLMCompletionResponsesConfig:
         stored_history_replaced: Final = input_replaces_history or resent_over_redacted_turns
         if previous_response_id and replays_redacted_turns and not stored_history_replaced:
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
-        cut_media_kinds: Final = chat_completion_session.get("cut_media_kinds", frozenset[str]())
+        cut_tool_result_media_kinds: Final = chat_completion_session.get(
+            "cut_tool_result_media_kinds", frozenset[str]()
+        )
+        cut_media_kinds: Final = chat_completion_session.get("cut_media_kinds", frozenset[str]()) | (
+            cut_tool_result_media_kinds
+            if cut_tool_result_media_kinds
+            and _route_sends_tool_result_media(model, provider, request_fields, request_kwargs)
+            else frozenset[str]()
+        )
         resends_cut_media: Final = bool(previous_response_id and cut_media_kinds) and not stored_history_replaced
         if resends_cut_media and _target_reads_cut_media(
             cut_media_kinds, model, provider, _routed_base_model(request_kwargs)

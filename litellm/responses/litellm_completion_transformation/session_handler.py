@@ -6,7 +6,7 @@ from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, repeat, takewhile
+from itertools import accumulate, chain, filterfalse, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -703,6 +703,15 @@ def _cut_media_kinds(message: object) -> frozenset[str]:
     return frozenset(filter(None, map(_cut_media_kind, chain.from_iterable(takewhile(bool, levels)))))
 
 
+def _is_tool_result(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") in ("tool", "function")
+
+
+def _cut_media_kinds_in(messages: Iterable[object]) -> frozenset[str]:
+    return frozenset(chain.from_iterable(map(_cut_media_kinds, messages)))
+
+
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
@@ -896,7 +905,8 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            cut_media_kinds=frozenset(chain.from_iterable(map(_cut_media_kinds, chat_completion_message_history))),
+            cut_media_kinds=_cut_media_kinds_in(filterfalse(_is_tool_result, chat_completion_message_history)),
+            cut_tool_result_media_kinds=_cut_media_kinds_in(filter(_is_tool_result, chat_completion_message_history)),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(
