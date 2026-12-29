@@ -66,6 +66,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_provider_affinity_header,
 )
+from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -792,7 +793,7 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
 _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY: Final = _RESPONSES_REQUEST_FIELDS.difference(
     ("tools", "tool_choice", "reasoning", "stream")
-)
+).union(("reasoning_effort",))
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
@@ -1020,15 +1021,6 @@ def _with_prompt_values(
     if prompt_values is None:
         raise TypeError(f"The prompt manager set an {field_name} that is not a JSON object")
     return {**(callers or {}), **prompt_values}
-
-
-def _template_reasoning_effort_for_tool_rounds(
-    prompt_params: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> Mapping[str, object]:
-    template_effort: Final = prompt_params.get("reasoning_effort")
-    if template_effort is None or request_kwargs.get("reasoning_effort") is not None:
-        return MappingProxyType({})
-    return MappingProxyType({"reasoning_effort": template_effort})
 
 
 def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
@@ -1510,7 +1502,7 @@ async def aresponses(
         #########################################################
         litellm_logging_obj: Final = kwargs.get("litellm_logging_obj", None)
         prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
-        prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
+        prompt_variables: Final = cast(dict[str, object] | None, kwargs.get("prompt_variables", None))
         original_model: Final = model
         callers_extra_body: Final = as_str_mapping(extra_body)
 
@@ -1734,7 +1726,7 @@ def _apply_prompt_management_to_responses_call(
         )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
-    prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
+    prompt_variables: Final = cast(dict[str, object] | None, kwargs.get("prompt_variables", None))
     original_model: Final = model
     callers_extra_body: Final = as_str_mapping(extra_body)
 
@@ -1914,6 +1906,17 @@ def _apply_managed_file_id_mapping(
     return input, tools
 
 
+def _allowed_params_the_provider_cannot_map(
+    allowed_openai_params: list[str] | None, model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    supported_params: Final[list[str] | None] = get_supported_openai_params(
+        model=model, custom_llm_provider=custom_llm_provider
+    )
+    supported: Final = frozenset(supported_params or ())
+    unmapped: Final = tuple(param for param in allowed_openai_params or () if param not in supported)
+    return MappingProxyType({"allowed_openai_params": list(unmapped)} if unmapped else {})
+
+
 def _responses_try_dispatch_mcp_gateway(
     *,
     tools: Iterable[ToolParam] | None,
@@ -1976,7 +1979,7 @@ def _responses_try_dispatch_mcp_gateway(
         "extra_query": extra_query,
         "extra_body": extra_body,
         "custom_llm_provider": custom_llm_provider,
-        **({"allowed_openai_params": allowed_openai_params} if allowed_openai_params is not None else {}),
+        **_allowed_params_the_provider_cannot_map(allowed_openai_params, model, custom_llm_provider),
         **kwargs,
     }
     if _is_async:
@@ -2195,9 +2198,8 @@ def responses(
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
         request_extra_body: Final = _request_extra_body(extra_body, prompt_params)
         tool_round_kwargs: Final = {
-            **{key: value for key, value in kwargs.items() if key != "prompt_id"},
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
-            **_template_reasoning_effort_for_tool_rounds(prompt_params, kwargs),
+            **{key: value for key, value in kwargs.items() if key != "prompt_id"},
         }
         tool_round_reasoning: Final = cast(  # cast-ok: a prompt manager's reasoning arrives as a plain dict
             Reasoning | None, prompt_params.get("reasoning", reasoning)

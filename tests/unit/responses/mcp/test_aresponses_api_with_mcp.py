@@ -3818,6 +3818,45 @@ async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effor
     assert prompt_manager.runs == ["render"]
 
 
+class _CacheKeyPromptManager(_InPlaceExtraBodyPromptManager):
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        return {**non_default_params, "prompt_cache_key": "template-key"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("callers_key", "sent_key"), [(None, "template-key"), ("caller-key", "caller-key")], ids=["template_only", "caller_wins"]
+)
+async def test_every_gateway_mcp_round_keeps_a_field_the_caller_set_over_the_prompt_managers(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    callers_key: str | None,
+    sent_key: str,
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    monkeypatch.setattr(litellm, "callbacks", [_CacheKeyPromptManager()])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+        **({"prompt_cache_key": callers_key} if callers_key is not None else {}),
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert [json.loads(call.request.content).get("prompt_cache_key") for call in route.calls] == [sent_key, sent_key]
+
+
 def _chat_model_that_calls_echo_once(request: httpx.Request) -> httpx.Response:
     body: Final = json.loads(request.content)
     answered: Final = any(message["role"] == "tool" for message in body["messages"])
@@ -3909,3 +3948,58 @@ async def test_every_gateway_mcp_round_sends_what_the_prompt_manager_set_once(
     ] * 2
     assert sent_bodies[0]["tool_choice"] == "auto"
     assert prompt_manager.runs == ["render"]
+
+
+def _anthropic_model_that_calls_echo_once(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    answered: Final = any(
+        isinstance(message.get("content"), list)
+        and any(block.get("type") == "tool_result" for block in message["content"])
+        for message in body["messages"]
+    )
+    content: Final = (
+        [{"type": "text", "text": "ECHO:PING"}]
+        if answered
+        else [{"type": "tool_use", "id": "toolu_1", "name": body["tools"][0]["name"], "input": {"value": "PING"}}]
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": content,
+            "stop_reason": "end_turn" if answered else "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_a_gateway_mcp_round_never_sends_an_allowed_param_the_provider_already_maps(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=_anthropic_model_that_calls_echo_once
+    )
+    request: Final = {
+        "model": "anthropic/claude-haiku-5-5",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "reasoning": {"effort": "medium"},
+        "allowed_openai_params": ["reasoning_effort"],
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert ["reasoning_effort" in json.loads(call.request.content) for call in route.calls] == [False, False]
