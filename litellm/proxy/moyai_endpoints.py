@@ -210,8 +210,7 @@ async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str
 
     host: Final = urlparse(moyai_url).hostname or "deployment"
     alias: Final = f"moyai-{host}"
-    rows: Final = await VerificationTokenRepository(prisma_client).find_many(where={"key_alias": alias}, take=1)
-    if rows:
+    if await VerificationTokenRepository(prisma_client).alias_in_use(alias):
         return f"{alias}-{secrets.token_hex(2)}"
     return alias
 
