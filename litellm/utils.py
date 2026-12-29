@@ -7984,14 +7984,14 @@ def declares_foreign_provider(model_info: Mapping[str, object], model: str, cust
 def _first_registered_match(
     candidates: Sequence[str], custom_llm_provider: str | None
 ) -> tuple[str | None, dict[str, object] | None]:
-    registered_keys: Final = (key for key in map(get_model_cost_key, candidates) if key is not None)
-    entries: Final = ((key, _get_model_info_from_model_cost(key=key)) for key in registered_keys)
-    matches: Final = (
-        (key, info)
-        for key, info in entries
-        if _check_provider_match(model_info=info, custom_llm_provider=custom_llm_provider)
-    )
-    return next(matches, (None, None))
+    for candidate in candidates:
+        key = get_model_cost_key(candidate)
+        if key is None:
+            continue
+        info = _get_model_info_from_model_cost(key=key)
+        if _check_provider_match(model_info=info, custom_llm_provider=custom_llm_provider):
+            return key, info
+    return None, None
 
 
 def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
@@ -8004,7 +8004,7 @@ def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | 
 def _own_model_cost_names(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
-    return (
+    names: Final = (
         potential_model_names["combined_model_name"],
         model,
         potential_model_names["region_free_combined_model_name"],
@@ -8013,6 +8013,7 @@ def _own_model_cost_names(
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
     )
+    return tuple(dict.fromkeys(names))
 
 
 def _model_cost_lookup_order(
