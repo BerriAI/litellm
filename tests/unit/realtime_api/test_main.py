@@ -3028,6 +3028,46 @@ async def test_elevenlabs_realtime_health_check_passes_the_deployment_settings_t
         )
 
 
+
+class _RefusedUpstreamConnect:
+    def __init__(self) -> None:
+        self.urls: tuple[str, ...] = ()
+
+    async def __call__(self, url: str, **kwargs: object) -> object:
+        self.urls = (*self.urls, url)
+        raise ConnectionRefusedError("upstream closed for this test")
+
+
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [
+        pytest.param("elevenlabs/eleven_v4_turbo", True, id="speech_streaming"),
+        pytest.param("elevenlabs/scribe_v2_realtime", False, id="transcription"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_elevenlabs_refuses_transcription_intent_only_for_models_that_stream_speech(
+    model: str, refused: bool
+) -> None:
+    websocket: Final = _RecordingClientWebSocket()
+    connect: Final = _RefusedUpstreamConnect()
+
+    with patch("websockets.asyncio.client.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model=model,
+            websocket=websocket,
+            api_key="elevenlabs-key",
+            query_params={"intent": "transcription"},
+            litellm_logging_obj=_realtime_websocket_logging(),
+        )
+
+    refusal: Final = f"{model.removeprefix('elevenlabs/')} does not support intent=transcription"
+    assert [json.loads(event)["type"] for event in websocket.sent] == (["error"] if refused else ["session.created"])
+    assert any(refusal in event for event in websocket.sent) is refused
+    assert (websocket.close_code == 1008) is refused
+    assert connect.urls == ()
+
+
 def test_session_metadata_keeps_the_proxy_caller_identity_for_bedrock_session_tags() -> None:
     request_data: Final = {
         "metadata": {
@@ -3201,3 +3241,47 @@ def test_realtime_metadata_takes_the_team_from_the_key_not_the_client(key_team, 
     )
 
     assert built.get("user_api_key_team_id") == kept
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_authorization"),
+    (("cerebras/some-realtime-model", "Bearer cerebras-own-key"), ("openai/gpt-realtime", "Bearer openai-canary")),
+)
+def test_realtime_client_secret_sends_the_openai_key_only_to_openai(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected_authorization: str
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://realtime.unit-test/v1/realtime/client_secrets").respond(
+            200, json={"value": "ephemeral", "expires_at": 1}
+        )
+        asyncio.run(litellm.acreate_realtime_client_secret(model=model, api_base="https://realtime.unit-test"))
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_realtime_client_secret_for_another_provider_without_its_key_never_sends_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://realtime.unit-test/v1/realtime/client_secrets").respond(
+            200, json={"value": "ephemeral", "expires_at": 1}
+        )
+        asyncio.run(
+            litellm.acreate_realtime_client_secret(
+                model="cerebras/some-realtime-model", api_base="https://realtime.unit-test"
+            )
+        )
+
+    assert "openai-canary" not in route.calls.last.request.headers.get("authorization", "")

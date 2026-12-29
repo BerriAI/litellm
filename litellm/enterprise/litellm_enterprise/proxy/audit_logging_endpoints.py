@@ -18,6 +18,7 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import (
     PaginatedAuditLogResponse,
 )
 
+from litellm.litellm_core_utils.untyped import is_mapping
 from litellm.proxy._types import (
     CommonProxyErrors,
     LiteLLM_MCPServerTable,
@@ -29,7 +30,6 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.authorize import may, role_route
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.management.roles.untyped import is_mapping
 from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN, name_for_role
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import AuditLogRepository

@@ -596,7 +596,8 @@ class PreRoutingStrategies:
 
         def baseline_version() -> object:
             registry: Final = ctx.registry()  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
-            return registry.version, registry.prices_version  # pyright: ignore[reportAny]  # see above
+            alias_target: Final = registry.resolve(config.models.capable, kind="alias")  # pyright: ignore[reportAny]  # see above
+            return registry.version, registry.prices_version, alias_target  # pyright: ignore[reportAny]  # see above
 
         router: Final = SwitchyardRouter(
             deployment.model_name,
@@ -795,9 +796,9 @@ def _stamp_or_clear_metadata_key(
 def _redact_prompt_text_if_needed(
     request_kwargs: Mapping[str, object], routing_decision: StandardLoggingRoutingDecision
 ) -> StandardLoggingRoutingDecision:
-    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, should_redact_message_logging
 
-    if not should_redact_message_logging(
+    if not is_redacted_no_log_call(request_kwargs) and not should_redact_message_logging(
         {
             "litellm_params": request_kwargs,
             "standard_callback_dynamic_params": request_kwargs.get("standard_callback_dynamic_params"),

@@ -83,7 +83,7 @@ class _RoutedDeployment(BaseModel):
 
 _ROUTED_DEPLOYMENTS: Final = TypeAdapter(tuple[_RoutedDeployment, ...])
 _RETRIEVE_RESPONSE_CALL_TYPE: Final = "aget_responses"
-_CALLBACK_LIST_FIELDS: Final = frozenset({"success_callback", "failure_callback", "litellm_disabled_callbacks"})
+_CALLBACK_LIST_FIELDS: Final = frozenset({"success_callback", "failure_callback"})
 _REJECTED_CREATOR_LOGGING: Final[Mapping[str, object]] = MappingProxyType({"turn_off_message_logging": True})
 
 
@@ -476,6 +476,9 @@ class CheckResponsesCost:
         if stored_by_issued_id is not None and _keyed_by_issued_id(stored_by_issued_id):
             await self._rekey_by_provider_id(stored_by_issued_id)
         return stored_by_issued_id
+
+    async def is_tracked(self, response_id: str) -> bool:
+        return await self._tracked_job(response_id) is not None
 
     async def _superseded_by_a_provider_id_row(self, job: ManagedObjectRow) -> bool:
         if not _keyed_by_issued_id(job):

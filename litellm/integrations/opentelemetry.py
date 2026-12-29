@@ -14,9 +14,9 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import nested_failure_spares_request_span
+from litellm._internal_context import is_tool_error_answered_to_model, nested_failure_spares_request_span
 from litellm._logging import verbose_logger
-from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import (
     OpenInferenceSpanKindValues,
 )
@@ -55,6 +55,10 @@ from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
+from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.service_tier_utils import (
@@ -547,6 +551,32 @@ class OpenTelemetryConfig:
             deployment_environment=deployment_environment,
             model_id=model_id,
         )
+
+
+def _system_content_block_as_part(block: _SupportsGetWithDefault) -> object:
+    if block.get("type") == "text" and block.get("content") is None:
+        return {"type": "text", "content": block.get("text", "")}
+    return block
+
+
+def _hides_system_kwarg(kwargs: Mapping[str, object]) -> bool:
+    """
+    Whether the request, key or team asked for message redaction, which covers the Anthropic `system` kwarg
+    """
+    return bool(kwargs.get("system")) and should_redact_message_logging(dict(kwargs))
+
+
+def _system_content_blocks_as_message(system_instructions: Iterable[object]) -> Iterable[object]:
+    """
+    An Anthropic `system` list holds content blocks with no role, so wrap them as one system message
+    """
+    items: Final = list(system_instructions)
+    blocks: Final = [
+        item for item in items if has_attributes(item, _SupportsGetWithDefault, "get") and item.get("role") is None
+    ]
+    if not blocks or len(blocks) != len(items):
+        return items
+    return [{"role": "system", "content": [_system_content_block_as_part(block) for block in blocks]}]
 
 
 class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
@@ -1714,6 +1744,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
+        if is_redacted_no_log_call(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+            return
         metadata: Final = litellm_params.get("metadata") or {}
         generation_name: Final = metadata.get("generation_name")
 
@@ -2490,6 +2522,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         )
         self._create_guardrail_span(kwargs=kwargs, context=guardrail_ctx)
         if nested_failure_spares_request_span():
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._record_metrics(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # _record_metrics and this handler's times are untyped
             return
 
         # Do NOT end parent span - it should be managed by its creator
@@ -2694,6 +2728,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     kv_pairs[f"{SpanAttributes.LLM_COMPLETIONS.value}.{idx}.function_call.{key}"] = _value
 
         return kv_pairs
+
+    def _set_messages_attribute(self, span: Span, key: str, messages: Iterable[object] | str) -> None:
+        try:
+            transformed_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+                logged_request_messages(messages)
+            )
+        except AttributeError:
+            return
+        self.safe_set_attribute(span=span, key=key, value=safe_dumps(transformed_messages))
 
     def set_attributes(self, span: Span, kwargs, response_obj: object):
         try:
@@ -2945,14 +2988,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.set_tools_attributes(span, tools)
 
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
-                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
-                )
-                self.safe_set_attribute(
-                    span=span,
-                    key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
-                    value=safe_dumps(transformed_messages),
-                )
+                self._set_messages_attribute(span, SpanAttributes.GEN_AI_INPUT_MESSAGES.value, kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
 
             # Coalesce the different kwarg names that carry the system
             # prompt depending on the call path:
@@ -2964,7 +3000,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             system_instructions: Final = (
                 kwargs.get("system_instructions")
                 if kwargs.get("system_instructions") is not None
-                else (kwargs.get("instructions") if kwargs.get("instructions") is not None else kwargs.get("system"))
+                else (
+                    kwargs.get("instructions")
+                    if kwargs.get("instructions") is not None
+                    else (
+                        REDACTED_BY_LITELLM
+                        if _hides_system_kwarg(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # set_attributes takes untyped kwargs
+                        else kwargs.get("system")
+                    )
+                )
             )
             if system_instructions:
                 if isinstance(system_instructions, str):
@@ -2975,13 +3019,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         value=system_instructions,
                     )
                 else:
-                    transformed_system_instructions: Final = self._transform_messages_to_otel_semantic_conventions(
-                        system_instructions
-                    )
-                    self.safe_set_attribute(
-                        span=span,
-                        key=SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
-                        value=safe_dumps(transformed_system_instructions),
+                    self._set_messages_attribute(
+                        span,
+                        SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
+                        _system_content_blocks_as_message(system_instructions),
                     )
 
             if self._gen_ai_semconv_latest_experimental:
@@ -3028,10 +3069,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     ]
 
                     if finish_reasons:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps(finish_reasons),
+                        span.set_attribute(
+                            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
+                            [str(reason) for reason in finish_reasons],
                         )
 
                     for choice in choice_views:
@@ -3089,11 +3129,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     # Extract finish reason from ResponsesAPIResponse.status
                     status: Final = response_view.get("status")
                     if status:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps([status]),
-                        )
+                        span.set_attribute(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value, [str(status)])
 
         except Exception as e:
             self.handle_callback_failure(callback_name=self.callback_name or "opentelemetry")

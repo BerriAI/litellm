@@ -334,6 +334,37 @@ async def test_overview_and_detail_report_latency_averaged_over_timed_evaluation
 
 
 @pytest.mark.asyncio
+async def test_overview_and_detail_serve_run_counts_when_the_database_has_no_latency_columns_yet() -> None:
+    stored: Final = {
+        "guardrail_id": "yaml-pii",
+        "date": "2026-04-24",
+        "requests_evaluated": 4,
+        "passed_count": 3,
+        "blocked_count": 1,
+        "flagged_count": 0,
+        "created_at": "2026-04-24T00:00:00+00:00",
+        "updated_at": "2026-04-24T00:00:00+00:00",
+    }
+    handler: Final = _config_handler(_yaml_guardrail(guardrail_id="yaml-uuid", name="yaml-pii"))
+    prisma: Final = _prisma(find_many=[])
+    prisma.db.litellm_dailyguardrailmetrics.find_many.side_effect = RuntimeError(
+        "The column `LiteLLM_DailyGuardrailMetrics.total_latency_ms` does not exist in the current database."
+    )
+    prisma.db.query_raw = AsyncMock(side_effect=lambda query, *params: [] if " < ($" in query else [stored])
+    p1, p2 = _patches(prisma, handler)
+    with p1, p2:
+        overview: Final = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
+        detail: Final = await guardrails_usage_detail(
+            guardrail_id="yaml-uuid", start_date=START, end_date=END, user_api_key_dict=ADMIN
+        )
+    assert [(r.id, r.requestsEvaluated, r.avgLatency) for r in overview.rows] == [("yaml-uuid", 4, None)]
+    assert (detail.requestsEvaluated, detail.avgLatency) == (4, None)
+    query, *params = prisma.db.query_raw.call_args_list[2].args
+    assert query.endswith('WHERE "guardrail_id" = ANY($1) AND "date" >= ($2) AND "date" <= ($3)')
+    assert params == [["yaml-pii", "yaml-uuid"], START, END]
+
+
+@pytest.mark.asyncio
 async def test_overview_excludes_db_sourced_in_memory_entry():
     """union must not resurrect a stale db-sourced in-memory guardrail."""
     prisma = _prisma(find_many=[])
