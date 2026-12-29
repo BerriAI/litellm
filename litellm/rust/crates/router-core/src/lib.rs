@@ -141,17 +141,22 @@ pub use crate::{
     },
     call::RouterResponse,
     config::{Op, RouterConfig, RouterDynamicConfig},
-    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
-    health::{Clock, Health, Outcome, SystemClock},
+    error::{
+        AttemptError, ConfigError, Error, FailedPod, FailureKind, RaisedAt, RaisedBy, Refused,
+    },
+    health::{Clock, Cooled, Health, Outcome, SystemClock},
     host::{
-        Attempt, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallError, CallbackFiltered,
-        Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost, RouterRequest,
-        RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
+        DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
     reach::{HostStep, Reached},
-    registry::{ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion},
+    registry::{
+        ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion, ServedModel,
+        parse_model_name,
+    },
     select::{Randomness, SeededRandomness, ThreadRandomness},
     settings::Settings,
 };
@@ -174,7 +179,7 @@ impl RouterStateSnapshot {
         request: &RouterRequest,
         name: &str,
     ) -> Result<(), Error> {
-        if strategy::request_override(request.routing_strategy.as_deref()).is_some() {
+        if strategy::request_override(request.routing_strategy.as_ref()).is_some() {
             return Ok(());
         }
         match self.registry.missing_member_group(name) {
@@ -218,7 +223,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
 
     /// The error a failed attempt stands for, naming the slot its host error is kept in with the
     /// deployment the attempt ran on.
-    pub(crate) fn failed(
+    pub(crate) fn record_attempt_failure(
         &self,
         failure: AttemptFailure<H::Failure>,
         deployment_id: Option<&str>,
@@ -229,7 +234,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
             AttemptFailure::Failed { facts, raised: own } => (
                 own,
                 Error::Attempt {
-                    failure: facts,
+                    failure: Box::new(facts),
                     raised_by: RaisedBy::Host(slot),
                 },
             ),
@@ -243,7 +248,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
     }
 
     /// The error the call ends on, with the host error behind it when an attempt raised it.
-    pub(crate) fn ended(&self, error: Error) -> Box<CallError<H::Failure>> {
+    pub(crate) fn take_call_error(&self, error: Error) -> Box<CallError<H::Failure>> {
         let slot = match &error {
             Error::Attempt {
                 raised_by: RaisedBy::Host(slot),
@@ -304,6 +309,8 @@ pub struct SuccessReport {
     pub usage_model: Option<String>,
     /// See [`FailureReport::callbacks`].
     pub callbacks: OutcomeCallbacks,
+    /// See [`host::Served::cached_tokens`], of the tokens reported.
+    pub cached_tokens: f64,
 }
 
 impl Core {
@@ -316,10 +323,10 @@ impl Core {
         id: &str,
         failure: &AttemptError,
         report: &FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         let health = Health::new(cache, self.clock.clone());
         if !report.uncounted && !failure.outside_deployment {
-            health.count_failure(id).await?;
+            health.count_attempt_failure(id, failure).await?;
         }
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
@@ -469,7 +476,7 @@ impl Router {
         let call = Call::new(&self.core, host);
         call.call(op, Arc::new(request))
             .await
-            .map_err(|error| call.ended(error))
+            .map_err(|error| call.take_call_error(error))
     }
 
     /// Resolve, filter and pick a deployment without calling it.
@@ -494,6 +501,9 @@ impl Router {
                 name: &request.model,
                 fallback_depth: 0,
                 retry: 0,
+                excluded_ids: &request.excluded_ids,
+                skipped_ids: &request.retry_skipped_ids,
+                target_order: request.target_order,
             })
             .await?;
         let name = match routed {
@@ -502,7 +512,7 @@ impl Router {
         };
         snapshot.missing_routing_group(request, &name)?;
         let candidates = call
-            .candidates(&snapshot, op, request, &name, &SelectInputs::default())
+            .select_candidates(&snapshot, op, request, &name, &SelectInputs::default())
             .await?;
         // An empty candidate list names what the request could route to before the cooldown filter.
         if candidates.healthy.is_empty() && !candidates.kind.is_single() {
@@ -522,7 +532,7 @@ impl Router {
         self.live()?;
         let snapshot = self.core.snapshot.load_full();
         let candidates = Call::new(&self.core, host)
-            .candidates(
+            .select_candidates(
                 &snapshot,
                 op,
                 request,
@@ -608,13 +618,17 @@ impl Router {
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
         };
+        let tpm_tokens = deployment.tpm_tokens(total_tokens as u64, report.cached_tokens as u64);
         self.core
             .config
             .pre_call_checks
-            .succeeded(
+            .settle(
                 cache,
-                &deployment,
-                total_tokens as u64,
+                pre_call_checks::Settled::LoggedUsage {
+                    deployment: &deployment,
+                    total_tokens: total_tokens as u64,
+                    tpm_tokens,
+                },
                 self.core.clock.now(),
             )
             .await;
@@ -630,7 +644,7 @@ impl Router {
             .add_usage(
                 &deployment,
                 report.usage_model.as_deref(),
-                total_tokens,
+                tpm_tokens as f64,
                 requests,
             )
             .await
@@ -660,7 +674,7 @@ impl Router {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         report
             .callbacks
             .record(
@@ -774,7 +788,7 @@ impl Router {
         let replace = install == build::Install::Replace;
         let base = self.core.snapshot.load_full().registry.clone();
         let mut working = if replace {
-            base.emptied()
+            base.to_empty()
         } else {
             Registry::clone(&base)
         };

@@ -31,13 +31,16 @@ from litellm.proxy._types import LiteLLM_MCPServerTable
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_refresher import (
     SSOClientConfig,
-    sso_client_config,
+    async_sso_client_config,
 )
 from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     SSOIdentityAssertion,
     with_login_refresh_token,
 )
-from litellm.proxy.mcp_server.outbound_credentials.token_endpoint import ExchangedToken
+from litellm.proxy.mcp_server.outbound_credentials.token_endpoint import (
+    ExchangedToken,
+    TokenEndpointClient,
+)
 from litellm.proxy.mcp_server.outbound_credentials.types import (
     ClientAuth,
     CredError,
@@ -69,6 +72,7 @@ class LoginExchangeCatalog(Protocol):
         credentials_are_encrypted: bool = True,
         env_vars_are_encrypted: bool | None = None,
         register_oauth_discovery: bool = True,
+        for_registry: bool = False,
     ) -> MCPServer: ...
 
 
@@ -100,7 +104,7 @@ async def _built_or_skipped(catalog: LoginExchangeCatalog, row: LiteLLM_MCPServe
     """One row that cannot be built (undecryptable credentials, a half-configured submission) is skipped
     with a warning. It must not cost every other refresh-token server its login exchange."""
     try:
-        return await catalog.build_mcp_server_from_table(row, register_oauth_discovery=False)
+        return await catalog.build_mcp_server_from_table(row, register_oauth_discovery=False, for_registry=True)
     except Exception as exc:  # noqa: BLE001  # a per-row build failure is logged and isolated, not propagated
         verbose_proxy_logger.warning(
             "ID-JAG: MCP server row server_id=%s could not be built for the login-time refresh token exchange "
@@ -173,7 +177,15 @@ async def exchange_login_assertion_for_refresh_token(
     }
     try:
         outcome: Final = await asyncio.wait_for(
-            token_endpoint.fetch(config.org_token_endpoint, config.client_id, params, config.client_auth),
+            token_endpoint.fetch(
+                config.org_token_endpoint,
+                config.client_id,
+                params,
+                config.client_auth,
+                endpoint_trust=config.endpoint_trust,
+            )
+            if isinstance(token_endpoint, TokenEndpointClient)
+            else token_endpoint.fetch(config.org_token_endpoint, config.client_id, params, config.client_auth),
             timeout=deadline_seconds,
         )
     except (TimeoutError, asyncio.TimeoutError):
@@ -257,7 +269,7 @@ async def exchange_login_assertion_if_configured(
             targets,
             TokenEndpointClient(),
             datetime.now(timezone.utc),
-            sso_client=sso_client_config(os.environ),
+            sso_client=await async_sso_client_config(os.environ),
         )
     except Exception as exc:  # noqa: BLE001  # the login itself must not fail on an egress-side exchange
         verbose_proxy_logger.warning("ID-JAG: the login-time refresh token exchange failed unexpectedly: %s", exc)

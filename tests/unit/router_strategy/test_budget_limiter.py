@@ -6,18 +6,24 @@ anthropic_messages, embedding and rerank surfaces leave it unset, which used to 
 the callback raise before any spend was recorded, so those budgets never moved.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
+from types import MappingProxyType
 from typing import Final
 
+import httpx
 import litellm
 import pytest
+import respx
 
 from litellm import Router
 from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-from litellm.types.utils import BudgetConfig
+from litellm.types.utils import BudgetConfig, CallTypes, ModelResponse, Usage
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 import sys, os, asyncio, time, random
 
@@ -120,6 +126,161 @@ async def test_budget_of_other_provider_is_untouched(disable_budget_sync):
     )
 
     assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") in (None, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_provider_billed_counts_toward_the_provider_budget(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+
+    await limiter.async_log_failure_event(
+        kwargs=_success_kwargs(
+            provider_in_litellm_params=None, provider_in_payload="openai", call_type="anthropic_messages"
+        ),
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") == 0.25
+
+
+_EARLIER_ATTEMPT: Final = (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.5)
+_SERVED: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+
+
+def _openai_attempt(
+    limiter: RouterBudgetLimiting, *, stream: bool, call_id: str, request_params: Mapping[str, object] = MappingProxyType({})
+) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[limiter],
+        dynamic_async_failure_callbacks=[limiter],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params=dict(request_params),
+        litellm_params={"metadata": {}},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+async def _provider_spend(limiter: RouterBudgetLimiting) -> object:
+    return await limiter.dual_cache.async_get_cache("provider_spend:openai:1d")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(), provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}}
+    )
+    logging_obj: Final = _openai_attempt(limiter, stream=False, call_id="retried-follow-up")
+    now: Final = datetime.now()
+
+    logging_obj.record_served_rounds_for_failure((_EARLIER_ATTEMPT,))
+    await logging_obj.async_failure_handler(Exception("the agentic follow-up failed"), "", now, now)
+    after_failure: Final = await _provider_spend(limiter)
+    logging_obj.carry_failed_attempt_usage()
+    await logging_obj.async_success_handler(_SERVED, now, now)
+
+    assert after_failure == pytest.approx(_EARLIER_ATTEMPT[1])
+    assert await _provider_spend(limiter) == pytest.approx(
+        _EARLIER_ATTEMPT[1] + litellm.completion_cost(_SERVED, model="gpt-4o-mini")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_param_cannot_mark_a_success_as_already_counted(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(), provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}}
+    )
+    logging_obj: Final = _openai_attempt(
+        limiter,
+        stream=False,
+        call_id="forged-already-counted",
+        request_params={"failure_logged_cost_billed_on_success": 1_000_000.0},
+    )
+    now: Final = datetime.now()
+
+    await logging_obj.async_success_handler(_SERVED, now, now)
+
+    assert await _provider_spend(limiter) == pytest.approx(litellm.completion_cost(_SERVED, model="gpt-4o-mini"))
+
+
+@pytest.mark.asyncio
+async def test_a_retry_counts_a_follow_up_whose_failure_the_budget_never_saw(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(), provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}}
+    )
+    logging_obj: Final = _openai_attempt(limiter, stream=False, call_id="twice-failed-follow-up")
+    second_attempt: Final = (Usage(prompt_tokens=400, completion_tokens=200, total_tokens=600), 0.2)
+    now: Final = datetime.now()
+
+    for attempt in (_EARLIER_ATTEMPT, second_attempt):
+        logging_obj.record_served_rounds_for_failure((attempt,))
+        await logging_obj.async_failure_handler(Exception("the agentic follow-up failed"), "", now, now)
+        logging_obj.carry_failed_attempt_usage()
+    after_failures: Final = await _provider_spend(limiter)
+    await logging_obj.async_success_handler(_SERVED, now, now)
+
+    assert after_failures == pytest.approx(_EARLIER_ATTEMPT[1])
+    assert await _provider_spend(limiter) == pytest.approx(
+        _EARLIER_ATTEMPT[1] + second_attempt[1] + litellm.completion_cost(_SERVED, model="gpt-4o-mini")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_continuation_counts_the_cut_streams_billed_partial_once(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(), provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}}
+    )
+    cut_stream: Final = _openai_attempt(limiter, stream=True, call_id="cut-stream")
+    continuation: Final = _openai_attempt(limiter, stream=True, call_id="continuation")
+    now: Final = datetime.now()
+
+    cut_stream.record_partial_usage_for_failure(*_EARLIER_ATTEMPT)
+    await cut_stream.async_failure_handler(Exception("overloaded"), "", now, now)
+    after_failure: Final = await _provider_spend(limiter)
+    continuation.record_continued_partial(*_EARLIER_ATTEMPT, response_id="chatcmpl-cut-stream")
+    await continuation.async_success_handler(_SERVED, now, now)
+
+    assert after_failure == pytest.approx(_EARLIER_ATTEMPT[1])
+    assert await _provider_spend(limiter) == pytest.approx(
+        _EARLIER_ATTEMPT[1] + litellm.completion_cost(_SERVED, model="gpt-4o-mini")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_provider_never_billed_leaves_the_provider_budget_alone(disable_budget_sync: None):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+
+    await limiter.async_log_failure_event(
+        kwargs=_success_kwargs(
+            provider_in_litellm_params=None,
+            provider_in_payload="openai",
+            call_type="anthropic_messages",
+            response_cost=0.0,
+        ),
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") is None
+    assert await limiter.dual_cache.async_get_cache("provider_budget_start_time:openai") is None
 
 
 @pytest.mark.asyncio
@@ -259,6 +420,30 @@ async def test_a_monthly_router_budget_ends_a_calendar_month_after_it_opens(
 
     assert await limiter.dual_cache.async_get_cache(spend_key) == 0.25
     assert limiter.dual_cache.in_memory_cache.ttl_dict[spend_key] == closes_at.timestamp()
+
+
+@pytest.mark.asyncio
+async def test_provider_budget_without_redis_resets_when_its_window_closes(disable_budget_sync):
+    """
+    Regression for #37261: the reset was reported about 57 years ahead, because the
+    in-memory expiry timestamp was added to the current time as if it were seconds left.
+    """
+    opened_at: Final = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    now: Final = {"t": opened_at.timestamp()}
+
+    def clock() -> float:
+        return now["t"]
+
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(in_memory_cache=InMemoryCache(clock=clock)),
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=clock,
+    )
+    await _log_success(limiter, _success_kwargs(provider_in_litellm_params="openai", provider_in_payload="openai"))
+
+    now["t"] += 3600
+
+    assert await limiter._get_current_provider_budget_reset_at("openai") == "2026-12-15T12:00:00+00:00"
 
 
 @pytest.mark.asyncio
@@ -669,3 +854,378 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
     await second._push_in_memory_increments_to_redis()
     assert float(await client.get("provider_spend:openai:1d")) == 0.5
     await client.aclose()
+
+
+_IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
+_SERVED_IMAGE: Final = {
+    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "usageMetadata": _IMAGE_USAGE,
+}
+_BILLED_REFUSAL: Final = {
+    "candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}],
+    "usageMetadata": _IMAGE_USAGE,
+}
+
+
+class _ServedImageCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cost: float | None = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+_IMAGE_GROUPS: Final = ("primary", "backup", "last")
+
+
+def _upstream_answer(answer: Mapping[str, object], request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=answer)
+
+
+async def _billed_image_request(
+    router: Router,
+    served: _ServedImageCost,
+    call_id: str,
+    answers: tuple[Mapping[str, object], ...],
+    request_fields: Mapping[str, object] = MappingProxyType({}),
+) -> float | None:
+    served.logged.clear()
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="a single small red dot",
+        litellm_call_id=call_id,
+        **request_fields,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        for group, answer in zip(_IMAGE_GROUPS, answers, strict=False):
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(side_effect=partial(_upstream_answer, answer))
+        try:
+            await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+        except litellm.ContentPolicyViolationError:
+            return None
+        await asyncio.wait_for(served.logged.wait(), 10)
+    return served.cost
+
+
+def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _ServedImageCost, RouterBudgetLimiting]:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    groups: Final = _IMAGE_GROUPS[:deployments]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "gemini/gemini-3.1-flash-image",
+                    "api_key": "test-key",
+                    "api_base": f"https://{group}.invalid/v1",
+                },
+            }
+            for group in groups
+        ],
+        fallbacks=[{groups[0]: list(groups[1:])}],
+        num_retries=0,
+        provider_budget_config={"gemini": {"budget_limit": 100, "time_period": "1d"}},
+    )
+    served: Final = _ServedImageCost()
+    litellm.logging_callback_manager.add_litellm_callback(served)
+    limiter: Final = router.get_router_deployment_budget_limiter()
+    assert limiter is not None
+    return router, served, limiter
+
+
+@pytest.mark.asyncio
+async def test_billed_image_refusals_count_toward_router_budgets_once_each(disable_budget_sync, monkeypatch):
+    router, served, limiter = _budgeted_image_router(monkeypatch)
+
+    served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE, _SERVED_IMAGE))
+    through_fallback: Final = await _billed_image_request(router, served, "fallback", (_BILLED_REFUSAL, _SERVED_IMAGE))
+    refused_twice: Final = await _billed_image_request(router, served, "refused", (_BILLED_REFUSAL, _BILLED_REFUSAL))
+
+    assert served_alone is not None and through_fallback is not None and refused_twice is None
+    refusal: Final = through_fallback - served_alone
+    assert refusal > 0
+    assert await limiter._get_current_provider_spend("gemini") == pytest.approx(
+        served_alone + through_fallback + 2 * refusal
+    )
+
+
+@pytest.mark.asyncio
+async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(disable_budget_sync, monkeypatch):
+    router, served, limiter = _budgeted_image_router(monkeypatch, deployments=3)
+
+    served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE,) * 3)
+    after_one_refusal: Final = await _billed_image_request(
+        router, served, "one-refusal", (_BILLED_REFUSAL, _SERVED_IMAGE, _SERVED_IMAGE)
+    )
+    after_two_refusals: Final = await _billed_image_request(
+        router, served, "two-refusals", (_BILLED_REFUSAL, _BILLED_REFUSAL, _SERVED_IMAGE)
+    )
+
+    assert served_alone is not None and after_one_refusal is not None and after_two_refusals is not None
+    refusal: Final = after_one_refusal - served_alone
+    assert refusal > 0
+    assert after_two_refusals == pytest.approx(served_alone + 2 * refusal)
+    assert await limiter._get_current_provider_spend("gemini") == pytest.approx(
+        served_alone + after_one_refusal + after_two_refusals
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("billed_attempts", ([["usage", 1000.0]], "junk"))
+async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_billing_field(
+    disable_budget_sync, monkeypatch, billed_attempts
+):
+    router, served, limiter = _budgeted_image_router(monkeypatch)
+
+    await _billed_image_request(router, served, "honest", (_SERVED_IMAGE, _SERVED_IMAGE))
+    honest: Final = await limiter._get_current_provider_spend("gemini")
+    await _billed_image_request(
+        router,
+        served,
+        "spoofed",
+        (_SERVED_IMAGE, _SERVED_IMAGE),
+        request_fields={"failed_attempts_billed_on_success": billed_attempts},
+    )
+
+    assert honest is not None and honest > 0
+    assert await limiter._get_current_provider_spend("gemini") == pytest.approx(2 * honest)
+
+
+@pytest.mark.asyncio
+async def test_a_provider_window_opened_before_redis_was_attached_gives_way_to_the_shared_one(
+    disable_budget_sync: None,
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-late-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 5000.0
+
+    cache.attach_redis_cache(redis_cache)
+    limiter.reopen_provider_budgets_from_shared_cache()
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+
+
+@pytest.mark.parametrize("read_error", [ConnectionError("redis is down"), ValueError("undecodable reply")])
+@pytest.mark.asyncio
+async def test_a_provider_window_is_left_alone_when_the_attached_redis_cannot_be_read(
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch, read_error: Exception
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-unreadable-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    await client.set("provider_spend:openai:1d", "40.0")
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    cache.attach_redis_cache(redis_cache)
+
+    async def unreadable(*args: object, **kwargs: object) -> None:
+        raise read_error
+
+    with monkeypatch.context() as down:
+        down.setattr(client, "get", unreadable)
+        limiter.reopen_provider_budgets_from_shared_cache()
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    assert await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai") == 5000.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+    assert float(await client.get("provider_spend:openai:1d")) == 40.0
+
+
+@pytest.mark.asyncio
+async def test_a_provider_window_unreadable_at_attach_is_read_before_the_next_charge(
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-recovered-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    await client.set("provider_spend:openai:1d", "40.0", ex=60000)
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    cache.attach_redis_cache(redis_cache)
+
+    async def unreadable(*args: object, **kwargs: object) -> None:
+        raise RedisConnectionError("redis is down")
+
+    with monkeypatch.context() as down:
+        down.setattr(client, "get", unreadable)
+        limiter.reopen_provider_budgets_from_shared_cache()
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    await limiter._increment_spend_for_key(
+        budget_config=BudgetConfig(budget_limit=100, time_period="1d"),
+        spend_key="provider_spend:openai:1d",
+        start_time_key="provider_budget_start_time:openai",
+        response_cost=2.0,
+    )
+
+    assert await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
+    assert await cache.in_memory_cache.async_get_cache("provider_spend:openai:1d") == 42.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+
+
+def test_a_provider_window_attached_outside_an_event_loop_is_read_before_the_next_charge() -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    redis_cache: Final = RedisCache(
+        host="router-loopless-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    cache: Final = DualCache()
+
+    async def build() -> RouterBudgetLimiting:
+        return RouterBudgetLimiting(
+            dual_cache=cache,
+            provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+            clock=lambda: 5000.0,
+        )
+
+    limiter: Final = asyncio.run(build())
+    cache.attach_redis_cache(redis_cache)
+    limiter.reopen_provider_budgets_from_shared_cache()
+
+    async def charge() -> object:
+        client: Final = FakeRedis(server=server)
+        litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+        await client.set("provider_budget_start_time:openai", "1000.0")
+        await limiter._increment_spend_for_key(
+            budget_config=BudgetConfig(budget_limit=100, time_period="1d"),
+            spend_key="provider_spend:openai:1d",
+            start_time_key="provider_budget_start_time:openai",
+            response_cost=2.0,
+        )
+        return await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai")
+
+    assert asyncio.run(charge()) == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_over_budget_deployment_error_names_the_budget_it_crossed(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "spent deployment",
+                    "max_budget": 0.25,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "spent"},
+            }
+        ],
+        num_retries=0,
+    )
+    await router.cache.async_set_cache(key="deployment_spend:spent:1d", value=0.5)
+
+    with pytest.raises(Exception, match=r"model_id: spent: 0\.5 >= 0\.25"):
+        await router.acompletion(model="shared", messages=[{"role": "user", "content": "budget check"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "_arealtime",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+        CallTypes.acreate_realtime_client_secret,
+    ],
+)
+async def test_payloadless_call_types_skip_standard_logging_payload_requirement(
+    disable_budget_sync: None,
+    call_type: str | CallTypes,
+) -> None:
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+
+    await _log_success(limiter, {"call_type": call_type, "standard_logging_object": None})
+
+    assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses", None])
+async def test_billed_call_type_without_standard_logging_payload_raises_value_error(
+    disable_budget_sync: None,
+    call_type: str | None,
+) -> None:
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+    kwargs: Final[dict[str, object]] = {"standard_logging_object": None}
+    if call_type is not None:
+        kwargs["call_type"] = call_type
+
+    with pytest.raises(ValueError, match="standard_logging_payload is required"):
+        await _log_success(limiter, kwargs)

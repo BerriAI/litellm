@@ -55,7 +55,3 @@ class DomainModel(LiteLLMBaseModel):
         if has_attributes(record, _DictRecord, "dict") and callable(record.dict):
             return cls(**_RecordFields(**record.dict()))
         return cls(**_RecordFields(**dict(record)))
-
-    def to_db_dict(self, exclude_unset: bool = False) -> dict[str, object]:
-        """Convert domain model to a dictionary for database operations."""
-        return self.model_dump(exclude_none=True, exclude_unset=exclude_unset)

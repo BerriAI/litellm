@@ -4,6 +4,7 @@ AWS Bedrock CountTokens API handler.
 Simplified handler leveraging existing LiteLLM Bedrock infrastructure.
 """
 
+from functools import partial
 from typing import Any, Final
 
 import httpx
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_headers_manager import abuild_with_beta_headers_config
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError, run_aws_signing
@@ -122,7 +124,7 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
         Returns:
             Dictionary containing token count response
         """
-        problem: Final = self.count_tokens_request_problem(request_data)
+        problem: Final = self.count_tokens_request_problem(request_data, resolved_model)
         if problem is not None:
             raise BedrockCountTokensRequestError(problem)
         try:
@@ -139,8 +141,10 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
             verbose_logger.debug("Retrieved AWS region: %s", aws_region_name)
 
             # Transform request to Bedrock format (supports both Converse and InvokeModel)
-            bedrock_request: Final = self.transform_anthropic_to_bedrock_count_tokens(
-                request_data=request_data, model=resolved_model
+            bedrock_request: Final = await abuild_with_beta_headers_config(
+                partial(
+                    self.transform_anthropic_to_bedrock_count_tokens, request_data=request_data, model=resolved_model
+                )
             )
 
             verbose_logger.debug("Transformed request: %s", bedrock_request)
@@ -162,6 +166,7 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
             # Extract api_key for bearer token auth if provided
             api_key: Final = litellm_params.get("api_key", None)
             headers: Final = {"Content-Type": "application/json"}
+            signed_headers: dict[str, object]  # mutable-ok: the callee's own dict
             signed_headers, signed_body = await run_aws_signing(
                 self._sign_request,
                 service_name="bedrock",

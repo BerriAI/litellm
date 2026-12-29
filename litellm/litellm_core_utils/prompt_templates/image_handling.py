@@ -320,11 +320,13 @@ class _BodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
             url,
             headers=headers,
+            extensions=extensions,
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
@@ -345,6 +347,7 @@ class _ImageBodyReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
@@ -352,6 +355,7 @@ class _ImageBodyReader:
             headers={**(headers or {}), "Accept-Encoding": "identity"},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             if (response.headers.get("content-encoding") or "identity").lower() != "identity":
                 raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
@@ -370,6 +374,7 @@ class _AsyncBodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         async with self.client.stream(
             "GET",
@@ -377,6 +382,7 @@ class _AsyncBodyPrefixReader:
             headers=headers,
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
@@ -653,6 +659,28 @@ def file_id_urls_before_an_unreadable_part(
 ) -> tuple[str, ...]:
     readable_parts: Final = takewhile(_is_readable_file_part_or_other_part, _message_parts(messages))
     return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
+
+
+def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[RemoteMedia], bool]) -> bool:
+    remotes: Final = (remote for part in _message_parts(messages) if (remote := _parse_remote_part(part)) is not None)
+    return any(matches(_remote_media(remote)) for remote in remotes)
+
+
+def _image_url_or_file_data_link(part: object) -> object:
+    fields: Final = _as_mapping(part)
+    file: Final = _file_of_file_part(part)
+    if file is not None:
+        return file.get("file_data")
+    if fields is None or fields.get("type") != "image_url":
+        return None
+    image_url: Final = fields.get("image_url")
+    image_url_fields: Final = _as_mapping(image_url)
+    return image_url_fields.get("url") if image_url_fields is not None else image_url
+
+
+def links_image_url_or_file_data_starting_with(messages: Iterable[AllMessageValues], prefix: str) -> bool:
+    links: Final = map(_image_url_or_file_data_link, _message_parts(messages))
+    return any(isinstance(link, str) and link.startswith(prefix) for link in links)
 
 
 def inline_remote_media(

@@ -40,6 +40,16 @@ pub enum KeyError {
         "the key uses legacy OpenSSL PEM encryption, which Rust cannot read. Convert it to PKCS#8 with `openssl pkcs8 -topk8`"
     )]
     LegacyEncryption,
+    #[cfg(feature = "fips")]
+    #[error(
+        "the key uses {0}, which the FIPS build does not allow. Re-encrypt it with PBKDF2-HMAC-SHA256 and AES-256-CBC: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
+    )]
+    NotApproved(&'static str),
+    #[cfg(feature = "fips")]
+    #[error(
+        "the key's PBKDF2 settings are below what the FIPS build allows: it needs a salt of at least 16 bytes, at least 1000 iterations and an ssl_password of at least 14 bytes. Re-encrypt it with OpenSSL 3.2 or newer, whose salt is 16 bytes: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
+    )]
+    WeakPbkdf2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,28 @@
+# While a wildcard route is configured, a model id listed for Claude Code is left as sent and goes
+# to Python. Python also matches a wildcard against the name with the provider it infers for that
+# name in front, and the gateway does not infer it, so it cannot tell which route owns the id.
+config:
+  model_list:
+    - model_name: fast-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: anthropic/*
+      litellm_params:
+        model: anthropic/*
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a route in hex
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-666173742d6d6f64656c, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unknown_model
+
+  - name: the route by its name
+    headers: {authorization: Bearer gateway-key}
+    body: {model: fast-model, max_tokens: 16, messages: []}
+    expect: rust

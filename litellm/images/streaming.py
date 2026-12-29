@@ -5,6 +5,7 @@ import datetime
 import json
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import suppress
 from typing import Final, Protocol, TypeAlias
 
 import anyio
@@ -18,9 +19,12 @@ from openai.types import (
     ImagesResponse,
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -29,6 +33,7 @@ _EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
 _EXTRA_BODY: Final = TypeAdapter(Mapping[str, object])
 _COMPLETED_SUFFIX: Final = ".completed"
 _EVENT_STREAM_CONTENT_TYPE: Final = "text/event-stream"
+_REQUEST_ERROR_EVENT_TYPES: Final = frozenset({"invalid_request_error", "image_generation_user_error"})
 _KNOWN_EVENTS: Final[Mapping[str, type[BaseModel]]] = {
     "image_generation.partial_image": ImageGenPartialImageEvent,
     "image_generation.completed": ImageGenCompletedEvent,
@@ -37,6 +42,10 @@ _KNOWN_EVENTS: Final[Mapping[str, type[BaseModel]]] = {
 }
 
 ImageStreamExceptionMapper: TypeAlias = Callable[[Exception], Exception]
+
+
+class _ImageResponseExtras(TypedDict, total=False, extra_items=object):
+    pass
 
 
 def image_stream_requested(value: object) -> bool:
@@ -55,16 +64,22 @@ def is_completed_image_event(event: BaseModel) -> bool:
     return isinstance(event_type, str) and event_type.endswith(_COMPLETED_SUFFIX)
 
 
+def _image_response_extras(payload: Mapping[str, object]) -> _ImageResponseExtras:
+    return _ImageResponseExtras(
+        **{
+            field: payload[field]
+            for field in ("usage", "size", "quality", "output_format", "background")
+            if field in payload
+        }
+    )
+
+
 def image_response_from_completed_event(event: BaseModel) -> ImageResponse:
     payload: Final = event.model_dump(exclude_none=True)
     return ImageResponse(
         created=payload.get("created_at"),
         data=[ImageObject(b64_json=payload.get("b64_json"))],
-        **{
-            field: payload[field]
-            for field in ("usage", "size", "quality", "output_format", "background")
-            if field in payload
-        },
+        **_image_response_extras(payload),
     )
 
 
@@ -93,6 +108,11 @@ def completed_image_events(response: ImageResponse, *, event_prefix: str) -> tup
     ) or (openai.BaseModel.model_validate({**shared, **usage}),)
 
 
+def _error_event_status(error: object) -> int:
+    error_type: Final = _EXTRA_BODY.validate_python(error).get("type") if isinstance(error, Mapping) else None
+    return 400 if error_type in _REQUEST_ERROR_EVENT_TYPES else 500
+
+
 def _event_from_sse_data(line: str) -> BaseModel | None:
     if not line.startswith("data:"):
         return None
@@ -102,7 +122,9 @@ def _event_from_sse_data(line: str) -> BaseModel | None:
     payload: Final = _EVENT_PAYLOAD.validate_python(json.loads(data))
     error: Final = payload.get("error")
     if error is not None or payload.get("type") == "error":
-        raise OpenAIError(status_code=500, message=json.dumps(payload if error is None else error))
+        raise OpenAIError(
+            status_code=_error_event_status(error), message=json.dumps(payload if error is None else error)
+        )
     event_type: Final = payload.get("type")
     known_event: Final = _KNOWN_EVENTS.get(event_type) if isinstance(event_type, str) else None
     if known_event is None:
@@ -182,6 +204,7 @@ class ImageStream:
         logging_obj: ImageStreamLogging,
         map_exception: ImageStreamExceptionMapper,
     ) -> None:
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._events: Final = events
         self._close: Final = close
         self._hidden_params: dict[str, object] = {  # mutable-ok: ResponseMetadata fills in the call's metadata
@@ -190,6 +213,7 @@ class ImageStream:
         self._logging_obj: Final = logging_obj
         self._map_exception: Final = map_exception
         self._settled = False
+        self._held: BaseModel | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -198,7 +222,22 @@ class ImageStream:
     def __iter__(self) -> ImageStream:
         return self
 
+    def read_first_event(self) -> None:
+        try:
+            self._held = next(self)
+        except Exception:
+            self.close()
+            raise
+
     def __next__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
+        with self.sync_stream_cleanup.close_on_iteration_end(self._close_upstream):
+            return self._next_event()
+
+    def _next_event(self) -> BaseModel:
         try:
             event: Final = next(self._events)
         except StopIteration:
@@ -232,11 +271,20 @@ class ImageStream:
     def close(self) -> None:
         try:
             while not self._settled:
-                next(self)
+                self._next_event()
         except Exception:  # noqa: BLE001, S110  # __next__ already logged why the rest could not be read
             pass
         finally:
+            self._close_upstream()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def _close_upstream(self) -> None:
+        try:
             self._close()
+        finally:
+            self.sync_stream_cleanup.close()
 
 
 class AsyncImageStream:
@@ -250,6 +298,7 @@ class AsyncImageStream:
         logging_obj: ImageStreamLogging,
         map_exception: ImageStreamExceptionMapper,
     ) -> None:
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._events: Final = events
         self._close: Final = close
         self._hidden_params: dict[str, object] = {  # mutable-ok: ResponseMetadata fills in the call's metadata
@@ -259,6 +308,9 @@ class AsyncImageStream:
         self._map_exception: Final = map_exception
         self._settled = False
         self._pending: asyncio.Future[BaseModel] | None = None
+        self._held: BaseModel | None = None
+        self._closed = False
+        self._cancelled_drain: asyncio.Task[None] | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -267,7 +319,26 @@ class AsyncImageStream:
     def __aiter__(self) -> AsyncImageStream:
         return self
 
+    async def read_first_event(self) -> None:
+        try:
+            self._held = await self.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
     async def __anext__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
+        if self._closed or self._cancelled_drain is not None:
+            raise StopAsyncIteration
+        async with self.async_stream_cleanup.close_on_iteration_end(
+            self._close_upstream, on_cancel=self._start_cancelled_drain
+        ):
+            return await self._next_event()
+
+    async def _next_event(self) -> BaseModel:
         try:
             event: Final = await self._read()
         except StopAsyncIteration:
@@ -285,14 +356,18 @@ class AsyncImageStream:
         return event
 
     async def _read(self) -> BaseModel:
-        """A caller cancelled mid-read leaves the read running, so `aclose` can still collect the billed image."""
+        """Keep the pending read available to `aclose` when the caller's cancellation does not close the stream."""
         pending: Final = self._pending or asyncio.ensure_future(self._events.__anext__())
         self._pending = pending
         try:
-            return await asyncio.shield(pending)
-        finally:
-            if pending.done():
-                self._pending = None
+            event: Final = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            self._pending = None
+            raise
+        self._pending = None
+        return event
 
     async def _succeed(self, event: BaseModel) -> None:
         if self._settled:
@@ -321,15 +396,47 @@ class AsyncImageStream:
                 exception, traceback.format_exc(), self._logging_obj.start_time, end_time
             )
 
+    def close(self) -> None:
+        close_async_stream(self.aclose)
+
     async def aclose(self) -> None:
+        drain: Final = self._cancelled_drain
+        if drain is None:
+            await self._drain_and_close()
+        else:
+            with anyio.CancelScope(shield=True):
+                await asyncio.shield(drain)
+
+    def _start_cancelled_drain(self) -> None:
+        if self._cancelled_drain is None:
+            self._cancelled_drain = release_in_background(self._drain_and_close())
+
+    async def _drain_and_close(self) -> None:
         with anyio.CancelScope(shield=True):
             try:
-                while not self._settled:
-                    await self.__anext__()
+                while not self._settled and not self._closed:
+                    await self._next_event()
             except Exception:  # noqa: BLE001, S110  # __anext__ already logged why the rest could not be read
                 pass
             finally:
+                await self._close_upstream()
+
+    async def _close_upstream(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            pending: Final = self._pending
+            self._pending = None
+            if pending is not None:
+                _ = pending.cancel()
+                with suppress(BaseException):
+                    _ = await pending
+        finally:
+            try:
                 await self._close()
+            finally:
+                await self.async_stream_cleanup.aclose()
 
 
 def image_generation_stream_requested(stream: object, extra_body: object) -> bool:

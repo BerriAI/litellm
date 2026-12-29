@@ -69,7 +69,11 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
     setSelectedGuardrails(newSelection);
   };
 
-  const handleTestGuardrails = async (text: string, metadata?: Record<string, unknown> | null) => {
+  const handleTestGuardrails = async (
+    text: string,
+    metadata?: Record<string, unknown> | null,
+    image?: string | null,
+  ) => {
     if (selectedGuardrails.size === 0 || !accessToken) {
       return;
     }
@@ -85,7 +89,15 @@ const GuardrailTestPlayground: React.FC<GuardrailTestPlaygroundProps> = ({
       Array.from(selectedGuardrails).map(async (guardrailName) => {
         const startTime = Date.now();
         try {
-          const result = await applyGuardrail(accessToken, guardrailName, text, null, null, metadata);
+          const result = await applyGuardrail(
+            accessToken,
+            guardrailName,
+            text,
+            null,
+            null,
+            metadata,
+            image ? [image] : null,
+          );
           const latency = Date.now() - startTime;
           results.push({
             guardrailName,

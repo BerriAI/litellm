@@ -621,7 +621,7 @@ mod tests {
             .expect_err("fetch times out");
         server.await.expect("server completes");
         assert!(matches!(error.repr(), Repr::DownloadTimeout(_)));
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
     }
 
     #[rstest::rstest]
@@ -637,7 +637,7 @@ mod tests {
             .expect_err("download fails");
         server.await.expect("server completes");
         let report = litellm_error::Report::new(&error).to_string();
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         assert!(!error.is_request());
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains("document"), "{report}");

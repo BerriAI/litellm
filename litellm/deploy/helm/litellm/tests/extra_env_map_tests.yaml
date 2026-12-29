@@ -1,0 +1,135 @@
+suite: test layered component environment variables
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+  - backend/deployment.yaml
+  - ui/deployment.yaml
+  - migrations-job.yaml
+  - monolith/deployment.yaml
+values:
+  - ./values/required.yaml
+tests:
+  - it: preserves trailing newlines in existing list environment variables
+    set:
+      gateway.extraEnv:
+        - name: MULTILINE
+          value: "some text\n\n"
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "MULTILINE")].value
+          value: "some text\n\n"
+  - it: merges gateway keys from ordered values files and lets the last file override a key
+    values:
+      - ./values/env-shared.yaml
+      - ./values/env-override.yaml
+    set:
+      gateway.extraEnvMap.EMPTY: ""
+      gateway.extraEnv:
+        - name: FOO
+          valueFrom:
+            secretKeyRef:
+              name: old-secret
+              key: foo
+        - name: LIST_ONLY
+          value: kept
+    template: gateway/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: FOO, value: shared}
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "FOO")].valueFrom
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIST_ONLY, value: kept}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BAR, value: "false"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: EMPTY, value: ""}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "OVERRIDE")].value
+          value: environment
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "UNSET")]
+  - it: renders each component's own map and preserves the UI list
+    set:
+      gateway.extraEnvMap.COMPONENT: gateway
+      backend.extraEnvMap.COMPONENT: backend
+      ui.extraEnvMap.COMPONENT: ui
+      ui.extraEnvMap.ZERO: 0
+      ui.extraEnv:
+        - name: LIST_ONLY
+          value: kept
+      migrationJob.extraEnvMap.COMPONENT: migration
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: COMPONENT, value: backend}
+        template: backend/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - {name: LITELLM_LOG, value: INFO}
+            - {name: LIST_ONLY, value: kept}
+            - {name: COMPONENT, value: ui}
+            - {name: ZERO, value: "0"}
+        template: ui/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: COMPONENT, value: migration}
+        template: migrations-job.yaml
+  - it: overrides a gateway list entry before variables that reference it
+    set:
+      gateway.extraEnv:
+        - name: HOST
+          value: old.example.com
+        - name: URL
+          value: http://$(HOST)
+        - name: UNSET
+          value: remove-me
+      gateway.extraEnvMap:
+        HOST: new.example.com
+        Z_LAST: last
+        A_FIRST: first
+    values:
+      - ./values/env-shared.yaml
+      - ./values/env-override.yaml
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[10]
+          value: {name: HOST, value: new.example.com}
+      - equal:
+          path: spec.template.spec.containers[0].env[11]
+          value: {name: URL, value: "http://$(HOST)"}
+      - equal:
+          path: spec.template.spec.containers[0].env[12]
+          value: {name: A_FIRST, value: first}
+      - equal:
+          path: spec.template.spec.containers[0].env[13]
+          value: {name: BAR, value: "false"}
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "UNSET")]
+  - it: renders the migration map in control plane mode
+    set:
+      migrationJob.mode: control-plane
+      migrationJob.controlPlane.databaseSecret.name: cp-migrations
+      migrationJob.extraEnvMap.COMPONENT: control-plane
+    template: migrations-job.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: COMPONENT, value: control-plane}
+  - it: renders the gateway map on the monolith
+    set:
+      monolith.enabled: true
+      gateway.extraEnvMap.COMPONENT: monolith
+      backend.extraEnvMap.COMPONENT: backend
+    template: monolith/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "COMPONENT")].value
+          value: monolith

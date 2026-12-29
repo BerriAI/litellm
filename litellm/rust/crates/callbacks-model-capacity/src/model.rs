@@ -273,7 +273,7 @@ pub fn python_str(scalar: &Scalar) -> String {
     }
 }
 
-fn held(scalar: &Scalar, object: Option<Value>) -> Priority {
+fn to_priority(scalar: &Scalar, object: Option<Value>) -> Priority {
     let value = match scalar {
         Scalar::Stringified {
             hashable: false, ..
@@ -298,8 +298,8 @@ impl KeyFacts {
     pub fn new(identity: Option<&KeyIdentity>, gaps: KeyGaps) -> Self {
         let identity = identity.cloned().unwrap_or_default();
         let priority = match (&identity.team_priority, &identity.key_priority) {
-            (Some(team), _) => Some(held(team, gaps.team_priority)),
-            (None, Some(key)) => Some(held(key, gaps.key_priority)),
+            (Some(team), _) => Some(to_priority(team, gaps.team_priority)),
+            (None, Some(key)) => Some(to_priority(key, gaps.key_priority)),
             (None, None) => None,
         };
         Self {
@@ -453,7 +453,7 @@ impl LoggedGroup {
         }))
     }
 
-    pub fn served(text: String) -> Self {
+    pub fn from_served_text(text: String) -> Self {
         Self {
             truthy: !text.is_empty(),
             keyed: true,
@@ -489,7 +489,7 @@ fn count(value: Option<&Scalar>) -> i64 {
     }
 }
 
-fn modeled(record: Option<&UsageRecord>) -> Option<&UsageRecord> {
+fn with_full_counts(record: Option<&UsageRecord>) -> Option<&UsageRecord> {
     record.filter(|record| {
         record.prompt_tokens.is_some()
             && record.completion_tokens.is_some()
@@ -507,20 +507,20 @@ impl UsageTokens {
         }
     }
 
-    pub fn delivered(usage: Option<&Usage>) -> Option<Self> {
+    pub fn from_success(usage: Option<&Usage>) -> Option<Self> {
         let usage = usage?;
         let reply = usage.streamed.as_ref().or(usage.response.as_ref());
-        modeled(reply)
-            .or_else(|| modeled(usage.combined.as_ref()))
+        with_full_counts(reply)
+            .or_else(|| with_full_counts(usage.combined.as_ref()))
             .or(usage.socket_session.as_ref())
             .or(usage.logged.as_ref())
             .map(Self::of)
     }
 
-    pub fn failed(usage: Option<&Usage>) -> Option<Self> {
+    pub fn from_failure(usage: Option<&Usage>) -> Option<Self> {
         let usage = usage?;
-        modeled(usage.response.as_ref())
-            .or_else(|| modeled(usage.combined.as_ref()))
+        with_full_counts(usage.response.as_ref())
+            .or_else(|| with_full_counts(usage.combined.as_ref()))
             .or(usage.socket_session.as_ref())
             .map(Self::of)
     }
@@ -530,25 +530,25 @@ impl UsageTokens {
         rate_limit_type: TokenRateLimitType,
         embedding: bool,
     ) -> bool {
-        let reported_nothing = Self::settled(usage, TokenRateLimitType::Total) == 0
-            && Self::settled(usage, TokenRateLimitType::Input) == 0;
+        let reported_nothing = Self::tokens_for_limit_type(usage, TokenRateLimitType::Total) == 0
+            && Self::tokens_for_limit_type(usage, TokenRateLimitType::Input) == 0;
         embedding && reported_nothing && rate_limit_type != TokenRateLimitType::Output
     }
 
-    pub fn charged(
+    pub fn charged_tokens(
         usage: Option<&Self>,
         rate_limit_type: TokenRateLimitType,
         embedding: bool,
     ) -> i64 {
-        match Self::settled(usage, rate_limit_type) {
+        match Self::tokens_for_limit_type(usage, rate_limit_type) {
             0 if embedding && rate_limit_type == TokenRateLimitType::Total => {
-                Self::settled(usage, TokenRateLimitType::Input)
+                Self::tokens_for_limit_type(usage, TokenRateLimitType::Input)
             }
             tokens => tokens,
         }
     }
 
-    pub fn settled(usage: Option<&Self>, rate_limit_type: TokenRateLimitType) -> i64 {
+    pub fn tokens_for_limit_type(usage: Option<&Self>, rate_limit_type: TokenRateLimitType) -> i64 {
         usage.map_or(0, |usage| match rate_limit_type {
             TokenRateLimitType::Output => usage.completion_tokens,
             TokenRateLimitType::Input => usage
@@ -654,7 +654,7 @@ mod tests {
         #[case] expected: i64,
     ) {
         assert_eq!(
-            UsageTokens::charged(usage.as_ref(), rate_limit_type, true),
+            UsageTokens::charged_tokens(usage.as_ref(), rate_limit_type, true),
             expected
         );
     }
@@ -683,7 +683,7 @@ mod tests {
         #[case] members: Value,
         #[case] expected: Option<UsageTokens>,
     ) {
-        assert_eq!(UsageTokens::delivered(Some(&usage(members))), expected);
+        assert_eq!(UsageTokens::from_success(Some(&usage(members))), expected);
     }
 
     #[rstest]
@@ -695,9 +695,9 @@ mod tests {
         #[case] expected: i64,
     ) {
         let members = json!({"response": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55, "cached_tokens": 30}});
-        let used = UsageTokens::delivered(Some(&usage(members)));
+        let used = UsageTokens::from_success(Some(&usage(members)));
         assert_eq!(
-            UsageTokens::settled(used.as_ref(), rate_limit_type),
+            UsageTokens::tokens_for_limit_type(used.as_ref(), rate_limit_type),
             expected
         );
     }
@@ -705,13 +705,13 @@ mod tests {
     #[rstest]
     fn cache_reads_above_the_prompt_settle_nothing() {
         let members = json!({"response": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cached_tokens": 30}});
-        let used = UsageTokens::delivered(Some(&usage(members)));
+        let used = UsageTokens::from_success(Some(&usage(members)));
         assert_eq!(
-            UsageTokens::settled(used.as_ref(), TokenRateLimitType::Input),
+            UsageTokens::tokens_for_limit_type(used.as_ref(), TokenRateLimitType::Input),
             0
         );
         assert_eq!(
-            UsageTokens::settled(used.as_ref(), TokenRateLimitType::Total),
+            UsageTokens::tokens_for_limit_type(used.as_ref(), TokenRateLimitType::Total),
             0
         );
     }
@@ -722,13 +722,19 @@ mod tests {
             "response": {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12},
             "logged": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         });
-        assert_eq!(UsageTokens::failed(Some(&usage(members))), tokens(7, 5, 12));
+        assert_eq!(
+            UsageTokens::from_failure(Some(&usage(members))),
+            tokens(7, 5, 12)
+        );
         let logged =
             json!({"logged": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
-        assert_eq!(UsageTokens::failed(Some(&usage(logged))), None);
+        assert_eq!(UsageTokens::from_failure(Some(&usage(logged))), None);
         let combined =
             json!({"combined": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}});
-        assert_eq!(UsageTokens::failed(Some(&usage(combined))), tokens(2, 3, 5));
+        assert_eq!(
+            UsageTokens::from_failure(Some(&usage(combined))),
+            tokens(2, 3, 5)
+        );
     }
 
     #[rstest]

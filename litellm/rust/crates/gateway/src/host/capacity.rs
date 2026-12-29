@@ -1,5 +1,5 @@
 //! The gateway's answers to the model capacity engine's host calls, the counterpart of the
-//! proxy's `CapacityHost`: the registry of callers active on a model, and the proxy's log lines.
+//! proxy's `CapacityHost`: the registry of callers active on a model.
 //!
 //! The rest is answered with nothing, since no caller the gateway serves reaches it: a per-model
 //! limit that borrows idle capacity belongs to a config `admit` leaves to Python, and the share
@@ -20,9 +20,6 @@ use litellm_redis_store::active_teams::{ActiveMember, ActiveTeams};
 use parking_lot::Mutex;
 use serde_json::Value;
 
-/// `UNLICENSED_PRIORITY_MESSAGE`.
-const UNLICENSED_PRIORITY: &str = "PREMIUM FEATURE: Reserving tpm/rpm by priority is a premium feature. Please add a 'LITELLM_LICENSE' to your .env to enable this.\nGet a license: https://docs.litellm.ai/docs/enterprise.";
-
 /// One touch the engine asked for and has yet to wait on.
 struct Touch {
     model: String,
@@ -31,7 +28,7 @@ struct Touch {
     window: Duration,
 }
 
-pub struct NativeCapacityHost {
+pub struct RustCapacityHost {
     active: ActiveTeams,
     pending: Mutex<HashMap<u64, Touch>>,
     next: AtomicU64,
@@ -62,7 +59,7 @@ fn unavailable(error: &litellm_redis_store::Error) -> CapacityError {
     })
 }
 
-impl NativeCapacityHost {
+impl RustCapacityHost {
     pub fn new(active: ActiveTeams) -> Self {
         Self {
             active,
@@ -72,7 +69,7 @@ impl NativeCapacityHost {
     }
 }
 
-impl CapacityHost for NativeCapacityHost {
+impl CapacityHost for RustCapacityHost {
     fn touch(
         &self,
         model: &str,
@@ -100,7 +97,7 @@ impl CapacityHost for NativeCapacityHost {
         Ok(Touched::Members(members(listed, &touch)))
     }
 
-    fn touched(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+    fn finish_touch(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
         Box::pin(async move {
             let Some(touch) = self.pending.lock().remove(&pending) else {
                 return Ok(Vec::new());
@@ -123,26 +120,12 @@ impl CapacityHost for NativeCapacityHost {
         Box::pin(async { Ok(false) })
     }
 
-    fn throttled<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
+    fn record_throttle<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
     fn set_share<'a>(&'a self, _: &'a ShareGauge) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
-    }
-
-    fn unlicensed_priority(&self) -> Result<(), CapacityError> {
-        tracing::error!("{UNLICENSED_PRIORITY}");
-        Ok(())
-    }
-
-    fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError> {
-        match level {
-            "error" => tracing::error!("{message}"),
-            "warning" => tracing::warn!("{message}"),
-            _ => tracing::info!("{message}"),
-        }
-        Ok(())
     }
 
     fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String> {
@@ -172,7 +155,7 @@ mod tests {
 
     const WINDOW: i64 = 60;
 
-    fn touched(host: &NativeCapacityHost, member: &str, class: &Value) -> Vec<(String, Value)> {
+    fn touched(host: &RustCapacityHost, member: &str, class: &Value) -> Vec<(String, Value)> {
         match host.touch("claude", member, class, WINDOW).unwrap() {
             Touched::Members(members) => members,
             Touched::Pending(_) => panic!("memory answers at once"),
@@ -181,7 +164,7 @@ mod tests {
 
     #[rstest]
     fn without_redis_every_caller_seen_on_the_model_is_listed_at_once() {
-        let host = NativeCapacityHost::new(ActiveTeams::new(None));
+        let host = RustCapacityHost::new(ActiveTeams::new(None));
 
         touched(&host, "key\u{1f}a", &json!("prod"));
 
@@ -196,7 +179,7 @@ mod tests {
 
     #[rstest]
     fn the_caller_keeps_the_class_it_was_asked_under_as_given() {
-        let host = NativeCapacityHost::new(ActiveTeams::new(None));
+        let host = RustCapacityHost::new(ActiveTeams::new(None));
 
         assert_eq!(
             touched(&host, "key\u{1f}a", &json!(7)),

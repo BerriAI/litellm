@@ -224,6 +224,29 @@ async def _echo_protocol(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         await writer.drain()
 
 
+def test_relay_outage_closes_all_clients_when_the_trigger_spans_reads() -> None:
+    upstream_port: Final = allocate_port()
+    upstream: Final = LoopbackServer(upstream_port, _echo_protocol)
+    relay: Final = DatabaseRelay("127.0.0.1", upstream_port, b"key-lookup", outage_seconds=None)
+    address: Final = ("127.0.0.1", relay.port)
+    with ExitStack() as cleanup:
+        upstream.start()
+        cleanup.callback(upstream.stop)
+        relay.start()
+        cleanup.callback(relay.stop)
+        client: Final = cleanup.enter_context(socket.create_connection(address, timeout=5))
+        replies: Final = cleanup.enter_context(client.makefile("rb"))
+        relay.arm()
+        client.sendall(b"key-")
+        assert replies.read(4) == b"key-"
+        peers: Final = tuple(cleanup.enter_context(socket.create_connection(address, timeout=5)) for _ in range(8))
+        client.sendall(b"lookup")
+        assert replies.read(1) == b""
+        assert relay.tripped.is_set()
+        for peer in peers:
+            assert peer.recv(1) == b""
+
+
 def _protocol_message(kind: bytes, payload: bytes) -> bytes:
     return kind + (len(payload) + 4).to_bytes(4, "big") + payload
 
@@ -264,6 +287,7 @@ def test_relay_holds_cached_statements_parsed_before_arming(prepared_trigger: bo
 def test_relay_bind_failure_closes_its_loop_and_allows_repeated_cleanup() -> None:
     port: Final = allocate_port()
     with socket.socket() as occupied:
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         occupied.bind(("127.0.0.1", port))
         occupied.listen()
         relay: Final = LoopbackServer(port, _unused_peer)
@@ -415,7 +439,7 @@ def test_owned_process_ignores_ambient_dotenv_unless_its_contract_opts_in(
         env=dict(environment),
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=case_timeout_seconds(),
         check=True,
     )
     assert result.stdout.strip() == ("ambient-config" if explicit_dotenv else "absent")
@@ -867,7 +891,7 @@ def test_invalid_native_selections_fail_before_any_case_runs(
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=case_timeout_seconds(),
             check=False,
         )
         assert result.returncode == exit_code, result.stdout + result.stderr

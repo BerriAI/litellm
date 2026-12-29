@@ -18,19 +18,19 @@ struct PythonHost {
 }
 
 impl PythonHost {
-    fn ask<T>(
+    fn call_host<T>(
         &self,
         method: &str,
         argument: Option<&str>,
         read: impl for<'py> FnOnce(&Bound<'py, PyAny>) -> PyResult<T>,
     ) -> Result<T, String> {
         Python::attach(|py| {
-            let answer = match argument {
+            let returned = match argument {
                 Some(argument) => self.host.call_method1(py, method, (argument,)),
                 None => self.host.call_method0(py, method),
             };
-            answer
-                .and_then(|answer| read(answer.bind(py)))
+            returned
+                .and_then(|returned| read(returned.bind(py)))
                 .map_err(|error| error.to_string())
         })
     }
@@ -53,8 +53,8 @@ impl Host for PythonHost {
     }
 
     fn web_identity_token(&self, reference: &str) -> Result<String, String> {
-        self.ask("web_identity_token", Some(reference), |answer| {
-            answer.extract::<String>()
+        self.call_host("web_identity_token", Some(reference), |returned| {
+            returned.extract::<String>()
         })
     }
 }
@@ -65,8 +65,8 @@ fn failure(failure: Option<BatchUploadFailure>) -> Failure {
     failure.map(|failure| (failure.queued, failure.failed, failure.total))
 }
 
-#[pyclass(frozen, name = "NativeS3Log")]
-pub struct NativeS3Log {
+#[pyclass(frozen, name = "S3Log")]
+pub struct PyS3Log {
     sink: Arc<S3Log>,
 }
 
@@ -108,7 +108,7 @@ fn settings_params(params: &Bound<'_, PyDict>) -> Map<String, Value> {
 }
 
 #[pymethods]
-impl NativeS3Log {
+impl PyS3Log {
     #[new]
     #[pyo3(signature = (params, constants, host, cold_storage_is_s3_v2, region_from_environment))]
     fn new(
@@ -147,7 +147,7 @@ impl NativeS3Log {
         )?)
     }
 
-    fn stashed(&self) -> usize {
+    fn held_count(&self) -> usize {
         self.sink.held_payloads()
     }
 

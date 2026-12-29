@@ -17,7 +17,7 @@ use modify_params::ModifyParams;
 use plan::MessagesPlan;
 use pyo3::prelude::*;
 
-use super::NativeCall;
+use super::RustCall;
 
 /// Python's Vertex AI Messages handler logs the explicitly configured location, which cost
 /// tracking prices the regional uplift from.
@@ -29,7 +29,7 @@ fn vertex_explicit_location() -> LoggedCallParam {
     }
 }
 
-fn run_messages(py: Python<'_>, call: NativeCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
+fn run_messages(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
     let (arguments, logging) =
         crate::routes::call_hooks(py, LoggingOperation::Messages, &call, asynchronous)?;
     let hooks = logging.with_logged_call_param(vertex_explicit_location());
@@ -89,28 +89,28 @@ fn run_messages(py: Python<'_>, call: NativeCall<'_>, asynchronous: bool) -> PyR
 }
 
 /// Python's sync Messages handler answers a mock without logging, hands proxy MCP tools to the
-/// gateway, and raises for every other native provider call before it sends anything or opens a
+/// gateway, and raises for every other Rust provider call before it sends anything or opens a
 /// logging object (`BaseLLMHTTPHandler.anthropic_messages_handler`), and Rust copies that until
 /// both sides serve sync calls.
 const SYNC_NOT_IMPLEMENTED: &str = "anthropic_messages_handler is not implemented for sync calls";
 
 #[pyfunction]
 #[pyo3(signature = (call))]
-pub(crate) fn messages(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
-    let answer = py
+pub(crate) fn messages(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
+    let served = py
         .import(host::ROUTE_HOST_MODULE)?
-        .getattr("sync_answer")?
-        .call1((call.resolved()?,))?;
-    if answer.is_none() {
+        .getattr("sync_respond")?
+        .call1((call.effective_args()?,))?;
+    if served.is_none() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             SYNC_NOT_IMPLEMENTED,
         ));
     }
-    Ok(answer.unbind())
+    Ok(served.unbind())
 }
 
 #[pyfunction]
-pub(crate) fn amessages(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn amessages(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_messages(py, call, true)
 }
 

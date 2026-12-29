@@ -1,7 +1,7 @@
 import base64
 import binascii
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlparse, urlunparse
@@ -34,6 +34,10 @@ class RealtimeTranscriptionProtocolError(ValueError):
     pass
 
 
+class RealtimeClientEventRefusedError(RealtimeTranscriptionProtocolError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptionAudioFormat:
     layout: Literal["beta", "ga"]
@@ -55,6 +59,8 @@ class TranscriptionSessionUpdate:
     unsupported_transcription_keys: tuple[str, ...]
     turn_detection: Mapping[str, JsonValue] | None
     turn_detection_disabled: bool
+    unsupported_session_keys: tuple[str, ...] = ()
+    transcription_settings: Mapping[str, JsonValue] = field(default_factory=lambda: EMPTY_JSON_OBJECT)
 
     @property
     def turn_detection_type(self) -> JsonValue | None:
@@ -114,6 +120,11 @@ def uses_server_vad(
     raise error(f"{backend} supports server_vad turn detection or null. Set drop_params to use server_vad instead")
 
 
+def ignored_session_settings(update: TranscriptionSessionUpdate) -> tuple[str, ...]:
+    vad_tuning: Final = (f"turn_detection.{key}" for key in sorted(update.turn_detection or {}) if key != "type")
+    return (*update.unsupported_session_keys, *update.unsupported_transcription_keys, *vad_tuning)
+
+
 def new_event_id() -> str:
     return f"event_{uuid.uuid4().hex}"
 
@@ -154,7 +165,19 @@ def parse_transcription_session_update(
         ),
         turn_detection=None if turn_detection is None else json_mapping(turn_detection, "turn_detection", error),
         turn_detection_disabled=turn_detection_present and turn_detection is None,
+        unsupported_session_keys=_unsupported_session_keys(session, audio_input),
+        transcription_settings=transcription,
     )
+
+
+def _unsupported_session_keys(
+    session: Mapping[str, JsonValue], audio_input: Mapping[str, JsonValue]
+) -> tuple[str, ...]:
+    requested: Final = (
+        ("noise_reduction", session.get("input_audio_noise_reduction") or audio_input.get("noise_reduction")),
+        ("include", session.get("include")),
+    )
+    return tuple(name for name, value in requested if value)
 
 
 def _parse_audio_format(
@@ -240,12 +263,10 @@ def transcription_session_created_event(
     return event
 
 
-def error_event(message: str, error_type: str = "server_error") -> OpenAIRealtimeErrorEvent:
-    event: Final[OpenAIRealtimeErrorEvent] = {
-        "type": "error",
-        "error": {"type": error_type, "message": message},
-    }
-    return event
+def error_event(message: str, error_type: str = "server_error", *, code: str | None = None) -> OpenAIRealtimeErrorEvent:
+    if code is None:
+        return {"type": "error", "error": {"type": error_type, "message": message}}
+    return {"type": "error", "error": {"type": error_type, "message": message, "code": code}}
 
 
 def speech_event(
@@ -294,9 +315,12 @@ def completed_event(
     return billed
 
 
-def duration_usage(seconds: float) -> RealtimeInputAudioTranscriptionUsage:
+def duration_usage(seconds: float, *, input_text_tokens: int = 0) -> RealtimeInputAudioTranscriptionDurationUsage:
     usage: Final[RealtimeInputAudioTranscriptionDurationUsage] = {"type": "duration", "seconds": seconds}
-    return usage
+    if not input_text_tokens:
+        return usage
+    billed_text: Final[RealtimeInputAudioTranscriptionDurationUsage] = {**usage, "input_text_tokens": input_text_tokens}
+    return billed_text
 
 
 def build_realtime_wss_url(api_base: str | None, *, default_url: str, path: str, provider: str) -> str:

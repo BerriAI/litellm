@@ -5,14 +5,14 @@
 //! read straight off the Python objects. The GIL is released while a row or its ledger columns
 //! are built.
 
-use litellm_callbacks_spend_log::{
+use litellm_host_python::{from_py_argument, release_gil, to_py};
+use litellm_spend_log_row::{
     AccountingSavings, AccountingWindow, LedgerInput, RowConfig, RowError, RowInput, SpendLogRow,
     SpendLogRowBuilder,
 };
-use litellm_host_python::{from_py_argument, release_gil, to_py};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::redaction::NativeTokenRedactor;
+use crate::redaction::PyTokenRedactor;
 
 fn row_error(error: RowError) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -24,46 +24,16 @@ pub(crate) struct RustSpendLogRowBuilder(SpendLogRowBuilder);
 
 #[pymethods]
 impl RustSpendLogRowBuilder {
-    /// Each setting is the value `get_logging_payload` reads through its own Python helper; the
-    /// token redactor is the process's `secret_redaction._token_redactor()`.
+    /// `config` maps each [`RowConfig`] field to the value `get_logging_payload` reads through
+    /// its own Python helper; the token redactor is the process's
+    /// `secret_redaction._token_redactor()`.
     #[new]
-    #[pyo3(signature = (
-        *,
-        token_redactor,
-        latest_turn_only,
-        redact_tokens,
-        drop_requester_ip_address,
-        omit_missing_session_id,
-        max_string_length_prompt_in_db,
-        disable_end_user_cost_tracking,
-        request_correlation_in_logs,
-        turn_off_message_logging,
-    ))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, token_redactor, config))]
     fn new(
-        token_redactor: PyRef<'_, NativeTokenRedactor>,
-        latest_turn_only: bool,
-        redact_tokens: bool,
-        drop_requester_ip_address: bool,
-        omit_missing_session_id: bool,
-        max_string_length_prompt_in_db: i64,
-        disable_end_user_cost_tracking: bool,
-        request_correlation_in_logs: bool,
-        turn_off_message_logging: bool,
+        token_redactor: PyRef<'_, PyTokenRedactor>,
+        #[pyo3(from_py_with = from_py_argument)] config: RowConfig,
     ) -> Self {
-        Self(SpendLogRowBuilder::new(
-            RowConfig {
-                latest_turn_only,
-                redact_tokens,
-                drop_requester_ip_address,
-                omit_missing_session_id,
-                max_string_length_prompt_in_db,
-                disable_end_user_cost_tracking,
-                request_correlation_in_logs,
-                turn_off_message_logging,
-            },
-            token_redactor.shared(),
-        ))
+        Self(SpendLogRowBuilder::new(config, token_redactor.redactor()))
     }
 
     /// The row for one request, from the glue's input JSON (UTF-8 bytes), as a dict whose

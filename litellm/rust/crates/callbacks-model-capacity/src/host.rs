@@ -44,11 +44,13 @@ pub trait CounterStore: Send + Sync {
         skip_parallel_check: bool,
         ctx: Ctx<'a>,
     ) -> SeamFuture<'a, LimiterResponse>;
+    /// Apply the operations and return the ones only queued behind the request's response, which a counter read
+    /// made before that queue is sent does not include yet.
     fn apply<'a>(
         &'a self,
         operations: &'a [ReservationOp],
         redis: Option<&'a RequestRedis>,
-    ) -> SeamFuture<'a, ()>;
+    ) -> SeamFuture<'a, Vec<ReservationOp>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,7 +101,10 @@ pub struct Facts {
     pub call_type: Option<Fact<Option<String>>>,
 }
 
-fn known<T: Clone>(fact: Option<&Fact<T>>, method: &'static str) -> Result<T, CapacityError> {
+fn require_fact<T: Clone>(
+    fact: Option<&Fact<T>>,
+    method: &'static str,
+) -> Result<T, CapacityError> {
     match fact {
         Some(Fact::Ok(value)) => Ok(value.clone()),
         Some(Fact::Raised(raised)) => Err(CapacityError::Raised(raised.clone())),
@@ -112,19 +117,19 @@ fn known<T: Clone>(fact: Option<&Fact<T>>, method: &'static str) -> Result<T, Ca
 
 impl Facts {
     pub fn settings(&self) -> Result<Settings, CapacityError> {
-        known(self.settings.as_ref(), "settings")
+        require_fact(self.settings.as_ref(), "settings")
     }
 
     pub fn group(&self) -> Result<Option<GroupInfo>, CapacityError> {
-        known(self.group.as_ref(), "group")
+        require_fact(self.group.as_ref(), "group")
     }
 
     pub fn borrowing(&self) -> Result<Vec<BorrowingLimits>, CapacityError> {
-        known(self.borrowing.as_ref(), "borrowing_limits")
+        require_fact(self.borrowing.as_ref(), "borrowing_limits")
     }
 
     pub fn call_type(&self) -> Result<Option<String>, CapacityError> {
-        known(self.call_type.as_ref(), "stash_call_type")
+        require_fact(self.call_type.as_ref(), "stash_call_type")
     }
 }
 
@@ -143,12 +148,10 @@ pub trait CapacityHost: Send + Sync {
         priority_class: &Value,
         window: i64,
     ) -> Result<Touched, CapacityError>;
-    fn touched(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>>;
+    fn finish_touch(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>>;
     fn metrics_enabled(&self) -> SeamFuture<'_, bool>;
-    fn throttled<'a>(&'a self, event: &'a Throttle) -> SeamFuture<'a, ()>;
+    fn record_throttle<'a>(&'a self, event: &'a Throttle) -> SeamFuture<'a, ()>;
     fn set_share<'a>(&'a self, gauge: &'a ShareGauge) -> SeamFuture<'a, ()>;
-    fn unlicensed_priority(&self) -> Result<(), CapacityError>;
-    fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError>;
     fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String>;
     fn estimate_tokens<'a>(
         &'a self,
@@ -171,7 +174,7 @@ pub trait HostTransport: Send + Sync + 'static {
     fn call_now(&self, method: &'static str, args: Value) -> Result<Value, String>;
 }
 
-fn answered<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
+fn parsed_reply<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
     let reply: Reply = serde_json::from_value(raw).map_err(|error| CapacityError::Shape {
         method,
         detail: error.to_string(),
@@ -198,7 +201,7 @@ impl<D: HostTransport> JsonHost<D> {
             let raw = pending
                 .await
                 .map_err(|detail| CapacityError::Shape { method, detail })?;
-            answered(method, raw)
+            parsed_reply(method, raw)
         })
     }
 
@@ -211,7 +214,7 @@ impl<D: HostTransport> JsonHost<D> {
             .0
             .call_now(method, args)
             .map_err(|detail| CapacityError::Shape { method, detail })?;
-        answered(method, raw)
+        parsed_reply(method, raw)
     }
 }
 
@@ -229,7 +232,7 @@ impl<D: HostTransport> CapacityHost for JsonHost<D> {
         )
     }
 
-    fn touched(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+    fn finish_touch(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
         self.invoke("touched", json!({"pending": pending}))
     }
 
@@ -237,20 +240,12 @@ impl<D: HostTransport> CapacityHost for JsonHost<D> {
         self.invoke("metrics_enabled", json!({}))
     }
 
-    fn throttled<'a>(&'a self, event: &'a Throttle) -> SeamFuture<'a, ()> {
+    fn record_throttle<'a>(&'a self, event: &'a Throttle) -> SeamFuture<'a, ()> {
         self.invoke("throttled", json!(event))
     }
 
     fn set_share<'a>(&'a self, gauge: &'a ShareGauge) -> SeamFuture<'a, ()> {
         self.invoke("set_share", json!(gauge))
-    }
-
-    fn unlicensed_priority(&self) -> Result<(), CapacityError> {
-        self.invoke_now("unlicensed_priority", json!({}))
-    }
-
-    fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError> {
-        self.invoke_now("log", json!({"level": level, "message": message}))
     }
 
     fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String> {

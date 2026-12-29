@@ -18,6 +18,7 @@ import litellm
 from litellm import aembedding, completion, embedding, aresponses, responses, text_completion
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.caching.caching import Cache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.exceptions import MidStreamFallbackError
 from litellm.responses.streaming_iterator import CachedResponsesAPIStreamingIterator, drain_logging_tasks
 
@@ -46,6 +47,7 @@ from litellm.types.utils import (
 from litellm.types.llms.openai import ResponsesAPIResponse
 from collections import Counter, OrderedDict, UserDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from datetime import timedelta, datetime
 from typing import Final, cast
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -63,10 +65,11 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import PromptTokensDetailsWrapper
+from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 
@@ -459,13 +462,7 @@ def test_sync_cache_miss_clears_the_hit_an_earlier_lookup_left_on_the_call(copil
 
 chat_completion_response = litellm.ModelResponse(
     id=str(uuid.uuid4()),
-    choices=[
-        litellm.Choices(
-            message=litellm.Message(
-                role="assistant", content="Hello, how can I help you today?"
-            )
-        )
-    ],
+    choices=[litellm.Choices(message=litellm.Message(role="assistant", content="Hello, how can I help you today?"))],
 )
 
 text_completion_response = litellm.TextCompletionResponse(
@@ -475,16 +472,12 @@ text_completion_response = litellm.TextCompletionResponse(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response", [chat_completion_response, text_completion_response]
-)
+@pytest.mark.parametrize("response", [chat_completion_response, text_completion_response])
 async def test_async_set_get_cache(response):
     litellm.set_verbose = True
     setup_cache()
     verbose_logger.setLevel(logging.DEBUG)
-    caching_handler = LLMCachingHandler(
-        original_function=completion, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
 
     messages = [{"role": "user", "content": f"Unique message {datetime.now()}"}]
 
@@ -501,11 +494,7 @@ async def test_async_set_get_cache(response):
     result = response
     print("result", result)
 
-    original_function = (
-        litellm.acompletion
-        if isinstance(response, litellm.ModelResponse)
-        else litellm.atext_completion
-    )
+    original_function = litellm.acompletion if isinstance(response, litellm.ModelResponse) else litellm.atext_completion
     if isinstance(response, litellm.ModelResponse):
         kwargs = {"messages": messages}
         call_type = CallTypes.acompletion.value
@@ -513,9 +502,7 @@ async def test_async_set_get_cache(response):
         kwargs = {"prompt": f"Hello, how can I help you today? {datetime.now()}"}
         call_type = CallTypes.atext_completion.value
 
-    await caching_handler.async_set_cache(
-        result=result, original_function=original_function, kwargs=kwargs
-    )
+    await caching_handler.async_set_cache(result=result, original_function=original_function, kwargs=kwargs)
 
     await asyncio.sleep(2)
 
@@ -539,9 +526,7 @@ async def test_async_log_cache_hit_on_callbacks():
     Assert logging callbacks are called after a cache hit
     """
     # Setup
-    caching_handler = LLMCachingHandler(
-        original_function=completion, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
 
     mock_logging_obj = MagicMock()
     mock_logging_obj.async_success_handler = AsyncMock()
@@ -607,7 +592,9 @@ async def test_a_responses_cache_hit_on_a_chat_only_provider_logs_once(monkeypat
         ) -> None:
             logged_cache_hits.append(kwargs.get("cache_hit"))
 
-    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "chat-only", "custom_handler": ChatOnlyProvider()}])
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "chat-only", "custom_handler": ChatOnlyProvider()}]
+    )
     monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
     monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
     monkeypatch.setattr(litellm, "success_callback", [])
@@ -682,7 +669,9 @@ def test_a_sync_bridged_call_on_a_chat_only_provider_logs_once_with_and_without_
 
     monkeypatch.setattr(litellm.utils, "executor", logging_executor)
     monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "executor", logging_executor)
-    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "chat-only", "custom_handler": ChatOnlyProvider()}])
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "chat-only", "custom_handler": ChatOnlyProvider()}]
+    )
     monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
     monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
     monkeypatch.setattr(litellm, "success_callback", [])
@@ -734,15 +723,11 @@ def test_a_sync_bridged_call_on_a_chat_only_provider_logs_once_with_and_without_
         ),
     ],
 )
-def test_convert_cached_result_to_model_response(
-    call_type, cached_result, expected_type
-):
+def test_convert_cached_result_to_model_response(call_type, cached_result, expected_type):
     """
     Assert that the cached result is converted to the correct type
     """
-    caching_handler = LLMCachingHandler(
-        original_function=lambda: None, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=lambda: None, request_kwargs={}, start_time=datetime.now())
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
         call_type=call_type,
@@ -772,9 +757,7 @@ def test_combine_cached_embedding_response_with_api_result():
     result should be [cache_hit, api_result, cache_hit]
     """
     # Setup
-    caching_handler = LLMCachingHandler(
-        original_function=lambda: None, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=lambda: None, request_kwargs={}, start_time=datetime.now())
 
     start_time = datetime.now()
     end_time = start_time + timedelta(seconds=1)
@@ -787,14 +770,10 @@ def test_combine_cached_embedding_response_with_api_result():
             Embedding(embedding=[0.7, 0.8, 0.9], index=2, object="embedding"),
         ]
     )
-    caching_handler_response = CachingHandlerResponse(
-        final_embedding_cached_response=cached_response
-    )
+    caching_handler_response = CachingHandlerResponse(final_embedding_cached_response=cached_response)
 
     # Create an API EmbeddingResponse for the missing value
-    api_response = EmbeddingResponse(
-        data=[Embedding(embedding=[0.4, 0.5, 0.6], index=1, object="embedding")]
-    )
+    api_response = EmbeddingResponse(data=[Embedding(embedding=[0.4, 0.5, 0.6], index=1, object="embedding")])
 
     # Call the method
     result = caching_handler.combine_cached_embedding_response_with_api_result(
@@ -822,9 +801,7 @@ def test_combine_cached_embedding_response_multiple_missing_values():
     """
 
     # Setup
-    caching_handler = LLMCachingHandler(
-        original_function=lambda: None, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=lambda: None, request_kwargs={}, start_time=datetime.now())
 
     start_time = datetime.now()
     end_time = start_time + timedelta(seconds=1)
@@ -840,9 +817,7 @@ def test_combine_cached_embedding_response_multiple_missing_values():
         ]
     )
 
-    caching_handler_response = CachingHandlerResponse(
-        final_embedding_cached_response=cached_response
-    )
+    caching_handler_response = CachingHandlerResponse(final_embedding_cached_response=cached_response)
 
     # Create an API EmbeddingResponse for the missing values
     api_response = EmbeddingResponse(
@@ -879,9 +854,7 @@ async def test_embedding_cache_model_field_consistency():
     # Setup cache
     setup_cache()
 
-    caching_handler = LLMCachingHandler(
-        original_function=aembedding, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aembedding, request_kwargs={}, start_time=datetime.now())
 
     # Create a mock embedding response with a specific model
     original_model = "text-embedding-005"
@@ -912,9 +885,7 @@ async def test_embedding_cache_model_field_consistency():
     }
 
     # Step 1: Cache the embedding response
-    await caching_handler.async_set_cache(
-        result=embedding_response, original_function=aembedding, kwargs=kwargs
-    )
+    await caching_handler.async_set_cache(result=embedding_response, original_function=aembedding, kwargs=kwargs)
 
     # Step 2: Retrieve from cache
     cached_response = await caching_handler.async_get_cache(
@@ -944,10 +915,7 @@ async def test_embedding_cache_model_field_consistency():
     assert cached_response.final_embedding_cached_response.data[1].index == 1
 
     # Verify cache hit flag is set
-    assert (
-        cached_response.final_embedding_cached_response._hidden_params["cache_hit"]
-        == True
-    )
+    assert cached_response.final_embedding_cached_response._hidden_params["cache_hit"] == True
 
 
 @pytest.mark.asyncio
@@ -959,9 +927,7 @@ async def test_embedding_cache_model_field_with_vendor_prefix():
     # Setup cache
     setup_cache()
 
-    caching_handler = LLMCachingHandler(
-        original_function=aembedding, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aembedding, request_kwargs={}, start_time=datetime.now())
 
     # Test with vendor-prefixed model name (like vertex_ai/text-embedding-005)
     vendor_model = "vertex_ai/text-embedding-005"
@@ -994,9 +960,7 @@ async def test_embedding_cache_model_field_with_vendor_prefix():
     }
 
     # Cache the response
-    await caching_handler.async_set_cache(
-        result=embedding_response, original_function=aembedding, kwargs=kwargs
-    )
+    await caching_handler.async_set_cache(result=embedding_response, original_function=aembedding, kwargs=kwargs)
 
     # Retrieve from cache
     cached_response = await caching_handler.async_get_cache(
@@ -1010,9 +974,7 @@ async def test_embedding_cache_model_field_with_vendor_prefix():
 
     # Verify the model field matches the original provider response, not the request
     assert cached_response.final_embedding_cached_response is not None
-    assert (
-        cached_response.final_embedding_cached_response.model == actual_model
-    )  # Should be the provider's model name
+    assert cached_response.final_embedding_cached_response.model == actual_model  # Should be the provider's model name
     assert (
         cached_response.final_embedding_cached_response.model != vendor_model
     )  # Should NOT be the vendor-prefixed name
@@ -1022,9 +984,7 @@ def test_extract_model_from_cached_results():
     """
     Test the helper method that extracts model names from cached results.
     """
-    caching_handler = LLMCachingHandler(
-        original_function=aembedding, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aembedding, request_kwargs={}, start_time=datetime.now())
 
     # Test with valid cached results
     non_null_list = [
@@ -1057,9 +1017,7 @@ def test_extract_model_from_cached_results():
         (1, {"embedding": [0.3, 0.4], "index": 1, "object": "embedding"}),
     ]
 
-    model_name = caching_handler._extract_model_from_cached_results(
-        non_null_list_no_model
-    )
+    model_name = caching_handler._extract_model_from_cached_results(non_null_list_no_model)
     assert model_name is None
 
     # Test with empty list
@@ -1076,9 +1034,7 @@ async def test_async_responses_api_caching():
     # Setup cache
     setup_cache()
 
-    caching_handler = LLMCachingHandler(
-        original_function=aresponses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=datetime.now())
 
     # Create a mock ResponsesAPIResponse
     original_model = "gpt-4o"
@@ -1125,9 +1081,7 @@ async def test_async_responses_api_caching():
     }
 
     # Step 1: Cache the responses API response
-    await caching_handler.async_set_cache(
-        result=responses_api_response, original_function=aresponses, kwargs=kwargs
-    )
+    await caching_handler.async_set_cache(result=responses_api_response, original_function=aresponses, kwargs=kwargs)
 
     await asyncio.sleep(0.5)
 
@@ -1197,9 +1151,7 @@ async def test_async_get_cache_updates_request_kwargs_for_streaming_responses():
     assert caching_handler.request_kwargs["model"] == "gpt-4o"
     assert caching_handler.request_kwargs["input"] == "hello"
     assert caching_handler.request_kwargs["stream"] is True
-    assert caching_handler.request_kwargs["cache_key"] == litellm.cache.get_cache_key(
-        **caching_handler.request_kwargs
-    )
+    assert caching_handler.request_kwargs["cache_key"] == litellm.cache.get_cache_key(**caching_handler.request_kwargs)
 
 
 def test_sync_responses_api_caching():
@@ -1209,9 +1161,7 @@ def test_sync_responses_api_caching():
     # Setup cache
     setup_cache()
 
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
 
     # Create a mock ResponsesAPIResponse
     original_model = "gpt-4o"
@@ -1286,9 +1236,7 @@ def test_convert_cached_responses_api_result_to_model_response():
     Test that cached ResponsesAPIResponse results are properly converted back
     to ResponsesAPIResponse objects with correct structure.
     """
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
 
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
@@ -1345,9 +1293,7 @@ def test_convert_cached_responses_api_result_to_model_response():
 def test_sync_get_cache_does_not_eagerly_log_streaming_responses_hits():
     litellm.set_verbose = True
     setup_cache()
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
 
     original_model = "gpt-4o"
     responses_api_response = ResponsesAPIResponse(
@@ -1403,18 +1349,14 @@ def test_sync_get_cache_does_not_eagerly_log_streaming_responses_hits():
     )
 
     assert cached_response.cached_result is not None
-    assert isinstance(
-        cached_response.cached_result, CachedResponsesAPIStreamingIterator
-    )
+    assert isinstance(cached_response.cached_result, CachedResponsesAPIStreamingIterator)
     logging_obj.handle_sync_cache_hit_success_callbacks.assert_not_called()
 
 
 def test_sync_get_cache_defers_streaming_completion_hit_callbacks():
     litellm.set_verbose = True
     setup_cache()
-    caching_handler = LLMCachingHandler(
-        original_function=completion, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
 
     original_model = "gpt-4o"
     logging_obj = LiteLLMLogging(
@@ -1453,9 +1395,7 @@ def test_sync_get_cache_defers_streaming_completion_hit_callbacks():
 def test_should_defer_streaming_cache_hit_callbacks_for_any_streaming_request():
     logging_obj = MagicMock()
     logging_obj.model_call_details = {}
-    stream_replay = CustomStreamWrapper(
-        completion_stream=iter(()), model="gpt-4o", logging_obj=logging_obj
-    )
+    stream_replay = CustomStreamWrapper(completion_stream=iter(()), model="gpt-4o", logging_obj=logging_obj)
     assert _should_defer_streaming_cache_hit_callbacks(cached_result=stream_replay) is True
     assert _should_defer_streaming_cache_hit_callbacks(cached_result=ModelResponse()) is False
     assert _should_defer_streaming_cache_hit_callbacks(cached_result={"id": "msg_1"}) is False
@@ -1465,9 +1405,7 @@ def test_should_defer_streaming_cache_hit_callbacks_for_any_streaming_request():
 async def test_async_get_cache_defers_streaming_completion_hit_callbacks():
     litellm.set_verbose = True
     setup_cache()
-    caching_handler = LLMCachingHandler(
-        original_function=completion, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
 
     original_model = "gpt-4o"
     kwargs = {
@@ -1514,9 +1452,7 @@ def test_convert_cached_streaming_responses_result_to_iterator():
     Test that cached streaming Responses results are replayed through a synthetic
     streaming iterator instead of being returned as a full response object.
     """
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
 
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
@@ -1574,9 +1510,7 @@ def test_convert_cached_streaming_responses_result_to_iterator():
     assert streamed_events[-2].type == "response.output_item.done"
     assert streamed_events[-1].type == "response.completed"
     assert streamed_events[-1].response.id == cached_result["id"]
-    assert streamed_events[-1].response.output[0].content[0].text == (
-        "Streaming cache replay test."
-    )
+    assert streamed_events[-1].response.output[0].content[0].text == ("Streaming cache replay test.")
 
 
 @pytest.mark.parametrize(
@@ -1676,9 +1610,7 @@ def test_convert_cached_aresponses_bridge_chat_completion_stream():
     openai/responses chat-completions bridge caches ModelResponse JSON on aresponses
     cache keys; replay must not call ResponsesAPIResponse(**chatcmpl_dict).
     """
-    caching_handler = LLMCachingHandler(
-        original_function=aresponses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=datetime.now())
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
         call_type=CallTypes.aresponses.value,
@@ -1724,9 +1656,7 @@ def test_convert_cached_aresponses_bridge_chat_completion_stream():
 
 
 def test_convert_cached_streaming_reasoning_result_to_iterator():
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
 
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
@@ -1771,8 +1701,7 @@ def test_convert_cached_streaming_reasoning_result_to_iterator():
 
     streamed_events = list(result)
     streamed_event_types = [
-        event.type.value if hasattr(event.type, "value") else str(event.type)
-        for event in streamed_events
+        event.type.value if hasattr(event.type, "value") else str(event.type) for event in streamed_events
     ]
 
     assert streamed_event_types[:3] == [
@@ -1816,9 +1745,7 @@ async def test_responses_api_cache_with_different_inputs():
     # Setup cache
     setup_cache()
 
-    caching_handler = LLMCachingHandler(
-        original_function=aresponses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=datetime.now())
 
     original_model = "gpt-4o"
 
@@ -1835,18 +1762,14 @@ async def test_responses_api_cache_with_different_inputs():
                 "id": "msg_1",
                 "status": "completed",
                 "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": "Response 1", "annotations": []}
-                ],
+                "content": [{"type": "output_text", "text": "Response 1", "annotations": []}],
             }
         ],
     )
 
     kwargs_1 = {"model": original_model, "input": "First unique input", "caching": True}
 
-    await caching_handler.async_set_cache(
-        result=response_1, original_function=aresponses, kwargs=kwargs_1
-    )
+    await caching_handler.async_set_cache(result=response_1, original_function=aresponses, kwargs=kwargs_1)
 
     # Second request with different input
     response_2 = ResponsesAPIResponse(
@@ -1861,9 +1784,7 @@ async def test_responses_api_cache_with_different_inputs():
                 "id": "msg_2",
                 "status": "completed",
                 "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": "Response 2", "annotations": []}
-                ],
+                "content": [{"type": "output_text", "text": "Response 2", "annotations": []}],
             }
         ],
     )
@@ -1874,9 +1795,7 @@ async def test_responses_api_cache_with_different_inputs():
         "caching": True,
     }
 
-    await caching_handler.async_set_cache(
-        result=response_2, original_function=aresponses, kwargs=kwargs_2
-    )
+    await caching_handler.async_set_cache(result=response_2, original_function=aresponses, kwargs=kwargs_2)
 
     await asyncio.sleep(0.5)
 
@@ -1930,21 +1849,13 @@ async def test_responses_api_cache_with_different_inputs():
     if isinstance(output_1, dict):
         text_1 = output_1["content"][0]["text"]
     else:
-        text_1 = (
-            output_1.content[0].text
-            if hasattr(output_1.content[0], "text")
-            else output_1.content[0]["text"]
-        )
+        text_1 = output_1.content[0].text if hasattr(output_1.content[0], "text") else output_1.content[0]["text"]
 
     output_2 = cached_2.cached_result.output[0]
     if isinstance(output_2, dict):
         text_2 = output_2["content"][0]["text"]
     else:
-        text_2 = (
-            output_2.content[0].text
-            if hasattr(output_2.content[0], "text")
-            else output_2.content[0]["text"]
-        )
+        text_2 = output_2.content[0].text if hasattr(output_2.content[0], "text") else output_2.content[0]["text"]
 
     assert text_1 == "Response 1"
     assert text_2 == "Response 2"
@@ -1967,9 +1878,7 @@ async def test_responses_api_cache_with_different_inputs():
                         "id": "msg_param",
                         "status": "completed",
                         "role": "assistant",
-                        "content": [
-                            {"type": "output_text", "text": "Test", "annotations": []}
-                        ],
+                        "content": [{"type": "output_text", "text": "Test", "annotations": []}],
                     }
                 ],
             },
@@ -2003,16 +1912,12 @@ async def test_responses_api_cache_with_different_inputs():
         ),
     ],
 )
-def test_convert_cached_responses_result_parameterized(
-    call_type, cached_result, expected_type
-):
+def test_convert_cached_responses_result_parameterized(call_type, cached_result, expected_type):
     """
     Parameterized test to verify both sync and async responses API cached results
     are converted to the correct ResponsesAPIResponse type.
     """
-    caching_handler = LLMCachingHandler(
-        original_function=lambda: None, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=lambda: None, request_kwargs={}, start_time=datetime.now())
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
         call_type=call_type,
@@ -2274,9 +2179,7 @@ def test_convert_cached_responses_bridge_chat_completion_nonstream():
     from litellm import responses
     from litellm.types.utils import CallTypes, ModelResponse
 
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
     cached_result = {
         "id": "chatcmpl-bridge-nonstream",
         "object": "chat.completion",
@@ -2315,9 +2218,7 @@ def test_convert_cached_responses_legacy_nonstream_path():
     from litellm.types.llms.openai import ResponsesAPIResponse
     from litellm.types.utils import CallTypes
 
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
     cached_result = {
         "id": "resp_legacy_nonstream",
         "created_at": int(time.time()),
@@ -2362,9 +2263,7 @@ def test_convert_cached_responses_legacy_stream_path():
     )
     from litellm.types.utils import CallTypes
 
-    caching_handler = LLMCachingHandler(
-        original_function=responses, request_kwargs={}, start_time=datetime.now()
-    )
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
     cached_result = {
         "id": "resp_legacy_stream",
         "created_at": int(time.time()),
@@ -2398,6 +2297,66 @@ def test_convert_cached_responses_legacy_stream_path():
     )
 
     assert isinstance(result, CachedResponsesAPIStreamingIterator)
+
+
+@pytest.mark.parametrize(
+    "call_type, cached_result",
+    [
+        pytest.param(
+            CallTypes.responses.value,
+            {
+                "id": "resp_prefixed_stream",
+                "created_at": 1,
+                "status": "completed",
+                "model": "databricks/dbx-endpoint",
+                "object": "response",
+                "output": [],
+            },
+            id="responses",
+        ),
+        pytest.param(
+            CallTypes.completion.value,
+            {
+                "id": "chatcmpl-prefixed-stream",
+                "created": 1,
+                "model": "databricks/dbx-endpoint",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            },
+            id="chat",
+        ),
+    ],
+)
+def test_raw_model_name_strips_the_recorded_prefix_from_every_replayed_stream_model(
+    call_type: str, cached_result: dict[str, object]
+) -> None:
+    from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
+
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
+    replayed = caching_handler._convert_cached_result_to_model_response(
+        cached_result=cached_result,
+        call_type=call_type,
+        kwargs={"model": "databricks/dbx-endpoint", "stream": True},
+        logging_obj=_build_logging_obj(call_type, stream=True),
+        model="databricks/dbx-endpoint",
+        args=(),
+        stored_model_prefix="databricks/",
+    )
+    served_models = [
+        getattr(getattr(restamped, "response", restamped), "model", None)
+        for restamped, _ in (
+            _restamp_streaming_chunk_model(
+                chunk=chunk,
+                requested_model_from_client="public-alias",
+                request_data={},
+                model_mismatch_logged=False,
+                response_model_settings={"return_raw_model_name": True},
+            )
+            for chunk in replayed
+        )
+    ]
+
+    assert {model for model in served_models if model is not None} == {"dbx-endpoint"}
 
 
 @pytest.mark.asyncio
@@ -2886,7 +2845,9 @@ async def test_partial_embedding_cache_hit_sends_only_misses_and_keeps_input_ord
             )
 
     embedder = RecordingEmbedder()
-    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "recording-embedder", "custom_handler": embedder}])
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "recording-embedder", "custom_handler": embedder}]
+    )
     monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "recording-embedder"])
     monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "recording-embedder"])
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
@@ -2906,6 +2867,133 @@ async def test_partial_embedding_cache_hit_sends_only_misses_and_keeps_input_ord
 
     assert len(embedder.provider_inputs) == 2, embedder.provider_inputs
     assert [item["embedding"] for item in repeat.data] == [[float(len(text))] for text in mixed_input]
+
+
+def _gemini_echoes_output_dimensionality(respx_mock: respx.MockRouter) -> respx.Route:
+    """Gemini answers each request with that request's ``outputDimensionality`` as its embedding."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "embeddings": [
+                    {"values": [float(item["outputDimensionality"])]}
+                    for item in json.loads(request.content)["requests"]
+                ]
+            },
+        )
+
+    return respx_mock.post(url__startswith="https://generativelanguage.googleapis.com/").mock(side_effect=respond)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_embedding_is_not_served_to_the_same_input_under_another_extra_body_item(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import litellm
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    _gemini_echoes_output_dimensionality(respx_mock)
+    extra_body: Final = {"requests": [{"outputDimensionality": 256}, {"outputDimensionality": 128}]}
+
+    async def embed(input: list[str]) -> litellm.EmbeddingResponse:
+        response: Final = await litellm.aembedding(
+            model="gemini/gemini-embedding-001", input=input, extra_body=extra_body, api_key="k"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response
+
+    first: Final = await embed(["a", "b"])
+    swapped: Final = await embed(["b", "a"])
+    repeated: Final = await embed(["a", "b"])
+
+    assert [item["embedding"] for item in first.data] == [[256.0], [128.0]]
+    assert [item["embedding"] for item in swapped.data] == [[256.0], [128.0]]
+    assert [item["embedding"] for item in repeated.data] == [[256.0], [128.0]]
+    assert repeated._hidden_params["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_partial_embedding_cache_hit_sends_each_missed_input_with_its_own_extra_body_item(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import litellm
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = _gemini_echoes_output_dimensionality(respx_mock)
+    extra_body: Final = {
+        "requests": [{"outputDimensionality": 1}, {"outputDimensionality": 2}, {"outputDimensionality": 3}],
+        "taskType": "shared",
+    }
+
+    async def embed(input: list[str]) -> litellm.EmbeddingResponse:
+        response: Final = await litellm.aembedding(
+            model="gemini/gemini-embedding-001", input=input, extra_body=extra_body, api_key="k"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response
+
+    await embed(["cached"])
+    partial: Final = await embed(["cached", "first miss", "second miss"])
+    repeated: Final = await embed(["cached", "first miss", "second miss"])
+
+    assert [item["embedding"] for item in partial.data] == [[1.0], [2.0], [3.0]]
+    assert [item["embedding"] for item in repeated.data] == [[1.0], [2.0], [3.0]]
+    assert [
+        [(r["content"]["parts"][0]["text"], r["outputDimensionality"], r["taskType"]) for r in body["requests"]]
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ] == [[("cached", 1, "shared")], [("first miss", 2, "shared"), ("second miss", 3, "shared")]]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_embedding_cache_hit_leaves_extra_body_whole_for_a_provider_without_per_input_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm import CustomLLM
+    from litellm.caching.caching import Cache
+    from litellm.types.utils import Embedding, EmbeddingResponse
+
+    class RecordingEmbedder(CustomLLM):
+        provider_calls: tuple[tuple[tuple[str, ...], object], ...] = ()
+
+        async def aembedding(
+            self,
+            model: str,
+            input: list[str],
+            model_response: EmbeddingResponse,
+            optional_params: Mapping[str, object],
+            **kwargs: object,
+        ) -> EmbeddingResponse:
+            self.provider_calls = (*self.provider_calls, (tuple(input), optional_params["extra_body"]))
+            return EmbeddingResponse(
+                model=model,
+                data=[
+                    Embedding(embedding=[float(len(text))], index=idx, object="embedding")
+                    for idx, text in enumerate(input)
+                ],
+            )
+
+    embedder: Final = RecordingEmbedder()
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "recording-embedder", "custom_handler": embedder}]
+    )
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "recording-embedder"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "recording-embedder"])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    extra_body: Final = {"requests": ["retry", "log"], "instances": [{"region": "eu"}]}
+
+    await litellm.aembedding(model="recording-embedder/m", input=["cached"], extra_body=extra_body)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    await litellm.aembedding(model="recording-embedder/m", input=["cached", "miss"], extra_body=extra_body)
+
+    assert embedder.provider_calls == ((("cached",), extra_body), (("miss",), extra_body)), embedder.provider_calls
 
 
 def _embedding_length(item: object) -> float:
@@ -3477,7 +3565,9 @@ def _anthropic_message_with_only_a_whitespace_text_block() -> dict[str, object]:
 
 def _empty_reply_with_provider_metadata(provider_specific_fields: dict[str, object]) -> ModelResponse:
     return litellm.ModelResponse(
-        choices=[litellm.Choices(message=litellm.Message(content="", provider_specific_fields=provider_specific_fields))]
+        choices=[
+            litellm.Choices(message=litellm.Message(content="", provider_specific_fields=provider_specific_fields))
+        ]
     )
 
 
@@ -3513,7 +3603,12 @@ EmptyResponseCase = tuple[EmptyResult, Callable[..., Awaitable[object]], str, di
 
 def _empty_response_cases() -> list[EmptyResponseCase]:
     return [
-        (litellm.ModelResponse(choices=[]), litellm.acompletion, CallTypes.acompletion.value, {"messages": _unique_messages()}),
+        (
+            litellm.ModelResponse(choices=[]),
+            litellm.acompletion,
+            CallTypes.acompletion.value,
+            {"messages": _unique_messages()},
+        ),
         (
             litellm.TextCompletionResponse(choices=[]),
             litellm.atext_completion,
@@ -3671,7 +3766,12 @@ def _text_completion_fill(text: str) -> TextCompletionResponse:
 
 def _replies_that_look_empty_but_carry_output() -> list[EmptyResponseCase]:
     return [
-        (_chat_reply("\n\nParis\n"), litellm.acompletion, CallTypes.acompletion.value, {"messages": _unique_messages()}),
+        (
+            _chat_reply("\n\nParis\n"),
+            litellm.acompletion,
+            CallTypes.acompletion.value,
+            {"messages": _unique_messages()},
+        ),
         (_chat_reply("\n\n"), litellm.acompletion, CallTypes.acompletion.value, {"messages": _unique_messages()}),
         (
             _anthropic_message_with_only_a_whitespace_text_block(),
@@ -3688,8 +3788,18 @@ def _replies_that_look_empty_but_carry_output() -> list[EmptyResponseCase]:
             CallTypes.aanthropic_messages.value,
             {"messages": _unique_messages(), "max_tokens": 16, "stream": True},
         ),
-        (_text_completion_fill("    "), litellm.atext_completion, CallTypes.atext_completion.value, {"prompt": str(uuid.uuid4())}),
-        (_text_completion_fill(""), litellm.atext_completion, CallTypes.atext_completion.value, {"prompt": str(uuid.uuid4())}),
+        (
+            _text_completion_fill("    "),
+            litellm.atext_completion,
+            CallTypes.atext_completion.value,
+            {"prompt": str(uuid.uuid4())},
+        ),
+        (
+            _text_completion_fill(""),
+            litellm.atext_completion,
+            CallTypes.atext_completion.value,
+            {"prompt": str(uuid.uuid4())},
+        ),
     ]
 
 
@@ -3763,11 +3873,11 @@ async def test_async_get_cache_heals_stored_completion_without_choices():
 @pytest.mark.asyncio
 async def test_async_cache_preserves_presence_of_provider_optional_fields(explicit_nulls: bool) -> None:
     setup_cache()
-    handler: Final = LLMCachingHandler(original_function=litellm.acompletion, request_kwargs={}, start_time=_FIXED_START)
-    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages(), "caching": True}
-    message: Final = {"role": "assistant", "content": "cache response"} | (
-        {"refusal": None} if explicit_nulls else {}
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=_FIXED_START
     )
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages(), "caching": True}
+    message: Final = {"role": "assistant", "content": "cache response"} | ({"refusal": None} if explicit_nulls else {})
     choice: Final = {"index": 0, "finish_reason": "stop", "message": message} | (
         {"logprobs": None} if explicit_nulls else {}
     )
@@ -3993,7 +4103,6 @@ def test_cached_chat_completion_keeps_a_stored_finish_reason_and_derives_a_missi
     assert result.choices[0].finish_reason == replayed_finish_reason
 
 
-
 @pytest.mark.parametrize(
     ("original_function", "call_type"),
     [(completion, CallTypes.completion.value), (litellm.acompletion, CallTypes.acompletion.value)],
@@ -4154,7 +4263,9 @@ def _streamed_text_completion_closing_chunk(text: str) -> TextCompletionResponse
 async def test_async_streamed_text_completion_is_cached_only_with_text(text: str, cached: bool):
     setup_cache()
     kwargs = {"model": "gpt-3.5-turbo-instruct", "prompt": str(uuid.uuid4())}
-    handler = LLMCachingHandler(original_function=litellm.atext_completion, request_kwargs=kwargs, start_time=_FIXED_START)
+    handler = LLMCachingHandler(
+        original_function=litellm.atext_completion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
 
     await handler.add_streaming_response_to_cache(_streamed_text_completion_closing_chunk(text))
     await asyncio.gather(*_PENDING_CACHE_WRITES)
@@ -4425,3 +4536,280 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+class _OriginalResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cache_hit_original_responses: Final[list[object]] = []
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if kwargs.get("cache_hit"):
+            self.cache_hit_original_responses.append(kwargs.get("original_response"))
+
+
+def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    logging_executor: Final = _QueuedLoggingExecutor()
+    recorder: Final = _OriginalResponseRecorder()
+    monkeypatch.setattr(litellm.utils, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.streaming_handler, "executor", logging_executor)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    def streamed_text() -> str:
+        chunks: Final = litellm.completion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is the code word?"}],
+            mock_response="the code word is ZEBRA",
+            caching=True,
+            stream=True,
+            turn_off_message_logging=True,
+        )
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
+        logging_executor.drain()
+        return text
+
+    from_provider: Final = streamed_text()
+    from_cache: Final = streamed_text()
+
+    assert from_cache == from_provider == "the code word is ZEBRA"
+    assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
+    assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    pass
+
+
+def _cached_reply_with_logprobs() -> dict[str, object]:
+    token: Final = {"token": "Yes", "logprob": -0.1, "bytes": None, "top_logprobs": []}
+    choice: Final = {
+        "index": 0,
+        "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "Yes"},
+        "logprobs": {"content": [token], "refusal": None},
+    }
+    return {"id": "chatcmpl-1", "created": 1, "model": "gpt-4o-mini", "object": "chat.completion", "choices": [choice]}
+
+
+def _replayed_logprob_tokens(cached_reply: dict[str, object]) -> list[str]:
+    handler: Final = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
+    logging_obj: Final = LiteLLMLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.now(),
+        litellm_call_id="1",
+        function_id="1",
+    )
+    stream: Final = handler._convert_cached_stream_response(
+        cached_result=cached_reply,
+        call_type="completion",
+        logging_obj=logging_obj,
+        model="gpt-4o-mini",
+        stored_model_prefix=None,
+    )
+    choices: Final = chain.from_iterable(chunk.choices for chunk in stream)
+    entries: Final = chain.from_iterable(
+        getattr(getattr(choice, "logprobs", None), "content", None) or () for choice in choices
+    )
+    return [entry.token for entry in entries]
+
+
+def _stream_rebuilt_reply() -> ModelResponse:
+    logprobs: Final = RebuiltStreamLogprobs(
+        content=[ChatCompletionTokenLogprob(token="Yes", logprob=-0.1, bytes=None, top_logprobs=[])]
+    )
+    return ModelResponse(
+        id="chatcmpl-1",
+        model="gpt-4o-mini",
+        choices=[Choices(finish_reason="stop", index=0, message=Message(content="Yes"), logprobs=logprobs)],
+    )
+
+
+def test_stream_rebuilt_logprobs_are_cached_outside_the_response_an_older_proxy_replays() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    cache.add_cache(_stream_rebuilt_reply(), **request)
+
+    entry: Final = cache.cache.get_cache(cache.get_cache_key(**request))
+    assert json.loads(entry["response"])["choices"][0]["logprobs"] is None, (
+        "an older proxy sends every logprob in the response on its first chunk, ahead of its stream guardrail"
+    )
+    hit: Final = cache.get_cache(**request)
+    assert [token["token"] for token in hit["choices"][0]["logprobs"]["content"]] == ["Yes"]
+
+
+def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert _replayed_logprob_tokens(_cached_reply_with_logprobs()) == ["Yes"]
+
+
+def test_cached_reply_replayed_as_a_stream_has_no_logprobs_while_a_guardrail_is_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_MaskingGuardrail(guardrail_name="mask")])
+    cached_reply: Final = _cached_reply_with_logprobs()
+
+    assert _replayed_logprob_tokens(cached_reply) == []
+    assert cached_reply == _cached_reply_with_logprobs(), "the cached entry itself is left as it was read"
+
+
+class _VectorCountingTextRenders(list[float]):
+    def __init__(self, values: list[float]) -> None:
+        super().__init__(values)
+        self.text_renders = 0
+
+    def __repr__(self) -> str:
+        self.text_renders += 1
+        return super().__repr__()
+
+
+class _StoreHoldingOneEmbeddingEntry(InMemoryCache):
+    def __init__(self, entry: dict[str, object]) -> None:
+        super().__init__()
+        self._entry: Final = entry
+
+    def get_cache(self, key: str, **kwargs: object) -> object:
+        return self._entry
+
+
+def test_sync_embedding_cache_hit_renders_each_cached_vector_to_text_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    vector: Final = _VectorCountingTextRenders([0.25, 0.5])
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(
+        {
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{"object": "embedding", "index": 0, "embedding": vector}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    hit: Final = embedding(model="text-embedding-3-small", input=["hello"], caching=True)
+
+    assert hit._hidden_params["cache_hit"] is True
+    assert hit.data[0]["embedding"] is vector
+    assert vector.text_renders == 1, f"a sync cache hit turned the cached vector into text {vector.text_renders} times"
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def streamed_text() -> tuple[list[str], str]:
+        chunks: Final = [chunk async for chunk in await litellm.atext_completion(**request)]
+        return (
+            sorted({chunk.object for chunk in chunks}),
+            "".join(chunk.choices[0].text or "" for chunk in chunks),
+        )
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    miss: Final = await streamed_text()
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    hit: Final = await streamed_text()
+
+    assert miss == (["text_completion"], "four, five, six")
+    assert hit == miss
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_keeps_cache_headers_and_logs_a_dropped_hit(monkeypatch) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_request_processing import _bill_partial_streamed_spend_on_disconnect
+
+    class _CacheHits(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cache_hits: Final[list[object]] = []
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.cache_hits.append(kwargs.get("cache_hit"))
+
+    logged: Final = _CacheHits()
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    async def miss_is_logged() -> None:
+        while not logged.cache_hits:
+            await asyncio.sleep(0.01)
+
+    _ = [chunk async for chunk in await litellm.atext_completion(**request)]
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    await asyncio.wait_for(miss_is_logged(), timeout=5)
+
+    hit: Final = await litellm.atext_completion(**request)
+    first_chunk: Final = await hit.__anext__()
+    logged_on_disconnect: Final = await _bill_partial_streamed_spend_on_disconnect(
+        {"litellm_logging_obj": hit.completion_stream.logging_obj}, hit
+    )
+
+    assert first_chunk.object == "text_completion"
+    assert hit._hidden_params["cache_key"]
+    assert logged_on_disconnect is True
+    assert logged.cache_hits == [False, True]
+
+
+def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry_with_unreadable_usage: Final = {
+        "object": "list",
+        "model": "text-embedding-3-small",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+        "usage": "not a usage object",
+    }
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(entry_with_unreadable_usage)
+    monkeypatch.setattr(litellm, "cache", cache)
+    logging_obj: Final = LiteLLMLogging(
+        model="text-embedding-3-small",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime.now(),
+        litellm_call_id="failed-conversion",
+        function_id="failed-conversion",
+    )
+    handler: Final = LLMCachingHandler(original_function=embedding, request_kwargs={}, start_time=datetime.now())
+
+    with pytest.raises(Exception, match="Invalid response object"):
+        handler.sync_get_cache(
+            model="text-embedding-3-small",
+            original_function=embedding,
+            logging_obj=logging_obj,
+            start_time=datetime.now(),
+            call_type="embedding",
+            kwargs={"model": "text-embedding-3-small", "input": ["hello"], "caching": True},
+        )
+
+    assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)

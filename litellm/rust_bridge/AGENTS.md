@@ -5,6 +5,7 @@
   - Python public API compatibility at the native boundary
   - projecting Python settings into the values Rust reads
   - the Python bindings handed to the Rust bridge
+  - which installed `litellm-runtime` the SDK loads, and the `litellm.rust_bridge._rust` name it loads it under
 - It does not own
   - provider execution, which is Rust core
   - CPython runtime mechanics, which is `litellm-host-python`
@@ -59,15 +60,25 @@
 
 # Native extension
 
-- `_native` ships in every wheel and the sdist builds it, so it is always importable
-- Import it with `from litellm.rust_bridge import _native` and use the attributes `_native.pyi` declares
-- Never add a `None` branch, `getattr` default or stand-in class for a missing extension
+- The extension is built as `litellm_runtime._rust` and ships only in the `litellm-runtime` wheel. The `litellm` and `litellm-core` wheels hold no Rust, and each requires `litellm-runtime` at exactly its own version
+- `litellm.rust_bridge._rust` is still the name of the native API. The binary moved to another distribution and the API stayed where it was, on purpose
+  - `__init__.py` loads `litellm_runtime._rust` and registers that one module object as `litellm.rust_bridge._rust`, so `from litellm.rust_bridge import _rust`, `from litellm.rust_bridge._rust import X`, and `import litellm.rust_bridge._rust` work as they did before the split
+  - Keep both the `import litellm_runtime._rust` statement and the `import_module` call. PyInstaller and other bundlers collect only modules they see in an import statement, and Python 3.15 can defer that statement, so the call does the loading
+  - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
+  - `_rust.pyi` stays in this package and is the stub for that name
+  - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
+- `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` names the four cases and `refusal` turns the two refused ones into the import error
+  - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
+  - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime
+  - `__init__.py` asks before it loads the extension, and `import litellm` imports this package, so a missing or refused runtime fails `import litellm` with that error
+- Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares
+- Never add a `None` branch, `getattr` default or stand-in class for a missing extension. A missing runtime is the import error above, never a Python fallback
 
 # Verification
 
 - Check cross-language behavior against a freshly installed extension, covering unstarted-call release, setup ordering, exception identity, sync and async streams, cancellation and GC
-- Keep `_native.pyi` accurate about which APIs return a Future and which return a coroutine
-- `_native.pyi` is hand-written, so declare what PyO3 builds at runtime, not what reads nicer ([classes](https://pyo3.rs/v0.29.2/class.html), [typing](https://pyo3.rs/v0.29.2/python-typing-hints.html))
+- Keep `_rust.pyi` accurate about which APIs return a Future and which return a coroutine
+- `_rust.pyi` is hand-written, so declare what PyO3 builds at runtime, not what reads nicer ([classes](https://pyo3.rs/v0.29.2/class.html), [typing](https://pyo3.rs/v0.29.2/python-typing-hints.html))
   - A fieldless `#[pyclass]` enum is a plain class, never an `enum.Enum`. Stub each variant as `Variant: ClassVar[Cls]`, and match it with value patterns, which pyright cannot check for exhaustiveness
   - An enum with fields exposes each variant as a nested subclass of the enum class, with getters for its fields, `__match_args__`, and a `__new__` that takes the fields in order
   - `eq` without `hash` makes instances unhashable, so stub `__hash__: ClassVar[None]  # type: ignore[assignment]`, the way typeshed does. `make test-rust-extension` runs mypy stubtest over the stub, and it stops at the first mypy error

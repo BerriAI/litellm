@@ -16,6 +16,7 @@ use litellm_router_types::LitellmParams;
 use serde::de::Error as _;
 use serde_json::Value;
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
     Error, ErrorDetail,
     anthropic::messages::transformation::{
@@ -149,12 +150,20 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 }
 
 impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -679,7 +688,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(litellm_llms_types::recognized::Recognized::known)
+                .and_then(litellm_llms_types::recognized::Recognized::as_known)
                 .copied(),
             temperature
         );

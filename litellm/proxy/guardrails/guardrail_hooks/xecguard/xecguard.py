@@ -54,9 +54,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObj,
     )
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import (
-        GuardrailConfigModel,
-    )
+    from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import XecGuardConfigModel
 
 
 def _dict_fields(value: object) -> Mapping[str, object] | None:
@@ -77,6 +75,7 @@ _DEFAULT_MODEL: Final = "xecguard_v2"
 _DEFAULT_GROUNDING_STRICTNESS: Final = "BALANCED"
 _METADATA_GROUNDING_KEY: Final = "xecguard_grounding_documents"
 _RATIONALE_TRUNCATE_CHARS: Final = 200
+_TEXT_PART_TYPES: Final = frozenset(("text", "input_text", "output_text"))
 _DEFAULT_POLICIES: Final = [
     "Default_Policy_SystemPromptEnforcement",
     "Default_Policy_HarmfulContentProtection",
@@ -143,7 +142,7 @@ class XecGuardGuardrail(CustomGuardrail):
         super().__init__(**forwarded)
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[XecGuardConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import (
             XecGuardConfigModel,
         )
@@ -443,7 +442,7 @@ class XecGuardGuardrail(CustomGuardrail):
         if isinstance(content, list):
             parts: Final[list[str]] = []
             for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
+                if isinstance(item, dict) and item.get("type") in _TEXT_PART_TYPES:
                     text = item.get("text")
                     if isinstance(text, str):
                         parts.append(text)
