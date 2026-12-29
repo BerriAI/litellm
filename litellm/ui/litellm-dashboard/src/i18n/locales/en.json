@@ -21162,6 +21162,17 @@
       "disconnect": "Disconnect",
       "connect": "Connect"
     },
+    "claudeSubscription": {
+      "connectHelp": "Run this on your computer to sign in with Claude Code and add its models. There is nothing to copy back.",
+      "reconnectHelp": "Run this on your computer to sign in again. The models stay as they are.",
+      "manualHelp": "Or paste a token from claude setup-token below.",
+      "copyCommand": "Copy command",
+      "commandCopied": "Command copied",
+      "copyReconnect": "Copy reconnect command",
+      "copyDisconnect": "Copy disconnect command",
+      "expired": "Expired, reconnect",
+      "expiresBy": "Expires by {{date}}"
+    },
     "credentialsTableColumns": {
       "federated": "Workload identity federation",
       "openActions": "Open credential actions",
