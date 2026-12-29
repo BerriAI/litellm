@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
     loads_json_object,
 )
 from litellm.litellm_core_utils.guardrail_token_map import hides_tool_calls, token_maps_of
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
@@ -187,6 +188,17 @@ def _with_stream_prompt_fields(
     if responses_yielded or not prompt_fields:
         return chunk
     return chunk.model_copy(update=dict(prompt_fields))
+
+
+def _rebuilt_chunk(source: object, choices: Sequence[StreamingChoices]) -> ModelResponseStream:
+    rebuilt: Final = ModelResponseStream(
+        id=getattr(source, "id", None),
+        created=getattr(source, "created", None),
+        model=getattr(source, "model", None),
+        choices=list(choices),
+    )
+    set_hidden_params(rebuilt, {**(get_hidden_params(source) or {})})
+    return rebuilt
 
 
 _FIELDS_OF_ANY_CHUNK: Final = frozenset(
@@ -909,12 +921,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         if not mutated_text_per_choice:
             if not finish_only_choices:
                 return None
-            return ModelResponseStream(
-                id=getattr(reference_chunk, "id", None),
-                created=getattr(reference_chunk, "created", None),
-                model=getattr(reference_chunk, "model", None),
-                choices=list(finish_only_choices),
-            )
+            return _rebuilt_chunk(reference_chunk, finish_only_choices)
 
         deltas: Final[dict[int, str]] = {}
         for choice_idx, text in mutated_text_per_choice.items():
@@ -971,12 +978,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 choice_idx, ""
             )
 
-        return ModelResponseStream(
-            id=getattr(reference_chunk, "id", None),
-            created=getattr(reference_chunk, "created", None),
-            model=getattr(reference_chunk, "model", None),
-            choices=[*synthetic_choices, *finish_only_choices],
-        )
+        return _rebuilt_chunk(reference_chunk, (*synthetic_choices, *finish_only_choices))
 
     async def _emit_transform_round(
         self,
@@ -1465,12 +1467,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     finish_reason=passthrough_finish,
                 )
             )
-        return ModelResponseStream(
-            id=getattr(item, "id", None),
-            created=getattr(item, "created", None),
-            model=getattr(item, "model", None),
-            choices=synthetic_choices,
-        )
+        return _rebuilt_chunk(item, synthetic_choices)
 
     @staticmethod
     def _record_finish_reasons(item: object, finish_reason_per_choice: dict[int, str | None]) -> None:

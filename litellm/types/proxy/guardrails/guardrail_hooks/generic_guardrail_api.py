@@ -129,7 +129,8 @@ class GenericGuardrailAPIOptionalParams(LiteLLMBaseModel):
         description=(
             "When True, the guardrail can return a token_map of placeholders and their original values with its "
             "pre_call answer, and the proxy puts the original values back in the reply just before the client gets "
-            "it, streamed or not. mode decides whether the guardrail also checks the reply: with pre_call alone it "
+            "it, streamed or not. Reasoning text and thinking blocks keep their placeholders. "
+            "mode decides whether the guardrail also checks the reply: with pre_call alone it "
             "is not called on the reply, with pre_call and post_call it is called and sees the placeholders. Only "
             "/chat/completions replies can be restored, so a request whose reply cannot be is refused with a 400. "
             "When unset or False, a returned token_map is ignored and a warning is logged."

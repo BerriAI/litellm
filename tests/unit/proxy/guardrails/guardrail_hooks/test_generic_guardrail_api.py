@@ -3268,8 +3268,23 @@ class TestTokenMap:
             ({"supports_token_map": False}, False),
             ({"supports_token_map": True}, True),
             ({"optional_params": {"supports_token_map": True}}, True),
+            ({"supports_token_map": "true"}, True),
+            ({"optional_params": {"supports_token_map": "true"}}, True),
+            ({"supports_token_map": "false"}, False),
+            ({"supports_token_map": "sometimes"}, False),
+            ({"supports_token_map": ["true"]}, False),
         ],
-        ids=["unset", "false", "true", "true_from_the_dashboard"],
+        ids=[
+            "unset",
+            "false",
+            "true",
+            "true_from_the_dashboard",
+            "quoted_true",
+            "quoted_true_from_the_dashboard",
+            "quoted_false",
+            "not_a_boolean",
+            "a_list",
+        ],
     )
     def test_token_maps_are_off_unless_the_guardrail_turns_them_on(
         self, configured: dict[str, object], is_on: bool

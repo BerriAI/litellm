@@ -30,6 +30,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
@@ -4203,6 +4204,37 @@ class TestTokenMapReplies:
 
         sent: Final = tuple(getattr(item.choices[0].delta, "provider_specific_fields", None) for item in out)
         assert [fields for fields in sent if fields is not None] == [{"container": {"id": "c_1"}}, search(EMAIL)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "served_by"),
+        [
+            pytest.param(
+                tuple(_stream_chunk(piece) for piece in ("Hi ", "<EMAIL", "_k7f>", ", how", " are")),
+                ["deployment-4", "deployment-5"],
+                id="text",
+            ),
+            pytest.param(
+                (
+                    _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMA'),
+                    _tool_call_chunk(0, arguments='IL_k7f>"}'),
+                ),
+                ["deployment-0", "deployment-1", "deployment-2"],
+                id="tool_call",
+            ),
+        ],
+    )
+    async def test_a_restored_chunk_names_the_deployment_of_the_provider_chunk_it_replaces(
+        self, answer: tuple[ModelResponseStream, ...], served_by: list[str]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        chunks: Final = [chunk.model_copy(deep=True) for chunk in (*answer, _stream_chunk("", finish_reason="stop"))]
+        for number, chunk in enumerate(chunks):
+            set_hidden_params(chunk, {"model_id": f"deployment-{number}"})
+
+        out: Final = await _served_stream(request, chunks)
+
+        assert [(get_hidden_params(item) or {}).get("model_id") for item in out] == served_by
 
     @pytest.mark.asyncio
     async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:

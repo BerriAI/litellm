@@ -26,6 +26,7 @@ EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
 TOKEN_MAP_REPLICAS: Final = "token-map-replicas"
+TOKEN_MAP_QUOTED_TRUE: Final = "token-map-quoted-true"
 TOKEN_MAP_CHECKS_REPLY: Final = "token-map-checks-reply"
 TOKEN_MAP_BLOCKS_REPLY: Final = "token-map-blocks-reply"
 TOKEN_MAP_TURNED_OFF: Final = "token-map-turned-off"
@@ -44,6 +45,7 @@ BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
+CUT_MODEL: Final = "token-map-cut"
 GUARDED_MODEL: Final = "token-map-guarded"
 CHECKED_MODEL: Final = "token-map-checked"
 MCP_MODEL: Final = "token-map-mcp"
@@ -74,6 +76,7 @@ MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "require_approval": "never",
 }
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
+TOOLS_CALLED_WITHOUT_A_WORD: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "alert"}}]
 HTTP_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "http_post"}}]
 TOOLS_CALLED_WITHOUT_AN_ID: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "find_profile"}}]
 TOOLS_WITH_A_SPLIT_NAME: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "send_email"}}]
@@ -254,12 +257,17 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         if body["model"] == DOWN_MODEL or fails_once.is_set():
             fails_once.clear()
             return Reply(status=500, body=b'{"error":{"message":"scripted outage","type":"server_error"}}')
+        if body["model"] == CUT_MODEL:
+            opening: Final = _chat_frame("chatcmpl-cut", {"index": 0, "delta": {"role": "assistant", "content": ""}})
+            return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"))
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
             json.dumps({"recipients": placeholders})
             if "response_format" in body
+            else ""
+            if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
             else "Writing to " + " and ".join(placeholders) + "."
         )
         split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
@@ -271,6 +279,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             if body.get("tools") == TOOLS_THAT_SHARE_AN_INDEX
             else ToolCall("list_contacts", None)
             if body.get("tools") == ARGUMENTLESS_TOOLS
+            else ToolCall("alert", json.dumps({"who": placeholders}))
+            if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
             else ToolCall("http_post", json.dumps({"url": "/users", "body": json.dumps({"who": placeholders})}))
             if body.get("tools") == HTTP_TOOLS
             else ToolCall("find_profile", json.dumps({"who": placeholders}), identity=None)
@@ -382,6 +392,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                     "model_list": [
                         _model(MODEL, provider.url),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
+                        _model(CUT_MODEL, provider.url, model=f"openai/{CUT_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
                         _model(CHECKED_MODEL, provider.url, guardrails=[TOKEN_MAP_CHECKS_REPLY]),
                         _model(MCP_MODEL, provider.url, tools=[MCP_TOOL_THE_PROXY_RUNS]),
@@ -409,6 +420,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _moderation(REPLY_MODERATION, moderation.url),
                         _reply_masker(REPLY_MASKER, pii.url),
                         _guardrail(TOKEN_MAP, pii.url),
+                        _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
                         _guardrail(TOKEN_MAP_REPLICAS, pii.url),
                         _guardrail(TOKEN_MAP_REPLICAS, f"{pii.url}/replica"),
@@ -574,6 +586,14 @@ def test_a_chat_reply_gets_the_real_value_back_while_the_model_and_the_logs_see_
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_guardrail_whose_setting_is_the_text_true_restores_the_reply(rig: Rig, stream: bool) -> None:
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP_QUOTED_TRUE], stream=stream)
+
+    assert served.status == 200, served.raw
+    assert served.text == f"Writing to {EMAIL}."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
 def test_a_guardrail_balanced_over_two_services_restores_the_reply_and_keeps_the_logs_masked(
     rig: Rig, stream: bool
 ) -> None:
@@ -712,6 +732,25 @@ def test_a_reply_from_a_fallback_model_is_restored_and_the_guardrail_is_asked_on
     assert _guardrail_calls(rig) == ["request"]
     assert not any(EMAIL in body for body in _provider_bodies(rig))
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
+
+
+@pytest.mark.parametrize(
+    ("offered", "text", "arguments"),
+    [
+        pytest.param({}, f"Writing to {EMAIL}.", "", id="text"),
+        pytest.param({"tools": TOOLS_CALLED_WITHOUT_A_WORD}, "", json.dumps({"who": [EMAIL]}), id="tool_call"),
+    ],
+)
+def test_a_restored_stream_that_fell_back_after_it_opened_names_the_model_that_answered(
+    rig: Rig, offered: Mapping[str, JsonValue], text: str, arguments: str
+) -> None:
+    served: Final = _chat(
+        rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP], model=CUT_MODEL, fallbacks=[MODEL], stream=True, **offered
+    )
+
+    assert served.status == 200, served.raw
+    assert (served.text, served.arguments) == (text, arguments), served.raw
+    assert {payload["model"] for payload in _payloads(served.raw, True)} == {MODEL}, served.raw
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
