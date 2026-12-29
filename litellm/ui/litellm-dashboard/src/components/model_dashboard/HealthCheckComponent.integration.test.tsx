@@ -243,6 +243,19 @@ describe("HealthCheckComponent", () => {
         await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
       });
 
+      it.each([
+        ["every model fits on the page", async () => manyIds],
+        ["the model list fails to load", () => Promise.reject(new Error("down"))],
+      ])("checks every model on the page at once when %s", async (_name, fetchAllModelIds) => {
+        holdHealthChecks();
+        const props = { modelData: manyModels, allModelsOnProxy: manyIds, fetchAllModelIds, rowCount: 25 };
+        await renderHealthCheck(props);
+
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+
+        await waitFor(() => expect(checkedIds()).toEqual(manyIds));
+      });
+
       it("starts every selected check at once", async () => {
         holdHealthChecks();
         await renderHealthCheck({ modelData: manyModels, allModelsOnProxy: [...manyIds, "id-other"], rowCount: 26 });
@@ -372,18 +385,21 @@ describe("HealthCheckComponent", () => {
       ]);
     });
 
-    it("can be run again after the model list fails to load", async () => {
-      const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(bothIds);
-      const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+    it("checks the loaded page when the model list fails, and every model on the next run", async () => {
+      const allIds = [...bothIds, "id-other-page"];
+      const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(allIds);
+      const props = { modelData: twoModels, allModelsOnProxy: allIds, fetchAllModelIds, rowCount: 3 };
       await renderHealthCheck(props);
       const user = userEvent.setup();
 
       await user.click(screen.getByTestId("run-health-checks"));
-      expect(mockIndividualModelHealthCheckCall).not.toHaveBeenCalled();
+      const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
+      await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
+      expect(checkedIds()).toEqual(bothIds);
       expect(toast.error).toHaveBeenCalledWith("Health check failed");
 
       await user.click(screen.getByTestId("run-health-checks"));
-      expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(checkedIds()).toEqual([...bothIds, ...allIds]));
     });
 
     const failure = { status: "unhealthy", checked_at: "2999-01-15T10:00:00Z", error_message: "down" };

@@ -395,9 +395,10 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     [rowSelection],
   );
 
+  const pageModels: { model_info?: { id: string } }[] = modelData?.data ?? [];
+  const pageModelIds = pageModels.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
+
   const isBlockedByRunningCheck = (statuses: HealthStatusMap): boolean => {
-    const pageModels: { model_info?: { id: string } }[] = modelData?.data ?? [];
-    const pageModelIds = pageModels.map(({ model_info }) => model_info?.id ?? "");
     const modelIdsToWaitFor = selectedModelIds.length > 0 ? pageModelIds : Object.keys(statuses);
     return modelIdsToWaitFor.some((modelId) => statuses[modelId]?.loading);
   };
@@ -407,7 +408,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     if (isAlreadyListing || isBlockedByRunningCheck(getModelHealthStatuses())) return;
 
     const hasSelection = selectedModelIds.length > 0;
-    const modelsToCheck = hasSelection ? selectedModelIds : await listAllModels().catch(() => []);
+    const modelsToCheck = hasSelection ? selectedModelIds : await listAllModels().catch(() => pageModelIds);
 
     setModelHealthStatuses((prev) => ({
       ...prev,
@@ -468,7 +469,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     };
 
     const queue = modelsToCheck.values();
-    const workerCount = hasSelection ? modelsToCheck.length : MAX_CONCURRENT_HEALTH_CHECKS;
+    const fitsOnPage = modelsToCheck.length <= pageModelIds.length;
+    const workerCount = hasSelection || fitsOnPage ? modelsToCheck.length : MAX_CONCURRENT_HEALTH_CHECKS;
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         for (const modelId of queue) await checkModel(modelId);
