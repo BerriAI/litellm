@@ -74,7 +74,6 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "seed": _rejected_unless_dropped("seed"),
     "user": _forwarded_as({"metadata": {"user_id": "synthetic-end-user"}}),
     "safety_identifier": _rejected_unless_dropped("safety_identifier"),
-    "metadata": _forwarded_as({"metadata": {"ticket": "synthetic-ticket"}}),
     "store": _rejected_unless_dropped("store"),
     "service_tier": _rejected_unless_dropped("service_tier"),
     "prompt_cache_key": _rejected_unless_dropped("prompt_cache_key"),
@@ -147,8 +146,8 @@ ACCEPTED_VALUES: Final[Mapping[str, tuple[Mapping[str, JsonValue], Mapping[str, 
 }
 
 SILENTLY_DROPPED: Final = {
-    "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so Vertex never receives it and the caller gets "
-    "a 200 with or without drop_params",
+    "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so Vertex receives only its `user_id` key and the "
+    "caller gets a 200 for every other key with or without drop_params",
 }
 
 
@@ -191,11 +190,14 @@ def _assert_refused_before_vertex(
 def test_param_tables_cover_every_shared_chat_completions_param() -> None:
     assert set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS).isdisjoint(UNSUPPORTED_VALUE_ERRORS)
     assert set(UNSUPPORTED_VALUE_ERRORS) == set(UNSUPPORTED_VALUE_FALLBACKS)
-    assert set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) | set(UNSUPPORTED_VALUE_ERRORS) == set(CHAT_COMPLETIONS_PARAMS)
+    assert set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS).isdisjoint(SILENTLY_DROPPED)
+    assert set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) | set(UNSUPPORTED_VALUE_ERRORS) | set(SILENTLY_DROPPED) == set(
+        CHAT_COMPLETIONS_PARAMS
+    )
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
-@pytest.mark.parametrize("param", CLAUDE_OPUS_5_5_PARAM_CONTRACTS)
+@pytest.mark.parametrize("param", (*CLAUDE_OPUS_5_5_PARAM_CONTRACTS, *SILENTLY_DROPPED))
 def test_chat_completions_params_vertex_claude(
     param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
