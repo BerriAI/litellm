@@ -957,7 +957,7 @@ async def test_a_real_non_guardrail_enforcement_hook_drops_its_record(monkeypatc
     """
     The whole wiring, with a hook that ships in tree rather than a synthetic one.
 
-    `_is_content_block` treats a chained exception as a failure to judge, so a refactor of any of
+    `is_content_block` treats a chained exception as a failure to judge, so a refactor of any of
     these hooks to `raise ... from e` would turn every drop into an aborted upload. Nothing else
     pins that, because the other tests raise their own exceptions.
     """

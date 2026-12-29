@@ -842,6 +842,10 @@ from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
 from litellm.proxy.granian_respawn import report_worker_failed, report_worker_started
+from litellm.proxy.guardrails.anthropic_inference_hooks.settings import (
+    INFERENCE_HOOKS_REGISTRY,
+    parse_inference_hooks_settings,
+)
 from litellm.proxy.guardrails.guardrail_helpers import listed_guardrail_names, loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
@@ -1516,6 +1520,7 @@ def cleanup_router_config_variables():
     user_custom_key_policy = None
     TEAM_METADATA_VALIDATOR_REGISTRY.set(None)
     TEAM_METADATA_SCHEMA_REGISTRY.set(())
+    INFERENCE_HOOKS_REGISTRY.set(None)
     user_custom_sso = None
     user_custom_ui_sso_sign_in_handler = None
     use_background_health_checks = None
@@ -8385,6 +8390,9 @@ class ProxyConfig:
                 llm_router=router,
                 fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
             )
+        INFERENCE_HOOKS_REGISTRY.set(
+            parse_inference_hooks_settings(typed_general_settings.get("anthropic_inference_hooks"))
+        )
 
         # Policy Engine settings
         await self._init_policy_engine(
