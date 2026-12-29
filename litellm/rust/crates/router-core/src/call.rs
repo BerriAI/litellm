@@ -15,7 +15,7 @@ use crate::{
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
-    health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health::{Cooled, GroupShape, should_retry_status, team_model_has_alternatives},
     health_routing::WhenAllUnhealthy,
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
@@ -183,6 +183,9 @@ struct LevelFailures {
     /// The one its first attempt failed on, or the one whose stream failed.
     first: Option<String>,
     ids: Vec<String>,
+    /// The level's stream failed after sending part of its answer, which only a deployment
+    /// can finish.
+    resumes_output: bool,
 }
 
 impl LevelFailures {
@@ -231,7 +234,7 @@ struct Lists<'a> {
     fallbacks: Option<&'a Fallbacks>,
     context_window: Option<&'a Fallbacks>,
     content_policy: Option<&'a Fallbacks>,
-    keys: &'a FallbackKeys,
+    keys: Cow<'a, FallbackKeys>,
 }
 
 impl<'a> Lists<'a> {
@@ -241,6 +244,12 @@ impl<'a> Lists<'a> {
             Some(own) => own.as_ref(),
             None => router,
         };
+        let mut keys = Cow::Borrowed(&dynamic.fallback_keys);
+        if !request.provider_prefixed.is_empty() {
+            keys.to_mut()
+                .provider_prefixed
+                .extend(request.provider_prefixed.clone());
+        }
         Self {
             fallbacks: pick(&request.fallbacks, Some(&dynamic.fallbacks)),
             context_window: pick(
@@ -251,7 +260,7 @@ impl<'a> Lists<'a> {
                 &request.content_policy_fallbacks,
                 dynamic.content_policy_fallbacks.as_ref(),
             ),
-            keys: &dynamic.fallback_keys,
+            keys,
         }
     }
 
@@ -280,7 +289,7 @@ fn unattempted_chain(
     let attempted = &chain.attempted;
     let (routed, served_as) = served;
     let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
-    list.lookup_groups(&lookup, lists.keys)
+    list.lookup_groups(&lookup, &lists.keys)
         .is_some_and(|targets| {
             at.level == 0
                 || targets.iter().any(|next| match next.identity() {
@@ -316,7 +325,7 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
     let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
-        .and_then(|list| list.lookup_groups(&lookup, lists.keys))
+        .and_then(|list| list.lookup_groups(&lookup, &lists.keys))
         .is_some_and(|targets| {
             targets
                 .iter()
@@ -444,6 +453,24 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The failure a retry loop decides by: an attempt's, or the exception a failed pick raised
 /// (Python's loop retries a pick's error like any other: no deployment available, a stale
 /// routing group's `KeyError`, ...).
+fn retry_skips(
+    declined: &[String],
+    benched: &[String],
+    healthy: &[Arc<Deployment>],
+    failed: &[String],
+) -> Vec<String> {
+    let untried = healthy.iter().any(|d| !failed.contains(&d.id));
+    declined
+        .iter()
+        .chain(
+            benched
+                .iter()
+                .filter(|id| untried && !declined.contains(id)),
+        )
+        .cloned()
+        .collect()
+}
+
 fn retried_failure(error: &Error) -> Option<Cow<'_, AttemptError>> {
     match error {
         Error::Attempt { failure, .. } => Some(Cow::Borrowed(failure)),
@@ -1152,7 +1179,12 @@ impl<H: RouterHost> Call<'_, H> {
             .iter()
             .filter(|d| !excluded.contains(&d.id))
             .filter_map(|d| d.order())
-            .collect();
+            .collect::<Vec<_>>();
+        // A stream cut after part of its answer has nothing else to finish it, so the walk
+        // takes every tier again, the stream's own deployment included.
+        if level.failures.resumes_output && untried.is_empty() {
+            return None;
+        }
         Some(PassedTiers {
             started,
             untried,
@@ -1211,10 +1243,10 @@ impl<H: RouterHost> Call<'_, H> {
         // `order_model_group`: the pre-routing selection's order levels, else the level's own.
         let order_group = routed.unwrap_or(target.group.as_str());
         let chain = |list: &Fallbacks| {
-            if list.is_client_side(lists.keys) {
+            if list.is_client_side(&lists.keys) {
                 Some(list.as_chain())
             } else {
-                list.lookup_groups(&lookup, lists.keys)
+                list.lookup_groups(&lookup, &lists.keys)
             }
         };
         let fallbacks_of = |targets: Vec<FallbackTarget>, router_owned: bool| {
@@ -1244,7 +1276,7 @@ impl<H: RouterHost> Call<'_, H> {
                 (None, false)
             };
         let error_specific_targets =
-            error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
+            error_specific_list.and_then(|list| list.lookup_groups(&lookup, &lists.keys));
         if error_specific_targets.is_none() {
             // A routing group's members, with a priority group's priorities as their order.
             let members = listed_members(snapshot, request, order_group);
@@ -1296,7 +1328,7 @@ impl<H: RouterHost> Call<'_, H> {
             );
         }
         if let Some(list) = lists.fallbacks
-            && list.is_client_side(lists.keys)
+            && list.is_client_side(&lists.keys)
         {
             return (
                 Some(fallbacks_of(list.as_chain(), regular_router_owned)),
@@ -1306,7 +1338,7 @@ impl<H: RouterHost> Call<'_, H> {
         (
             lists
                 .fallbacks
-                .and_then(|list| list.lookup_groups(&lookup, lists.keys))
+                .and_then(|list| list.lookup_groups(&lookup, &lists.keys))
                 .map(|targets| fallbacks_of(targets, regular_router_owned)),
             false,
         )
@@ -1416,6 +1448,8 @@ impl<H: RouterHost> Call<'_, H> {
             .map(|c| retry_deployment_count(&c, c.routable()))
             .unwrap_or(0);
 
+        let mut declined_ids: Vec<String> = Vec::new();
+        let mut benched_ids: Vec<String> = Vec::new();
         for retry in 0..=num_retries {
             if retry > 0 {
                 self.log_retry(level, retry, &failed.error);
@@ -1486,18 +1520,29 @@ impl<H: RouterHost> Call<'_, H> {
             if retry == 0 {
                 self.log_retry(level, 0, &failed.error);
             }
-            if let (Some(status), Some(id)) = (failure.status, refused_by)
-                && !should_retry_status(status)
-                && !inputs.skipped_ids.contains(id)
-            {
-                inputs.skipped_ids.push(id.clone());
+            let declined = failure
+                .status
+                .is_some_and(|status| !should_retry_status(status));
+            if let Some(id) = refused_by {
+                if declined && !declined_ids.contains(id) {
+                    declined_ids.push(id.clone());
+                }
+                if !benched_ids.contains(id) && self.pod_cooling(&failure).await {
+                    benched_ids.push(id.clone());
+                }
             }
+            inputs.skipped_ids = retry_skips(
+                &declined_ids,
+                &benched_ids,
+                &healthy_deployments,
+                &inputs.failed_ids,
+            );
             // An endpoint a deployment does not serve is retried on the others, until every
             // one refused (`_every_deployment_refused`).
             if failure.is_a("UnsupportedEndpointError")
                 && healthy_deployments
                     .iter()
-                    .all(|d| inputs.skipped_ids.contains(&d.id))
+                    .all(|d| declined_ids.contains(&d.id))
             {
                 return Err(refused_or(refusal, failed));
             }
@@ -1646,6 +1691,16 @@ impl<H: RouterHost> Call<'_, H> {
                 Vec::new()
             }
         }
+    }
+
+    async fn pod_cooling(&self, failure: &AttemptError) -> bool {
+        let Some(pod) = &failure.pod else {
+            return false;
+        };
+        self.health()
+            .active_cooldowns(&[pod.id.to_string()])
+            .await
+            .is_ok_and(|cooling| !cooling.is_empty())
     }
 
     /// `error` is a pick's: reported as it happens, whatever the level then does with it.
@@ -2153,14 +2208,14 @@ impl<H: RouterHost> Call<'_, H> {
             )
             .await;
         match cooled {
-            Ok(Some(cooldown)) => {
+            Ok(Some(Cooled::Deployment(cooldown))) => {
                 self.host.observe(&RouterEvent::CooldownSet {
                     deployment_id: deployment.id.clone(),
                     cooldown,
                 });
                 true
             }
-            Ok(None) => false,
+            Ok(Some(Cooled::Pod(..)) | None) => false,
             Err(error) => {
                 warn!(deployment_id = %deployment.id, error = %error, "cooldown was not recorded");
                 false
@@ -2266,10 +2321,19 @@ impl<H: RouterHost> Call<'_, H> {
             )
             .await
         {
-            Ok(Some(cooldown)) => self.host.observe(&RouterEvent::CooldownSet {
-                deployment_id: deployment.id.clone(),
-                cooldown,
-            }),
+            Ok(Some(Cooled::Pod(pod, cooldown))) => {
+                self.host.observe(&RouterEvent::PodCooldownSet {
+                    deployment_id: deployment.id.clone(),
+                    pod: pod.to_string(),
+                    cooldown,
+                })
+            }
+            Ok(Some(Cooled::Deployment(cooldown))) => {
+                self.host.observe(&RouterEvent::CooldownSet {
+                    deployment_id: deployment.id.clone(),
+                    cooldown,
+                });
+            }
             Ok(None) => {}
             Err(error) => return Err(error),
         }
@@ -2380,7 +2444,7 @@ impl Level<'_> {
                 all,
                 has_context_window_fallbacks: lists
                     .context_window
-                    .is_some_and(|list| list.lookup_groups(lookup, lists.keys).is_some()),
+                    .is_some_and(|list| list.lookup_groups(lookup, &lists.keys).is_some()),
                 has_content_policy_fallbacks: lists.content_policy.is_some(),
                 has_regular_fallbacks: lists.has_regular(),
             },

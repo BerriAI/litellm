@@ -6,9 +6,9 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import accumulate, chain, islice, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
@@ -109,6 +109,66 @@ def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[s
     return frozenset(tag for tag in tags if isinstance(tag, str))
 
 
+def _fallback_targets(targets: object) -> tuple[object, ...]:
+    """A fallback entry's targets, which the router accepts as one group name or as a list of them."""
+    return _TAGS.validate_python(targets) if isinstance(targets, (list, tuple)) else (targets,)
+
+
+def _configured_fallbacks(router: Router) -> list[dict[str, list[str]]]:  # mutable-ok: fallback_chain's input shape
+    """The router's `fallbacks` setting with every target reduced to the group it names."""
+    from litellm.router_api import fallback_target_name
+
+    configured: Final = router.settings().as_dict().get("fallbacks")
+    entries: Final = (as_str_mapping(entry) for entry in _fallback_targets(configured or ()))
+    return [
+        {
+            group: [name for name in map(fallback_target_name, _fallback_targets(targets)) if name is not None]
+            for group, targets in entry.items()
+        }
+        for entry in entries
+        if entry
+    ]
+
+
+def _next_groups(
+    router: Router,
+    fallbacks: list[dict[str, list[str]]],  # mutable-ok: fallback_chain's input shape
+    name: str,
+) -> frozenset[str]:
+    from litellm.router_api import fallback_chain
+
+    alias: Final = router.registry().resolve(name, kind="alias")
+    named, generic = fallback_chain(fallbacks, name)
+    targets: Final = named or (() if generic is None else fallbacks[generic].get("*", ()))
+    return frozenset((*targets, *((alias,) if isinstance(alias, str) else ())))
+
+
+class _Walk(NamedTuple):
+    reached: frozenset[str]
+    newest: frozenset[str]
+
+
+def _reachable_groups(router: Router, model: str) -> frozenset[str]:
+    """`model` plus every group reached from it through an alias or a configured fallback, however many hops away."""
+    fallbacks: Final = _configured_fallbacks(router)
+
+    def widened(walk: _Walk, _: None) -> _Walk:
+        found: Final = frozenset[str]().union(*(_next_groups(router, fallbacks, name) for name in walk.newest))
+        return _Walk(walk.reached | found, found - walk.reached)
+
+    start: Final = frozenset({model})
+    return next(
+        walk.reached for walk in accumulate(repeat(None), widened, initial=_Walk(start, start)) if not walk.newest
+    )
+
+
+def _reachable_deployments(router: Router, model: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:
+    """The deployments an embedding call for `model` can reach: its own, its alias target's (which may match only a
+    wildcard deployment), and those of every group the router falls back to from them."""
+    groups: Final = _reachable_groups(router, model)
+    return tuple(chain.from_iterable(router.registry().deployments(group, team_id=team_id) or () for group in groups))
+
+
 def _routing_tags_after_hooks(
     metadata: Mapping[str, object],
     inherited: tuple[object, ...] | None,
@@ -116,7 +176,7 @@ def _routing_tags_after_hooks(
     deployment_tags: frozenset[str],
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
-    hook added when it is a constraint or a deployment of the model carries it."""
+    hook added when it is a constraint or a deployment the call can reach carries it."""
     tags: Final = metadata.get("tags")
     if inherited is None and not isinstance(tags, list):
         return dict(metadata)
@@ -178,9 +238,7 @@ def router_embedder(
                 processed.metadata,
                 key_tags,
                 router.settings().tag_routing_prefix or "",
-                _deployment_tags(
-                    router.registry().deployments(processed.model, team_id=user_api_key_dict.team_id) or ()
-                ),
+                _deployment_tags(_reachable_deployments(router, processed.model, user_api_key_dict.team_id)),
             ),
             **routing,
         )

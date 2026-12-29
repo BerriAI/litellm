@@ -12,6 +12,7 @@ from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_c
 from litellm.proxy.mcp_server.auth_profile_store import ReplacedProfiles
 from litellm.proxy.mcp_server.db import AccountsWrite
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 NAMES_OTHERS: Final = {"allow_litellm_changed_by_header": True}
 BEFORE: Final = MCPToolset(toolset_id="set", toolset_name="search", description="old", updated_by="first")
@@ -112,7 +113,7 @@ def _server(secret: str, description: str) -> LiteLLM_MCPServerTable:
 async def test_a_server_entry_names_what_changed_and_holds_no_stored_secret(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"))
     assert record is not None
     record("server", _server("planted-old", "old"), _server("planted-new", "new"))
@@ -137,17 +138,23 @@ async def test_a_server_entry_names_what_changed_and_holds_no_stored_secret(
 
 @pytest.mark.asyncio
 async def test_a_server_entry_holds_no_account(rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     sent: Final = [{"id": "planted-account", "auth_type": "bearer_token", "token": "planted-token"}]
     write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(changed=True)])
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"), accounts=write)
     assert record is not None
-    server: Final = LiteLLM_MCPServerTable(server_id="server", transport="http")
+    server: Final = LiteLLM_MCPServerTable.model_validate(
+        {
+            "server_id": "server",
+            "transport": "http",
+            "auth_profiles": ({"id": "planted-account", "auth_type": "bearer_token"},),
+        }
+    )
     record("server", server, server.model_copy(update={"description": "new"}))
     await drain_audit_tasks()
 
     (row,) = rows
-    assert json.loads(row.updated_values)["changed_fields"] == ["additional_auth", "description"]
+    assert json.loads(row.updated_values)["changed_fields"] == ["auth_profiles", "description"]
     assert "planted" not in row.before_value + row.updated_values
 
 
@@ -155,7 +162,7 @@ async def test_a_server_entry_holds_no_account(rows: list[LiteLLM_AuditLogs], mo
 async def test_a_created_server_entry_says_its_accounts_were_set(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     sent: Final = [{"id": "planted-account", "auth_type": "bearer_token", "token": "planted-token"}]
     write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(changed=True)])
     record: Final = audit_mcp_server("created", UserAPIKeyAuth(user_id="someone"), accounts=write)
@@ -164,7 +171,7 @@ async def test_a_created_server_entry_says_its_accounts_were_set(
     await drain_audit_tasks()
 
     (row,) = rows
-    assert json.loads(row.updated_values)["changed_fields"] == ["additional_auth"]
+    assert json.loads(row.updated_values)["changed_fields"] == ["auth_profiles"]
     assert "planted" not in row.updated_values
 
 
@@ -189,7 +196,7 @@ def _stdio_server(revision: str) -> LiteLLM_MCPServerTable:
 async def test_a_server_entry_leaves_out_what_it_cannot_show_truthfully(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"))
     assert record is not None
     record("server", _stdio_server("old"), _stdio_server("new"))
@@ -209,9 +216,9 @@ def test_a_server_write_is_given_nothing_to_report_to(
 ) -> None:
     monkeypatch.setattr(litellm, "store_audit_logs", audit_logs)
     if released is None:
-        monkeypatch.delenv("LITELLM_ENABLE_ROLES", raising=False)
+        switch_roles(monkeypatch, None)
     else:
-        monkeypatch.setenv("LITELLM_ENABLE_ROLES", released)
+        switch_roles(monkeypatch, released)
     assert audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone")) is None
 
 
@@ -219,7 +226,7 @@ def test_a_server_write_is_given_nothing_to_report_to(
 async def test_an_entry_leaves_out_an_address_saved_as_a_name(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     address: Final = "https://mcp.example.com/zq-path"
     server: Final = LiteLLM_MCPServerTable(
         server_id="s",

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
+import {
+  defaultPatch,
+  defaultValue,
+  memberDefaultBody,
+  memberDefaultDraft,
+  pruneSavedDefaultDrafts,
+  sameDefault,
+} from "./appBudgetDefaultsMapper";
 import { appDefinitionTypeBody, appDefinitionWithoutAppBody } from "./appDefinitionMapper";
 import type { App, AppMember, AppOrganization } from "./appForms";
+import { appGroupBudgetBody, appGroupBudgetDraft } from "./appGroupBudgetMapper";
 import { appResourceBody, appSettingsBody, appSettingsDraft, createAppSettingsBody } from "./appSettingsMapper";
 import { granteeAppsWrite } from "./internalAccessMapper";
 import { memberAppBody, memberAppDraft } from "./memberAppMapper";
@@ -110,5 +119,108 @@ describe("app form request payloads", () => {
     };
     const draft = { ...memberAppDraft(row, row.budget ?? null), budgetEnabled: false };
     expect(memberAppBody(draft, row.budget ?? null, row)).toStrictEqual({ ok: true, value: { budget: null } });
+  });
+
+  it("maps app budget default patches for organization profiles, member profiles, and custom member budgets", () => {
+    const app: App = {
+      ...resource,
+      app_id: "app-chat",
+      alias: "Chat",
+      auto_create_customers: true,
+      default_tier_budget_id: "tier-std",
+      default_customer_member_budget: { max_budget: 25, budget_duration: "30d" },
+      created_at: "2026-01-01T00:00:00Z",
+      created_by: "admin",
+      spend: 0,
+      updated_at: "2026-01-01T00:00:00Z",
+      updated_by: "admin",
+    };
+    const orgVal = defaultValue(app, "organization", [{ budget_id: "tier-std" }]);
+    expect(orgVal).toStrictEqual({ source: "profile:tier-std", budget: null });
+    expect(
+      defaultPatch({ appId: app.app_id, value: { source: "inherit", budget: null }, saved: orgVal }, "organization"),
+    ).toStrictEqual({ default_tier_budget_id: null });
+
+    const memberVal = defaultValue(app, "member", [{ budget_id: "mem-std" }]);
+    expect(memberVal).toStrictEqual({ source: "custom", budget: { max_budget: 25, budget_duration: "30d" } });
+    expect(sameDefault(memberVal, { source: "custom", budget: { max_budget: 25, budget_duration: "30d" } })).toBe(true);
+    expect(
+      defaultPatch(
+        {
+          appId: app.app_id,
+          value: { source: "custom", budget: { max_budget: 50, budget_duration: "30d" } },
+          saved: memberVal,
+        },
+        "member",
+      ),
+    ).toStrictEqual({ default_customer_member_budget: { max_budget: 50, budget_duration: "30d" } });
+    expect(
+      defaultPatch(
+        { appId: app.app_id, value: { source: "profile:mem-std", budget: null }, saved: memberVal },
+        "member",
+      ),
+    ).toStrictEqual({ default_customer_member_budget_id: "mem-std" });
+
+    const memberDraft = { ...memberDefaultDraft(app.default_customer_member_budget ?? null), maxBudget: "-5" };
+    expect(memberDefaultBody(memberDraft, app.default_customer_member_budget ?? null)).toMatchObject({ ok: false });
+
+    const cleanDraft = { appId: app.app_id, value: orgVal, saved: orgVal };
+    const rows = [{ resource: { ...resource, alias: "Chat", app_id: app.app_id }, app }];
+    expect(
+      pruneSavedDefaultDrafts({ [resource.resource_id]: cleanDraft }, rows, (a) =>
+        defaultValue(a, "organization", [{ budget_id: "tier-std" }]),
+      ),
+    ).toStrictEqual({});
+  });
+
+  it("validates and maps app group and customer organization budget payloads", () => {
+    const appResource = { ...resource, alias: "Chat", app_id: "app-chat" };
+    const groupDraft = appGroupBudgetDraft({ kind: "group" }, [], []);
+    expect(appGroupBudgetBody(groupDraft, { kind: "group" }, [appResource])).toStrictEqual({
+      ok: false,
+      error: "apps.groups.nameRequired",
+    });
+    const filledGroupDraft = { ...groupDraft, name: "  Core Suite  ", description: "", appResources: ["team-chat"] };
+    expect(appGroupBudgetBody(filledGroupDraft, { kind: "group" }, [appResource])).toStrictEqual({
+      ok: true,
+      value: {
+        name: "Core Suite",
+        description: null,
+        organization: "",
+        selectedApps: [resource],
+        selection: { budget_id: null },
+      },
+    });
+
+    const orgTarget = {
+      kind: "organization" as const,
+      group: {
+        app_group_id: "grp-1",
+        name: "Core Suite",
+        spend: 0,
+        budget_usage: [],
+        created_at: "2026-01-01T00:00:00Z",
+        created_by: "admin",
+        updated_at: "2026-01-01T00:00:00Z",
+        updated_by: "admin",
+      },
+    };
+    const orgDraft = appGroupBudgetDraft(orgTarget, [], []);
+    expect(appGroupBudgetBody(orgDraft, orgTarget, [])).toStrictEqual({
+      ok: false,
+      error: "apps.groups.customerRequired",
+    });
+    expect(
+      appGroupBudgetBody({ ...orgDraft, organization: "org-1", budgetSource: "profile:tier-std" }, orgTarget, []),
+    ).toStrictEqual({
+      ok: true,
+      value: {
+        name: "Core Suite",
+        description: null,
+        organization: "org-1",
+        selectedApps: [],
+        selection: { budget_id: "tier-std" },
+      },
+    });
   });
 });

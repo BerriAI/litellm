@@ -402,6 +402,51 @@ describe("KeyInfoView overview budget display (LIT-2845)", () => {
   });
 });
 
+describe("KeyInfoView overview with budget_limits windows", () => {
+  beforeEach(() => {
+    vi.mocked(useTeams).mockReturnValue({ teams: [], setTeams: vi.fn() });
+    vi.mocked(useAuthorized).mockReturnValue(baseAuthorized);
+    mockOrganizations([]);
+    vi.mocked(useApplyUserBudgetToTeamKeys).mockReturnValue(false);
+  });
+
+  const KEY_WITH_WINDOWS = {
+    ...MOCK_KEY_DATA,
+    max_budget: null,
+    spend: 12,
+    budget_limits: [
+      { budget_duration: "1d", max_budget: 5, reset_at: "2026-07-22T00:00:00+00:00" },
+      { budget_duration: "30d", max_budget: 10, reset_at: "2026-08-01T00:00:00+00:00" },
+    ],
+    budget_limits_usage: { "1d": { current_spend: 1 }, "30d": { current_spend: 12 } },
+  } as unknown as KeyResponse;
+
+  it("lists every budget_limits window and reports the exhausted one instead of saying nothing limits the key", async () => {
+    renderWithProviders(
+      <KeyInfoView
+        keyData={KEY_WITH_WINDOWS}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+
+    await screen.findByTestId("applied-budgets");
+    const rows = appliedBudgetRows();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("$1.00 of $5.00");
+    expect(rows[0]).toHaveTextContent("Resets Jul 22, 2026");
+    expect(rows[0]).toHaveTextContent("Key budget, per 1d");
+    expect(rows[1]).toHaveTextContent("$12.00 of $10.00");
+    expect(rows[1]).toHaveTextContent("Resets Aug 1, 2026");
+    expect(canStillSpend()).toHaveTextContent("$0.00");
+    expect(canStillSpend()).toHaveTextContent("$12.00 of $10.00");
+    expect(canStillSpend()).not.toHaveTextContent("No budget limits this key");
+    expect(screen.getByTestId("key-spend-reset")).not.toHaveTextContent("No budget on this key");
+  });
+});
+
 describe("KeyInfoView budget reset visibility", () => {
   beforeEach(() => {
     vi.mocked(useTeams).mockReturnValue({ teams: [], setTeams: vi.fn() });

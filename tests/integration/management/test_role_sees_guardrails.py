@@ -1,4 +1,4 @@
-"""What `guardrail.read` opens on the four guardrail read routes, and that no setting comes with it."""
+"""What `guardrail.read` and `guardrail.submission.read` open on the four guardrail read routes, and that no setting comes with it."""
 
 import uuid
 from collections.abc import Iterator
@@ -7,8 +7,10 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 UNASSIGN: Final = 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s'
@@ -16,15 +18,14 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 # Written by hand from the design: every other permission opens none of these routes.
-OPENS_THE_READS: Final = ("guardrail.read",)
+OPENS_THE_READS: Final = ("guardrail.read", "guardrail.submission.read")
 OPENS_NOTHING: Final = (
     "guardrail.test",
     "guardrail.create",
     "guardrail.update",
     "guardrail.delete",
-    "guardrail.approve",
+    "guardrail.submission.approve",
     "mcp.server.read",
     "mcp.submission.read",
     "mcp.audit.read",
@@ -35,10 +36,18 @@ OPENS_NOTHING: Final = (
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
@@ -114,6 +123,13 @@ def test_guardrail_read_shows_another_teams_guardrail_without_its_settings(
         assert (permission, _answers(second, key, guardrail_id, name)) == (permission, nothing)
         write_rows(UNASSIGN, (user_id,))
 
+    for permission, opened in zip(OPENS_THE_READS, ([200, 200, 403, 200], [200, 200, 200, 401]), strict=True):
+        _give(scenario, user_id, permission)
+        answers: Final = _answers(second, key, guardrail_id, name)
+        assert (permission, [status for status, _ in answers]) == (permission, opened)
+        assert [bool(answers[0][1]), bool(answers[1][1])] == [each == permission for each in OPENS_THE_READS]
+        write_rows(UNASSIGN, (user_id,))
+
     _give(scenario, user_id, *OPENS_THE_READS)
     listed, submissions, one, details = _answers(second, key, guardrail_id, name)
     assert [status for status, _ in (listed, submissions, one, details)] == [200, 200, 200, 200]
@@ -133,7 +149,7 @@ def test_guardrail_read_shows_another_teams_guardrail_without_its_settings(
 
     write_rows(UNASSIGN, (user_id,))
     assert _answers(first, key, guardrail_id, name) == nothing
-    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
     assert _answers(second, key, guardrail_id, name) == nothing
 
 
@@ -147,11 +163,11 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_a_role(
     guardrail_id, name = _submit(scenario, first, f"zqmarker{uuid.uuid4().hex}")
     before: Final = _answers(second, ordinary, guardrail_id, name)
 
-    _give(scenario, user_id, "guardrail.read", "guardrail.approve")
+    _give(scenario, user_id, "guardrail.read", "guardrail.submission.read", "guardrail.submission.approve")
     assert _answers(second, ordinary, guardrail_id, name) == before
     assert [status for status, _ in before] == [200, 200, 403, 401]
     signed: Final = _answers(second, signed_in(first, scenario, user_id), guardrail_id, name)
-    assert [status for status, _ in signed] == [200, 200, 200, 200]
+    assert [status for status, _ in signed] == [200, 200, 200, 404]  # details are for guardrails in use
 
 
 def test_a_reviewer_who_reads_sees_the_address_until_the_submission_is_decided(
@@ -163,7 +179,7 @@ def test_a_reviewer_who_reads_sees_the_address_until_the_submission_is_decided(
     key: Final = signed_in(first, scenario, user_id)
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
     guardrail_id, _ = _submit(scenario, first, secret)
-    _give(scenario, user_id, "guardrail.read", "guardrail.approve")
+    _give(scenario, user_id, "guardrail.read", "guardrail.submission.read", "guardrail.submission.approve")
 
     waiting: Final = second.request("GET", f"/guardrails/submissions/{guardrail_id}", key=key).json()
     assert "api_base" not in waiting["litellm_params"]
@@ -187,7 +203,7 @@ def test_a_limited_key_that_already_reaches_the_details_gets_mains_answer(
     path: Final = f"/guardrails/{guardrail_id}/info"
     before: Final = second.request("GET", path, key=limited)
 
-    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
     _give(scenario, user_id, "guardrail.read")
     after: Final = second.request("GET", path, key=limited)
     assert (before.status_code, after.status_code, after.json()) == (403, 403, before.json())
@@ -201,7 +217,7 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
     before: Final = _answers(gateway, key, guardrail_id, name)
 
     plain: Final = gateway.request("GET", "/v2/guardrails/list", key=key)
-    _give(scenario, user_id, "guardrail.read", "guardrail.approve")
+    _give(scenario, user_id, "guardrail.read", "guardrail.submission.read", "guardrail.submission.approve")
     assert _answers(gateway, key, guardrail_id, name) == before
     for value in ("true", "false"):
         asked = gateway.request("GET", "/v2/guardrails/list", key=key, params={"usable_only": value})

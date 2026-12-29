@@ -74,6 +74,29 @@ describe("usedUpBudget", () => {
     expect(usedUpBudget([key, member], false)).toBe(member);
   });
 
+  it("treats a used-up budget_limits window as blocking even when the key throttles on budget", () => {
+    const window: AppliedBudget = {
+      scope: "Key",
+      name: "ci",
+      maxBudget: 10,
+      spend: 12,
+      budgetDuration: "30d",
+      resetAt: null,
+      window: true,
+    };
+
+    expect(canStillSpend([window], true)).toMatchObject({ throttles: false });
+    expect(usedUpBudget([window], true)).toBe(window);
+  });
+
+  it("reports the blocking budget when it ties with a key budget that only throttles", () => {
+    const key: AppliedBudget = { scope: "Key", name: "ci", maxBudget: 10, spend: 12, budgetDuration: null };
+    const window: AppliedBudget = { ...key, budgetDuration: "30d", resetAt: null, window: true };
+
+    expect(canStillSpend([key, window], true)).toMatchObject({ budget: window, throttles: false });
+    expect(canStillSpend([key, window], false)).toMatchObject({ budget: key, throttles: false });
+  });
+
   it("ignores a used-up key budget that throttles instead of blocking", () => {
     const key = budget({ scope: "Key", maxBudget: 100, spend: 120 });
 
