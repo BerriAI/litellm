@@ -1205,6 +1205,9 @@ class _OwnHookOutcome:
     result: object
 
 
+_ABSENT: Final = object()
+
+
 @dataclass(slots=True, eq=False)
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
@@ -4267,12 +4270,14 @@ class Logging(LiteLLMLoggingBaseClass):
             return before
         after: Final = log._model_call_details_view
         unclaimed: Final = frozenset(
-            key for key in before.keys() | after.keys() if self.model_call_details.get(key) is before.get(key)
+            key
+            for key in before.keys() | after.keys()
+            if self.model_call_details.get(key, _ABSENT) is before.get(key, _ABSENT)
         )
         for key in unclaimed - after.keys():
             self.model_call_details.pop(key, None)
         self.model_call_details.update(
-            (key, after[key]) for key in unclaimed & after.keys() if after[key] is not before.get(key)
+            (key, after[key]) for key in unclaimed & after.keys() if after[key] is not before.get(key, _ABSENT)
         )
         return MappingProxyType({**after})
 

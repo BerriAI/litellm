@@ -21841,7 +21841,7 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
             assert isinstance(payload, dict)
             payload["end_user"] = "named-by-hook"
             kept: Final = {key: value for key, value in kwargs.items() if key != "dropped_by_hook"}
-            return {**kept, "hooked": True, "input": "masked-by-hook"}, result
+            return {**kept, "hooked": True, "input": "masked-by-hook", "cleared_by_hook": None}, result
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
@@ -21894,5 +21894,6 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
         assert shared["input"] == prompt
     assert shared["hooked"] is True and "dropped_by_hook" not in shared
     assert shared["named_by_callback"] is True
+    assert "cleared_by_hook" in shared
     assert shared["standard_logging_object"]["end_user"] == "named-by-hook"
     assert ("made-up prompt" in json.dumps(shared["standard_logging_object"], default=str)) is (setting == "off")
