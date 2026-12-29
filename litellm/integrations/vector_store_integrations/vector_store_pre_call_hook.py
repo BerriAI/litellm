@@ -20,6 +20,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import VectorStoreSearchError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.prompt_templates.common_utils import retrieval_query_index
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -362,14 +363,15 @@ class VectorStorePreCallHook(CustomLogger):
         Returns:
             The extracted query string or None if not found
         """
-        if not messages or len(messages) == 0:
+        query_index: Final = retrieval_query_index(messages)
+        if query_index is None:
             return None
 
-        last_message: Final = messages[-1]
-        if not isinstance(last_message, dict) or "content" not in last_message:
+        query_message: Final = messages[query_index]
+        if not isinstance(query_message, dict) or "content" not in query_message:
             return None
 
-        content: Final = last_message["content"]
+        content: Final = query_message["content"]
 
         if isinstance(content, str):
             return content
@@ -393,9 +395,10 @@ class VectorStorePreCallHook(CustomLogger):
         messages: Sequence[AllMessageValues],
         context_messages: Sequence[AllMessageValues],
     ) -> list[AllMessageValues]:
-        if not context_messages:
+        query_index: Final = retrieval_query_index(messages)
+        if not context_messages or query_index is None:
             return list(messages)
-        return [*messages[:-1], *context_messages, *messages[-1:]]
+        return [*messages[:query_index], *context_messages, *messages[query_index:]]
 
     def _context_message(self, search_response: VectorStoreSearchResponse) -> AllMessageValues | None:
         """Build the context message for one vector store's results, or None when it returned nothing usable."""

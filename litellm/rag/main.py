@@ -24,6 +24,7 @@ from litellm._internal_context import internal_sub_call
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.common_utils import retrieval_query_index
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
 from litellm.rag.ingestion.bedrock_ingestion import BedrockRAGIngestion
 from litellm.rag.ingestion.gemini_ingestion import GeminiRAGIngestion
@@ -315,7 +316,8 @@ async def _execute_query_pipeline(
 
     # 4. Build context message and call completion
     context_message: Final = RAGQuery.build_context_message(context_chunks)
-    modified_messages: Final = messages[:-1] + [context_message] + [messages[-1]]
+    query_index: Final = retrieval_query_index(messages)
+    modified_messages: Final = [*messages[:query_index], context_message, *messages[query_index:]]
 
     # Use router if available to properly resolve virtual model names
     with internal_sub_call(parent_request_id):
