@@ -13,9 +13,7 @@ export function switchyardEditDefaults(initial: { name: string; config: unknown 
     values: {
       name: initial.name,
       config,
-      toolSemanticsText: config.options.tool_semantics
-        ? JSON.stringify(config.options.tool_semantics, null, 2)
-        : "",
+      toolSemanticsText: config.options.tool_semantics ? JSON.stringify(config.options.tool_semantics, null, 2) : "",
     },
     valid: parsed.success,
   };

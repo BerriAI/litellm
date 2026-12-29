@@ -36,12 +36,12 @@ describe("useFormSubmitLock", () => {
     );
 
     render(<LockedForm onSave={onSave} />);
-    const form = screen.getByLabelText("Name").closest("form")!;
+    const nameInput = screen.getByLabelText("Name");
 
-    fireEvent.submit(form);
-    fireEvent.submit(form);
+    fireEvent.submit(nameInput);
+    fireEvent.submit(nameInput);
     await Promise.resolve();
-    fireEvent.submit(form);
+    fireEvent.submit(nameInput);
 
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Saving" })).toBeDisabled();

@@ -368,12 +368,7 @@ export default function SwitchyardConfigFields({
               label={t("addModel.switchyardConfigFields.toolSemantics")}
               className="min-w-0"
             >
-              {(field) => (
-                <Textarea
-                  {...field}
-                  placeholder={codeSamples.models.toolSemanticsJson}
-                />
-              )}
+              {(field) => <Textarea {...field} placeholder={codeSamples.models.toolSemanticsJson} />}
             </FormField>
           ) : (
             <div className="min-w-0 space-y-2">

@@ -18,11 +18,9 @@ vi.mock("@/components/networking", async (importOriginal) => {
 });
 
 vi.mock("@/components/llm_calls/fetch_models", () => ({
-  fetchAvailableModels: vi.fn().mockResolvedValue([
-    { model_group: "strong" },
-    { model_group: "fast" },
-    { model_group: "judge-model" },
-  ]),
+  fetchAvailableModels: vi
+    .fn()
+    .mockResolvedValue([{ model_group: "strong" }, { model_group: "fast" }, { model_group: "judge-model" }]),
 }));
 
 const VALID_INITIAL = {
@@ -109,10 +107,10 @@ describe("SwitchyardRouterForm", () => {
     const onSuccess = vi.fn();
 
     renderWithProviders(<SwitchyardRouterForm accessToken="token" initial={VALID_INITIAL} onSuccess={onSuccess} />);
-    const form = screen.getByLabelText("Router name").closest("form")!;
+    const nameInput = screen.getByLabelText("Router name");
 
-    fireEvent.submit(form);
-    fireEvent.submit(form);
+    fireEvent.submit(nameInput);
+    fireEvent.submit(nameInput);
 
     await waitFor(() => expect(apiPatch).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();

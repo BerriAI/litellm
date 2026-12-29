@@ -310,9 +310,9 @@ describe("add_pass_through submit payload", () => {
     await openModal(user);
     await fillRequiredFields(user);
 
-    const form = screen.getByPlaceholderText("bria").closest("form")!;
-    fireEvent.submit(form);
-    fireEvent.submit(form);
+    const pathInput = screen.getByPlaceholderText("bria");
+    fireEvent.submit(pathInput);
+    fireEvent.submit(pathInput);
 
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();

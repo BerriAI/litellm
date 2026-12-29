@@ -460,10 +460,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                   <Button type="button" variant="outline" onClick={handleCancel}>
                     {t("addPassThrough.cancel")}
                   </Button>
-                  <FormSubmitButton
-                    isSubmitting={isSubmitting}
-                    submittingLabel={t("addPassThrough.creating")}
-                  >
+                  <FormSubmitButton isSubmitting={isSubmitting} submittingLabel={t("addPassThrough.creating")}>
                     {t("addPassThrough.submit")}
                   </FormSubmitButton>
                 </div>

@@ -22,11 +22,7 @@ import {
   type SwitchyardModelInfo,
 } from "./handle_add_auto_router_submit";
 import { switchyardEditDefaults, toSwitchyardEditPayload } from "./switchyard-edit/mapper";
-import {
-  switchyardEditSchema,
-  type SwitchyardEditInput,
-  type SwitchyardEditValues,
-} from "./switchyard-edit/schema";
+import { switchyardEditSchema, type SwitchyardEditInput, type SwitchyardEditValues } from "./switchyard-edit/schema";
 
 const SWITCHYARD_SERVER_FIELD_MAP: Readonly<Record<string, FieldPath<SwitchyardEditInput>>> = {
   model_name: "name",
@@ -51,9 +47,7 @@ const ADVANCED_FIELD_NAMES = new Set<FieldPath<SwitchyardEditInput>>([
   "config.classifier.max_output_tokens",
   "config.classifier.recent_turn_window",
 ]);
-const firstAdvancedErrorField = (
-  errors: FieldErrors<SwitchyardEditInput>,
-): FieldPath<SwitchyardEditInput> | null => {
+const firstAdvancedErrorField = (errors: FieldErrors<SwitchyardEditInput>): FieldPath<SwitchyardEditInput> | null => {
   if (errors.config?.options?.recent_window) return "config.options.recent_window";
   if (errors.toolSemanticsText) return "toolSemanticsText";
   const classifierErrors = errors.config?.classifier as Record<string, unknown> | undefined;
@@ -234,12 +228,7 @@ export default function SwitchyardRouterForm({ accessToken, onSuccess, initial }
 
   return (
     <form className="space-y-6" onSubmit={onSubmit} noValidate>
-      <FormField
-        control={form.control}
-        name="name"
-        label={t("addModel.switchyardRouterForm.routerName")}
-        required
-      >
+      <FormField control={form.control} name="name" label={t("addModel.switchyardRouterForm.routerName")} required>
         {(field) => <Input {...field} />}
       </FormField>
       <SwitchyardModelFields
@@ -258,10 +247,7 @@ export default function SwitchyardRouterForm({ accessToken, onSuccess, initial }
       />
       <FormErrorAlert message={rootError} />
       <div className="flex justify-end">
-        <FormSubmitButton
-          isSubmitting={isSubmitting}
-          submittingLabel={t("addModel.switchyardRouterForm.saving")}
-        >
+        <FormSubmitButton isSubmitting={isSubmitting} submittingLabel={t("addModel.switchyardRouterForm.saving")}>
           {t("addModel.switchyardRouterForm.saveChanges")}
         </FormSubmitButton>
       </div>

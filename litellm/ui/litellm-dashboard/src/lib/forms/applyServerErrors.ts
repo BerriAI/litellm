@@ -21,8 +21,7 @@ interface ValidationDetailItem {
   msg?: unknown;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null;
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 
 const resolveField = <TFieldValues extends FieldValues>(
   serverPath: string,
@@ -56,11 +55,7 @@ const extractProxyErrorParam = (body: Record<string, unknown>): { param: string;
   return { param, message };
 };
 
-const applyValidationDetails = <
-  TFieldValues extends FieldValues,
-  TContext,
-  TTransformedValues extends FieldValues,
->(
+const applyValidationDetails = <TFieldValues extends FieldValues, TContext, TTransformedValues extends FieldValues>(
   details: ValidationDetailItem[],
   form: UseFormReturn<TFieldValues, TContext, TTransformedValues>,
   fieldMap?: ServerFieldResolver<TFieldValues>,
