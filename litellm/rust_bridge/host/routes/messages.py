@@ -56,7 +56,6 @@ from litellm.litellm_core_utils.provider_affinity import (
 )
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
-from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
@@ -1125,12 +1124,6 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
     )
 
 
-def _python_messages_url(api_base: str | None) -> str:
-    """`AnthropicMessagesConfig.get_complete_url`, untrimmed, whose `urlsplit` raises a bare
-    ValueError for a base it cannot split (``Invalid IPv6 URL``)."""
-    return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
-
-
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:
     iter(cast(Iterable[object], request.get("messages")))  # cast-ok: iterated unchecked, as Python's handler does
     tools: Final = request.get("tools")
@@ -1139,20 +1132,11 @@ def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> 
     _python_handler_params(request, request.get("custom_llm_provider"))
     # Python's handler scopes the caller's provider_specific_header before it builds any header, so
     # a value of the wrong shape raises its own error (a str: "'str' object has no attribute 'get'"),
-    # and then builds the URL, unmapped.
+    # unmapped.
     logger: Final = request.get("litellm_logging_obj")
     try:
         _scope_provider_specific_header(request)
     except Exception:
-        _flag_messages_call(logger, asynchronous)
-        raise
-    api_base: Final = request.get("api_base")
-    if not isinstance(api_base, str) or _resolved_provider(request) != "anthropic":
-        return
-    try:
-        _python_messages_url(api_base)
-    except ValueError:
-        log_resolved_call(request, "anthropic")
         _flag_messages_call(logger, asynchronous)
         raise
 
@@ -1653,37 +1637,6 @@ def decoding_failure(message: str, request: Mapping[str, object], request_provid
     return map_transport_failure(error, request, request_provider)
 
 
-def unencodable_header(value: bytes, received: bool) -> Exception:
-    text: Final = value.decode("utf-8", "surrogateescape" if received else "surrogatepass")
-    try:
-        text.encode("ascii")
-    except UnicodeEncodeError as unencodable:
-        return unencodable
-    return ValueError(text)
-
-
-def unsendable_url(message: str) -> Exception:
-    """The `InvalidURL` Python's HTTP client raises for a URL it will not send, with the text Rust wrote."""
-    return httpx.InvalidURL(message)
-
-
-def _sent_url(request: Mapping[str, object], url: str) -> str:
-    """The native URL builder trims the caller's api_base; Python sends it as given."""
-    api_base: Final = request.get("api_base")
-    if not isinstance(api_base, str) or api_base == api_base.strip() or not _unsendable_api_base(api_base):
-        return url
-    provider: Final = _resolved_provider(request)
-    if provider not in ("anthropic", "bedrock"):
-        return url
-    if provider == "bedrock":
-        trimmed: Final = f"{api_base.strip().rstrip('/')}/"
-        return join_api_base(api_base, url.removeprefix(trimmed)) if url.startswith(trimmed) else url
-    try:
-        return _python_messages_url(api_base) if url == _python_messages_url(api_base.strip()) else url
-    except ValueError:  # a base urlsplit cannot split keeps the URL the native builder made
-        return url
-
-
 async def transport_send(
     handler: AsyncHTTPHandler,
     request: Mapping[str, object],
@@ -1694,7 +1647,7 @@ async def transport_send(
 ) -> Sent:
     try:
         response: Final = await handler.post(  # pyright: ignore[reportUnknownMemberType]  # the handler's untyped dict params
-            url=_sent_url(request, url),
+            url=url,
             headers=dict(headers),
             data=body,
             stream=stream,

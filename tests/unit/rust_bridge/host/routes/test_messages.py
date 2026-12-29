@@ -571,22 +571,6 @@ def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout() -> 
     assert str(mapped) == "timed out"
 
 
-@pytest.mark.parametrize(
-    ("value", "received", "text"),
-    (
-        ("h\ud800".encode("utf-8", "surrogatepass"), False, "can't encode character '\\ud800' in position 1"),
-        ("caf\u00e9".encode(), True, "can't encode character '\\xe9' in position 3"),
-        (b"caf\xe9", True, "can't encode character '\\udce9' in position 3"),
-    ),
-    ids=("sent-surrogate", "received-utf-8", "received-latin-1"),
-)
-def test_an_unencodable_header_is_the_error_pythons_ascii_codec_raises(value: bytes, received: bool, text: str) -> None:
-    error: Final = messages_host.unencodable_header(value, received)
-
-    assert isinstance(error, UnicodeEncodeError)
-    assert text in str(error)
-
-
 def _flagged(marker: str) -> ValueError:
     error: Final = ValueError("Missing Azure API Base")
     setattr(error, marker, True)
@@ -2957,24 +2941,6 @@ def test_a_vertex_login_failure_class_outside_the_allowlist_keeps_the_rust_mappi
 
     assert not isinstance(mapped, TypeError | google_auth.GoogleAuthError | SystemExit)
     assert str(mapped) != "Could not resolve project_id"
-
-
-@pytest.mark.parametrize(
-    ("api_base", "native", "sent"),
-    [
-        (
-            " https://bedrock.example ",
-            "https://bedrock.example/model/m/invoke",
-            " https://bedrock.example /model/m/invoke",
-        ),
-        ("https://bedrock.example", "https://bedrock.example/model/m/invoke", "https://bedrock.example/model/m/invoke"),
-    ],
-    ids=("untrimmed", "clean"),
-)
-def test_a_bedrock_call_sends_the_url_python_joins_onto_the_callers_api_base(
-    api_base: str, native: str, sent: str
-) -> None:
-    assert messages_host._sent_url({"model": _BEDROCK_INVOKE, "api_base": api_base}, native) == sent  # pyright: ignore[reportPrivateUsage]  # the route's own URL fix-up
 
 
 def test_record_guardrail_bills_the_bedrock_trace_on_the_calls_logger() -> None:

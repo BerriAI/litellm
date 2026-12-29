@@ -51,7 +51,7 @@ const MESSAGES_MISSING_PARAM: &str = "messages_missing_param";
 pub(crate) const MESSAGES_LATE_REJECTION: &str = "messages_late_rejection";
 /// Python's request transform raises a builtin exception (`TypeError`) that its handler does not
 /// map, so the caller gets the Rust exception as it is.
-const MESSAGES_PYTHON_RAISED: &str = "messages_python_raised";
+pub(crate) const MESSAGES_PYTHON_RAISED: &str = "messages_python_raised";
 /// The text of a refusal Python's provider config raises from its request transform, which its
 /// HTTP handler maps as a provider error.
 const MESSAGES_PROVIDER_REJECTION: &str = "messages_provider_rejection";

@@ -1,8 +1,11 @@
+import re
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import admin_api_key_secret_reference
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_RESPONSE, call
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
@@ -12,6 +15,11 @@ pytestmark = pytest.mark.requires_rust_extension
 
 CAPABILITY_MODEL: Final = "claude-test-runtime-capabilities"
 CLAMP_MODEL: Final = "claude-test-max-tokens-clamp"
+AWS: Final = {
+    "aws_access_key_id": "test",
+    "aws_secret_access_key": "test",
+    "aws_region_name": "us-east-1",
+}
 
 
 def sent(server: RecordingServer) -> tuple[dict[str, object], dict[str, str]]:
@@ -294,3 +302,90 @@ async def test_a_dropped_thinking_takes_the_clear_thinking_edit_along(
 
     body, _ = sent(server)
     assert body["context_management"] == {"edits": [*([clear_thinking] if kept else []), clear_tool_uses]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
+@pytest.mark.parametrize(
+    ("api_base", "text"),
+    [
+        pytest.param("http://[bad", "Invalid IPv6 URL", id="open-bracket"),
+        pytest.param("http://[zz]/", "'zz' does not appear to be an IPv4 or IPv6 address", id="not-an-address"),
+        pytest.param(
+            "http://\u2100.com",
+            "netloc '\u2100.com' contains invalid characters under NFKC normalization",
+            id="normalized-delimiter",
+        ),
+    ],
+)
+async def test_an_api_base_urlsplit_refuses_raises_its_value_error(
+    server: RecordingServer, stream: bool, api_base: str, text: str
+) -> None:
+    server.expected_requests = 0
+    with pytest.raises(ValueError, match=re.escape(text)) as raised:
+        await call(server, api_base=api_base, stream=stream)
+
+    assert type(raised.value) is ValueError
+
+
+class _UrlRecorder(AsyncHTTPHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: Final[list[str]] = []
+
+    async def post(self, url: str, **_: object) -> httpx.Response:  # kwargs-ok: stands in for the handler's own post
+        self.urls.append(url)
+        return httpx.Response(200, json=MESSAGES_RESPONSE, request=httpx.Request("POST", "http://sent.example"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "sent_url"),
+    [
+        pytest.param(
+            {"model": "anthropic/claude-sonnet-4-5", "api_base": " http://h/ "},
+            " http://h/ /v1/messages",
+            id="anthropic-spaces",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-sonnet-4-5", "api_base": "http://h/v1/messages\n"},
+            "http://h/v1/messages\n",
+            id="anthropic-route-before-a-newline",
+        ),
+        pytest.param(
+            {"model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0", "api_base": " http://h ", **AWS},
+            " http://h /model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
+            id="bedrock-spaces",
+        ),
+        pytest.param(
+            {"model": "bedrock/mantle/anthropic.claude-sonnet-4-5", "api_base": "\x1fhttp://h\x1f", **AWS},
+            "\x1fhttp://h\x1f/anthropic/v1/messages",
+            id="bedrock-mantle-python-only-whitespace",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-sonnet-4-5", "api_base": "http://h"}, "http://h/v1/messages", id="clean"
+        ),
+    ],
+)
+async def test_pythons_client_is_sent_the_api_base_as_the_caller_wrote_it(
+    server: RecordingServer, params: dict[str, object], sent_url: str
+) -> None:
+    server.expected_requests = 0
+    client: Final = _UrlRecorder()
+
+    await call(server, client=client, **params)
+
+    assert client.urls == [sent_url]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ("caf\u00e9", "a\u200d\u200db"))
+async def test_a_header_pythons_codec_refuses_carries_the_codec_error(server: RecordingServer, value: str) -> None:
+    server.expected_requests = 0
+    with pytest.raises(UnicodeEncodeError) as expected:
+        value.encode("ascii")
+
+    with pytest.raises(Exception) as raised:  # noqa: PT011, B017  # the mapped class is main's, the chained text is what is pinned
+        await call(server, extra_headers={"x-tag": value})
+
+    assert str(expected.value) in str(raised.value)
