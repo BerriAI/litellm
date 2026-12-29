@@ -1498,6 +1498,17 @@ def _without_drop_params(call: DecisionsCall) -> DecisionsCall:
     return replace(call, ir_request=replace(call.ir_request, drop_params=False))
 
 
+def _without_a_refused_drop_params(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.drop_params and call.provider_config.refuses_drop_params(call.api_base, call.model):
+        return _without_drop_params(call)
+    return call
+
+
+def _resent(call: DecisionsCall, started: float) -> DecisionsCall:
+    call.provider_config.remember_drop_params_refusal(call.api_base, call.model)
+    return replace(_without_drop_params(call), timeout=_time_left(call.timeout, started))
+
+
 def _resends_without_drop_params(call: DecisionsCall, error: Exception) -> bool:
     return call.ir_request.drop_params and call.provider_config.refused_drop_params(error)
 
@@ -1544,9 +1555,9 @@ def _posted(inlined: DecisionsCall, supported: DecisionsCall) -> DecisionsIRResp
 
 
 async def _aresent_without_drop_params(
-    inlined: DecisionsCall, supported: DecisionsCall
+    inlined: DecisionsCall, supported: DecisionsCall, started: float
 ) -> DecisionsResponse | OpenAIDecisionResponse:
-    retried: Final = _without_drop_params(inlined)
+    retried: Final = _resent(inlined, started)
     try:
         response: Final = await _aposted(retried, retried if inlined is supported else _without_drop_params(supported))
     except Exception as error:
@@ -1555,9 +1566,9 @@ async def _aresent_without_drop_params(
 
 
 def _resent_without_drop_params(
-    inlined: DecisionsCall, supported: DecisionsCall
+    inlined: DecisionsCall, supported: DecisionsCall, started: float
 ) -> DecisionsResponse | OpenAIDecisionResponse:
-    retried: Final = _without_drop_params(inlined)
+    retried: Final = _resent(inlined, started)
     try:
         response: Final = _posted(retried, retried if inlined is supported else _without_drop_params(supported))
     except Exception as error:
@@ -1566,25 +1577,27 @@ def _resent_without_drop_params(
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(await _awith_global_drop_params(call))
+    supported: Final = _checked_images(_without_a_refused_drop_params(await _awith_global_drop_params(call)))
     inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
+    started: Final = time.monotonic()
     try:
         response: Final = await _aposted(inlined, supported)
     except Exception as error:
         if _resends_without_drop_params(inlined, error):
-            return await _aresent_without_drop_params(inlined, supported)
+            return await _aresent_without_drop_params(inlined, supported, started)
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(_with_global_drop_params(call))
+    supported: Final = _checked_images(_without_a_refused_drop_params(_with_global_drop_params(call)))
     inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
+    started: Final = time.monotonic()
     try:
         response: Final = _posted(inlined, supported)
     except Exception as error:
         if _resends_without_drop_params(inlined, error):
-            return _resent_without_drop_params(inlined, supported)
+            return _resent_without_drop_params(inlined, supported, started)
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 

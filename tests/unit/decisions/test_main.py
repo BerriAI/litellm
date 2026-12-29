@@ -1223,27 +1223,57 @@ _NEXT_PROXY_UNSUPPORTED_PARAM: Final = {
         pytest.param("global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, id="global_through_a_proxy_that_forwards_it"),
     ],
 )
-async def test_a_hop_whose_next_server_refuses_drop_params_by_name_is_sent_once_more_without_it(
+async def test_a_hop_whose_next_server_refuses_drop_params_by_name_is_resent_once_and_then_sent_without_it(
     scope: str, refusal: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", scope == "global")
     root: Final = _unique_proxy_root()
     _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
     route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
-        side_effect=[httpx.Response(400, json=refusal), httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE)]
+        side_effect=[
+            httpx.Response(400, json=refusal),
+            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
+            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
+        ]
     )
 
-    response: Final = await litellm.adecisions(
+    for _ in range(2):
+        response = await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            api_key="proxy-key",
+            **({"drop_params": True} if scope == "call" else {}),
+        )
+        assert response.answers
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_after_a_refused_drop_params_gets_only_the_time_left(respx_mock: respx.MockRouter) -> None:
+    root: Final = _unique_proxy_root()
+
+    async def slow_refusal(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.4)
+        return httpx.Response(400, json=_REFUSED_DROP_PARAMS_BODY, request=request)
+
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=[slow_refusal, httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE)]
+    )
+
+    await litellm.adecisions(
         model="litellm_proxy/gpt-6-luna",
         input="review",
         questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
         api_base=root,
         api_key="proxy-key",
-        **({"drop_params": True} if scope == "call" else {}),
+        timeout=2.0,
+        drop_params=True,
     )
 
-    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None]
-    assert response.answers
+    assert route.calls[1].request.extensions["timeout"]["read"] <= 1.61
 
 
 def test_a_sync_hop_whose_next_server_refuses_drop_params_by_name_is_sent_once_more_without_it(

@@ -98,8 +98,15 @@ class _CheckCache(Protocol):
     def set_cache(self, key: str, value: _CheckInFlight, *, ttl: float) -> None: ...
 
 
+class _RefusalCache(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: bool, *, ttl: float) -> None: ...
+
+
 _NEXT_HOPS: Final[_AnswerCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
 _CHECKS_IN_FLIGHT: Final[_CheckCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
+_REFUSALS: Final[_RefusalCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_FRESH_SECONDS)
 _LIVENESS_CHECKS: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="litellm-proxy-liveness")
 _STARTING_A_CHECK: Final = threading.Lock()
 
@@ -224,6 +231,18 @@ def _probed_next_hop(api_root: str) -> _NextHop:
 
 def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
+
+
+def _refusal_key(api_base: str, model: str) -> str:
+    return f"{_api_root(api_base)} {model}"
+
+
+def _is_refused(api_base: str, model: str, refusals: _RefusalCache = _REFUSALS) -> bool:
+    return refusals.get_cache(_refusal_key(api_base, model)) is True
+
+
+def _remember_refusal(api_base: str, model: str, refusals: _RefusalCache = _REFUSALS) -> None:
+    refusals.set_cache(_refusal_key(api_base, model), True, ttl=_ANSWERED_FRESH_SECONDS)
 
 
 def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
@@ -351,6 +370,12 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
 
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return await _ais_litellm_proxy(api_base, timeout)
+
+    def refuses_drop_params(self, api_base: str, model: str) -> bool:
+        return _is_refused(api_base, model)
+
+    def remember_drop_params_refusal(self, api_base: str, model: str) -> None:
+        _remember_refusal(api_base, model)
 
     def refused_drop_params(self, error: Exception) -> bool:
         return (
