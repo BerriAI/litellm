@@ -170,7 +170,6 @@ async def test_chat_mcp_tool_call_runs_the_granted_tool_and_returns_its_text(mon
         handler=find,
     )
     auth: Final = UserAPIKeyAuth(
-        api_key="sk-lookup",
         user_role=LitellmUserRoles.INTERNAL_USER,
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="lookup", mcp_servers=["lookup"]),
     )

@@ -5333,7 +5333,6 @@ async def test_rest_tool_call_sets_callback_response_headers_without_changing_th
         return "traced-result"
 
     auth: Final = UserAPIKeyAuth(
-        api_key="sk-traced",
         object_permission=LiteLLM_ObjectPermissionTable(
             object_permission_id="traced",
             mcp_servers=["traced"],
@@ -5430,7 +5429,6 @@ async def test_failed_rest_tool_call_gives_the_headers_callback_the_request_data
                 ),
                 Response(),
                 user_api_key_dict=UserAPIKeyAuth(
-                    api_key="sk-failing",
                     object_permission=LiteLLM_ObjectPermissionTable(
                         object_permission_id="failing", mcp_servers=["failing"]
                     ),
@@ -5495,7 +5493,6 @@ async def test_rest_tool_call_sends_callback_response_header_values_as_strings_a
         ),
         response,
         user_api_key_dict=UserAPIKeyAuth(
-            api_key="sk-filtered",
             object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="filtered", mcp_servers=["filtered"]),
         ),
     )
