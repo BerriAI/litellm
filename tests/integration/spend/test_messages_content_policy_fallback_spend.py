@@ -137,16 +137,29 @@ def _refuses_or_answers(request: Request) -> Reply:
         "stop_reason": "refusal",
         "stop_details": {"type": "refusal", "category": None, "explanation": "declined"},
         "usage": {"input_tokens": 11, "output_tokens": 2},
+        **({"cost": 0.03} if "/refusing/edenai" in request.target else {}),
     }
     return Reply(body=json.dumps({**_ANSWERED, **refused}).encode())
 
 
-@pytest.mark.parametrize("refusals", (1, 2))
-def test_a_refusal_rescued_by_deepseek_bills_each_refusal_once_plus_the_answer(gateway: Gateway, refusals: int) -> None:
+@pytest.mark.parametrize(
+    ("refusing_model", "refusals"),
+    (
+        ("anthropic/claude-haiku-5-5", 1),
+        ("anthropic/claude-haiku-5-5", 2),
+        ("edenai/anthropic/claude-haiku-5-5", 1),
+        ("edenai/anthropic/claude-haiku-5-5", 2),
+    ),
+)
+def test_a_refusal_rescued_by_deepseek_bills_each_refusal_once_plus_the_answer(
+    gateway: Gateway, refusing_model: str, refusals: int
+) -> None:
     with wire_server(_refuses_or_answers) as wire, gateway.scenario() as scenario:
         refused_directly, *refusing = (
             scenario.model(
-                model="anthropic/claude-haiku-5-5", api_base=f"{wire.url}/refusing", api_key="synthetic-anthropic-key"
+                model=refusing_model,
+                api_base=f"{wire.url}/refusing/{refusing_model.split('/')[0]}",
+                api_key="synthetic-refusing-key",
             )
             for _ in range(refusals + 1)
         )

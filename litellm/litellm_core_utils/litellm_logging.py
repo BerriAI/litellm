@@ -1784,6 +1784,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._route_priced_cost: float | None = None
+        self._upstream_charge: float | None = None
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -3535,6 +3536,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self._route_priced_cost = cost
         self.model_call_details["response_cost"] = cost
 
+    def record_upstream_charge(self, cost: float) -> None:
+        """The cost the provider stated for this reply, which is billed as is instead of being priced from its usage."""
+        self._upstream_charge = cost
+        self.model_call_details["response_cost"] = cost
+
     def record_route_metering(self) -> None:
         """The Rust route prices this stream once its usage is final and injects the cost of each event it prices."""
         self._route_prices = True
@@ -4370,7 +4376,9 @@ class Logging(LiteLLMLoggingBaseClass):
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        if self._carry_parked_success(content_policy_fallback):
+        upstream_charge: Final = self._upstream_charge
+        self._upstream_charge = None
+        if self._carry_parked_success(content_policy_fallback, upstream_charge):
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
@@ -4396,13 +4404,18 @@ class Logging(LiteLLMLoggingBaseClass):
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
-    def _carry_parked_success(self, content_policy_fallback: bool) -> bool:
+    def _carry_parked_success(self, content_policy_fallback: bool, upstream_charge: float | None) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
         back from) is owed by whichever attempt ends the request, instead of being logged in its place."""
         parked: Final = self.deferred_success_result
         if parked is None or not self.unpark_success_log():
             return False
-        served: Final = self.served_round(parked[0])
+        priced: Final = self.served_round(parked[0])
+        served: Final = (
+            (priced[0] if priced is not None else Usage(), upstream_charge)
+            if content_policy_fallback and upstream_charge
+            else priced
+        )
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
@@ -4460,7 +4473,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return combined_usage
 
     def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
-        if own_usage is None:
+        if own_usage is None and not self._owes_discarded_success:
             return
         failed_attempts: Final = self._failed_attempts_owed_on_success
         if not failed_attempts:
@@ -4472,7 +4485,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[
+                usage for usage in (own_usage, *(usage for usage, _ in failed_attempts)) if usage is not None
+            ]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
