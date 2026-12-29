@@ -25,6 +25,7 @@ from openai.types.audio.transcription_create_params import (
 )
 from openai.types.batch_usage import BatchUsage, InputTokensDetails, OutputTokensDetails
 from openai.types.chat.chat_completion import ChatCompletion as ChatCompletion
+from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -70,7 +71,12 @@ from litellm.types.llms.base import (
     LiteLLMPydanticObjectBase,
 )
 from litellm.types.mcp import MCPServerCostInfo
-from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountModelInfo,
+    TokenCountSource,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -286,6 +292,11 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_thinking_framing: ReadOnly[int | None]
+    token_count_non_thinking_framing: ReadOnly[int | None]
+    token_count_thinking_on_by_default: ReadOnly[bool | None]
+    token_count_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
+    token_count_responses_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -570,6 +581,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_tool_max_items_above_10000: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
     bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
@@ -1333,6 +1345,10 @@ class ChoiceLogprobs(OpenAIObject):
     def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
+
+
+class RebuiltStreamLogprobs(ChoiceLogprobs, frozen=True):
+    """Logprobs joined from a stream's chunks, which describe the provider's text and not a rewritten copy of it"""
 
 
 def _sdk_logprobs_as_dict(logprobs: object) -> object:
@@ -2726,6 +2742,30 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _as_streaming_text_choice(choice: object) -> TextChoices | None:
+    if isinstance(choice, TextChoices):
+        return choice.model_copy()
+    if isinstance(choice, CompletionChoice):
+        return TextChoices(**choice.model_dump())
+    if not isinstance(choice, dict):
+        return None
+    if "text" not in choice and ("delta" in choice or "message" in choice):
+        return None
+    try:
+        return TextChoices(**choice)
+    except ValidationError:
+        return TextChoices(**{**choice, "logprobs": None})
+
+
+def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
+    if not isinstance(choices, list | tuple):
+        return [TextChoices()]
+    text_choices: Final = [
+        text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
+    ]
+    return text_choices or [TextChoices()]
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2776,7 +2816,7 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         if stream:
             object = "text_completion.chunk"
-            choices = [TextChoices()]
+            choices = _streaming_text_choices(choices)
         else:
             object = "text_completion"
             if choices is not None and isinstance(choices, list):
@@ -3155,6 +3195,9 @@ class TranscriptionResponse(OpenAIObject):
 
     def set_audio_transcription_duration(self, duration: float) -> None:
         self._hidden_params["audio_transcription_duration"] = duration
+
+    def set_audio_transcription_billed_seconds(self, seconds: float) -> None:
+        self._hidden_params["audio_transcription_billed_seconds"] = seconds
 
     def report_duration_usage_when_provider_sent_none(self, duration: object) -> None:
         if self.usage is None and isinstance(duration, (int, float)) and duration > 0:
@@ -4520,6 +4563,11 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
         "token_count_model",
     }
 )
@@ -4929,6 +4977,7 @@ class LlmProviders(str, Enum):
     V0 = "v0"
     VISPARK = "vispark"
     MORPH = "morph"
+    OPENCODE = "opencode"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
     INCEPTION = "inception"

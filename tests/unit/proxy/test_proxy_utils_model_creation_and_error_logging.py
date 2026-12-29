@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.caching.caching import DualCache
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.exceptions import InternalServerError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -3452,6 +3453,54 @@ def test_a_failed_request_counts_its_instructions_even_after_logging_redacted_th
     assert estimated_prompt_tokens(REDACTED_BY_LITELLM) == estimated_prompt_tokens(instructions)
 
 
+NO_LOG_PROMPT: Final = "Summarize every open incident and who owns it. " * 40
+
+
+@pytest.mark.parametrize(
+    ("call_type", "logged_prompt"),
+    [
+        ("acompletion", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("aanthropic_messages", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("aresponses", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("agenerate_content", NO_LOG_PROMPT),
+        ("aembedding", [NO_LOG_PROMPT]),
+    ],
+)
+def test_a_failed_no_log_request_that_redact_mode_logs_counts_the_prompt_it_sent(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, logged_prompt: object
+) -> None:
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+
+    def estimated_prompt_tokens(client_body: Mapping[str, object]) -> int:
+        logging_obj: Final = Logging(
+            model=FAILURE_USAGE_MODEL,
+            messages=logged_prompt,
+            stream=False,
+            call_type=call_type,
+            start_time=real_datetime.datetime(2026, 1, 1),
+            litellm_call_id="call-no-log",
+            function_id="fn-no-log",
+        )
+        logging_obj.update_environment_variables(optional_params={}, litellm_params={})
+        logging_obj.model_call_details["call_type"] = call_type
+        if client_body.get("no-log") is True:
+            perform_redaction(logging_obj.model_call_details, result=None)
+        lifted: Final = _failure_usage_to_lift(
+            model_call_details=logging_obj.model_call_details,
+            request_body={"litellm_logging_obj": logging_obj, "proxy_server_request": {"body": client_body}},
+            dispatched=True,
+        )
+        assert lifted is not None
+        usage: Final = lifted[0]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
+    assert estimated_prompt_tokens({"no-log": True}) == estimated_prompt_tokens({})
+
+
 TOOL_PARAMETERS: Final = {
     "type": "object",
     "properties": {"record": {"type": "string", "description": "The inventory record to look up, by its full name."}},
@@ -6655,3 +6704,43 @@ def test_create_model_info_response_reads_supported_endpoints_per_model_when_dep
     }
 
     assert listed == {"shared-id-first": ("/v1/first",), "shared-id-second": ("/v1/second",)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "session_fields", "expected_sent_session"),
+    [
+        pytest.param({"x-litellm-trace-id": "trace-only"}, {"session_id": "trace-only"}, None, id="trace id only"),
+        pytest.param({}, {"session_id": "generated-id", SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="generated id"),
+        pytest.param(
+            {"x-litellm-session-id": "real-session"}, {"session_id": "real-session"}, "real-session", id="sent session"
+        ),
+    ],
+)
+async def test_refused_speech_call_logs_only_the_session_the_caller_sent(
+    headers: Mapping[str, str],
+    session_fields: Mapping[str, object],
+    expected_sent_session: str | None,
+) -> None:
+    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
+
+    session_id: Final = str(session_fields["session_id"])
+    request_data: Final[dict[str, object]] = {
+        "model": "unknown-speech-model",
+        "input": "hi",
+        "litellm_trace_id": session_id,
+        "litellm_session_id": session_id,
+        "proxy_server_request": {"url": "http://proxy/v1/audio/speech", "method": "POST", "headers": dict(headers)},
+        "metadata": {"trace_id": session_id, **session_fields, "headers": dict(headers)},
+    }
+
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/audio/speech"),
+        route="/v1/audio/speech",
+        original_exception=HTTPException(status_code=400, detail="Invalid model name passed in"),
+        dispatched_call_type="aspeech",
+    )
+
+    logged_params: Final = request_data["litellm_logging_obj"].model_call_details["litellm_params"]
+    assert get_sent_session_id(logged_params) == expected_sent_session, logged_params

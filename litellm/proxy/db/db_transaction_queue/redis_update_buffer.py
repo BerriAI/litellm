@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
@@ -53,7 +53,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
     DailySpendUpdateQueue,
 )
-from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
     aggregate_tool_discoveries,
@@ -123,7 +123,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _zero_for_non_finite_constant(constant: str) -> float:
-    verbose_proxy_logger.warning(
+    verbose_db_logger.warning(
         "Redis spend buffer - reading a parked %s spend as 0, the spend it held is lost", constant
     )
     return 0.0
@@ -178,7 +178,7 @@ def _has_spend_update_transactions(transactions: DBSpendUpdateTransactions | Non
 
 def _bounded_buffer_length(redis_key: str, pre_trim_len: int, max_len: int) -> int:
     if max_len > 0 and pre_trim_len > max_len:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Redis transaction buffer %s exceeded cap of %d; dropped %d oldest entry(s)",
             redis_key,
             max_len,
@@ -254,7 +254,7 @@ class RedisUpdateBuffer:
                 ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
             )
         except Exception as e:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - failed to push spend updates to Redis (redis_key=%s). "
                 "Restoring them to the in-memory queue for retry on next tick. Error: %s",
                 redis_key,
@@ -267,7 +267,7 @@ class RedisUpdateBuffer:
                 pre_trim_len=pre_trim_buffer_size,
                 max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
             )
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Spend tracking - pushed spend updates to Redis buffer. redis_key=%s, buffer_size=%s",
                 redis_key,
                 current_redis_buffer_size,
@@ -288,6 +288,7 @@ class RedisUpdateBuffer:
         daily_agent_spend_update_queue: DailySpendUpdateQueue,
         daily_customer_member_spend_update_queue: DailySpendUpdateQueue,
         window_spend_update_queue: WindowSpendUpdateQueue | None = None,
+        hold_timed_tag_spend: bool = False,
     ):
         """
         Stores the in-memory spend updates to Redis
@@ -334,12 +335,14 @@ class RedisUpdateBuffer:
                 ```
         """
         if self.buffer is None:
-            verbose_proxy_logger.debug("no Redis buffer, skipping store_in_memory_spend_updates_in_redis")
+            verbose_db_logger.debug("no Redis buffer, skipping store_in_memory_spend_updates_in_redis")
             return
 
         # Get all transactions
         db_spend_update_transactions: Final = (
-            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(
+                hold_timed_tag_spend=hold_timed_tag_spend
+            )
         )
         daily_spend_update_transactions: Final = (
             await daily_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
@@ -365,8 +368,8 @@ class RedisUpdateBuffer:
             else ()
         )
 
-        verbose_proxy_logger.debug("ALL DB SPEND UPDATE TRANSACTIONS: %s", db_spend_update_transactions)
-        verbose_proxy_logger.debug("ALL DAILY SPEND UPDATE TRANSACTIONS: %s", daily_spend_update_transactions)
+        verbose_db_logger.debug("ALL DB SPEND UPDATE TRANSACTIONS: %s", db_spend_update_transactions)
+        verbose_db_logger.debug("ALL DAILY SPEND UPDATE TRANSACTIONS: %s", daily_spend_update_transactions)
 
         # Build a list of rpush operations, skipping empty/None transaction sets
         _queue_configs: Final[list[tuple[BufferedSpendTransactions | None, str, ServiceTypes]]] = [
@@ -438,7 +441,7 @@ class RedisUpdateBuffer:
             # The in-memory queues were already drained above. If we let the
             # exception propagate without restoring, the aggregated spend is
             # permanently lost. Re-enqueue so the next scheduler tick retries.
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - failed to push aggregated spend updates to Redis. "
                 "Restoring %d transaction sets to in-memory queues for retry on next tick. "
                 "Error: %s",
@@ -477,6 +480,42 @@ class RedisUpdateBuffer:
                     queue_size=queue_size,
                     service=service_types[i],
                 )
+
+    async def store_held_tag_spend_in_redis(
+        self, spend_update_queue: SpendUpdateQueue, read_tag_creation_times: ReadTagCreationTimes
+    ) -> None:
+        """The tag spend ``store_in_memory_spend_updates_in_redis`` held back, less what was billed before its
+        tag was created. It runs after every other entity's spend is in Redis, since the read can be slow."""
+        if self.buffer is None:
+            return
+        transactions: Final = await spend_update_queue.flush_held_tag_spend(read_tag_creation_times)
+        if not _has_spend_update_transactions(transactions):
+            return
+        try:
+            (pre_trim_len,) = await self.buffer.push_all(
+                [(REDIS_UPDATE_BUFFER_KEY, (safe_dumps(transactions),))],
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+                ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
+            )
+        except Exception as e:  # noqa: BLE001  # the spend is already off the queue, so any failure must requeue it
+            verbose_db_logger.error(
+                "Spend tracking - failed to push tag spend to Redis, restoring it for the next tick. Error: %s", e
+            )
+            for tag_name, response_cost in (transactions.get("tag_list_transactions") or {}).items():
+                await spend_update_queue.add_update(
+                    SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.TAG, entity_id=tag_name, response_cost=response_cost
+                    )
+                )
+            return
+        await self._emit_new_item_added_to_redis_buffer_event(
+            queue_size=_bounded_buffer_length(
+                redis_key=REDIS_UPDATE_BUFFER_KEY,
+                pre_trim_len=pre_trim_len,
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ),
+            service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
+        )
 
     @staticmethod
     async def _restore_spend_updates_to_in_memory_queues(
@@ -713,12 +752,12 @@ class RedisUpdateBuffer:
                         ),
                         service=service_types[i],
                     )
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - restored %d uncommitted transaction set(s) to Redis for retry on next tick.",
                 len(rpush_list),
             )
         except RedisStoreError as e:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - failed to restore uncommitted transactions to Redis. "
                 "These spend updates are lost. Error: %s",
                 str(e),
@@ -744,7 +783,7 @@ class RedisUpdateBuffer:
                 ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
             )
         except RedisStoreError as e:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Tool discovery - failed to push %d tool rows to Redis, restoring them for the next tick. Error: %s",
                 len(items),
                 str(e),
@@ -823,7 +862,7 @@ class RedisUpdateBuffer:
             )
             overflow: Final = buffer_size - max_rows
             if overflow > 0:
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "Spend tracking - Redis spend log buffer is at its %d row cap; dropped the %d oldest spend logs",
                     max_rows,
                     overflow,
@@ -834,11 +873,11 @@ class RedisUpdateBuffer:
                 service=ServiceTypes.REDIS_SPEND_LOGS_QUEUE,
             )
         except Exception as e:  # noqa: BLE001  # the caller falls back to the in-memory queue on any Redis fault
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - failed to park %d spend log rows in Redis. Error: %s", len(rows), str(e)
             )
             return False
-        verbose_proxy_logger.info("Spend tracking - parked %d spend log rows in Redis for a later flush", len(rows))
+        verbose_db_logger.info("Spend tracking - parked %d spend log rows in Redis for a later flush", len(rows))
         return True
 
     @with_service_target(SPEND_QUEUE_TARGET)
@@ -911,7 +950,7 @@ class RedisUpdateBuffer:
                 queue_size=0,
                 service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
             )
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "Spend tracking - popped %d spend update batches from Redis buffer (key=%s). "
             "These items are now removed from Redis and must be committed to DB.",
             len(list_of_transactions),
