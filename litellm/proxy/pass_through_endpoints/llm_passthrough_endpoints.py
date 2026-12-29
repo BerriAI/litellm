@@ -2962,8 +2962,8 @@ async def name_azure_ai_search_index_definition(
     if endpoint.strip("/") != f"indexes/{virtual_index}":
         return
     body: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(await read_request_body(request))
-    custom_body: Final = body.get("custom_body")
-    if isinstance(custom_body, Mapping):
+    if isinstance(body.get("custom_body"), Mapping):
+        custom_body: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(body["custom_body"])
         if custom_body.get("name") == virtual_index:
             setattr(
                 request.state,
