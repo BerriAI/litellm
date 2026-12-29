@@ -38,7 +38,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     replay_items,
     requested_phase,
 )
-from litellm.constants import BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM
+from litellm.constants import UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
@@ -2459,7 +2459,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         setattr(model_response, "choices", choices)
 
         model_response.model = model
-        set_hidden_param(model_response, BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM, raw_response.model)
+        set_hidden_param(model_response, UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM, raw_response.model)
 
         setattr(
             model_response,

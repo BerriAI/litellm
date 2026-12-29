@@ -54,7 +54,6 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
-    BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
     EMPTY_MAPPING,
@@ -68,6 +67,7 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_HEADER_VALUE,
+    UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -5079,17 +5079,17 @@ class Logging(LiteLLMLoggingBaseClass):
         return result
 
     def record_provider_response_model(self, response: object) -> None:
-        hidden_params: Final = get_hidden_params(response) or {}
-        fields: Final = as_str_mapping(response)
+        returned: Final = self.bridged_model_response or response
+        hidden_params: Final = get_hidden_params(returned) or {}
+        fields: Final = as_str_mapping(returned)
         model: Final = (
-            hidden_params.get(BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM)
+            hidden_params.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
             or (hidden_params.get("provider_response_model") if self.stream else None)
-            or (fields.get("model") if fields is not None else getattr(response, "model", None))
+            or (fields.get("model") if fields is not None else getattr(returned, "model", None))
         )
+        litellm_prefix: Final = recorded_model_prefix(returned) or self.cached_model_prefix or ""
         if isinstance(model, str) and model:
-            self.model_call_details["provider_response_model"] = (
-                model.removeprefix(recorded_model_prefix(response) or "") or model
-            )
+            self.model_call_details["provider_response_model"] = model.removeprefix(litellm_prefix) or model
 
     def _with_client_facing_stream_model(
         self,

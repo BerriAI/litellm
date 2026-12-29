@@ -202,9 +202,11 @@ def test_an_sdk_call_names_its_user_in_the_call_or_in_the_baggage_around_it(
     [("gpt-4o-mini-2024-07-18", "gpt-4o-mini-2024-07-18"), (None, "support-bot")],
     ids=["provider-model-recorded", "nothing-recorded"],
 )
-def test_response_model_is_the_recorded_provider_model_after_the_proxy_restamps_the_response(recorded, expected):
+def test_response_model_is_the_recorded_provider_model_after_the_proxy_restamps_the_response(
+    recorded: str | None, expected: str
+) -> None:
     logger, exporter = _logger()
-    payload = _payload(model_group="support-bot", response={"id": "resp_1", "model": "support-bot"})
+    payload: Final = _payload(model_group="support-bot", response={"id": "resp_1", "model": "support-bot"})
     _emit_llm(logger, {**_kwargs(payload), "provider_response_model": recorded})
     (span,) = exporter.get_finished_spans()
     assert span.attributes["gen_ai.response.model"] == expected

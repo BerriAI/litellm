@@ -861,54 +861,82 @@ def test_with_client_facing_stream_model_stamps_a_copy_of_the_priced_response(lo
 )
 @pytest.mark.parametrize("as_dict", [False, True])
 def test_record_provider_response_model_drops_only_the_prefix_litellm_added(
-    logging_obj, response_model, litellm_model_prefix, recorded, as_dict
-):
-    hidden_params = {"litellm_model_prefix": litellm_model_prefix} if litellm_model_prefix else {}
-    response = {"model": response_model} if as_dict else ModelResponse(model=response_model)
+    logging_obj: LitellmLogging, response_model: str, litellm_model_prefix: str | None, recorded: str, as_dict: bool
+) -> None:
+    hidden_params: Final = {"litellm_model_prefix": litellm_model_prefix} if litellm_model_prefix else {}
+    response: Final = {"model": response_model} if as_dict else ModelResponse(model=response_model)
     set_hidden_params(response, hidden_params)
     logging_obj.record_provider_response_model(response)
     assert logging_obj.model_call_details["provider_response_model"] == recorded
 
 
+@pytest.mark.parametrize("served_from", ["bridged-reply", "cache"])
+def test_a_translated_or_cached_messages_reply_records_the_model_the_provider_named(
+    logging_obj: LitellmLogging, served_from: str
+) -> None:
+    if served_from == "cache":
+        logging_obj.record_cached_model_prefix("ollama_chat/")
+    else:
+        chat_reply: Final = ModelResponse(model="ollama_chat/llama-3")
+        set_hidden_params(chat_reply, {"litellm_model_prefix": "ollama_chat/"})
+        logging_obj.record_bridged_model_response(chat_reply)
+    logging_obj.record_provider_response_model({"type": "message", "model": "ollama_chat/llama-3"})
+    assert logging_obj.model_call_details["provider_response_model"] == "llama-3"
+
+
+def test_a_messages_reply_whose_provider_named_no_model_records_the_deployment_model(
+    logging_obj: LitellmLogging,
+) -> None:
+    logging_obj.record_bridged_model_response(ModelResponse(model="gpt-4o-mini"))
+    logging_obj.record_provider_response_model({"type": "message", "model": "unknown-model"})
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini"
+
+
 @pytest.mark.parametrize("client_facing_stream_model", ["support-bot", None])
-def test_a_stream_records_the_model_its_chunks_named(logging_obj, client_facing_stream_model):
-    response = ModelResponse(model="gpt-4o-mini")
+def test_a_stream_records_the_model_its_chunks_named(
+    logging_obj: LitellmLogging, client_facing_stream_model: str | None
+) -> None:
+    response: Final = ModelResponse(model="gpt-4o-mini")
     set_hidden_params(response, {"provider_response_model": "gpt-4o-mini-2024-07-18"})
     logging_obj.client_facing_stream_model = client_facing_stream_model
-    logged = logging_obj._client_facing_streaming_response(response)
+    logged: Final = logging_obj._client_facing_streaming_response(response)
     assert logged.model == (client_facing_stream_model or "gpt-4o-mini")
     assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_chat_reply_translated_from_the_responses_api_records_the_model_that_api_named(logging_obj, stream):
+def test_a_chat_reply_translated_from_the_responses_api_records_the_model_that_api_named(
+    logging_obj: LitellmLogging, stream: bool
+) -> None:
     logging_obj.stream = stream
-    message = {
+    message: Final = {
         "type": "message",
         "id": "msg_1",
         "role": "assistant",
         "status": "completed",
         "content": [{"type": "output_text", "text": "ok", "annotations": []}],
     }
-    reply = ResponsesAPIResponse(
+    reply: Final = ResponsesAPIResponse(
         id="resp_1", created_at=1, status="completed", model="gpt-4o-mini-2024-07-18", output=[message]
     )
-    translated = logging_obj._translate_responses_api_response_to_model_response(reply)
+    translated: Final = logging_obj._translate_responses_api_response_to_model_response(reply)
     assert translated.model == logging_obj.model
     logging_obj.record_provider_response_model(translated)
     assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
-def test_a_plain_call_records_the_response_model_over_its_pricing_model(logging_obj):
+def test_a_plain_call_records_the_response_model_over_its_pricing_model(logging_obj: LitellmLogging) -> None:
     logging_obj.stream = False
-    response = ModelResponse(model="gpt-4o-mini-2024-07-18")
+    response: Final = ModelResponse(model="gpt-4o-mini-2024-07-18")
     set_hidden_params(response, {"provider_response_model": "openai/gpt-4o-mini"})
     logging_obj.record_provider_response_model(response)
     assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
 @pytest.mark.parametrize("response", [None, {"id": "x"}, {"model": None}, ImageResponse()])
-def test_record_provider_response_model_ignores_a_response_without_a_model(logging_obj, response):
+def test_record_provider_response_model_ignores_a_response_without_a_model(
+    logging_obj: LitellmLogging, response: object
+) -> None:
     logging_obj.record_provider_response_model(response)
     assert "provider_response_model" not in logging_obj.model_call_details
 

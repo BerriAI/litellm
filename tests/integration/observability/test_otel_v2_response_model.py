@@ -25,6 +25,7 @@ class Rig:
     sink: str
     group: str
     chat_only_group: str
+    claude_group: str
     responses_only_group: str
     failing_group: str
 
@@ -70,6 +71,33 @@ def _responses_reply(stream: bool) -> Reply:
     )
 
 
+def _messages_reply(stream: bool) -> Reply:
+    message: Final = {
+        "id": "msg_" + uuid.uuid4().hex,
+        "type": "message",
+        "role": "assistant",
+        "model": SERVED,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 5, "output_tokens": 1},
+    }
+    if not stream:
+        return Reply(body=json.dumps(message).encode())
+    events: Final = (
+        {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+    return Reply(
+        content_type="text/event-stream",
+        chunks=tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events),
+    )
+
+
 def _upstream(request: Request) -> Reply:
     if request.method != "POST":
         return Reply(body=json.dumps({"object": "list", "data": []}).encode())
@@ -79,6 +107,8 @@ def _upstream(request: Request) -> Reply:
     stream: Final = body.get("stream") is True
     if request.target.endswith("/responses"):
         return _responses_reply(stream)
+    if request.target.endswith("/messages"):
+        return _messages_reply(stream)
     if request.target.endswith("/embeddings"):
         row: Final = {"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}
         return Reply(body=json.dumps({"object": "list", "model": SERVED, "data": [row], "usage": USAGE}).encode())
@@ -97,6 +127,7 @@ def _upstream(request: Request) -> Reply:
 def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     group: Final = "support-bot-" + uuid.uuid4().hex[:8]
     chat_only_group: Final = "chat-only-" + uuid.uuid4().hex[:8]
+    claude_group: Final = "claude-" + uuid.uuid4().hex[:8]
     responses_only_group: Final = "responses-only-" + uuid.uuid4().hex[:8]
     failing_group: Final = "failing-" + uuid.uuid4().hex[:8]
     directory: Final = tmp_path_factory.mktemp("otel-v2-response-model")
@@ -116,7 +147,8 @@ def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Ite
             },
             "model_list": [
                 {"model_name": group, "litellm_params": {"model": "openai/gpt-4o-mini", **deployment}},
-                {"model_name": chat_only_group, "litellm_params": {"model": "hosted_vllm/gpt-4o-mini", **deployment}},
+                {"model_name": chat_only_group, "litellm_params": {"model": "databricks/gpt-4o-mini", **deployment}},
+                {"model_name": claude_group, "litellm_params": {"model": "anthropic/claude-sonnet-4-5", **deployment}},
                 {
                     "model_name": responses_only_group,
                     "litellm_params": {"model": "openai/responses/gpt-4o-mini", **deployment},
@@ -137,6 +169,7 @@ def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Ite
                 sink=audit_sinks.operator,
                 group=group,
                 chat_only_group=chat_only_group,
+                claude_group=claude_group,
                 responses_only_group=responses_only_group,
                 failing_group=failing_group,
             )
@@ -147,8 +180,8 @@ def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Ite
     [
         pytest.param("/v1/chat/completions", "group", "group", False, id="chat"),
         pytest.param("/v1/chat/completions", "group", "group", True, id="chat-stream"),
-        pytest.param("/v1/chat/completions", "chat_only_group", "chat_only_group", False, id="chat-vllm"),
-        pytest.param("/v1/chat/completions", "chat_only_group", "chat_only_group", True, id="chat-vllm-stream"),
+        pytest.param("/v1/chat/completions", "chat_only_group", "chat_only_group", False, id="chat-prefixed"),
+        pytest.param("/v1/chat/completions", "chat_only_group", "chat_only_group", True, id="chat-prefixed-stream"),
         pytest.param(
             "/v1/chat/completions", "responses_only_group", "responses_only_group", False, id="chat-over-responses"
         ),
@@ -169,6 +202,8 @@ def rig(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Ite
         pytest.param("/v1/messages", "group", "group", True, id="messages-over-responses-stream"),
         pytest.param("/v1/messages", "chat_only_group", "chat_only_group", False, id="messages-over-chat"),
         pytest.param("/v1/messages", "chat_only_group", "chat_only_group", True, id="messages-over-chat-stream"),
+        pytest.param("/v1/messages", "claude_group", "claude_group", False, id="messages-native"),
+        pytest.param("/v1/messages", "claude_group", "claude_group", True, id="messages-native-stream"),
         pytest.param("/v1/embeddings", "group", "group", False, id="embeddings"),
     ],
 )

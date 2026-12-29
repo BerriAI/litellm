@@ -10,7 +10,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import ANTHROPIC_BATCHES_ROUTE
+from litellm.constants import ANTHROPIC_BATCHES_ROUTE, UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM
 from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
 from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_covers_cost,
@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     response_cost_in_hidden_params,
     set_provider_response_headers_in_hidden_params,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -684,6 +685,8 @@ class AnthropicPassthroughLoggingHandler:
             }
         _stamp_refusal_billing(complete_streaming_response, litellm_logging_obj, url_route)
         litellm_logging_obj.record_native_bedrock_guardrail(_bedrock_trace_payload(all_chunks))
+        streamed_model: Final = AnthropicPassthroughLoggingHandler._extract_model_from_anthropic_chunks(all_chunks)
+        set_hidden_param(complete_streaming_response, UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM, streamed_model)
         kwargs: Final = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
             litellm_model_response=complete_streaming_response,
             model=model,
@@ -692,7 +695,7 @@ class AnthropicPassthroughLoggingHandler:
             end_time=end_time,
             logging_obj=litellm_logging_obj,
             response_id=AnthropicPassthroughLoggingHandler._extract_response_id_from_anthropic_chunks(all_chunks),
-            fallback_model=AnthropicPassthroughLoggingHandler._extract_model_from_anthropic_chunks(all_chunks),
+            fallback_model=streamed_model,
         )
 
         return {
