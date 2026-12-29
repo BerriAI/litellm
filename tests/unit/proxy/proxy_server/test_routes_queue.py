@@ -31,6 +31,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
+from litellm.utils import get_requester_metadata
 
 from .conftest import normalize  # type: ignore[import-not-found]
 
@@ -142,6 +143,25 @@ def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_se
     assert [key for key in forwarded if key.startswith("user_api_key_")] == []
     assert forwarded["mock_response"] == "body reply"
 
+
+
+def test_a_queued_call_forwards_only_the_callers_metadata_status_included_to_openai_preview_metadata(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "priority": 0,
+        "metadata": {"status": "draft", "team_label": "blue", "user_api_key_hash": "forged"},
+    }
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert get_requester_metadata(forwarded["metadata"]) == {"status": "draft", "team_label": "blue"}
+    assert "status" not in forwarded["metadata"]
 
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""

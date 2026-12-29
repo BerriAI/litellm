@@ -459,6 +459,13 @@ _PROXY_SET_METADATA_KEYS: Final = frozenset(
 _METADATA_TAGS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
+def _with_caller_status(metadata: Mapping[str, object], caller_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    if "status" not in caller_metadata:
+        return metadata
+    merged: Final = {**metadata, "status": caller_metadata["status"]}
+    return {**{key: merged[key] for key in caller_metadata if key in merged}, **merged}
+
+
 def _requester_metadata_snapshot(metadata: Mapping[str, object]) -> Mapping[str, object]:
     requester: Final = {key: value for key, value in metadata.items() if key not in _PROXY_SET_METADATA_KEYS}
     stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
@@ -3024,6 +3031,13 @@ class LiteLLMProxyRequestSetup:
         return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
 
     @staticmethod
+    def queued_requester_metadata(value: object) -> Mapping[str, object]:
+        caller: Final = _REQUEST_FIELDS.validate_python(value) if isinstance(value, dict) else {}
+        return _requester_metadata_snapshot(
+            _with_caller_status(LiteLLMProxyRequestSetup.caller_metadata(value), caller)
+        )
+
+    @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
         if not isinstance(value, dict):
             return {}
@@ -4038,11 +4052,7 @@ async def add_litellm_data_to_request(
     # profile_id) don't see attacker-injected admin slots preserved in
     # the deepcopy.
 
-    caller_metadata_status: Final = (
-        {"status": data["metadata"]["status"]}
-        if isinstance(data.get("metadata"), dict) and "status" in data["metadata"]
-        else {}
-    )
+    caller_metadata_before_strip: Final = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
 
     # Strip internal pipeline state and admin-injection slots from user input.
     # Runs AFTER the string-to-dict parse above so JSON-string metadata (sent
@@ -4119,7 +4129,7 @@ async def add_litellm_data_to_request(
     # paths may read from it.
     if "metadata" in data and isinstance(data["metadata"], dict):
         data[_metadata_variable_name]["requester_metadata"] = _requester_metadata_snapshot(
-            {**data["metadata"], **caller_metadata_status}
+            _with_caller_status(data["metadata"], caller_metadata_before_strip)
         )
         if _metadata_variable_name == "litellm_metadata":
             data[_metadata_variable_name].update(
