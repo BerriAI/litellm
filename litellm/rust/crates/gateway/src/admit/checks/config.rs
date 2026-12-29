@@ -29,8 +29,13 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that a request the Rust app serves is
-/// shaped by, each honored. [`elsewhere::general`] lists the ones no such request is.
-const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
+/// shaped by, each honored. `always_include_stream_usage` only adds `stream_options`, which no
+/// Messages call sends on. [`elsewhere::general`] lists the ones no such request is.
+const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+    "supported_db_objects",
+    "encryption_algorithm",
+    "always_include_stream_usage",
+];
 
 /// What the proxy gives each user it creates. Every other place it reads them is a management
 /// route or the role of a user with none, which decides nothing on an inference route.
@@ -266,7 +271,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// cannot resolve as Python does. `user_header_name` and `user_header_mappings` are read by
 /// `end_user`, and `head::end_user_header` names a request whose header only Python reads. The
 /// settings that start the spend log cleanup jobs and the background health checks are
-/// [`unenforced`], and the interval only tunes those jobs.
+/// [`unenforced`], and the interval only tunes those jobs. `infer_model_from_keys` shapes the
+/// model listing alone.
 fn general(
     config: &Config,
     companion: Companion,
@@ -327,8 +333,8 @@ fn general(
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
-        return_raw_model_name,
-        infer_model_from_keys,
+        return_raw_model_name: _,
+        infer_model_from_keys: _,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
         coordination_redis: _,
@@ -364,7 +370,6 @@ fn general(
             tracing,
             max_parallel_requests,
             global_max_parallel_requests,
-            max_response_size_mb,
             disable_error_logs,
             plugins,
             enable_oauth2_auth,
@@ -378,13 +383,12 @@ fn general(
         ],
         on: [
             cancel_on_disconnect,
-            return_raw_model_name,
-            infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
         by: [
             allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
+            max_response_size_mb => refuses_every_answer,
             store_prompts_in_spend_logs => stores_prompts,
         ]
     )
@@ -425,6 +429,13 @@ fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box
 /// or non-finite number of seconds.
 fn unschedulable(set: &Option<Option<f64>>) -> bool {
     set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
+}
+
+/// Python measures a Messages answer by `sys.getsizeof` of the dict that holds it, which counts the
+/// dict and none of its values, so an answer is never as large as a megabyte and only a limit of
+/// zero refuses one.
+fn refuses_every_answer(limit: &Option<u64>) -> bool {
+    *limit == Some(0)
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -959,9 +970,9 @@ mod tests {
         "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
         "litellm_settings.model_group_settings"
     )]
-    #[case::the_raw_model_name_opt_out(
-        "general_settings:\n  return_raw_model_name: true\n",
-        "general_settings.return_raw_model_name"
+    #[case::a_response_size_limit_of_zero(
+        "general_settings:\n  max_response_size_mb: 0\n",
+        "general_settings.max_response_size_mb"
     )]
     #[case::files_stripped_from_the_logging_payload(
         "litellm_settings:\n  strip_base64_files_from_logs: true\n",
