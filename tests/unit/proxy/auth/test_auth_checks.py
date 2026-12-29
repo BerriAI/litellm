@@ -46,6 +46,7 @@ from litellm.proxy.auth.auth_checks import (
     delete_cache_key_objects,
     get_end_user_object,
     get_org_object,
+    get_org_object_for_request,
     get_user_object,
     is_model_cost_zero,
     virtual_key_soft_budget_check,
@@ -2585,7 +2586,7 @@ async def test_get_org_object_does_not_report_an_org_missing_when_the_writer_can
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("has_replica", "recheck"), [(True, False), (False, True)], ids=["authorizing-a-request", "no-replica"]
+    ("has_replica", "recheck"), [(True, False), (False, True)], ids=["recheck-not-asked-for", "no-replica"]
 )
 async def test_get_org_object_reports_a_missing_org_after_one_read(
     rust_auth_stores: RustAuthStores, has_replica: bool, recheck: bool
@@ -2604,6 +2605,24 @@ async def test_get_org_object_reports_a_missing_org_after_one_read(
         )
 
     assert rust_auth_stores.organization.lookups == [("new-org", False)]
+    writer.litellm_organizationtable.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_authorizing_a_request_never_looks_for_its_org_on_the_writer(rust_auth_stores: RustAuthStores) -> None:
+    writer: Final = MagicMock()
+    writer.litellm_organizationtable.find_unique = AsyncMock(return_value=_org_only_the_writer_has("new-org"))
+
+    found: Final = await get_org_object_for_request(
+        org_id="new-org",
+        prisma_client=MagicMock(db=RoutingPrismaWrapper(writer=writer, reader=MagicMock()), writer_db=writer),
+        user_api_key_cache=UserApiKeyCache(),
+        parent_otel_span=None,
+        proxy_logging_obj=None,
+    )
+
+    assert found is None
+    assert rust_auth_stores.organization.lookups == [("new-org", True)]
     writer.litellm_organizationtable.find_unique.assert_not_awaited()
 
 

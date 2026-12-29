@@ -118,6 +118,24 @@ def _assert_a_new_key_joins(lagging: Gateway, path: str, *, team: str, organizat
 
 
 @pytest.mark.timeout(240)
+def test_a_team_over_the_budget_of_an_organization_the_replica_has_not_received_yet_cannot_move_into_it(
+    gateway: Gateway, lagging: Gateway
+) -> None:
+    team: Final = f"integration-{uuid.uuid4().hex}"
+    with gateway.scenario() as replicated:
+        lagging.post("/team/new", {"team_id": team, "max_budget": 20})
+        replicated.team(team_id=team, max_budget=20)
+        organization: Final = _new_organization(lagging, max_budget=10)
+
+        refused: Final = lagging.request("POST", "/team/update", {"team_id": team, "organization_id": organization})
+
+        assert refused.status_code == 403 and "than the organization's max_budget" in refused.text, refused.text
+        assert lagging.rows('SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,)) == [
+            {"organization_id": None}
+        ]
+
+
+@pytest.mark.timeout(240)
 def test_a_key_joins_the_organization_of_a_new_team_before_the_replica_receives_either(lagging: Gateway) -> None:
     organization: Final = _new_organization(lagging)
     team: Final = string_value(lagging.post("/team/new", {"organization_id": organization})["team_id"])
