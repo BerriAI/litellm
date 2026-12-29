@@ -3606,6 +3606,98 @@ async def test_a_routed_image_too_big_for_its_deployment_asks_the_router_once_an
     assert turn["metadata"]["routing_decision"]["router_model_name"] == "smart"  # pyright: ignore[reportIndexIssue]  # the router stamps it
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_tier_too_small_for_the_image_answers_with_the_next_tiers_rejected_key_once(
+    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    rejecting: Final = f"https://rejecting-{uuid4().hex}.test/v1"
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            {
+                "model_name": "tiers",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_base": rejecting, "api_key": "<API_KEY>", "order": 2},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        rejected: Final = mock.post(f"{rejecting}/chat/completions").mock(
+            return_value=httpx.Response(401, json={"error": {"message": "invalid api key", "code": "invalid_api_key"}})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await _complete(router, messages, request_settings, sync=sync)
+
+    assert rejected.call_count == 1
+
+
+def _video_deployment(api_base: str, itpm: int, order: int) -> dict[str, object]:
+    return {
+        "model_name": "vid",
+        "litellm_params": {
+            "model": "openai/sora-2",
+            "api_base": api_base,
+            "api_key": "<API_KEY>",
+            "itpm": itpm,
+            "order": order,
+            "weight": 1_000_000 if itpm < 100 else 1,
+        },
+        "model_info": {"id": uuid4().hex},
+    }
+
+
+async def _create_video(router: Router, prompt: str, request_settings: Mapping[str, object], *, sync: bool) -> object:
+    if sync:
+        return router.video_generation(model="vid", prompt=prompt, seconds="4", **request_settings)
+    return await router.avideo_generation(model="vid", prompt=prompt, seconds="4", **request_settings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_settings",
+    [{}, {"disable_fallbacks": True}, {"max_fallbacks": 0}],
+    ids=["fallbacks-on", "fallbacks-off", "no-fallback-allowed"],
+)
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_video_create_re_picked_past_a_deployments_itpm_is_not_sent_again_once_it_may_exist(
+    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    small, peer, next_order = (f"https://{name}-{uuid4().hex}.test/v1" for name in ("small", "peer", "next"))
+    router: Final = Router(
+        model_list=[
+            _video_deployment(small, itpm=5, order=1),
+            _video_deployment(peer, itpm=100_000, order=1),
+            _video_deployment(next_order, itpm=100_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    prompt: Final = " ".join(["a cat on a skateboard rolling down a long hill at sunset"] * 7)
+    created: Final = {"id": "video_abc", "object": "video", "status": "queued", "created_at": 1, "model": "sora-2"}
+
+    with respx.mock(assert_all_called=False) as mock:
+        timed_out: Final = mock.post(url__startswith=peer).mock(
+            return_value=httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}})
+        )
+        resent: Final = mock.post(url__startswith=next_order).mock(return_value=httpx.Response(200, json=created))
+        with pytest.raises(litellm.Timeout):
+            await _create_video(router, prompt, request_settings, sync=sync)
+
+    assert (timed_out.call_count, resent.call_count) == (1, 0)
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra

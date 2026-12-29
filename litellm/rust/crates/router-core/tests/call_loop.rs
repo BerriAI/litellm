@@ -66,6 +66,9 @@ struct ScriptedHost {
     text_only_ids: &'static [&'static str],
     /// The deployments the tag stage drops, as ones without the request's tags.
     untagged_ids: &'static [&'static str],
+    /// The deployments the callback filters drop once an attempt ran, as the itpm fit check does
+    /// once the attempt read the request's image.
+    too_small_once_read: &'static [&'static str],
 }
 
 impl ScriptedHost {
@@ -330,6 +333,11 @@ impl RouterHost for ScriptedHost {
         if let Some(refusal) = &self.callback_filter_refusal {
             return Err(refusal.clone());
         }
+        let read = !self.selected().is_empty();
+        let candidates: Vec<Arc<Deployment>> = candidates
+            .into_iter()
+            .filter(|d| !(read && self.too_small_once_read.contains(&d.id.as_str())))
+            .collect();
         let kept = match self.pinned {
             Some(pin) if !ctx.skipped_ids.iter().any(|id| id == pin) => {
                 candidates.into_iter().filter(|d| d.id == pin).collect()
@@ -2713,6 +2721,35 @@ async fn a_re_pick_whose_create_may_exist_is_not_sent_again(#[case] call: Router
     let selected = host.selected();
     assert_eq!(selected.len(), 2);
     assert!(selected.iter().all(|id| id != "p2"), "{selected:?}");
+}
+
+#[rstest]
+#[case::fallbacks_on(request())]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() })]
+#[case::no_fallback_allowed(RouterRequest { max_fallbacks: Some(0), ..request() })]
+#[tokio::test]
+async fn a_re_pick_stays_in_its_tier_so_the_next_tier_is_tried_once(#[case] call: RouterRequest) {
+    let host = Arc::new(ScriptedHost {
+        too_small_once_read: &["p1a", "p1b"],
+        ..ScriptedHost::failing(
+            "primary",
+            vec![
+                over_the_picked_deployments_itpm(),
+                failure(FailureKind::Authentication, 401),
+            ],
+        )
+    });
+    let mut config = a_tier_of_two_then_one();
+    config.callback_filters = true;
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let refused = router.call(Op::from("acompletion"), call).await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::Authentication),
+        "{refused:?}"
+    );
+    let selected = host.selected();
+    assert_eq!(selected.len(), 2, "{selected:?}");
+    assert_eq!(selected[1], "p2");
 }
 
 #[tokio::test]

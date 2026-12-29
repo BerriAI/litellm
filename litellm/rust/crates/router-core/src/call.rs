@@ -167,6 +167,8 @@ struct Target {
     /// What the hook picked for an earlier level of the request, which a re-pick or order walk
     /// over one deployment's itpm resolves without running the hook again.
     hook_pick: Option<HookPick>,
+    /// The order tier a re-pick over one deployment's itpm picks from.
+    re_pick_tier: Option<i64>,
     last_resort: bool,
 }
 
@@ -228,8 +230,9 @@ enum Next {
     Order(String, i64),
     /// An order level the level's first pick already passed, without the deployments that failed.
     OrderPeers(String, i64, Arc<[String]>),
-    /// A weighted failover hop: the same group without the deployments already excluded.
-    Failover(String, Arc<[String]>),
+    /// A weighted failover hop: the same group without the deployments already excluded, kept
+    /// to the order tier of the deployment a request over its itpm failed on.
+    Failover(String, Arc<[String]>, Option<i64>),
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
@@ -583,6 +586,7 @@ impl<H: RouterHost> Call<'_, H> {
             routed: None,
             served_as: None,
             hook_pick: None,
+            re_pick_tier: None,
             last_resort: false,
         };
         let level = Level {
@@ -716,7 +720,7 @@ impl<H: RouterHost> Call<'_, H> {
         let mut re_picked_group = None;
         if let Some(failover) = failover {
             let excluded = match &failover {
-                Next::Failover(_, excluded) => excluded.clone(),
+                Next::Failover(_, excluded, _) => excluded.clone(),
                 _ => Arc::from([]),
             };
             level.target.failover_excluded = excluded;
@@ -971,7 +975,7 @@ impl<H: RouterHost> Call<'_, H> {
                             Some(*order),
                         )
                     }
-                    Next::Failover(group, excluded) => {
+                    Next::Failover(group, excluded, _) => {
                         let mut key = excluded.to_vec();
                         key.sort();
                         (Tried::Failover(group.clone(), key), group.clone(), None)
@@ -1056,12 +1060,16 @@ impl<H: RouterHost> Call<'_, H> {
                     _ => None,
                 };
                 let excluded = match &next {
-                    Next::Failover(_, excluded) | Next::OrderPeers(_, _, excluded) => {
+                    Next::Failover(_, excluded, _) | Next::OrderPeers(_, _, excluded) => {
                         excluded.clone()
                     }
                     Next::Fallback(..) | Next::Order(..) => target.excluded.clone(),
                 };
                 let optional = matches!(next, Next::OrderPeers(..));
+                let re_pick_tier = match &next {
+                    Next::Failover(_, _, tier) => *tier,
+                    _ => None,
+                };
                 let hook_pick =
                     target
                         .routed
@@ -1080,6 +1088,7 @@ impl<H: RouterHost> Call<'_, H> {
                     routed: None,
                     served_as: None,
                     hook_pick,
+                    re_pick_tier,
                     last_resort: false,
                 };
                 let parent = at;
@@ -1249,7 +1258,12 @@ impl<H: RouterHost> Call<'_, H> {
         let remaining = ids
             .iter()
             .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
-        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
+        let tier = members
+            .iter()
+            .find(|d| d.id == failed_id)
+            .and_then(|d| d.order())
+            .filter(|_| over_this_deployment);
+        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into(), tier)))
     }
 
     /// The order tiers the level's first pick passed on its way to the one it served, that one
@@ -1494,7 +1508,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
         let target = &level.target;
         let mut inputs = SelectInputs {
-            target_order: target.order,
+            target_order: target.order.or(target.re_pick_tier),
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: at.level > 0,
