@@ -28,6 +28,7 @@ first: Final = ResponseHeadersProbe(
         "respelled": {"Retry-After": "20"},
         "integer": {"x-callback-count": 5},
         "unsafe": {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-trace-id": "kept"},
+        "proxy-owned": {"Cache-Control": "max-age=60"},
     }
 )
 second: Final = ResponseHeadersProbe({"respelled": {"retry-after": "60"}})

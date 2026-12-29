@@ -161,6 +161,7 @@ async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> M
         pytest.param(
             {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-ok": "1"}, {"x-ok": "1"}, id="unsafe-names-dropped"
         ),
+        pytest.param({"Cache-Control": "no-store"}, {"Cache-Control": "no-store"}, id="spelling-kept"),
         pytest.param({"X-Once": "1", "x-once": "2"}, {"x-once": "2"}, id="one-callback-two-spellings"),
     ],
 )
@@ -180,7 +181,7 @@ async def test_response_headers_hook_later_callback_wins_across_spellings(
     third: Final = HeaderInjectorLogger(headers={"Retry-After": "10"})
 
     assert await _hook_result(monkeypatch, first, second) == {"retry-after": "60"}
-    assert await _hook_result(monkeypatch, first, second, third) == {"retry-after": "10"}
+    assert await _hook_result(monkeypatch, first, second, third) == {"Retry-After": "10"}
     assert await _hook_result(monkeypatch, second, first, second) == {"retry-after": "60"}
 
 

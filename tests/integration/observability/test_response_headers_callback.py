@@ -82,3 +82,12 @@ def test_a_success_keeps_its_own_framing_when_a_callback_returns_unsafe_headers(
     assert response.headers.get_list("x-trace-id") == ["kept"]
     assert "1" not in response.headers.get_list("content-length")
     assert "ALLOWALL" not in response.headers.get_list("x-frame-options")
+
+
+@pytest.mark.parametrize("surface", STREAMING_SURFACES)
+def test_a_stream_keeps_only_its_own_cache_control_when_a_callback_returns_one(
+    headers_proxy: Gateway, surface: str
+) -> None:
+    response: Final = _call(headers_proxy, "proxy-owned", surface, "success", stream=True)
+    assert response.status_code == 200, response.text
+    assert response.headers.get_list("cache-control") == ["no-cache"]

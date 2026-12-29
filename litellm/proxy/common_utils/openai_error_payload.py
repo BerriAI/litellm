@@ -312,10 +312,14 @@ def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutabl
     return {name: value for name, value in stringified if _is_sendable_header(name, value)}
 
 
-def callback_response_headers(returned: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: routes add these to theirs
-    named: Final = {name.lower(): value for name, value in _string_named(returned).items()}
+def callback_response_headers(
+    returned: Mapping[str, object],
+) -> dict[str, str]:  # mutable-ok: routes merge these into their own headers
+    latest: Final = {name.lower(): (name, value) for name, value in _string_named(returned).items()}
     return {
-        name: value for name, value in sendable_headers(named).items() if name not in UNSAFE_PROXY_RESPONSE_HEADERS
+        name: value
+        for name, value in sendable_headers(dict(latest.values())).items()
+        if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
     }
 
 

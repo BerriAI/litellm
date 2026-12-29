@@ -6184,7 +6184,7 @@ class ProxyLogging:
         Merges all returned header dicts (later callbacks override earlier ones, whatever case they spell a name in).
 
         Returns:
-            Dict[str, str]: Merged headers from all callbacks, under lowercase names. Headers HTTP cannot carry and
+            Dict[str, str]: Merged headers from all callbacks, one spelling per name. Headers HTTP cannot carry and
                 the names in UNSAFE_PROXY_RESPONSE_HEADERS are left out.
         """
         merged_headers: Final[dict[str, object]] = {}  # mutable-ok: callbacks merge their headers into it
