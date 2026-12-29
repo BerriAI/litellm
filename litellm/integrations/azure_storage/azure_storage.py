@@ -328,6 +328,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._token_refresh: asyncio.Task[None] | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
             self._held: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: logs waiting for a retry
+            self._dropped_over_the_limit: int = 0
             self._retries: asyncio.Task[None] | None = None
             self._retry_lock: Final = asyncio.Lock()
             self._files_being_written: Final[set[str]] = set()  # mutable-ok: paths with an upload in flight
@@ -489,23 +490,35 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
         results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
         for item in tuple(self.log_queue):
-            if not self.azure_storage_account_key and _storage_is_failing(results):
-                results.append(item)
-                continue
-            results.append(await self._upload_or_keep(item))
-        self._hold(tuple(item for item in results if item is not None))
+            results.append(
+                await self._uploaded_or_held(item, not self.azure_storage_account_key and _storage_is_failing(results))
+            )
+        not_uploaded: Final = sum(result is not None for result in results)
+        if not_uploaded:
+            verbose_logger.warning(
+                "AzureBlobStorageLogger - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
+                not_uploaded,
+                len(self._held),
+                self._dropped_over_the_limit,
+            )
+            self._dropped_over_the_limit = 0
 
-    def _hold(self, logs: Sequence[AzureStorageLogQueueItem]) -> None:
-        if not logs:
-            return
-        dropped: Final = max(len(self._held) + len(logs) - _MAX_LOGS_HELD_FOR_RETRY, 0)
-        self._held[:] = (*self._held, *logs)[dropped:]
-        verbose_logger.warning(
-            "AzureBlobStorageLogger - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
-            len(logs),
-            len(self._held),
-            dropped,
-        )
+    async def _uploaded_or_held(
+        self, item: AzureStorageLogQueueItem, storage_is_failing: bool
+    ) -> AzureStorageLogQueueItem | None:
+        kept: Final = item if storage_is_failing else await self._upload_or_keep(item)
+        if kept is not None:
+            self._hold(kept, tried=not storage_is_failing)
+        return kept
+
+    def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
+        """A failed try may have reached storage, and an older log of the same file sent after it would write over
+        it, so the worker goes on trying only the newer one"""
+        if tried:
+            self._forget_older_logs_of(log)
+        self._held.append(log)
+        self._dropped_over_the_limit += len(self._held[:-_MAX_LOGS_HELD_FOR_RETRY])
+        del self._held[:-_MAX_LOGS_HELD_FOR_RETRY]
         if self._retries is None or self._retries.done():
             self._retries = asyncio.create_task(self._retry_until_no_log_is_held())
 
@@ -552,22 +565,19 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         attempt: Final = replace(log, date_folder=log.date_folder or _date_folder())
         file_path: Final = self._file_path_of(attempt)
         if file_path in self._files_being_written:
-            return replace(log, retry_at=self._clock())
+            return replace(log, retry_at=max(self._clock(), retried_at))
         self._files_being_written.add(file_path)
         try:
             return await self._uploaded_or_kept(attempt, retried_at)
         finally:
             self._files_being_written.discard(file_path)
 
-    def _forget_older_logs_of(self, uploaded: AzureStorageLogQueueItem) -> None:
-        """A held log that was queued before the uploaded one and names the same file would write over it"""
-        file_path: Final = self._file_path_of(uploaded)
+    def _forget_older_logs_of(self, newer: AzureStorageLogQueueItem) -> None:
+        file_path: Final = self._file_path_of(newer)
         self._held[:] = (
             held
             for held in self._held
-            if held.queued >= uploaded.queued
-            or held.file_name != uploaded.file_name
-            or self._file_path_of(held) != file_path
+            if held.queued >= newer.queued or held.file_name != newer.file_name or self._file_path_of(held) != file_path
         )
 
     async def _uploaded_or_kept(

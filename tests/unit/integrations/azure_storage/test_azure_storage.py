@@ -1420,7 +1420,7 @@ async def test_log_held_untried_in_an_outage_is_not_written_over_the_newer_log_a
     with no condition, so it must not be sent once a newer log of its file is stored"""
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
-    logger._hold((older,))
+    logger._hold(older, tried=False)
     logger.log_queue.append(newer)
 
     await logger.flush_queue()
@@ -1434,7 +1434,8 @@ async def test_log_held_untried_in_an_outage_is_not_written_over_the_newer_log_a
 async def test_retry_pass_skips_a_held_log_whose_newer_log_a_flush_stored_while_the_pass_was_running(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
-    logger._hold((*(_queued_log(*event) for event in _chat_events("chatcmpl-1")), older))
+    for held in (*(_queued_log(*event) for event in _chat_events("chatcmpl-1")), older):
+        logger._hold(held, tried=False)
 
     async def a_flush_stores_the_newer_log() -> None:
         logger.log_queue.append(newer)
@@ -1450,39 +1451,49 @@ async def test_retry_pass_skips_a_held_log_whose_newer_log_a_flush_stored_while_
 
 
 @pytest.mark.asyncio
-async def test_newer_held_log_of_a_file_survives_an_older_retry_that_the_held_limit_dropped_mid_upload(data_lake):
+@pytest.mark.parametrize("older_log", ["held untried", "failed in the same flush"])
+async def test_worker_goes_on_trying_only_the_newest_log_it_has_of_a_file(data_lake, older_log: str):
+    """A failed first try may have reached storage, so an older log sent after it could write over the newer one"""
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
-    logger._hold((older, newer))
+    if older_log == "held untried":
+        logger._hold(older, tried=False)
+        data_lake.busy_once.append("call-1.json")
+        logger.log_queue.append(newer)
+    else:
+        data_lake.busy_once.extend(["call-1.json"] * 2)
+        logger.log_queue.extend([older, newer])
 
-    async def an_outage_fills_the_held_logs() -> None:
-        ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY - 1))
-        logger._hold(tuple(replace(_queued_log(*event), retry_at=time.time() + 1_000) for event in _chat_events(*ids)))
+    await logger.flush_queue()
+    held_after_the_newer_log_failed: Final = [item.payload["status"] for item in logger._held]
+    await logger.retry_held_logs()
 
-    data_lake.slow["call-1.json"] = an_outage_fills_the_held_logs
-    await logger._upload_or_keep(older)
-
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
-    assert [item.payload["status"] for item in logger._held if item.file_name == newer.file_name] == ["success"]
+    assert held_after_the_newer_log_failed == ["success"]
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
 
 
 @pytest.mark.asyncio
-async def test_retry_that_stored_nothing_leaves_the_older_held_logs_of_its_file_held(data_lake):
-    logger: Final = _logger_holding_a_token()
+async def test_held_log_whose_file_a_flush_is_writing_stays_held_when_the_clock_is_set_back(data_lake):
+    clock_readings: Final = iter([1_000.0])
+    logger: Final = AzureBlobStorageLogger(clock=lambda: next(clock_readings, 900.0))
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
     older, newer = _two_logs_of_one_file()
-    logger.log_queue.append(older)
-    await logger.flush_queue()
-    data_lake.unreadable.append("call-1.json")
-    logger._hold(
-        (
-            replace(older, first_failed_at=1.0, retry_at=time.time() + 1_000),
-            replace(newer, first_failed_at=1.0),
-        )
-    )
+    flush_goes_on: Final = asyncio.Event()
+    logger._hold(older, tried=False)
+    data_lake.slow["call-1.json"] = flush_goes_on.wait
+    logger.log_queue.append(newer)
+    flush: Final = asyncio.create_task(logger.flush_queue())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
     await logger.retry_held_logs()
+    held_while_the_flush_was_writing: Final = [item.payload["status"] for item in logger._held]
+    flush_goes_on.set()
+    await flush
 
-    assert [item.payload["status"] for item in logger._held] == ["failure"]
+    assert held_while_the_flush_was_writing == ["failure"]
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert _waiting(logger) == []
 
 
 @pytest.mark.asyncio
@@ -1531,7 +1542,7 @@ async def test_new_log_waits_while_a_retry_is_writing_its_file_and_is_then_the_o
     await retry
     await logger.retry_held_logs()
 
-    assert held_while_the_retry_was_writing == ["failure", "success"]
+    assert held_while_the_retry_was_writing == ["success"]
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert _waiting(logger) == []
 
