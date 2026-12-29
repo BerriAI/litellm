@@ -185,6 +185,15 @@ async def _scanned_texts(
     return tuple(guardrailed_by_text[text] for text in texts)
 
 
+def _rewritten_state_metadata(
+    data: dict[str, object],  # mutable-ok: BaseTranslation hands over the proxy's request dict
+) -> Mapping[str, object]:
+    key, bucket = get_or_create_metadata_bucket(data)
+    if "applied_guardrails" not in bucket:
+        bucket["applied_guardrails"] = []
+    return {key: {**bucket, EXTRACTION_STATE_REWRITTEN_METADATA_KEY: True}}
+
+
 class ExtractionHandler(BaseTranslation):
     async def process_input_messages(
         self,
@@ -209,12 +218,10 @@ class ExtractionHandler(BaseTranslation):
             images,
         )
         spec_scans: Final = _scans_by_name(zip(spec_texts, scanned[len(states) :]))
-        if states and scanned[0] != states[0]:
-            _, metadata = get_or_create_metadata_bucket(data)
-            metadata[EXTRACTION_STATE_REWRITTEN_METADATA_KEY] = True
         return {
             **data,
             **({"state": scanned[0]} if states else {}),
+            **(_rewritten_state_metadata(data) if states and scanned[0] != states[0] else {}),
             "fields": {name: _guardrailed_spec(spec, spec_scans.get(name, ())) for name, spec in fields.items()},
         }
 
