@@ -35,6 +35,8 @@ use super::standard_logging::{Context, failed_on, standard_logging_payload};
 const DEFAULT_ENCODING: &str = "cl100k_base";
 /// `redact_string`'s shortest custom key.
 const MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
+/// `litellm._version.UNKNOWN`, logged when no supervisor named the version.
+const UNKNOWN_VERSION: &str = "unknown";
 
 /// The built payloads callbacks hold by handle until they release them.
 #[derive(Default)]
@@ -107,6 +109,7 @@ pub struct LoggingPayloads {
     /// Where the deployment a failed call last ran on is looked up. `None` logs no deployment
     /// for a failure.
     router: Option<Router>,
+    litellm_version: String,
     redactor: SecretRedactor,
     counter: OnceLock<Option<TokenCounter>>,
 }
@@ -116,6 +119,7 @@ impl Default for LoggingPayloads {
         Self {
             host: Arc::default(),
             router: None,
+            litellm_version: UNKNOWN_VERSION.to_owned(),
             redactor: SecretRedactor::new(MINIMUM_CUSTOM_KEY_LENGTH),
             counter: OnceLock::new(),
         }
@@ -124,10 +128,11 @@ impl Default for LoggingPayloads {
 
 impl LoggingPayloads {
     /// Payloads whose failures name the deployment `router` registers under the id the call
-    /// last ran on.
-    pub fn over(router: Router) -> Self {
+    /// last ran on, and which name `litellm_version`.
+    pub fn over(router: Router, litellm_version: Option<String>) -> Self {
         Self {
             router: Some(router),
+            litellm_version: litellm_version.unwrap_or_else(|| UNKNOWN_VERSION.to_owned()),
             ..Self::default()
         }
     }
@@ -162,6 +167,7 @@ impl LoggingPayloads {
             failed_on: deployment.as_deref(),
             redactor: &self.redactor,
             now: SystemTime::now(),
+            litellm_version: &self.litellm_version,
             count_tokens: &count_tokens,
         };
         match standard_logging_payload(entries, &context) {
