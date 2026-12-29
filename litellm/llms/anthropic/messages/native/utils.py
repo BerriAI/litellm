@@ -251,9 +251,12 @@ def is_refused_stream(result: object) -> bool:
     event it was bridged from, ended in a refusal."""
     if isinstance(result, ModelResponse):
         return any(choice.finish_reason == "content_filter" for choice in result.choices)
-    return isinstance(result, ResponseCompletedEvent) and (
-        responses_output_refusal_text(result.response.output) is not None
+    if not isinstance(result, ResponseCompletedEvent):
+        return False
+    refusal: Final = responses_output_refusal_text(
+        result.response.output  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # items may be untyped dicts
     )
+    return refusal is not None
 
 
 def safeguard_refusal_error(model: str, stop_details: Mapping[str, object]) -> "ContentPolicyViolationError":
