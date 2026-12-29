@@ -57,9 +57,9 @@ impl BilledPrices {
 }
 
 /// Lowers `wire` the way Python reads it
-/// - A row whose token tiers price input is `Tiered`. The flat text token prices the tiers replace
-///   are dropped from `tiers`, and a tier's missing cache and reasoning rates are that tier's
-///   input and output rate
+/// - A row whose token tiers price input is `Tiered`. Each tier's band bills a text token meter at
+///   the tier's own price, a tier's missing cache and reasoning rates being that tier's input and
+///   output rate, and every text token meter the tier leaves unpriced at the row's flat prices
 /// - Result tiers are left out, the search calculator prices them
 /// - A modality input token price Python could not parse is 0, where a missing one borrows the text rate
 /// - Any other contradiction keeps the price read first
@@ -74,9 +74,10 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
     if !wire.token_tiers_price_input() {
         return BilledPrices::Flat(empty_prompt);
     }
+    let bands = token_tier_bands(wire);
     let beside_tiers: Vec<FlatPrice> = flat
-        .into_iter()
-        .filter(|flat| !replaced_by_tiers(wire, &flat.flat))
+        .iter()
+        .flat_map(|flat| flat_price_in_bands(flat, &bands))
         .collect();
     BilledPrices::Tiered {
         tiers: lower_prices(wire, &beside_tiers, Tiers::WholeCall).0,
@@ -106,33 +107,50 @@ fn unparsable_modality_prices(wire: &EntryWire) -> impl Iterator<Item = FlatPric
 impl EntryWire {
     /// Whether the billing reader uses this row's prompt-token tiers.
     pub fn token_tiers_price_input(&self) -> bool {
-        token_tier_keys(self, &TEXT_INPUT).next().is_some()
+        self.tier_rows.iter().flatten().any(|row| {
+            row.range.is_some()
+                && row
+                    .prices
+                    .iter()
+                    .any(|price| price.flat.meter == TEXT_INPUT)
+        })
     }
 }
 
-fn token_tier_keys<'a>(wire: &'a EntryWire, meter: &'a Meter) -> impl Iterator<Item = &'a FlatKey> {
-    wire.tier_rows
-        .iter()
-        .flatten()
-        .filter(|row| row.range.is_some())
-        .flat_map(|row| &row.prices)
-        .map(|price| &price.flat)
-        .filter(move |flat| flat.meter == *meter)
+/// A token tier's band and the standard meters the tier bills there. `tier_price` refuses a suffixed
+/// key, so a tier whose only input price is `_priority`, `_flex` or `_batches` bills no input
+struct TierBand {
+    band: Band,
+    billed: Vec<Meter>,
 }
 
-/// `tier_price` refuses a suffixed key, so only an unsuffixed tier price bills
-fn tiers_bill(wire: &EntryWire, meter: &Meter) -> bool {
-    token_tier_keys(wire, meter).any(|flat| !flat.has_suffix())
+impl TierBand {
+    /// Python bills a prompt whose tier has no plain input price from the flat prices alone, and
+    /// a tier with one at its own input, cache and output rates, the standard flat output and
+    /// reasoning standing in when it prices no output. A meter the tier bills keeps its price
+    fn reads_flat(&self, flat: &FlatKey, side: TextSide) -> bool {
+        if self.billed.contains(&flat.meter) {
+            return false;
+        }
+        if !self.billed.contains(&TEXT_INPUT) {
+            return true;
+        }
+        match side {
+            TextSide::Input => false,
+            TextSide::Output => flat.tier.is_none(),
+        }
+    }
 }
 
-/// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
-/// the cache rates, which fall back to the tier's input. It supplies output and reasoning only
-/// when a tier prices output, otherwise the standard flat output price stands in. A flat price
-/// only a suffixed tier price names stands, since that tier price never bills
-fn replaced_by_tiers(wire: &EntryWire, flat: &FlatKey) -> bool {
-    let text_output = Meter::Output(OutputUnit::Token(TokenKind::Text));
+#[derive(Clone, Copy)]
+enum TextSide {
+    Input,
+    Output,
+}
+
+fn text_side(flat: &FlatKey) -> Option<TextSide> {
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
-        return false;
+        return None;
     }
     match &flat.meter {
         Meter::Input(InputUnit::Token(TokenKind::Text))
@@ -143,15 +161,54 @@ fn replaced_by_tiers(wire: &EntryWire, flat: &FlatKey) -> bool {
         | Meter::CacheWrite {
             kind: TokenKind::Text,
             ..
-        } => flat.has_suffix() || tiers_bill(wire, &TEXT_INPUT) || tiers_bill(wire, &flat.meter),
-        Meter::Output(OutputUnit::Token(TokenKind::Text)) => {
-            tiers_bill(wire, &text_output) || flat.has_suffix()
+        } => Some(TextSide::Input),
+        Meter::Output(OutputUnit::Token(TokenKind::Text) | OutputUnit::ReasoningToken) => {
+            Some(TextSide::Output)
         }
-        Meter::Output(OutputUnit::ReasoningToken) => {
-            tiers_bill(wire, &text_output) || tiers_bill(wire, &flat.meter)
-        }
-        _ => false,
+        _ => None,
     }
+}
+
+fn token_tier_bands(wire: &EntryWire) -> Vec<TierBand> {
+    let mut ignored = Vec::new();
+    let rungs = tier_rungs(wire, &mut ignored);
+    let billed = with_tier_fallbacks(tier_rates(&rungs, &mut ignored));
+    rungs
+        .iter()
+        .filter(|rung| rung.basis == TierBasis::PromptTokens)
+        .map(|rung| Band::over_prompt_tokens(rung.over))
+        .map(|band| TierBand {
+            band,
+            billed: billed
+                .iter()
+                .map(|sourced| &sourced.price)
+                .filter(|price| price.when.band == band)
+                .map(|price| price.meter.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+/// A flat text token price, copied into each tier band that reads it. A banded flat price stays
+/// out of a tiered row, which takes its bands from the tiers
+fn flat_price_in_bands(flat: &FlatPrice, bands: &[TierBand]) -> Vec<FlatPrice> {
+    let Some(side) = text_side(&flat.flat) else {
+        return vec![flat.clone()];
+    };
+    if flat.flat.band != Band::Base {
+        return Vec::new();
+    }
+    bands
+        .iter()
+        .filter(|tier| tier.reads_flat(&flat.flat, side))
+        .map(|tier| FlatPrice {
+            flat: FlatKey {
+                band: tier.band,
+                ..flat.flat.clone()
+            },
+            ..flat.clone()
+        })
+        .collect()
 }
 
 const TEXT_INPUT: Meter = Meter::Input(InputUnit::Token(TokenKind::Text));
@@ -451,9 +508,17 @@ fn tier_basis(row: &TierRow) -> Result<(TierBasis, [u64; 2]), Error> {
     }
 }
 
-fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Option<Band>) {
+/// One `tiered_pricing` row and where it starts: the end of the token tier before it, or one less
+/// than a result tier's start
+struct Rung<'a> {
+    basis: TierBasis,
+    over: u64,
+    row: &'a TierRow,
+}
+
+fn tier_rungs<'a>(wire: &'a EntryWire, problems: &mut Vec<Error>) -> Vec<Rung<'a>> {
     let Some(rows) = wire.tier_rows.as_deref().filter(|rows| !rows.is_empty()) else {
-        return (Vec::new(), None);
+        return Vec::new();
     };
     let based: Vec<_> = rows
         .iter()
@@ -466,11 +531,11 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Op
         })
         .collect();
     let Some(&(basis, ..)) = based.first() else {
-        return (Vec::new(), None);
+        return Vec::new();
     };
     if based.iter().any(|(other, ..)| *other != basis) {
         problems.push(Error::from_key("tiered_pricing", Repr::MixedTierBasis));
-        return (Vec::new(), None);
+        return Vec::new();
     }
     if basis == TierBasis::PromptTokens {
         problems.extend(
@@ -483,36 +548,48 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Op
     let mut ordered = based;
     ordered.sort_by_key(|(_, [start, _], _)| *start);
     problems.extend(ladder_problems(basis, &ordered));
-    let floors = || std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
-    let registered_text_output_from = if basis == TierBasis::PromptTokens {
-        ordered
-            .iter()
-            .zip(floors())
-            .filter(|((.., row), _)| row.use_registered_text_output == Some(true))
-            .map(|(_, floor)| Band::over_prompt_tokens(floor))
-            .min()
-    } else {
-        None
-    };
-    let rates = ordered
+    let floors = std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
+    ordered
         .iter()
-        .zip(floors())
-        .flat_map(|((basis, [start, _], row), floor)| {
-            let over = match basis {
+        .zip(floors)
+        .map(|(&(basis, [start, _], row), floor)| Rung {
+            basis,
+            over: match basis {
                 TierBasis::PromptTokens => floor,
                 TierBasis::Results => start.saturating_sub(1),
-            };
-            row.prices.iter().map(move |flat| (*basis, over, flat))
+            },
+            row,
         })
-        .filter_map(|(basis, over, flat)| match tier_price(basis, over, flat) {
-            Ok(sourced) => Some(sourced),
-            Err(problem) => {
-                problems.push(problem);
-                None
-            }
+        .collect()
+}
+
+fn tier_rates(rungs: &[Rung<'_>], problems: &mut Vec<Error>) -> Vec<Sourced> {
+    rungs
+        .iter()
+        .flat_map(|rung| rung.row.prices.iter().map(move |flat| (rung, flat)))
+        .filter_map(
+            |(rung, flat)| match tier_price(rung.basis, rung.over, flat) {
+                Ok(sourced) => Some(sourced),
+                Err(problem) => {
+                    problems.push(problem);
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Option<Band>) {
+    let rungs = tier_rungs(wire, problems);
+    let registered_text_output_from = rungs
+        .iter()
+        .filter(|rung| {
+            rung.basis == TierBasis::PromptTokens
+                && rung.row.use_registered_text_output == Some(true)
         })
-        .collect();
-    (rates, registered_text_output_from)
+        .map(|rung| Band::over_prompt_tokens(rung.over))
+        .min();
+    (tier_rates(&rungs, problems), registered_text_output_from)
 }
 
 fn ladder_problems(basis: TierBasis, ordered: &[(TierBasis, [u64; 2], &TierRow)]) -> Vec<Error> {
@@ -1081,13 +1158,14 @@ mod tests {
 
     #[rstest]
     fn a_tier_with_a_suffixed_input_keeps_its_plain_output_and_cache_prices() {
-        use ServiceTier::Standard;
+        use ServiceTier::{Priority, Standard};
 
         assert_eq!(
             billed(json!({
                 "input_cost_per_token": 8e-7,
                 "input_cost_per_token_priority": 9e-6,
                 "output_cost_per_token": 3.2e-6,
+                "output_cost_per_token_priority": 9e-6,
                 "cache_read_input_token_cost": 2e-7,
                 "cache_creation_input_token_cost": 9e-7,
                 "tiered_pricing": [{
@@ -1099,10 +1177,93 @@ mod tests {
             })),
             [
                 (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_INPUT, Priority, Band::Base, 9e-6),
                 (TEXT_OUTPUT, Standard, Band::Base, 4e-6),
                 (REASONING, Standard, Band::Base, 4e-6),
                 (CACHE_READ, Standard, Band::Base, 1e-7),
                 (CACHE_WRITE, Standard, Band::Base, 9e-7),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_band_whose_tier_has_no_plain_input_bills_the_flat_input_beside_a_tier_that_does() {
+        use ServiceTier::Standard;
+        let second = Band::over_prompt_tokens(200_000);
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [
+                    {"range": [0, 200000], "input_cost_per_token_priority": 1e-6, "output_cost_per_token": 2e-6},
+                    {"range": [200000, 1000000], "input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}
+                ]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_INPUT, Standard, second, 2e-6),
+                (TEXT_OUTPUT, Standard, Band::Base, 2e-6),
+                (TEXT_OUTPUT, Standard, second, 4e-6),
+                (REASONING, Standard, Band::Base, 2e-6),
+                (REASONING, Standard, second, 4e-6),
+                (CACHE_READ, Standard, second, 2e-6),
+                (CACHE_WRITE, Standard, second, 2e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_cache_price_in_one_tier_leaves_the_flat_cache_price_in_the_others() {
+        use ServiceTier::Standard;
+        let second = Band::over_prompt_tokens(200_000);
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "cache_read_input_token_cost": 2e-7,
+                "tiered_pricing": [
+                    {"range": [0, 200000], "input_cost_per_token_priority": 1e-6},
+                    {"range": [200000, 1000000], "input_cost_per_token_priority": 2e-6, "cache_read_input_token_cost": 1e-7}
+                ]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_INPUT, Standard, second, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
+                (TEXT_OUTPUT, Standard, second, 3.2e-6),
+                (CACHE_READ, Standard, Band::Base, 2e-7),
+                (CACHE_READ, Standard, second, 1e-7),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_no_output_bills_the_standard_flat_output_not_the_tier_below() {
+        use ServiceTier::Standard;
+        let second = Band::over_prompt_tokens(200_000);
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 9e-6,
+                "output_cost_per_token": 5e-6,
+                "output_cost_per_token_priority": 9e-6,
+                "tiered_pricing": [
+                    {"range": [0, 200000], "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                    {"range": [200000, 1000000], "input_cost_per_token": 3e-6}
+                ]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 1e-6),
+                (TEXT_INPUT, Standard, second, 3e-6),
+                (TEXT_OUTPUT, Standard, Band::Base, 2e-6),
+                (TEXT_OUTPUT, Standard, second, 5e-6),
+                (REASONING, Standard, Band::Base, 2e-6),
+                (CACHE_READ, Standard, Band::Base, 1e-6),
+                (CACHE_READ, Standard, second, 3e-6),
+                (CACHE_WRITE, Standard, Band::Base, 1e-6),
+                (CACHE_WRITE, Standard, second, 3e-6),
             ]
         );
     }
