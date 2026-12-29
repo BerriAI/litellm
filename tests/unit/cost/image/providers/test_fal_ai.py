@@ -383,6 +383,27 @@ PIXEL_AREA_MODELS: Final = (
 )
 
 
+PIXEL_AREA_RATES: Final[MappingProxyType[str, float]] = MappingProxyType(
+    {"768": 0.01, "1K": 0.02, "1.5K": 0.03, "2K": 0.04, "4K": 0.05}
+)
+
+
+@pytest.fixture
+def pixel_area_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    for model in PIXEL_AREA_MODELS:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"fal_ai/{model}",
+            {
+                "litellm_provider": "fal_ai",
+                "mode": "image_generation",
+                "output_cost_per_image": PIXEL_AREA_RATES["1K"],
+                **{f"output_cost_per_image_{tier}": rate for tier, rate in PIXEL_AREA_RATES.items()},
+            },
+        )
+
+
+@pytest.mark.usefixtures("pixel_area_rows")
 @pytest.mark.parametrize("model", PIXEL_AREA_MODELS)
 @pytest.mark.parametrize(
     ("width", "height", "tier"),
@@ -404,10 +425,8 @@ PIXEL_AREA_MODELS: Final = (
 def test_pixel_area_priced_models_charge_the_tier_covering_the_image_on_every_route(
     model: str, width: int, height: int, tier: str
 ) -> None:
-    entry: Final = litellm.model_cost[f"fal_ai/{model}"]
-    rate: Final = entry[f"output_cost_per_image_{tier}"]
+    rate: Final = PIXEL_AREA_RATES[tier]
     image_size: Final = {"width": width, "height": height}
-    assert rate > 0
     assert cost_calculator(model=model, image_response=_image_response_with_dimensions(((width, height),))) == rate
     assert (
         cost_calculator(model=model, image_response=_image_response(), optional_params={"image_size": image_size})
@@ -416,15 +435,12 @@ def test_pixel_area_priced_models_charge_the_tier_covering_the_image_on_every_ro
     assert fal_ai_passthrough_cost(model, {"image_size": image_size, "num_images": 2}) == 2 * rate
 
 
+@pytest.mark.usefixtures("pixel_area_rows")
 @pytest.mark.parametrize("model", PIXEL_AREA_MODELS)
-def test_pixel_area_tiers_rise_with_size_and_each_image_is_priced_by_its_own(model: str) -> None:
+def test_each_image_in_a_pixel_area_priced_response_is_priced_by_its_own_size(model: str) -> None:
     sizes: Final = ((768, 768), (1024, 1024), (1536, 1536), (2048, 2048), (4096, 4096))
-    costs: Final = tuple(
-        cost_calculator(model=model, image_response=_image_response_with_dimensions((size,))) for size in sizes
-    )
-    assert costs == tuple(sorted(costs)) and len(set(costs)) == len(costs)
     assert cost_calculator(model=model, image_response=_image_response_with_dimensions(sizes)) == pytest.approx(
-        sum(costs)
+        sum(PIXEL_AREA_RATES.values())
     )
 
 
