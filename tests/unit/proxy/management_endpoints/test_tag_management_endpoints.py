@@ -2145,3 +2145,44 @@ async def test_impersonated_internal_user_tag_activity_filter_excludes_actor_key
 
     assert api_keys == [subject_token]
     assert actor_token not in api_keys
+
+
+@pytest.mark.asyncio
+async def test_list_tags_formats_utc_dynamic_timestamps_with_z_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timezone
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.tag_management_endpoints import list_tags
+
+    async def fake_query_raw(query: str, *params: object) -> list[dict[str, object]]:
+        return [
+            {
+                "tag": "utc-dt-tag",
+                "min_created_at": datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+                "max_updated_at": "2026-12-02T12:30:45+00:00",
+            },
+            {
+                "tag": "already-z-tag",
+                "min_created_at": "2026-12-01T10:00:00Z",
+                "max_updated_at": None,
+            },
+        ]
+
+    mock_db: Final = SimpleNamespace(
+        query_raw=fake_query_raw,
+        litellm_tagtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=mock_db))
+
+    tags: Final = await list_tags(
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        start_date=None,
+        end_date=None,
+        limit=10,
+    )
+
+    by_name: Final = {row["name"]: row for row in tags}
+    assert by_name["utc-dt-tag"]["created_at"] == "2026-12-01T10:00:00Z"
+    assert by_name["utc-dt-tag"]["updated_at"] == "2026-12-02T12:30:45Z"
+    assert by_name["already-z-tag"]["created_at"] == "2026-12-01T10:00:00Z"
+    assert by_name["already-z-tag"]["updated_at"] is None

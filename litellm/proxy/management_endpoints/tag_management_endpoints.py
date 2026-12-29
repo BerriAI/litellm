@@ -163,7 +163,12 @@ _DYNAMIC_TAG_ROWS: Final = TypeAdapter(list[_DynamicTagRow])
 
 
 def _isoformat_timestamp(value: datetime | str | None) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) else value
+    if isinstance(value, datetime):
+        iso: Final = value.isoformat()
+        return f"{iso[:-6]}Z" if iso.endswith("+00:00") else iso
+    if isinstance(value, str) and value.endswith("+00:00"):
+        return f"{value[:-6]}Z"
+    return value
 
 
 @overload
