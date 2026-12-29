@@ -49,9 +49,11 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
             future: Final = asyncio.run_coroutine_threadsafe(async_func(), thread.loop)
             per_call_timeout: Final = _per_call_timeout_seconds(kwargs)
             local_timeout_duration: Final = timeout_duration if per_call_timeout is None else per_call_timeout
+            timed_out = False
             try:
                 return future.result(timeout=local_timeout_duration)
             except futures.TimeoutError:
+                timed_out = True
                 model: Final = args[0] if len(args) > 0 else kwargs.get("model")
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
@@ -60,7 +62,8 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
                 )
             finally:
                 thread.stop_loop()
-                thread.join(timeout=1.0)
+                if not timed_out:
+                    thread.join(timeout=1.0)
 
         @wraps(func)
         async def async_wrapper(*args: object, **kwargs: object):
