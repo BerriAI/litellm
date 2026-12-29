@@ -224,6 +224,35 @@ def test_admin_endpoint_rejects_unauthorized_callers(
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "master_key,settings,caller,status",
+    [
+        ("member", {}, "member", 403),
+        ("admin-a", {}, "admin-a", 200),
+        ("unused", {"enable_oauth2_auth": True}, "member", 403),
+        ("unused", {"enable_oauth2_auth": True}, "admin-a", 200),
+    ],
+)
+def test_profile_authorization_needs_a_proxy_admin_user_row_with_a_master_key_or_oauth2_auth(
+    management_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    master_key: str,
+    settings: dict[str, object],
+    caller: str,
+    status: int,
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={"Authorization": "Bearer " + caller, "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert response.status_code == status, response.text
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_mount_keeps_existing_mcp_and_manages_restart(management_app: FastAPI) -> None:
     for _ in range(2):
         with TestClient(management_app, base_url="http://localhost:4000") as client:

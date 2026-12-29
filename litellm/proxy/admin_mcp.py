@@ -670,9 +670,7 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             finally:
                 invoked.reset(reset)
             profile: Final = _profile(response, tool)
-            if not profile.allow_snapshots and (
-                is_no_auth_dev_mode(master, settings) or settings.get("enable_oauth2_proxy_auth")
-            ):
+            if not profile.allow_snapshots:
                 raise AdminError("Access denied")
             return profile
 
