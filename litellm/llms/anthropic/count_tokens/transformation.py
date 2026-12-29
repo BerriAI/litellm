@@ -218,12 +218,17 @@ def _is_chat_tool(tool: Mapping[str, object]) -> bool:
     return is_flat_responses_tool(tool) or (tool.get("type") == "function" and "function" in tool)
 
 
-def _has_non_chat_user_block(message: Mapping[str, object]) -> bool:
+def _has_non_chat_user_block(message: Mapping[str, object], *, allow_search_result: bool = False) -> bool:
     content: Final = message.get("content")
     if message.get("role") != "user" or not isinstance(content, list):
         return False
     blocks: Final = _SYSTEM_BLOCKS.validate_python(content)
-    return any(isinstance(block, dict) and block.get("type") not in ValidUserMessageContentTypes for block in blocks)
+    return any(
+        isinstance(block, dict)
+        and block.get("type") not in ValidUserMessageContentTypes
+        and not (allow_search_result and block.get("type") == "search_result")
+        for block in blocks
+    )
 
 
 _OPENAI_RESPONSES_BUILT_IN_TOOL_TYPES: Final = frozenset(
@@ -281,10 +286,18 @@ def _chat_tools_for(tool: Mapping[str, object]) -> tuple[Mapping[str, object], .
 
 
 def _untranslatable_input(
-    messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, object]]
+    messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    *,
+    allow_search_result: bool = False,
 ) -> ChatCountTranslationError | None:
     invalid_index: Final = next(
-        (index for index, message in enumerate(messages) if _has_non_chat_user_block(message)), None
+        (
+            index
+            for index, message in enumerate(messages)
+            if _has_non_chat_user_block(message, allow_search_result=allow_search_result)
+        ),
+        None,
     )
     if invalid_index is not None:
         return ChatCountTranslationError(
@@ -421,7 +434,9 @@ def anthropic_fields_for_chat_tool_use(
     )
     if counts_untranslated:
         return _fields_with_system_lifted(messages, system, tools) if lifts_system else None
-    untranslatable: Final = _untranslatable_input(messages, counted_tools)
+    untranslatable: Final = _untranslatable_input(
+        messages, counted_tools, allow_search_result=messages_are_converse_turns
+    )
     if untranslatable is not None:
         return untranslatable
     from litellm.exceptions import BadRequestError
@@ -436,10 +451,11 @@ def anthropic_fields_for_chat_tool_use(
             message=f"Invalid request for token counting: {e}"
         )
     translated: Final = _ANTHROPIC_CHAT_REQUEST.validate_python(request)
-    if messages and not translated["messages"]:
+    counted_messages: Final = tuple(strip_unsigned_thinking_from_anthropic_messages(translated["messages"]))
+    if messages and not counted_messages:
         return ChatCountTranslationError(message="At least one non-system message with content is required")
     return AnthropicCountFields(
-        messages=translated["messages"],
+        messages=counted_messages,
         system=translated.get("system"),
         tools=translated.get("tools"),
         options=_count_options(translated),

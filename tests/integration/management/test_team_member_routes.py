@@ -9,6 +9,7 @@ from tests.integration._support.client import Gateway, Scenario, delete_key_if_p
 from tests.integration._support.database import read_rows
 
 MemberDimension = Literal["user_id", "user_email"]
+PROXY_ADMIN_USER_ID: Final = "default_user_id"
 UNCHANGED_BY_ALIAS_UPDATE_SKIP: Final = frozenset(
     {
         "team_alias",
@@ -78,6 +79,30 @@ def test_concurrent_team_creation_records_the_named_member(gateway: Gateway) -> 
         assert len(set(teams)) == 10
         for team in teams:
             assert user in _member_ids(gateway, team)
+
+
+def _create_ten_teams_while_the_admin_user_is_missing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        user: Final = scenario.user()
+        _delete_users_if_present(gateway, [PROXY_ADMIN_USER_ID])
+        body: Final[dict[str, JsonValue]] = {"members_with_roles": [{"role": "user", "user_id": user}]}
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            created: Final = list(pool.map(lambda _: gateway.request("POST", "/team/new", body), range(10)))
+        teams: Final = [
+            string_value(object_value(response.json())["team_id"])
+            for response in created
+            if response.status_code == 200
+        ]
+        for team in teams:
+            scenario.cleanups.callback(scenario.delete_team, team)
+        assert [response.text for response in created if response.status_code != 200] == []
+        for team in teams:
+            assert {user, PROXY_ADMIN_USER_ID} <= set(_member_ids(gateway, team))
+
+
+def test_concurrent_team_creation_creates_the_missing_admin_user_without_deadlock(gateway: Gateway) -> None:
+    for _ in range(20):
+        _create_ten_teams_while_the_admin_user_is_missing(gateway)
 
 
 def test_team_info_serves_admin_and_team_keys_and_denies_other_keys(gateway: Gateway) -> None:

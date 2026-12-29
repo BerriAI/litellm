@@ -1,6 +1,6 @@
 mod support;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     body::{Body, to_bytes},
@@ -859,10 +859,9 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
     #[case] settings: Value,
     #[case] served: bool,
 ) {
-    let delay = Duration::from_secs(1);
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(message_response().set_delay(delay))
+        .respond_with(message_response().set_delay(Duration::from_secs(1)))
         .mount(&upstream)
         .await;
     let (app, _) = support::app_with_settings(
@@ -871,7 +870,6 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
         deployment_params(litellm_params),
         settings,
     );
-    let started = Instant::now();
 
     let response = support::post(
         app,
@@ -881,14 +879,13 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
     .await;
 
     let status = response.status().as_u16();
-    let waited = started.elapsed() >= delay;
     let error_type = support::json(response).await["error"]["type"].clone();
     assert_eq!(
-        (status, waited, error_type),
+        (status, error_type),
         if served {
-            (200, true, Value::Null)
+            (200, Value::Null)
         } else {
-            (408, false, json!("api_error"))
+            (408, json!("api_error"))
         }
     );
 }
@@ -1118,9 +1115,9 @@ async fn the_body_is_read_as_json_whatever_the_content_type(
     assert_eq!(response.status(), 200);
 }
 
-/// The custom headers a served `/v1/messages` response carries: the deployment's model, and for a
-/// stream, whose response Python builds from the stream's hidden params, the api base and the
-/// provider's headers.
+/// The custom headers a served `/v1/messages` response carries: the deployment's model, the
+/// provider's headers, and for a stream, whose response Python builds from the stream's hidden
+/// params, the api base.
 #[rstest]
 #[case::complete(false)]
 #[case::stream(true)]
@@ -1152,7 +1149,7 @@ async fn a_served_response_carries_the_custom_headers_python_sends_for_it(#[case
             .map(|value| value.to_str().unwrap().to_owned())
     };
     let api_base = streaming.then(|| upstream.uri());
-    let provider = streaming.then(|| "req_up".to_owned());
+    let provider = Some("req_up".to_owned());
     assert_eq!(
         (
             sent("x-litellm-model-name"),

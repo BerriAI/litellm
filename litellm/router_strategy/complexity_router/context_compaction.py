@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -31,6 +32,7 @@ from litellm.llms.compaction import (
     dispatch,
     get_native_compaction_provider,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
 
@@ -252,13 +254,23 @@ async def _count(ctx: RoutingContext, payload: Mapping[str, object]) -> int:
     )
 
 
+def _router_model_info(ctx: RoutingContext, deployment: Mapping[str, object], model: str) -> Mapping[str, object]:
+    from litellm.exceptions import ModelNotMappedError
+
+    try:
+        return _MAPPING.validate_python(
+            ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
+        )
+    except ModelNotMappedError:
+        declared: Final = deployment.get("model_info")
+        return _MAPPING.validate_python(declared) if isinstance(declared, Mapping) else _EMPTY
+
+
 def _budget(
     ctx: RoutingContext, deployment: Mapping[str, object], payload: Mapping[str, object], ratio: float
 ) -> InputBudget:
     model: Final = str(payload.get("model", ""))
-    info: Final = _MAPPING.validate_python(
-        ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
-    )
+    info: Final = _router_model_info(ctx, deployment, model)
     raw_window: Final = info.get("max_input_tokens")
     window: Final = raw_window if isinstance(raw_window, int) and not isinstance(raw_window, bool) else None
     output: Final = next(
@@ -308,15 +320,27 @@ async def _compactor_model(
     )
 
 
+def _without_cache_markers(items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return [
+        {
+            **item,
+            **{
+                key: [{name: value for name, value in part.items() if name != "cache_control"} for part in parts]
+                for key in ("content", "output")
+                if (parts := _blocks(item, key))
+            },
+        }
+        for item in items
+    ]
+
+
 def _native_prefix(payload: Mapping[str, object], surface: Surface) -> Mapping[str, object]:
     if surface != "responses":
         return payload
-    from openai.types.responses.response_create_params import ResponseInputParam
-
     from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=TypeAdapter(ResponseInputParam).validate_python(payload["input"]),
+        input=_without_cache_markers(_ITEMS.validate_python(payload["input"])),  # pyright: ignore[reportArgumentType]  # validating as ResponseInputParam leaves one-shot iterators in content
         responses_api_request=_DICT.validate_python(payload),
     )
     tools, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
@@ -405,7 +429,7 @@ def _portable_history(
     raw_items: Final = payload["input" if surface == "responses" else "messages"]
     if isinstance(raw_items, str):
         _unavailable(model, "A single user input cannot be compacted without changing the latest request")
-    items: Final = _ITEMS.validate_python(raw_items)
+    items: Final = tuple(item for item in _ITEMS.validate_python(raw_items) if not is_gemini_web_search_call(item))
     if surface == "responses" and any(
         item.get("type", "message") not in ("message", "function_call", "function_call_output") for item in items
     ):
@@ -488,6 +512,7 @@ async def _compact_to_fit(
                 )
             ),
             **parent_session_kwargs(payload),
+            **sent_session_kwargs(payload),
         }
     )
     compactor, provider = await _compactor_model(ctx, state, request)

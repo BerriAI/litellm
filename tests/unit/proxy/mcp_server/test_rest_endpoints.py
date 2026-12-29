@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import logging
 import sys
 from datetime import datetime
 from typing import Any, Dict, Final, Optional
@@ -12,6 +13,7 @@ if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
 import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from mcp.types import CallToolResult, TextContent, Tool
@@ -24,12 +26,14 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
+    LitellmUserRoles,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server import rest_endpoints
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.auth import (
     user_api_key_auth_mcp as auth_mcp,
 )
@@ -1350,7 +1354,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1441,7 +1445,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1524,7 +1528,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
@@ -1736,7 +1740,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1806,7 +1810,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1881,7 +1885,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
@@ -1943,7 +1947,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
 
             def __init__(self, name):
@@ -2333,7 +2337,7 @@ class TestListToolsRestAPI:
 
         class StubServer:
             uses_auth_profile = False
-            additional_auth = None
+            auth_profiles = None
             auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
@@ -2614,6 +2618,7 @@ class TestCallToolRestAPI:
         assert logging_obj.model_call_details["mcp_tool_call_metadata"] == {
             "name": "demo-tool",
             "mcp_server_name": "Example server",
+            "mcp_server_id": "server-1",
         }
 
     @pytest.mark.parametrize(
@@ -4440,7 +4445,7 @@ class TestPreviewOpenAPITools:
 
         registered_summary_to_name: dict = {}
 
-        def fake_create_tool_function(path, method, operation, base_url):  # noqa: ANN001
+        def fake_create_tool_function(path, method, operation, base_url, configured_urls=()):  # noqa: ANN001
             def _f():
                 return None
 
@@ -5610,3 +5615,32 @@ async def test_the_rest_inventory_leaves_out_an_unusable_server_and_lists_the_re
         "tickets": {"status": "internal", "http_status": 500},
     }
     assert {authorization for _, authorization in upstream.requests} == {None}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_out_of_the_log(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = MCPServer(
+        server_id="failing",
+        name="failing",
+        transport=MCPTransport.sse,
+        url="https://upstream.test/zqmarker/sse",
+    )
+    failing: Final = httpx2.MockTransport(lambda request: httpx2.Response(500))
+    install_profile_manager(monkeypatch, MCPServerManager(upstream_transport=failing))
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), pytest.raises(HTTPException) as refused:
+        await rest_endpoints.list_server_tools_for_management(
+            server, _build_request(), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), False
+        )
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        502,
+        {
+            "error": "The MCP server did not list its tools. Something went wrong with this server. "
+            "A proxy admin can see the details."
+        },
+    )
+    assert "zqmarker" not in caplog.text
+    assert "Could not list tools of MCP server failing for management: upstream_error" in caplog.text

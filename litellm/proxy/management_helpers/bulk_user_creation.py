@@ -32,6 +32,7 @@ from litellm.proxy.auth.auth_checks import invalidate_team_member_spend_state
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    key_config_model_list_denial,
 )
 from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.common_utils.callback_config_validation import credential_reference_rejection
@@ -227,6 +228,8 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
             "Only proxy admins can create administrative users (proxy_admin, proxy_admin_viewer). "
             f"Attempted to create user with role: {item.user_role}. Your role: {user_api_key_dict.user_role}"
         )
+    if item.auto_create_key and (config_denial := key_config_model_list_denial(item.config, None, user_api_key_dict)):
+        return config_denial
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, item.metadata, None)
         validate_budget_duration(item.budget_duration)

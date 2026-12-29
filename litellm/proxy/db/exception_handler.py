@@ -6,7 +6,7 @@ from typing import Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import (
     DB_CONNECTION_ERROR_TYPES,
@@ -38,12 +38,14 @@ _CONNECTION_CAPACITY_PHRASES: Final = (
     "remaining connection slots are reserved",
 )
 _NOT_ACCEPTING_CONNECTIONS_SQLSTATE: Final = "57P03"
+_TRANSACTION_START_TIMEOUT: Final = "Unable to start a transaction in the given time."
 _NOT_ACCEPTING_CONNECTIONS_PHRASES: Final = (
     "the database system is starting up",
     "the database system is shutting down",
     "the database system is not yet accepting connections",
     "the database system is not accepting connections",
     "the database system is in recovery mode",
+    "is not currently accepting connections",
 )
 _SERVER_TERMINATED_SQLSTATES: Final = frozenset({"57P01", "57P02", "57P05"})
 _SERVER_TERMINATED_PHRASES: Final = (
@@ -159,6 +161,12 @@ def _prisma_error_code(e: Exception) -> str | None:
     return engine_code if isinstance(engine_code, str) else None
 
 
+def _is_transaction_start_timeout(e: Exception) -> bool:
+    """The query engine could not get a connection to start a transaction in time, which a database
+    that is down or out of connections causes and which clears once it is back."""
+    return _prisma_error_code(e) == "P2028" and _TRANSACTION_START_TIMEOUT in str(e)
+
+
 class PrismaDBExceptionHandler:
     """
     Class to handle DB Exceptions or Connection Errors
@@ -200,19 +208,22 @@ class PrismaDBExceptionHandler:
         Reporting decisions want the opposite breadth; use
         ``is_database_infrastructure_error`` for those.
         """
-        import prisma.engine.errors
-
         if isinstance(e, RustDatabaseFailure):
             return e.unavailable
         if isinstance(e, (*DB_CONNECTION_ERROR_TYPES, DBLookupDeadlineExceeded)):
             return True
+        if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
+            return True
+        try:
+            import prisma.engine.errors
+        except ImportError:
+            return False
+
         if isinstance(e, _exception_types(prisma.engine.errors.EngineConnectionError)):
             return True
         if PrismaDBExceptionHandler.is_database_capacity_error(e):
             return True
-        if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
-            return True
-        return isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection
+        return PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e)
 
     @staticmethod
     def is_database_infrastructure_error(e: Exception) -> bool:
@@ -230,7 +241,14 @@ class PrismaDBExceptionHandler:
         ``RecordNotFoundError``, etc.) are excluded — the DB IS reachable and
         the request itself is what failed.
         """
-        import prisma
+        if isinstance(e, DB_CONNECTION_ERROR_TYPES):
+            return True
+        if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
+            return True
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         data_layer_errors: Final = _exception_types(
             prisma.errors.DataError,
@@ -243,13 +261,7 @@ class PrismaDBExceptionHandler:
         )
         if isinstance(e, data_layer_errors):
             return False
-        if isinstance(e, DB_CONNECTION_ERROR_TYPES):
-            return True
-        if isinstance(e, _exception_types(prisma.errors.PrismaError)):
-            return True
-        if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
-            return True
-        return False
+        return isinstance(e, _exception_types(prisma.errors.PrismaError))
 
     @staticmethod
     def is_prisma_data_error(e: Exception) -> bool:
@@ -270,7 +282,10 @@ class PrismaDBExceptionHandler:
         per-row data rejection has to additionally consult
         ``is_database_service_unavailable_error`` before acting on a True here.
         """
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         return type(e) is prisma.errors.DataError
 
@@ -279,7 +294,10 @@ class PrismaDBExceptionHandler:
         """True iff Postgres refused the rows themselves: a base ``DataError``, or a raw query failing with a data
         exception (SQLSTATE class 22), integrity violation (class 23) or a value too large for an index (class 54). Systemic raw failures such as a missing
         table (42P01) or a deadlock (40P01) stay False so the batch is retried instead of dropped."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if PrismaDBExceptionHandler.is_prisma_data_error(e):
             return True
@@ -297,10 +315,15 @@ class PrismaDBExceptionHandler:
         Use this for reconnect logic — data-layer errors like UniqueViolationError
         mean the DB IS reachable, so reconnecting would be pointless.
         """
-        import prisma
-
         if isinstance(e, DB_CONNECTION_ERROR_TYPES):
             return True
+        if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
+            return True
+        try:
+            import prisma
+        except ImportError:
+            return False
+
         if isinstance(
             e,
             _exception_types(
@@ -331,20 +354,24 @@ class PrismaDBExceptionHandler:
             )
             if any(keyword in error_message for keyword in connection_keywords):
                 return True
-        if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:
-            return True
         return False
 
     @staticmethod
     def is_prisma_error(e: Exception) -> bool:
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         return isinstance(e, _exception_types(prisma.errors.PrismaError))
 
     @staticmethod
     def is_deadlock_error(e: Exception) -> bool:
         """True iff ``e`` is a Postgres deadlock (P2034 / 40P01) surfaced through prisma."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -365,7 +392,10 @@ class PrismaDBExceptionHandler:
         but full, so the failure is neither a transport error (which would tear
         the engine down and open yet more connections against it) nor a
         rejection of the rows being written."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -381,7 +411,10 @@ class PrismaDBExceptionHandler:
         """True iff Postgres refused the connection because it is starting up, shutting
         down or in crash recovery (SQLSTATE 57P03). The refusal comes before any statement
         runs, so nothing the write carried was applied."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -398,7 +431,10 @@ class PrismaDBExceptionHandler:
         so the rows are not at fault. A terminated session may have committed before it
         was cut, so only ``is_database_not_accepting_connections_error`` proves a
         non-idempotent write never applied."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
             return True
@@ -416,7 +452,10 @@ class PrismaDBExceptionHandler:
         applied and the transaction rolled back: the rows it carried are safe to
         re-send, and the pooled connection is free again rather than pinned
         behind the holder."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -428,14 +467,20 @@ class PrismaDBExceptionHandler:
     def is_transaction_expired_error(e: Exception) -> bool:
         """True iff Prisma rolled back an interactive transaction that outlived its timeout, so nothing it wrote
         was committed."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         return isinstance(e, _exception_types(prisma.errors.TransactionExpiredError))
 
     @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``statement_timeout`` (SQLSTATE 57014)."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -446,7 +491,10 @@ class PrismaDBExceptionHandler:
     @staticmethod
     def postgres_sqlstate(e: Exception) -> str | None:
         """The SQLSTATE Postgres attached to a failed statement, as prisma surfaces it, or None."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return None
 
         if not isinstance(e, _exception_types(prisma.errors.DataError)):
             return None
@@ -462,7 +510,10 @@ class PrismaDBExceptionHandler:
         """True iff ``e`` is Postgres SQLSTATE 25006 surfaced through prisma: the
         pooled session answers reads but rejects writes, so the connection is
         poisoned until the client is recreated."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -487,7 +538,10 @@ class PrismaDBExceptionHandler:
         are already classified by type/keyword above, and data-layer ones
         (the DB IS reachable) must stay 401.
         """
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -583,7 +637,7 @@ class PrismaDBExceptionHandler:
         exception chain wins, since the transport error that surfaced it is
         not what blocks recovery."""
         fault: Final = PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(e) or e
-        if not PrismaDBExceptionHandler.is_permanent_database_fault(fault):
+        if not PrismaDBExceptionHandler.is_permanent_database_fault(fault) or _is_transaction_start_timeout(fault):
             return _TRANSIENT_DB_UNAVAILABLE_MESSAGE
         return (
             "Service Unavailable, the authentication database query engine reported "
@@ -776,7 +830,7 @@ async def call_with_db_reconnect_retry(
             _DEFAULT_RECONNECT_LOCK_TIMEOUT_SECONDS,
         )
 
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "DB transport error on read; attempting reconnect-and-retry. reason=%s error=%s",
             reason,
             first_exc,
@@ -795,7 +849,7 @@ async def call_with_db_reconnect_retry(
                 lock_timeout_seconds=resolved_lock_timeout,
             )
         except Exception as reconnect_exc:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "DB reconnect attempt raised; preserving original transport error. reason=%s reconnect_error=%s",
                 reason,
                 reconnect_exc,
@@ -824,13 +878,17 @@ def db_write_never_sent(e: Exception) -> bool:
     """Whether the database could not take the write at all, because the client had no query engine to send it
     to (ClientNotConnectedError, NotConnectedError, ConnectError), it was unreachable (P1001), refusing connections
     (57P03) or full (53300, P2024), so even a non-idempotent write can be sent again."""
-    import prisma
-    import prisma.engine.errors
+    if isinstance(e, DB_RETRY_SAFE_ERROR_TYPES):
+        return True
+    try:
+        import prisma.engine.errors
+    except ImportError:
+        return False
 
     unsent_types: Final = _exception_types(
         prisma.errors.ClientNotConnectedError, prisma.engine.errors.NotConnectedError
     )
-    if isinstance(e, (*DB_RETRY_SAFE_ERROR_TYPES, *unsent_types)):
+    if isinstance(e, unsent_types):
         return True
     if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
         return True

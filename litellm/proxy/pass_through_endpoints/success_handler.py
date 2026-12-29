@@ -17,6 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    JWT_SESSION_KEY_PREFIX,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -222,7 +223,7 @@ async def proxy_creator_logging_wiring(
     from .pass_through_endpoints import resolve_team_callback_wiring
 
     key_hash: Final = context.metadata.get("user_api_key")
-    if not isinstance(key_hash, str):
+    if not isinstance(key_hash, str) or key_hash.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
         return None
     try:
         creator_key: Final = await asyncio.wait_for(
@@ -975,7 +976,7 @@ class PassThroughEndpointLogging:
             )
             standard_logging_response_object = transcribe_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = transcribe_handler_result["kwargs"]  # rebind-ok: elif-chain contract
-        elif custom_llm_provider in ("eu_jev", "laya", "bespoke") or self.is_openrouter_decisions_route(
+        elif custom_llm_provider in ("eu_jev", "laya", "bespoke") or self.is_openrouter_typesafe_route(
             url_route, custom_llm_provider
         ):
             from .llm_provider_handlers.typesafe_passthrough_logging_handler import (
@@ -1300,9 +1301,11 @@ class PassThroughEndpointLogging:
             return True
         if any(resource in url_route for resource in self.TRACKED_VERTEX_RESOURCE_ROUTES):
             return True
-        return bool(
-            DISCOVERY_RANK_URL.match(url_route)
-        ) or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        return (
+            bool(DISCOVERY_RANK_URL.match(url_route))
+            or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+            or VertexPassthroughLoggingHandler.is_vertex_decisions_route(url_route)
+        )
 
     def is_anthropic_route(self, url_route: str):
         for route in self.TRACKED_ANTHROPIC_ROUTES:
@@ -1331,8 +1334,10 @@ class PassThroughEndpointLogging:
     def is_transcribe_route(self, custom_llm_provider: str | None) -> bool:
         return custom_llm_provider == TRANSCRIBE_CUSTOM_LLM_PROVIDER
 
-    def is_openrouter_decisions_route(self, url_route: str, custom_llm_provider: str | None) -> bool:
-        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith("/alpha/decisions")
+    def is_openrouter_typesafe_route(self, url_route: str, custom_llm_provider: str | None) -> bool:
+        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith(
+            ("/alpha/decisions", "/alpha/extractions")
+        )
 
     def is_langfuse_route(self, url_route: str):
         parsed_url: Final = urlparse(url_route)

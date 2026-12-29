@@ -482,17 +482,30 @@ def test_restore_keeps_requests_recorded_while_the_failed_write_was_in_flight():
 class FakeRedis:
     def __init__(self) -> None:
         self.lists: dict[str, list[str]] = {}
+        self.ttls: dict[str, int | None] = {}
 
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         self.lists.setdefault(key, []).extend(values)
         return len(self.lists[key])
 
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         queue = self.lists.get(key, [])
         if not queue:
-            return None
+            return []
         popped, self.lists[key] = queue[:count], queue[count:]
         return popped
+
+    async def push_trimmed(self, key: str, values: tuple[str, ...], max_len: int, ttl: int = 0) -> int:
+        pushed_len = await self.push(key, list(values))
+        if max_len > 0:
+            del self.lists[key][:-max_len]
+        if ttl > 0:
+            self.ttls[key] = ttl
+        return pushed_len
+
+    async def lengths(self, keys: tuple[str, ...]) -> tuple[int, ...]:
+        self.llen_calls = getattr(self, "llen_calls", 0) + 1
+        return tuple(len(self.lists.get(key, ())) for key in keys)
 
 
 class FakePodLock:
@@ -533,7 +546,7 @@ class FakeLeasePodLock:
 
 def _buffer(redis: FakeRedis, *, leader: bool) -> tuple[GatewayRequestRedisBuffer, FakePodLock]:
     lock = FakePodLock(leader=leader)
-    return GatewayRequestRedisBuffer(redis_cache=redis, pod_lock_manager=lock), lock  # pyright: ignore[reportArgumentType]  # duck-typed fakes
+    return GatewayRequestRedisBuffer(buffer=redis, pod_lock_manager=lock), lock  # pyright: ignore[reportArgumentType]  # duck-typed fakes
 
 
 def test_non_leader_workers_push_to_redis_and_never_touch_the_database():
@@ -611,7 +624,7 @@ def test_leader_keeps_the_lease_so_staggered_pods_cost_one_statement_per_interva
     client = FakePrismaClient()
     lease = FakeLease()
     pods = tuple(
-        GatewayRequestRedisBuffer(redis_cache=redis, pod_lock_manager=FakeLeasePodLock(lease, f"pod-{i}"))  # pyright: ignore[reportArgumentType]  # duck-typed fakes
+        GatewayRequestRedisBuffer(buffer=redis, pod_lock_manager=FakeLeasePodLock(lease, f"pod-{i}"))  # pyright: ignore[reportArgumentType]  # duck-typed fakes
         for i in range(4)
     )
 
@@ -678,33 +691,33 @@ def test_leader_requeues_to_redis_when_the_database_commit_fails():
 
 
 class ExplodingRedis(FakeRedis):
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         raise RuntimeError("redis gone")
 
 
 class UnreadableRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         raise RuntimeError("redis gone mid-flush")
 
 
 class LegacyKeyReadFailureRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         if key == REDIS_GATEWAY_REQUESTS_BUFFER_KEY:
             raise RuntimeError("legacy redis key unreadable")
-        return await super().async_lpop(key, count)
+        return await super().pop(key, count)
 
 
 class FailureAfterFullV2BatchRedis(FakeRedis):
-    async def async_lpop(self, key: str, count: int) -> list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         if key == REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2 and not self.lists.get(key):
             raise RuntimeError("redis read failed after full batch")
-        return await super().async_lpop(key, count)
+        return await super().pop(key, count)
 
 
 class UnwritableRedis(FakeRedis):
     """Pops succeed, pushes fail: a Redis that went read-only between the leader's pop and its re-queue."""
 
-    async def async_rpush(self, key: str, values: list[str]) -> int:
+    async def push(self, key: str, values: list[str]) -> int:
         raise RuntimeError("redis read-only")
 
 
@@ -831,3 +844,71 @@ async def test_a_gateway_request_flush_renders_a_postgres_upsert_span(
     await commit_gateway_requests_to_db(prisma_client=prisma, snapshot=snapshot)
 
     assert await postgres_span_names() == ("postgres.upsert LiteLLM_DailyGatewayRequests",)
+
+
+def test_gateway_request_buffer_caps_expires_and_warns_on_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.db import gateway_request_tracking as mod
+
+    monkeypatch.setattr(mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
+    monkeypatch.setattr(mod, "REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 3600)
+
+    redis: Final = FakeRedis()
+    buffer, _ = _buffer(redis, leader=False)
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        for status_code in (200, 429, 500):
+            acc = _accumulator()
+            _record(acc, status_code)
+            asyncio.run(buffer.push(acc.drain()))
+
+    entries = redis.lists[REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2]
+    assert len(entries) == 2
+    assert redis.ttls[REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2] == 3600
+    assert [json.loads(entry)[0][3] for entry in entries] == [429, 500]
+    assert any(
+        REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2 in record.message and "dropped 1 oldest" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_request_buffer_clears_gauge_on_drain_and_idle_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db import gateway_request_tracking as mod
+
+    emitted: list[int] = []
+
+    async def _capture_hook(**kwargs: object) -> None:
+        meta = kwargs.get("event_metadata")
+        if isinstance(meta, dict) and "gauge_value" in meta:
+            emitted.append(int(meta["gauge_value"]))
+
+    monkeypatch.setattr(mod.service_logger_obj, "async_service_success_hook", _capture_hook)
+
+    redis = FakeRedis()
+    worker, _ = _buffer(redis, leader=False)
+    leader, _ = _buffer(redis, leader=True)
+
+    acc = _accumulator()
+    _record(acc, 200)
+    await worker.push(acc.drain())
+    await asyncio.sleep(0)
+    assert emitted == [1]
+
+    await leader.pop()
+    await asyncio.sleep(0)
+    assert emitted == [1, 0]
+
+    # Non-leader idle tick refreshes from Redis once, sees 0, and stops polling while idle
+    await worker.push({})
+    await asyncio.sleep(0)
+    assert emitted == [1, 0, 0]
+    assert getattr(redis, "llen_calls", 0) == 1
+
+    await worker.push({})
+    await asyncio.sleep(0)
+    assert getattr(redis, "llen_calls", 0) == 1

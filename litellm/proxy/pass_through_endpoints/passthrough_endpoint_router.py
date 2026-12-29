@@ -9,9 +9,6 @@ from fastapi import HTTPException
 
 import litellm
 from litellm._logging import verbose_router_logger
-from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
-    LiteLLM_ManagedVectorStore,
-)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -307,10 +304,6 @@ class PassthroughEndpointRouter:
             _get_str_value(credential_values, "api_base") or litellm_params.get("api_base"),
         )
 
-    def get_vertex_credentials_from_router_deployments(self, model: str | None) -> VertexPassThroughCredentials | None:
-        found: Final = self.get_vertex_deployment_from_router(model)
-        return found[1] if found is not None else None
-
     def get_vertex_deployment_from_router(
         self, model: str | None
     ) -> tuple[DeploymentTypedDict, VertexPassThroughCredentials] | None:
@@ -462,19 +455,6 @@ class PassthroughEndpointRouter:
         if project_id is None or location is None:
             return None
         return f"{project_id}-{location}"
-
-    def get_vector_store_credentials(self, vector_store_id: str) -> LiteLLM_ManagedVectorStore | None:
-        """
-        Get the vector store credentials for the given vector store id
-        """
-        if litellm.vector_store_registry is None:
-            return None
-        vector_store_to_run: Final[LiteLLM_ManagedVectorStore | None] = (
-            litellm.vector_store_registry.get_litellm_managed_vector_store_from_registry(
-                vector_store_id=vector_store_id
-            )
-        )
-        return vector_store_to_run
 
     def get_vertex_credentials(
         self, project_id: str | None, location: str | None

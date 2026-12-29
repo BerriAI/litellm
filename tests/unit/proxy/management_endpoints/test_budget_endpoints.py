@@ -112,6 +112,8 @@ def client_and_mocks(monkeypatch):
     async def transaction_query(query: str, *args: object) -> object:
         if query.startswith("SELECT budget_limits"):
             return [{"budget_limits": None}]
+        if query.startswith('UPDATE "LiteLLM_TeamTable"'):
+            return []
         return await mock_prisma.db.query_raw(query, *args)
 
     transaction.query_raw = AsyncMock(side_effect=transaction_query)
@@ -840,6 +842,28 @@ async def test_update_budget_serializes_model_max_budget_for_prisma(
     }
 
 
+@pytest.mark.parametrize(
+    "field,cleared", [("model_max_budget", {}), ("model_tpm_limit", None), ("model_rpm_limit", None)]
+)
+def test_update_budget_clears_a_per_model_field_sent_as_null(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock], field: str, cleared: object
+) -> None:
+    from prisma import models
+    from prisma.builder import QueryBuilder
+
+    client, _, table = client_and_mocks
+
+    resp: Final = client.post("/budget/update", json={"budget_id": "budget_per_model", field: None})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()[field] == cleared
+    query: Final = QueryBuilder(
+        method="update", model=models.LiteLLM_BudgetTable,
+        arguments=table.update.call_args.kwargs, root_selection=["budget_id"],
+    ).build_query()
+    assert f"{field}: {json.dumps(json.dumps(cleared))}" in query
+
+
 @pytest.fixture
 def admin_client(client_and_mocks):
     client, mock_prisma, mock_table = client_and_mocks
@@ -911,6 +935,34 @@ async def test_delete_budget_deletes_budget_no_customer_organization_uses(admin_
         else _budget_record({"budget_id": "tpl-1"}).model_dump(mode="json", exclude={"rollover_max_budget"})
     )
     mock_table.delete_many.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_budget_evicts_cached_teams_it_unlinked(
+    admin_client: tuple[TestClient, MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, mock_prisma, _ = admin_client
+    mock_prisma.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
+        return_value=[{"team_id": "unlinked", "team_alias": "unlinked-alias"}, {"team_id": "no-alias", "team_alias": None}]
+    )
+    cache: Final = UserApiKeyCache()
+    unlinked_key: Final = AuthObject.team("unlinked")
+    alias_key: Final = AuthObject.team_alias("unlinked-alias")
+    other_key: Final = AuthObject.team("other")
+    default_budget_key: Final = AuthObject.team_member_default_budget("tpl-1")
+    cache.set_cache(unlinked_key, {"stale": True}, local_only=True)
+    cache.set_cache(alias_key, {"stale": True}, local_only=True)
+    cache.set_cache(other_key, {"kept": True}, local_only=True)
+    cache.set_cache(default_budget_key, {"stale": True}, local_only=True)
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+
+    resp: Final = client.post("/budget/delete", json={"id": "tpl-1"})
+
+    assert resp.status_code == 200, resp.text
+    assert cache.get_cache(unlinked_key, local_only=True) is None
+    assert cache.get_cache(alias_key, local_only=True) is None
+    assert cache.get_cache(default_budget_key, local_only=True) is None
+    assert cache.get_cache(other_key, local_only=True) == {"kept": True}
 
 
 @pytest.mark.asyncio
