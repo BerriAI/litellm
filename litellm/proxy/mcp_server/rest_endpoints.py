@@ -361,6 +361,13 @@ if MCP_AVAILABLE:
             request_path=request.scope.get("_original_path") or request.url.path,
         )
 
+    def _reject_non_object_tool_arguments(tool_arguments: object) -> None:
+        if tool_arguments and not isinstance(tool_arguments, dict):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "invalid_parameter", "message": "arguments must be an object"},
+            )
+
     async def _handle_virtual_mcp_tool(
         request: Request,
         data: dict[str, Any],
@@ -390,6 +397,7 @@ if MCP_AVAILABLE:
                 status_code=403,
                 detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
             )
+        _reject_non_object_tool_arguments(data.get("arguments"))
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
         if tool_name == AGENT_SEARCH_TOOL_NAME:
             return await handle_agent_search(
@@ -1408,6 +1416,7 @@ if MCP_AVAILABLE:
             if target_server is not None and target_server.auth_type in _CLIENT_FORWARDED_TOKEN_AUTH_TYPES
             else None
         )
+        _reject_non_object_tool_arguments(tool_arguments)
         tool_start_time: Final = datetime.now()
         executed: Final = await execute_mcp_tool(
             name=tool_name,
@@ -1464,15 +1473,6 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
-    def _object_tool_arguments(data: Mapping[str, object]) -> Mapping[str, object]:
-        tool_arguments: Final[object] = data.get("arguments") or {}
-        if not is_str_keyed_dict(tool_arguments):
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "invalid_parameter", "message": "arguments must be an object"},
-            )
-        return tool_arguments
-
     @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)], response_model=None)
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
@@ -1502,7 +1502,7 @@ if MCP_AVAILABLE:
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
             data = decoded_body if is_str_keyed_dict(decoded_body) else {**unpackable_mapping(decoded_body)}
-            tool_arguments: Final = _object_tool_arguments(data)
+            tool_arguments: Final[object] = data.get("arguments") or {}
 
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 

@@ -5304,6 +5304,50 @@ async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_t
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("body", "status_code", "error"),
+    [
+        ({"name": "mcp_tool_search"}, 403, "forbidden"),
+        ({"name": "mcp_tool_call"}, 403, "forbidden"),
+        ({"name": "tickets-add", "server_id": "unknown"}, 404, "server_not_found"),
+        ({"name": "tickets-add"}, 400, "missing_parameter"),
+        ({"server_id": "tickets"}, 400, "missing_parameter"),
+    ],
+)
+async def test_a_call_refused_for_another_reason_keeps_that_error_when_arguments_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], status_code: int, error: str
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {**body, "arguments": [1]})
+    )
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (status_code, error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_call_rejected_for_non_object_arguments_is_still_recorded_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    await _rest(
+        stored_caller_granted(None),
+        ("POST", "/mcp-rest/tools/call", None, {"server_id": "tickets", "name": "tickets-add", "arguments": [1]}),
+    )
+
+    failure_hook.assert_awaited_once()
+    assert failure_hook.await_args.kwargs["original_exception"].status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
 @pytest.mark.parametrize("arguments", [{}, {"arguments": None}, {"arguments": []}, {"arguments": 0}, {"arguments": ""}])
 async def test_omitted_or_empty_tool_arguments_still_run_the_tool(
     monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
