@@ -1786,6 +1786,7 @@ def run_server(
 
     args: Final = locals()
     try:
+        from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (
             KeyManagementSettings,
             ProxyConfig,
@@ -1887,6 +1888,7 @@ def run_server(
             DatabaseURLSettings.from_env().apply_writer_url_to_env()
 
         _decrypt_kms_env_vars(dependencies.decrypt_env)
+        record_forwarded_allow_ips_at_server_start()
         litellm_settings = None
         env_config_file: Final = os.environ.get("CONFIG_FILE_PATH")
         if (

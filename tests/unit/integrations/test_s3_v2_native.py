@@ -2115,6 +2115,52 @@ async def test_an_orgs_logs_leave_out_the_answer_when_every_proxy_wide_one_does(
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_prefix", "org_prefix", "written_under"),
+    [
+        ({}, {}, ""),
+        ({"s3_path": "proxy"}, {}, "proxy/"),
+        ({"s3_path": "proxy"}, {"s3_path": "org"}, "org/"),
+    ],
+    ids=["no prefix", "the proxy's prefix", "its own prefix"],
+)
+async def test_an_orgs_history_key_is_the_object_its_log_is_in_next_to_an_operators_own_logger(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_prefix: Mapping[str, str],
+    org_prefix: Mapping[str, str],
+    written_under: str,
+) -> None:
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, proxy_prefix))
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "callbacks", [S3Logger(_params(bucket.url, {"s3_path": "operators-own"}))])
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+
+    await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hi there",
+        success_callback=["s3_v2"],
+        litellm_trusted_callback_vars={"s3_bucket_name": "org-bucket", **org_prefix},
+    )
+
+    async def log_written() -> None:
+        while not bucket.puts():
+            await asyncio.sleep(0.01)
+            await GLOBAL_LOGGING_WORKER.flush()
+            for logger in litellm_logging._in_memory_loggers:
+                await logger.flush_queue()
+
+    await asyncio.wait_for(log_written(), timeout=20)
+    (put,) = bucket.puts()
+    history_key: Final = json.loads(put.body)["metadata"]["cold_storage_object_key"]
+    assert put.path == f"/org-bucket/{history_key}"
+    assert re.fullmatch(rf"{written_under}\d{{4}}-\d{{2}}-\d{{2}}/time-[^/]+\.json", history_key), history_key
+
+
 class _OwnInit(S3Logger):
     def __init__(self) -> None:
         return
