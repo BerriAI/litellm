@@ -21813,6 +21813,7 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
 
 
+_ANSWERED_CHAT_RESPONSE: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=1, total_tokens=1))
 _REFUSED_CHAT_RESPONSE: Final = ModelResponse(
     model="claude-haiku-5-5",
     choices=[{"index": 0, "finish_reason": "content_filter", "message": {"role": "assistant", "content": ""}}],
@@ -21930,10 +21931,19 @@ async def test_a_refused_stream_log_keeps_its_redaction_when_a_fallback_reuses_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call_type", "chunks"), (("acompletion", 5), ("anthropic_messages", 0)))
-@pytest.mark.parametrize("redacted", (True, False))
-async def test_a_stream_log_without_a_refusal_shares_live_state_with_its_callbacks(
-    monkeypatch: pytest.MonkeyPatch, redacted: bool, call_type: str, chunks: int
+@pytest.mark.parametrize(
+    ("call_type", "chunks", "response", "redacted"),
+    (
+        pytest.param("acompletion", 5, _ANSWERED_CHAT_RESPONSE, True, id="chat-redacted"),
+        pytest.param("acompletion", 5, _ANSWERED_CHAT_RESPONSE, False, id="chat-unredacted"),
+        pytest.param("acompletion", 0, _REFUSED_CHAT_RESPONSE, True, id="chat-refused-redacted"),
+        pytest.param("anthropic_messages", 0, _ANSWERED_CHAT_RESPONSE, True, id="messages-redacted"),
+        pytest.param("anthropic_messages", 0, _ANSWERED_CHAT_RESPONSE, False, id="messages-unredacted"),
+        pytest.param("anthropic_messages", 0, _REFUSED_CHAT_RESPONSE, False, id="messages-refused-unredacted"),
+    ),
+)
+async def test_a_stream_log_no_fallback_can_change_shares_live_state_with_its_callbacks(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, chunks: int, response: ModelResponse, redacted: bool
 ) -> None:
     seen: Final[queue.SimpleQueue[object]] = queue.SimpleQueue()
 
@@ -21974,10 +21984,6 @@ async def test_a_stream_log_without_a_refusal_shares_live_state_with_its_callbac
             for _ in range(chunks)
         )
     )
-    await logging_obj.async_success_handler(
-        result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=1, total_tokens=1)),
-        start_time=now,
-        end_time=now,
-    )
+    await logging_obj.async_success_handler(result=response.model_copy(deep=True), start_time=now, end_time=now)
 
     assert seen.get_nowait() == (chunks, "late")
