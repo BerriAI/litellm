@@ -13,7 +13,7 @@ from integration.translation.chat_completions.params.harness import (
     Rejected,
     assert_param_contract,
 )
-from integration.translation.chat_completions.params.table import CHAT_COMPLETIONS_PARAMS
+from integration.translation.chat_completions.params.param_values import CHAT_COMPLETIONS_PARAMS
 from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS, OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
 
 STREAMING_PARAMS: Final = frozenset({"stream", "stream_options"})

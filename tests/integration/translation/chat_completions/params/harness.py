@@ -5,7 +5,7 @@ from typing import Final
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
-from integration.translation.chat_completions.params.table import CHAT_COMPLETIONS_PARAMS
+from integration.translation.chat_completions.params.param_values import CHAT_COMPLETIONS_PARAMS
 from integration.translation.runner import assert_translation
 from pydantic import JsonValue
 
