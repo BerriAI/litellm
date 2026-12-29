@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Final, cast
+from typing import Final, cast  # noqa: TID251  # narrows the untyped optional_params dict for its pops
 
 import httpx
 

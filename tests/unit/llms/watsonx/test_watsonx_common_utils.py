@@ -9,6 +9,7 @@ import respx
 
 import litellm
 from litellm.llms.watsonx.common_utils import generate_iam_token, iam_token_cache
+from litellm.types.utils import CredentialItem
 
 
 class TestGenerateIAMToken:
@@ -449,6 +450,17 @@ def test_a_url_param_that_names_no_endpoint_is_ignored(
 _HOST_BASE: Final = {"api_base": "https://wx.example"}
 _CALLER_KEY: Final = {"api_key": "caller-apikey"}
 _CALLER_KEY_AND_BASE: Final = {"api_key": "caller-apikey", "api_base": "https://caller.example"}
+_STORED_TOKEN: Final = {"litellm_credential_name": "wx-stored-token"}
+_STORED_CREDENTIALS: Final = (
+    CredentialItem(
+        credential_name="wx-stored-token", credential_values={"token": "deploy-stored-token"}, credential_info={}
+    ),
+    CredentialItem(
+        credential_name="wx-stored-credentials",
+        credential_values={"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-stored-token"}},
+        credential_info={},
+    ),
+)
 
 
 @pytest.mark.respx(assert_all_called=False)
@@ -496,6 +508,21 @@ _CALLER_KEY_AND_BASE: Final = {"api_key": "caller-apikey", "api_base": "https://
             "wx.example",
             "Bearer iam-for-deploy-apikey",
         ),
+        ({**_HOST_BASE, **_STORED_TOKEN}, _CALLER_KEY, "wx.example", "Bearer iam-for-caller-apikey"),
+        ({**_HOST_BASE, **_STORED_TOKEN}, _CALLER_KEY_AND_BASE, "caller.example", "Bearer iam-for-caller-apikey"),
+        (
+            {**_HOST_BASE, **_STORED_TOKEN},
+            {"watsonx_credentials": {"url": "https://caller.example", "apikey": "caller-apikey"}},
+            "caller.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        (
+            {"litellm_credential_name": "wx-stored-credentials"},
+            _CALLER_KEY,
+            "wx.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        ({**_HOST_BASE, **_STORED_TOKEN}, {}, "wx.example", "Bearer deploy-stored-token"),
     ),
     ids=(
         "caller key over deployment token",
@@ -508,6 +535,11 @@ _CALLER_KEY_AND_BASE: Final = {"api_key": "caller-apikey", "api_base": "https://
         "deployment token without caller credentials",
         "deployment zen key without caller credentials",
         "deployment watsonx_credentials without caller credentials",
+        "caller key over stored credential token",
+        "caller endpoint never gets the stored credential token",
+        "caller watsonx_credentials endpoint never gets the stored credential token",
+        "caller key over stored watsonx_credentials, stored endpoint kept",
+        "stored credential token without caller credentials",
     ),
 )
 def test_a_callers_credential_replaces_the_deployments_through_the_router(
@@ -521,6 +553,7 @@ def test_a_callers_credential_replaces_the_deployments_through_the_router(
 ):
     _use_watsonx_env(monkeypatch, {})
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", list(_STORED_CREDENTIALS))
     respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
     routes: Final = {host: _watsonx_routes(respx_mock, host) for host in ("wx.example", "caller.example")}
     model: Final = {
