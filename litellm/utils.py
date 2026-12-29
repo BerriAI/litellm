@@ -2714,6 +2714,10 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
     "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
     "Run `pip install tenacity` to enable them."
 )
+_ASYNC_RETRIES_NEED_TENACITY: Final = (
+    "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this async call. "
+    "Run `pip install tenacity` to enable them."
+)
 
 
 def client(original_function):
@@ -3338,7 +3342,9 @@ def client(original_function):
                 )
                 and isinstance(e, (openai.APIError, openai.APITimeoutError, openai.APIConnectionError))
             )
-            if acompletion_retried:
+            if acompletion_retried and importlib.util.find_spec("tenacity") is None:
+                verbose_logger.warning(_ASYNC_RETRIES_NEED_TENACITY)
+            elif acompletion_retried:
                 kwargs["num_retries"] = num_retries
                 _restore_correlation_context_if_supported(logging_obj)
                 if logging_obj and not _is_litellm_internal_call:
@@ -3361,7 +3367,7 @@ def client(original_function):
                             _RETRY_ATTEMPT_KWARG: _RETRY_ATTEMPT_MARKER,
                         },
                     )
-                except openai.APIError as retry_err:
+                except Exception as retry_err:
                     _add_retry_context(retry_err, kwargs)
                     if logging_obj and not _is_litellm_internal_call and not is_resent_failure(retry_err):
                         await _end_async_wrapper_failure(
@@ -3373,10 +3379,6 @@ def client(original_function):
                             log_failure=True,
                         )
                     raise
-                except Exception as retry_unavailable:
-                    if is_resent_failure(retry_unavailable):
-                        raise
-                    verbose_logger.debug("acompletion retries did not run: %s", retry_unavailable)
                 else:
                     return result
 

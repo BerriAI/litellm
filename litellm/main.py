@@ -5999,7 +5999,7 @@ def _compute_retry_wait(
     retry_strategy: str,
 ) -> float:
     headers: Final[httpx.Headers | None] = _get_response_headers(exc) if isinstance(exc, Exception) else None
-    if retry_strategy == "exponential_backoff_retry":
+    if retry_strategy == "exponential_backoff_retry" or isinstance(exc, openai.RateLimitError):
         return float(
             calculate_retry_after(
                 remaining_retries=max(0, num_retries - retries_sent),

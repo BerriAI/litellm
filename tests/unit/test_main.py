@@ -16416,6 +16416,24 @@ async def test_completion_num_retries_waits_for_provider_retry_after(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(("status_code", "backs_off"), [(429, True), (500, False)], ids=["429", "500"])
+async def test_constant_retry_backs_off_on_a_429_that_sends_no_retry_after(
+    retry_upstream: respx.MockRouter, sync_mode: bool, status_code: int, backs_off: bool
+):
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(
+        side_effect=[_provider_error(status_code), httpx.Response(200, json=_ANTHROPIC.ok_body)]
+    )
+
+    with patch("time.sleep") as sync_sleep, patch("asyncio.sleep", new_callable=AsyncMock) as async_sleep:
+        await _completion_with_retries_kwargs(sync_mode, _ANTHROPIC, num_retries=1, retry_strategy="constant_retry")
+
+    waits: Final = [call.args[0] for call in (*sync_sleep.call_args_list, *async_sleep.call_args_list) if call.args[0]]
+    assert route.call_count == 2
+    assert len(waits) == (1 if backs_off else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
 async def test_completion_num_retries_still_retries_when_the_caller_sends_an_initial_exception_key(
     retry_upstream: respx.MockRouter, sync_mode: bool
 ):
@@ -16766,6 +16784,40 @@ async def test_async_completion_retried_twice_logs_only_the_outcome_the_caller_g
     assert tuple(recorder.outcomes) == expected_outcomes
 
 
+class _RefusesRetriedAttempts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts: list[object] = []  # mutable-ok: test recorder of deployment hook calls
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: object
+    ) -> dict[str, object] | None:
+        self.attempts.append(call_type)
+        if len(self.attempts) > 1:
+            raise ValueError("a deployment hook refused the retry")
+        return None
+
+
+@pytest.mark.asyncio
+async def test_async_retry_raises_and_logs_the_error_a_retried_attempt_raised(
+    retry_upstream: respx.MockRouter,
+    logging_futures: queue.SimpleQueue[Future[object]],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    refuser: Final = _RefusesRetriedAttempts()
+    recorder: Final = _OutcomeRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [refuser, recorder])
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(return_value=_provider_error(429, {"retry-after": "1"}))
+
+    with patch("asyncio.sleep", new_callable=AsyncMock), pytest.raises(ValueError, match="refused the retry"):
+        await _completion_with_retries_kwargs(False, _ANTHROPIC, num_retries=2)
+    await _finish_logging(logging_futures)
+
+    assert route.call_count == 1
+    assert len(refuser.attempts) == 2
+    assert tuple(recorder.outcomes) == ("failure:ValueError",)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("retry_policy", "policy_error"),
@@ -17032,7 +17084,7 @@ async def test_global_num_retries_is_spent_the_same_way_by_sync_and_async_calls(
 
 @pytest.mark.asyncio
 async def test_acompletion_keeps_provider_error_when_tenacity_is_missing(
-    retry_upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    retry_upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     import sys
 
@@ -17041,10 +17093,14 @@ async def test_acompletion_keeps_provider_error_when_tenacity_is_missing(
         return_value=_provider_error(429, {"retry-after": "7"})
     )
 
-    with pytest.raises(litellm.RateLimitError):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(litellm.RateLimitError):
         await _completion_with_retries_kwargs(False, _RESPONSES_BRIDGE, num_retries=1)
 
     assert route.call_count == 1
+    assert [r.getMessage() for r in caplog.records if "pip install tenacity" in r.getMessage()] == [
+        "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this async call. "
+        "Run `pip install tenacity` to enable them."
+    ]
 
 
 class _WatchedReservation(dict[str, object]):
