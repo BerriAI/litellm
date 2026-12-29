@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1420,6 +1421,50 @@ async def test_expanded_scope_shows_every_group_of_config_deployments_that_diffe
 
     assert _membership(listing.access_groups) == [("twin-a", ["twin"], 1, False), ("twin-b", ["twin"], 1, False)]
     assert lookups == listing.access_groups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_info",
+    [{"id": "other-id"}, {"id": "other-id", "access_groups": [2024]}],
+    ids=["no-access-groups", "label-is-not-text"],
+)
+async def test_expanded_list_shows_the_text_groups_next_to_a_config_model_without_one(model_info):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import list_access_groups
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/test"}, "model_info": info}
+            for name, info in (
+                ("other-model", model_info),
+                ("grouped-model", {"id": "grouped-id", "access_groups": ["text-group"]}),
+            )
+        ]
+    )
+    with _proxy(_FakePrismaClient([], deployments=[]), router):
+        listing: Final = await list_access_groups(user_api_key_dict=_admin(), scope="expand")
+
+    assert _membership(listing.access_groups) == [("text-group", ["grouped-model"], 1, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_without_an_admin_role_also_gets_a_400_for_an_unknown_scope():
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    with _proxy_with_config_membership():
+        with pytest.raises(HTTPException) as listed:
+            await list_access_groups(user_api_key_dict=caller, scope="all")
+        with pytest.raises(HTTPException) as looked_up:
+            await get_access_group_info(access_group="mixed", user_api_key_dict=caller, scope="all")
+
+    assert [raised.value.status_code for raised in (listed, looked_up)] == [400, 400]
 
 
 @pytest.mark.asyncio
