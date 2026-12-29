@@ -26,7 +26,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import S3VectorsConfig from "./S3VectorsConfig";
-import { asText, mapCreateVectorStoreIngestArgs, validateCreateVectorStoreInput } from "./create-vector-store-form/mapper";
+import {
+  asText,
+  mapCreateVectorStoreIngestArgs,
+  validateCreateVectorStoreInput,
+} from "./create-vector-store-form/mapper";
 import {
   createVectorStoreSchema,
   defaultCreateVectorStoreValues,

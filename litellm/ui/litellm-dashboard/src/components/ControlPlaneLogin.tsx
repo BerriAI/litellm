@@ -53,7 +53,13 @@ export function ControlPlaneLogin({
             </label>
             <label className="grid gap-1 text-sm font-medium">
               {t("login.form.password.label")}
-              <Input {...form.register("password")} type="password" className="h-10" autoComplete="current-password" required />
+              <Input
+                {...form.register("password")}
+                type="password"
+                className="h-10"
+                autoComplete="current-password"
+                required
+              />
             </label>
             <ErrorNotice
               error={error ?? (expired ? new Error("Your control plane session expired. Sign in again.") : undefined)}
