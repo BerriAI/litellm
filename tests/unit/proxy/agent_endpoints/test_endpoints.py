@@ -1908,6 +1908,33 @@ async def test_make_agents_public_applies_the_modal_change_to_the_config_file_wi
     assert litellm.public_agent_groups == ["agent-1", "agent-2"]
 
 
+@pytest.mark.asyncio
+async def test_make_agent_public_publishes_an_agent_the_read_replica_has_not_seen_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+
+    rows, _ = _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
+    just_created: Final = _stored_agent_row({"agent_id": "agent-just-created", "agent_name": "Just Created"})
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        ReplicaPrisma(
+            rows,
+            tables={"litellm_agentstable": SimpleNamespace(find_unique=AsyncMock(return_value=None))},
+            writer_tables={"litellm_agentstable": _AgentPersistence(just_created)},
+        ),
+    )
+
+    response: Final = await agent_endpoints.make_agent_public(
+        agent_id="agent-just-created", user_api_key_dict=_PROXY_ADMIN
+    )
+
+    assert response["public_agent_groups"] == ["agent-1", "agent-just-created"]
+    assert rows.stored("litellm_settings")["public_agent_groups"] == ["agent-1", "agent-just-created"]
+
+
 @pytest.mark.parametrize(
     "enabled, claim_field, expected", [(True, "azp", True), (False, "azp", False), (True, None, False)]
 )

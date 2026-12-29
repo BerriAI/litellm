@@ -1349,7 +1349,7 @@ async def make_agent_public(
         agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
         if agent is None:
             # check if agent exists in DB
-            agent = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
+            agent = await agents_table(prisma_client, use_writer=True).find_unique(where={"agent_id": agent_id})
             if agent is not None:
                 agent = AgentResponse(**agent.model_dump())
 

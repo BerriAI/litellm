@@ -169,20 +169,29 @@ class FirstSaveHangs:
             yield transaction
 
 
-class _TransactionThatExpiresWaitingForTheLock:
+class _TransactionThatExpiresWaitingForHeldLocks:
+    def __init__(self, transaction: SectionLockedTransaction, held: frozenset[str]) -> None:
+        self.litellm_config: Final = transaction.litellm_config
+        self._transaction: Final = transaction
+        self._held: Final = held
+
     async def query_raw(self, query: str, section_name: str) -> list[dict[str, int]]:
         from prisma.errors import TransactionExpiredError
 
-        raise TransactionExpiredError("Transaction already closed: the timeout for this transaction was 5000 ms")
+        if section_name in self._held:
+            raise TransactionExpiredError("Transaction already closed: the timeout for this transaction was 5000 ms")
+        return await self._transaction.query_raw(query, section_name)
 
 
 class SectionLockHeldByAnotherProxy:
-    def __init__(self, rows: ConfigRows) -> None:
+    def __init__(self, rows: ConfigRows, held: frozenset[str] = frozenset({"litellm_settings"})) -> None:
         self._replica: Final = ReplicaPrisma(rows)
+        self._held: Final = held
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._replica, name)
 
     @contextlib.asynccontextmanager
-    async def tx(self) -> AsyncIterator[_TransactionThatExpiresWaitingForTheLock]:
-        yield _TransactionThatExpiresWaitingForTheLock()
+    async def tx(self) -> AsyncIterator[_TransactionThatExpiresWaitingForHeldLocks]:
+        async with self._replica.tx() as transaction:
+            yield _TransactionThatExpiresWaitingForHeldLocks(transaction, self._held)

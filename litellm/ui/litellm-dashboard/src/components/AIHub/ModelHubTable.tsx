@@ -105,6 +105,13 @@ function HubEmptyState({ title, body }: { title: string; body: string }) {
   );
 }
 
+const toAgentHubRows = (agents: any[]): AgentHubData[] =>
+  agents.map((agent) => ({
+    agent_id: agent.agent_id,
+    ...agent.agent_card_params,
+    is_public: agent.litellm_params.is_public,
+  }));
+
 const ModelHubTable: React.FC<ModelHubTableProps> = ({
   accessToken,
   publicPage,
@@ -237,13 +244,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
       try {
         setAgentLoading(true);
         const response = await getAgentsList(accessToken);
-        let agents = response.agents;
-        let agent_card_list = agents.map((agent: any) => ({
-          agent_id: agent.agent_id,
-          ...agent.agent_card_params,
-          is_public: agent.litellm_params.is_public,
-        }));
-        setAgentHubData(agent_card_list);
+        setAgentHubData(toAgentHubRows(response.agents));
       } catch (error) {
         console.error("There was an error fetching the agent data", error);
       } finally {
@@ -391,13 +392,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
       const fetchAgentData = async () => {
         try {
           const response = await getAgentsList(accessToken);
-          let agents = response.agents;
-          let agent_card_list = agents.map((agent: any) => ({
-            agent_id: agent.agent_id,
-            ...agent.agent_card_params,
-            is_public: agent.is_public,
-          }));
-          setAgentHubData(agent_card_list);
+          setAgentHubData(toAgentHubRows(response.agents));
         } catch (error) {
           console.error("Error refreshing agent data:", error);
         }

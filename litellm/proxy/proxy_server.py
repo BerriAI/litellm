@@ -6305,10 +6305,10 @@ class _ConfigParamUpsert(TypedDict):
     update: ReadOnly[_ConfigParamUpdate]
 
 
-def _section_busy(reason: str) -> HTTPException:
+def _section_busy(section_name: str, reason: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail=f"{reason}, so this one was not saved. Retry it",
+        detail=f"{reason}, so this request's {section_name} change was not saved. Retry it",
         headers={"Retry-After": "1"},
     )
 
@@ -7076,7 +7076,7 @@ class ProxyConfig:
         try:
             await asyncio.wait_for(section_lock.acquire(), _SECTION_SAVE_QUEUE_SECONDS)
         except asyncio.TimeoutError as busy:
-            raise _section_busy(f"Other saves to {section_name} are still running on this proxy") from busy
+            raise _section_busy(section_name, "Other settings saves are still running on this proxy") from busy
         try:
             section_rewrite: Final = await _rewrite_unless_expired(
                 prisma_client, section_name=section_name, rewrite=rewrite
@@ -7084,7 +7084,7 @@ class ProxyConfig:
         finally:
             section_lock.release()
         if section_rewrite is None:
-            raise _section_busy(f"Saving {section_name} timed out behind other saves")
+            raise _section_busy(section_name, "Another proxy's save of the same settings ran too long")
         return section_rewrite
 
     async def _upsert_changed_config_section(

@@ -10866,6 +10866,30 @@ async def test_a_config_update_that_times_out_behind_another_proxys_save_answers
 
 
 @pytest.mark.asyncio
+async def test_a_config_update_whose_later_section_is_busy_says_which_change_was_not_saved(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigYAML, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}, "router_settings": {}})
+    _serve_config_updates_from(monkeypatch, SectionLockHeldByAnotherProxy(rows, held=frozenset({"router_settings"})))
+    sections = {"litellm_settings": {"num_retries": 4}, "router_settings": {"num_retries": 3}}
+    request = MagicMock()
+    request.json = AsyncMock(return_value=sections)
+
+    with pytest.raises(ProxyException) as busy:
+        await proxy_server.update_config(
+            config_info=ConfigYAML(**sections),
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=MASTER_KEY),
+        )
+
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
+    assert "this request's router_settings change was not saved" in busy.value.message
+    assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 4}
+    assert rows.stored("router_settings") == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("stored", "sent"), [(1, True), (30, 30.0)], ids=["int-to-bool", "int-to-float"])
 async def test_update_config_saves_a_value_that_only_changes_its_type(monkeypatch, stored: object, sent: object):
     rows, _ = _config_update_on_a_replica(monkeypatch, {"litellm_settings": {"num_retries": stored}})
