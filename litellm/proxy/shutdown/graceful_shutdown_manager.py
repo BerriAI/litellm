@@ -49,6 +49,7 @@ class GracefulShutdownManager:
     _is_shutting_down: bool = False
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
+    _exit_signal_received: bool = False
     _exit_signal_handlers: Mapping[signal.Signals, Callable[[int, FrameType | None], None]] = MappingProxyType({})
 
     @classmethod
@@ -92,30 +93,35 @@ class GracefulShutdownManager:
         )
 
     @classmethod
-    async def wait_for_shutdown(cls, poll_interval: float = _DRAIN_POLL_INTERVAL) -> None:
-        while not cls._is_shutting_down:
+    async def wait_for_exit_signal(cls, poll_interval: float = _DRAIN_POLL_INTERVAL) -> None:
+        while not cls._exit_signal_received:
             await asyncio.sleep(poll_interval)
 
-    @staticmethod
+    @classmethod
     @contextmanager
-    def keep_sse_responses_open_on_exit_signal() -> Generator[None, None, None]:
+    def drain_sse_responses_on_exit_signal(cls) -> Generator[None, None, None]:
         """
         sse-starlette ends every response it serves as soon as uvicorn gets an exit signal, which
-        cuts an in-flight MCP ``tools/call`` off before its result. Turning that off lets those
-        requests drain like any other, within ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+        cuts an in-flight MCP ``tools/call`` off before its result. While both exit signals are
+        captured, that is turned off so those requests drain like any other, and the MCP routes
+        end their own long-lived streams through ``wait_for_exit_signal``.
         """
-        try:
-            from sse_starlette.sse import AppStatus
-        except ImportError:
-            yield
-            return
+        with cls.capture_sigterm(), cls.capture_exit_signal(signal.SIGINT):
+            try:
+                from sse_starlette.sse import AppStatus
+            except ImportError:
+                yield
+                return
 
-        previous: Final = AppStatus.enable_automatic_graceful_drain
-        AppStatus.enable_automatic_graceful_drain = False
-        try:
-            yield
-        finally:
-            AppStatus.enable_automatic_graceful_drain = previous
+            previous: Final = getattr(AppStatus, "enable_automatic_graceful_drain", None)
+            if previous is None or not {signal.SIGTERM, signal.SIGINT} <= cls._exit_signal_handlers.keys():
+                yield
+                return
+            AppStatus.enable_automatic_graceful_drain = False
+            try:
+                yield
+            finally:
+                AppStatus.enable_automatic_graceful_drain = previous
 
     @classmethod
     def remaining(cls, cap: float | None = None, *, clock: Callable[[], float] = time.monotonic) -> float:
@@ -137,6 +143,7 @@ class GracefulShutdownManager:
             return
 
         def handle_exit_signal(received: int, frame: FrameType | None) -> None:
+            cls._exit_signal_received = True
             cls.start_shutdown(clock)
             previous(received, frame)
 
@@ -248,3 +255,4 @@ class GracefulShutdownManager:
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False
+        cls._exit_signal_received = False

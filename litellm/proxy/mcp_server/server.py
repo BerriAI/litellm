@@ -18,10 +18,9 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, 
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeVar
 
 import httpx
-from anyio.abc import AsyncResource
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.requests import Request as StarletteRequest
@@ -1233,11 +1232,30 @@ if MCP_AVAILABLE:
             authorization: Final = SubscriptionAuthorization(initial, authorize, _owner_fingerprint_for)
             yield authorization
 
+    _Served = TypeVar("_Served")
+
+    async def _serve_until_exit_signal(serve: Coroutine[object, object, _Served]) -> _Served | None:
+        """A stream that stays open while its client is connected would hold the proxy open, so end it once the proxy is told to exit."""
+        serve_task: Final = asyncio.ensure_future(serve)
+        exit_task: Final = asyncio.ensure_future(GracefulShutdownManager.wait_for_exit_signal())
+        try:
+            await asyncio.wait((serve_task, exit_task), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            serve_task.cancel()
+            exit_task.cancel()
+            await asyncio.gather(serve_task, exit_task, return_exceptions=True)
+        return None if serve_task.cancelled() else serve_task.result()
+
     async def listen_subscriptions(
         ctx: ServerRequestContext, params: SubscriptionsListenRequestParams
     ) -> SubscriptionsListenResult:
         async with _subscription_authorization(ctx) as authorization:
-            return await subscriptions.listen(ctx, params, authorization, authorization.owner)
+            result: Final = await _serve_until_exit_signal(
+                subscriptions.listen(ctx, params, authorization, authorization.owner)
+            )
+        if result is None:
+            raise MCPError(code=-32603, message="The proxy is shutting down")
+        return result
 
     async def legacy_notifications(ctx: ServerRequestContext, params: NotificationParams) -> None:
         if _mcp_proxy_mode.get():
@@ -3176,23 +3194,6 @@ if MCP_AVAILABLE:
                 # If we can't send a proper response, re-raise the original error
                 raise e
 
-    async def _serve_legacy_sse_until_shutdown(
-        serve: Coroutine[object, object, object],
-        write_stream: AsyncResource,
-    ) -> None:
-        """A legacy ``/sse`` stream stays open while its client is connected, so end it once the proxy starts draining."""
-        serve_task: Final = asyncio.ensure_future(serve)
-        shutdown_task: Final = asyncio.ensure_future(GracefulShutdownManager.wait_for_shutdown())
-        try:
-            await asyncio.wait((serve_task, shutdown_task), return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            serve_task.cancel()
-            shutdown_task.cancel()
-            await asyncio.gather(serve_task, shutdown_task, return_exceptions=True)
-            await write_stream.aclose()
-        if not serve_task.cancelled():
-            serve_task.result()
-
     async def handle_sse_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through SSE."""
         try:
@@ -3319,16 +3320,18 @@ if MCP_AVAILABLE:
                 ):
                     request_token: Final = legacy_subscription_request.set(StarletteRequest(scope))
                     try:
-                        await _serve_legacy_sse_until_shutdown(
-                            serve_loop(
-                                server,
-                                read_stream,
-                                write_stream,
-                                lifespan_state=connection_auth,
-                                init_options=server.create_initialization_options(),
-                            ),
-                            write_stream,
-                        )
+                        try:
+                            await _serve_until_exit_signal(
+                                serve_loop(
+                                    server,
+                                    read_stream,
+                                    write_stream,
+                                    lifespan_state=connection_auth,
+                                    init_options=server.create_initialization_options(),
+                                )
+                            )
+                        finally:
+                            await write_stream.aclose()
                     finally:
                         legacy_subscription_request.reset(request_token)
 

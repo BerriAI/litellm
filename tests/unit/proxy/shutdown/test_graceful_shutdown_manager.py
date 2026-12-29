@@ -10,14 +10,10 @@ import asyncio
 import json
 import signal
 import time
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
-import anyio
 import pytest
-from fastapi import FastAPI
 from mcp.server.lowlevel import Server as MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.types import CallToolResult, TextContent
@@ -385,15 +381,8 @@ async def test_lifespan_request_drain_does_not_restart_an_exhausted_budget(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
 async def test_in_flight_mcp_tool_call_still_returns_its_result_after_an_exit_signal(
-    monkeypatch: pytest.MonkeyPatch, exit_signal: signal.Signals
+    exit_signal: signal.Signals,
 ) -> None:
-    from litellm.proxy import proxy_server
-
-    @asynccontextmanager
-    async def no_startup(app: FastAPI, resources: AsyncExitStack) -> AsyncIterator[dict[str, object]]:
-        yield {}
-
-    monkeypatch.setattr(proxy_server, "_proxy_lifespan", no_startup)
     tool_started: Final = asyncio.Event()
     release_tool: Final = asyncio.Event()
 
@@ -423,50 +412,68 @@ async def test_in_flight_mcp_tool_call_still_returns_its_result_after_an_exit_si
         ],
     }
     uvicorn_server: Final = UvicornServer(Config("unused:app"))
-    original_handler: Final = signal.signal(exit_signal, uvicorn_server.handle_exit)
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
     try:
-        async with proxy_server.proxy_startup_event(FastAPI()), sessions.run():
-            request: Final = asyncio.create_task(sessions.handle_request(scope, inbound.get, send))
-            await asyncio.wait_for(tool_started.wait(), timeout=5)
-            signal.raise_signal(exit_signal)
-            shutdown_started: Final = GracefulShutdownManager.is_shutting_down()
-            # sse-starlette's shutdown watcher polls every 0.5s
-            await asyncio.wait((request,), timeout=1)
-            release_tool.set()
-            await asyncio.wait_for(request, timeout=5)
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            async with sessions.run():
+                request: Final = asyncio.create_task(sessions.handle_request(scope, inbound.get, send))
+                await asyncio.wait_for(tool_started.wait(), timeout=5)
+                signal.raise_signal(exit_signal)
+                shutdown_started: Final = GracefulShutdownManager.is_shutting_down()
+                await asyncio.wait((request,), timeout=1)
+                release_tool.set()
+                await asyncio.wait_for(request, timeout=5)
     finally:
-        signal.signal(exit_signal, original_handler)
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
 
     assert b"tool-completed-result" in b"".join(sent)
     assert shutdown_started
 
 
 @pytest.mark.asyncio
-async def test_idle_legacy_sse_stream_is_closed_once_shutdown_starts() -> None:
-    from litellm.proxy.mcp_server.server import _serve_legacy_sse_until_shutdown
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_idle_mcp_stream_ends_on_an_exit_signal_but_not_on_a_prestop_drain(exit_signal: signal.Signals) -> None:
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
 
-    write_stream, client_stream = anyio.create_memory_object_stream[str]()
-    serving: Final = asyncio.create_task(_serve_legacy_sse_until_shutdown(asyncio.Event().wait(), write_stream))
-    async with client_stream:
-        await asyncio.sleep(0)
-        assert not serving.done()
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            serving: Final = asyncio.create_task(_serve_until_exit_signal(asyncio.Event().wait()))
+            GracefulShutdownManager.start_shutdown()
+            await asyncio.wait((serving,), timeout=0.3)
+            still_open_during_prestop_drain: Final = not serving.done()
 
-        GracefulShutdownManager.start_shutdown()
-        await asyncio.wait_for(serving, timeout=5)
+            signal.raise_signal(exit_signal)
+            await asyncio.wait_for(serving, timeout=5)
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
 
-        with pytest.raises(anyio.EndOfStream):
-            await client_stream.receive()
+    assert still_open_during_prestop_drain
 
 
 @pytest.mark.asyncio
-async def test_legacy_sse_serving_errors_still_reach_the_caller() -> None:
-    from litellm.proxy.mcp_server.server import _serve_legacy_sse_until_shutdown
-
-    write_stream, client_stream = anyio.create_memory_object_stream[str]()
+async def test_mcp_stream_serving_errors_still_reach_the_caller() -> None:
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
 
     async def fail() -> None:
         raise RuntimeError("session broke")
 
-    async with client_stream:
-        with pytest.raises(RuntimeError, match="session broke"):
-            await _serve_legacy_sse_until_shutdown(fail(), write_stream)
+    with pytest.raises(RuntimeError, match="session broke"):
+        await _serve_until_exit_signal(fail())
+
+
+def test_sse_responses_keep_their_own_exit_handling_when_exit_signals_cannot_be_captured() -> None:
+    from sse_starlette.sse import AppStatus
+
+    original_sigterm: Final = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        before: Final = AppStatus.enable_automatic_graceful_drain
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            assert AppStatus.enable_automatic_graceful_drain is before
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)

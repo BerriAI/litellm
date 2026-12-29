@@ -11,7 +11,6 @@ import os
 import random
 import re
 import secrets
-import signal
 import socket
 import subprocess
 import sys
@@ -1861,11 +1860,7 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with (
-        GracefulShutdownManager.keep_sse_responses_open_on_exit_signal(),
-        GracefulShutdownManager.capture_sigterm(),
-        GracefulShutdownManager.capture_exit_signal(signal.SIGINT),
-    ):
+    with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
