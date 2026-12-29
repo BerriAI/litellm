@@ -36,6 +36,7 @@ from litellm.constants import (
     MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE,
 )
 from litellm.exceptions import Timeout
+from litellm.litellm_core_utils.url_utils import OutboundDNSResolutionError, SSRFError
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # litellm http handler is untyped
 )
@@ -48,6 +49,7 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     ClientAuth,
     ClientSecretAuth,
     CredError,
+    OAuthEndpointTrust,
     PrivateKeyJwtAuth,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -80,6 +82,9 @@ class TokenEndpointClient:
         client_id: str,
         grant_params: Mapping[str, str],
         client_auth: ClientAuth,
+        *,
+        endpoint_trust: OAuthEndpointTrust | None = None,
+        endpoint_field: str = "token_exchange_endpoint",
     ) -> Result[ExchangedToken, CredError]:
         try:
             data: Final = {**grant_params, **_client_auth_params(endpoint, client_id, client_auth)}
@@ -92,7 +97,7 @@ class TokenEndpointClient:
                 )
             )
         try:
-            raw: Final = await _post_form(endpoint, data)
+            raw: Final = await _post_form(endpoint, data, endpoint_trust=endpoint_trust)
         except httpx.HTTPStatusError as exc:
             verbose_proxy_logger.warning(
                 "MCP token endpoint %s failed with status %s", endpoint, exc.response.status_code
@@ -100,6 +105,11 @@ class TokenEndpointClient:
             return Error(
                 CredError.of_upstream_unavailable(f"token exchange failed with status {exc.response.status_code}")
             )
+        except SSRFError as exc:
+            verbose_proxy_logger.warning("MCP token endpoint validation failed: %s", exc)
+            if isinstance(exc, OutboundDNSResolutionError):
+                return Error(CredError.of_upstream_unavailable(f"token exchange failed: {exc}"))
+            return Error(CredError.of_oauth_endpoint_refused(endpoint_field))
         except (httpx.RequestError, Timeout) as exc:
             verbose_proxy_logger.warning("MCP token endpoint %s unreachable: %s", endpoint, type(exc).__name__)
             return Error(
@@ -236,15 +246,37 @@ def _cache_ttl_seconds(expires_in: int | None) -> int:
     )
 
 
-async def _post_form(endpoint: str, data: dict[str, str]) -> object:
+async def _post_form(
+    endpoint: str,
+    data: Mapping[str, str],
+    *,
+    endpoint_trust: OAuthEndpointTrust | None = None,
+) -> object:
     # litellm's httpx handler and httpx.Response are only partially typed; the token endpoint
     # returns a JSON object that `_TokenEndpointResponse` validates, so the untyped boundary is
     # contained here. A non-2xx raises `httpx.HTTPStatusError`, an unreachable endpoint raises
     # `httpx.RequestError` (or litellm's `Timeout`, which the handler substitutes for
     # `httpx.TimeoutException`), and a non-JSON body raises `json.JSONDecodeError`; `fetch` maps
     # each to a CredError.
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid cycle with oauth_utils
+        post_mcp_oauth_endpoint,
+        should_follow_mcp_oauth_redirects,
+        validate_trusted_oauth_endpoint,
+    )
+
+    trust: Final = endpoint_trust or OAuthEndpointTrust()
+    pinned_ips: Final = await validate_trusted_oauth_endpoint(
+        endpoint,
+        configured_urls=trust.configured_urls,
+    )
     client = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore[reportUnknownVariableType]  # litellm http handler is untyped
-    response = await client.post(endpoint, data=data)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]  # litellm http handler is untyped
+    response: Final = await post_mcp_oauth_endpoint(
+        client,
+        endpoint,
+        pinned_ips=pinned_ips,
+        data=data,
+        follow_redirects=should_follow_mcp_oauth_redirects(),
+    )
     response.raise_for_status()
     return response.json()  # pyright: ignore[reportAny]  # untyped JSON; validated by _TokenEndpointResponse in fetch
 

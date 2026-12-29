@@ -2,7 +2,7 @@ import asyncio
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,9 +10,9 @@ from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
-from litellm.caching import RedisCache
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
+    SCHEDULED_JOB_LEASE_GRACE_SECONDS,
     SPEND_LOG_CLEANUP_BATCH_FAILURE_BACKOFF_SECONDS,
     SPEND_LOG_CLEANUP_BATCH_SIZE,
     SPEND_LOG_CLEANUP_BATCH_TIMEOUT_SECONDS,
@@ -21,6 +21,8 @@ from litellm.constants import (
     SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP,
     SPEND_LOG_CLEANUP_RUN_BUDGET_SECONDS,
     SPEND_LOG_RUN_LOOPS,
+    SPEND_LOG_SIZE_CHECK_INTERVAL,
+    SPEND_LOG_SIZE_CHECK_JOB_NAME,
     SPEND_LOG_SIZE_CLEANUP_RECHECK_BATCHES,
 )
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
@@ -34,6 +36,14 @@ from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import (
     SpendLogsPartitionManager,
     bounded_tx,
     trusted_sql,
+)
+from litellm.proxy.db.scheduled_job_runs import (
+    InvalidSchedule,
+    JobResult,
+    Schedule,
+    ScheduledJob,
+    cron_schedule,
+    interval_schedule,
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -238,6 +248,27 @@ def _cutoff_text(cutoff: Cutoff) -> str:
     return cutoff.isoformat() if isinstance(cutoff, datetime) else cutoff
 
 
+_EXPIRED_GUARDRAIL_INDEX_ROWS_SQL: Final = """
+    WITH RECURSIVE guardrails AS (
+        (SELECT guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex" ORDER BY guardrail_id LIMIT 1)
+        UNION ALL
+        SELECT (
+            SELECT g.guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex" g
+            WHERE g.guardrail_id > guardrails.guardrail_id ORDER BY g.guardrail_id LIMIT 1
+        )
+        FROM guardrails WHERE guardrails.guardrail_id IS NOT NULL
+    )
+    SELECT expired.request_id, expired.guardrail_id FROM guardrails
+    CROSS JOIN LATERAL (
+        SELECT request_id, guardrail_id FROM "LiteLLM_SpendLogGuardrailIndex"
+        WHERE guardrail_id = guardrails.guardrail_id AND start_time < $1::{cutoff_cast}
+        ORDER BY start_time
+        LIMIT $2
+    ) expired
+    LIMIT $2
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class TableCleanupResult:
     """Outcome of pruning one table, so the caller can report why a run ended."""
@@ -395,7 +426,8 @@ class SpendLogCleanup:
     When LiteLLM_SpendLogs is range-partitioned, expired data is reclaimed by
     dropping whole partitions (instant, frees disk immediately). Otherwise it
     falls back to deleting logs in batches.
-    Uses PodLockManager to ensure only one pod runs cleanup in multi-pod deployments.
+    One pod runs it at a time, through the LiteLLM_ScheduledJobRun claim of SPEND_LOG_RETENTION_JOB and
+    SPEND_LOG_SIZE_CHECK_JOB, which share a lock group so the two never overlap either.
 
     Every run is bounded so it can never monopolise the database: a wall-clock
     budget shared across all tables, a per-table batch cap, and a Postgres
@@ -419,7 +451,6 @@ class SpendLogCleanup:
     def __init__(
         self,
         general_settings=None,
-        redis_cache: RedisCache | None = None,
         partition_manager: SpendLogsPartitionManager | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
@@ -431,11 +462,7 @@ class SpendLogCleanup:
 
         self.general_settings = general_settings or default_settings
         self._refresh_bounds()
-        from litellm.proxy.proxy_server import proxy_logging_obj
-
-        pod_lock_manager: Final = proxy_logging_obj.db_spend_update_writer.pod_lock_manager
-        self.pod_lock_manager = pod_lock_manager
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "SpendLogCleanup initialized: batch_size=%s max_batches=%s run_budget=%ss batch_timeout=%ss",
             self.batch_size,
             self.max_batches,
@@ -476,10 +503,10 @@ class SpendLogCleanup:
         try:
             parsed: Final = int(raw)
         except (TypeError, ValueError):
-            verbose_proxy_logger.warning("Invalid %s value: %s, using default %s", setting_name, raw, default)
+            verbose_db_logger.warning("Invalid %s value: %s, using default %s", setting_name, raw, default)
             return default
         if parsed <= 0:
-            verbose_proxy_logger.warning("%s must be positive, got %s, using default %s", setting_name, parsed, default)
+            verbose_db_logger.warning("%s must be positive, got %s, using default %s", setting_name, parsed, default)
             return default
         return parsed
 
@@ -497,12 +524,12 @@ class SpendLogCleanup:
         try:
             parsed: Final = float(duration_in_seconds(str(raw)))
         except (ValueError, TypeError) as e:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Invalid %s value: %s (%s), using default %ss", setting_name, raw, e, default_seconds
             )
             return default_seconds
         if parsed <= 0:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "%s must be a positive duration, got %s, using default %ss", setting_name, raw, default_seconds
             )
             return default_seconds
@@ -513,14 +540,14 @@ class SpendLogCleanup:
         Parse one retention setting into seconds, or None when unset or invalid.
         """
         retention_setting = self.general_settings.get(setting_name)
-        verbose_proxy_logger.info("Checking %s: %s", setting_name, retention_setting)
+        verbose_db_logger.info("Checking %s: %s", setting_name, retention_setting)
 
         if retention_setting is None:
             return None
 
         try:
             if isinstance(retention_setting, int):
-                verbose_proxy_logger.warning(
+                verbose_db_logger.warning(
                     "%s is an integer (%s); treating as days. Use a string like '3d' to be explicit.",
                     setting_name,
                     retention_setting,
@@ -528,9 +555,9 @@ class SpendLogCleanup:
                 retention_setting = f"{retention_setting}d"
             retention_seconds: Final = duration_in_seconds(retention_setting)
         except ValueError as e:
-            verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, retention_setting, e)
+            verbose_db_logger.warning("Invalid %s value: %s, error: %s", setting_name, retention_setting, e)
             return None
-        verbose_proxy_logger.info("%s set to %s seconds", setting_name, retention_seconds)
+        verbose_db_logger.info("%s set to %s seconds", setting_name, retention_seconds)
         return retention_seconds
 
     def _should_delete_spend_logs(self) -> bool:
@@ -549,12 +576,12 @@ class SpendLogCleanup:
         if raw is None:
             return None
         if not isinstance(raw, (str, int)):
-            verbose_proxy_logger.warning("Invalid %s value: %r, ignoring it", setting_name, raw)
+            verbose_db_logger.warning("Invalid %s value: %r, ignoring it", setting_name, raw)
             return None
         try:
             return size_in_bytes(raw)
         except ValueError as e:
-            verbose_proxy_logger.warning("Invalid %s value: %r (%s), ignoring it", setting_name, raw, e)
+            verbose_db_logger.warning("Invalid %s value: %r (%s), ignoring it", setting_name, raw, e)
             return None
 
     def _size_rule(self) -> SizeRule | None:
@@ -571,7 +598,7 @@ class SpendLogCleanup:
         if target_bytes is None:
             return SizeRule(limit_bytes=limit_bytes, target_bytes=limit_bytes)
         if target_bytes >= limit_bytes:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "maximum_spend_logs_cleanup_target_size (%s bytes) must be below maximum_spend_logs_size (%s bytes); "
                 "cleaning down to maximum_spend_logs_size instead",
                 target_bytes,
@@ -599,7 +626,7 @@ class SpendLogCleanup:
                     await tx.query_raw(trusted_sql(_STORAGE_SQL), list(_SPEND_LOG_TABLES))
                 )
         except Exception as e:  # noqa: BLE001  # a failed measurement skips the size pass, it must not fail the run
-            verbose_proxy_logger.warning("Could not measure spend-log storage: %s: %s", type(e).__name__, e)
+            verbose_db_logger.warning("Could not measure spend-log storage: %s: %s", type(e).__name__, e)
             return None
         if not rows:
             return None
@@ -621,7 +648,7 @@ class SpendLogCleanup:
         reads the catalog again rather than trusting an estimate of zero or waiting a day for autoanalyze. The
         new counts show up in pg_stat_user_tables a moment after ANALYZE returns, hence the settled re-reads.
         """
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend-log row statistics are stale (allocated=%s bytes, live_rows=0, dead_rows=0); running %s before "
             "the size pass",
             stale.allocated_bytes,
@@ -635,13 +662,11 @@ class SpendLogCleanup:
                 await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
                 await tx.execute_raw(trusted_sql(_ANALYZE_SQL))
         except Exception as e:  # noqa: BLE001 - a failed ANALYZE skips the size pass, it must not fail the run
-            verbose_proxy_logger.warning("Could not ANALYZE the spend-log tables: %s: %s", type(e).__name__, e)
+            verbose_db_logger.warning("Could not ANALYZE the spend-log tables: %s: %s", type(e).__name__, e)
             return None
         refreshed: Final = await self._probe_once_settled(prisma_client, deadline, _STATS_SETTLE_ATTEMPTS)
         if refreshed is None or refreshed.stats_are_stale:
-            verbose_proxy_logger.warning(
-                "Spend-log row statistics are still stale after ANALYZE; skipping the size pass"
-            )
+            verbose_db_logger.warning("Spend-log row statistics are still stale after ANALYZE; skipping the size pass")
             return None
         return refreshed
 
@@ -667,7 +692,7 @@ class SpendLogCleanup:
                 )
             return SizeCleanupState.model_validate_json(rows[0].state_json) if rows else None
         except Exception as e:  # noqa: BLE001  # an unreadable count restarts from the catalog, it must not fail the run
-            verbose_proxy_logger.warning("Could not read the spend-log size cleanup state: %s: %s", type(e).__name__, e)
+            verbose_db_logger.warning("Could not read the spend-log size cleanup state: %s: %s", type(e).__name__, e)
             return None
 
     async def _save_size_state(self, prisma_client: PrismaClient, deadline: float, state: SizeCleanupState) -> None:
@@ -679,7 +704,7 @@ class SpendLogCleanup:
                     trusted_sql(_SAVE_SIZE_STATE_SQL), SPEND_LOG_SIZE_CLEANUP_STATE_PARAM, state.model_dump_json()
                 )
         except Exception as e:  # noqa: BLE001  # a lost save costs one re-seed from the catalog, it must not fail the run
-            verbose_proxy_logger.warning("Could not save the spend-log size cleanup state: %s: %s", type(e).__name__, e)
+            verbose_db_logger.warning("Could not save the spend-log size cleanup state: %s: %s", type(e).__name__, e)
 
     async def _size_step_cutoff(self, prisma_client: PrismaClient, deadline: float, rows: int) -> datetime | None:
         """
@@ -782,7 +807,7 @@ class SpendLogCleanup:
         )
 
     async def _count_remaining(
-        self, prisma_client: PrismaClient, cutoff_date: Cutoff, table_name: str, time_column: str, deadline: float
+        self, prisma_client: PrismaClient, cutoff_date: Cutoff, table_name: str, expired_rows: str, deadline: float
     ) -> int | None:
         """
         Count expired rows still outstanding, stopping at a cap.
@@ -792,13 +817,7 @@ class SpendLogCleanup:
         SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP index entries. A result equal to
         the cap means "at least this many".
         """
-        count_sql: Final = f"""
-            SELECT count(*)::int AS remaining FROM (
-                SELECT 1 FROM "{table_name}"
-                WHERE "{time_column}" < $1::{_cutoff_cast(cutoff_date)}
-                LIMIT $2
-            ) capped
-            """
+        count_sql: Final = f"SELECT count(*)::int AS remaining FROM ({expired_rows}) capped"
         timeout_ms: Final = self._timeout_ms(deadline)
         try:
             async with db_span("count_expired_rows", table_name), bounded_tx(prisma_client, timeout_ms) as tx:
@@ -807,7 +826,7 @@ class SpendLogCleanup:
                     await tx.query_raw(trusted_sql(count_sql), cutoff_date, SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP)
                 )
         except Exception as e:  # noqa: BLE001 - an observability probe must never fail the cleanup run
-            verbose_proxy_logger.warning("Could not count remaining %s rows: %s", table_name, e)
+            verbose_db_logger.warning("Could not count remaining %s rows: %s", table_name, e)
             return None
         return rows[0].remaining if rows else None
 
@@ -820,9 +839,13 @@ class SpendLogCleanup:
         time_column: str,
         deadline: float,
         batch_cap: int | None = None,
+        expired_rows_sql: str | None = None,
     ) -> TableCleanupResult:
         """
         Delete a table's rows older than the cutoff in batches.
+
+        `expired_rows_sql` selects the key columns of at most $2 rows expired at cutoff $1,
+        for a table whose indexes cannot serve the default `time_column < $1` scan.
 
         Stops at whichever bound is reached first: the backlog running out, the
         shared wall-clock deadline, the per-table batch cap (`batch_cap` when a
@@ -831,12 +854,18 @@ class SpendLogCleanup:
         """
         max_batches: Final = self.max_batches if batch_cap is None else batch_cap
         key_list: Final = ", ".join(f'"{col}"' for col in key_columns)
+        expired_rows: Final = (
+            f"""SELECT {key_list} FROM "{table_name}"
+                WHERE "{time_column}" < $1::{_cutoff_cast(cutoff_date)}
+                LIMIT $2"""
+            if expired_rows_sql is None
+            else expired_rows_sql
+        )
+        # bounded-ok: the IN slot is a SELECT subquery capped by LIMIT $2, never a spliced value list
         delete_sql: Final = f"""
             DELETE FROM "{table_name}"
             WHERE ({key_list}) IN (
-                SELECT {key_list} FROM "{table_name}"
-                WHERE "{time_column}" < $1::{_cutoff_cast(cutoff_date)}
-                LIMIT $2
+                {expired_rows}
             )
             """
         total_deleted = 0
@@ -844,20 +873,20 @@ class SpendLogCleanup:
         consecutive_failures = 0
         while True:
             if self._clock() >= deadline:
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "Run budget exhausted during %s cleanup after %d rows; the next run resumes from here",
                     table_name,
                     total_deleted,
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, time_column, total_deleted, "budget_exhausted", deadline
+                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "budget_exhausted", deadline
                 )
             if run_count >= max_batches:
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "Max batches reached for %s cleanup, remaining rows will be deleted in next run", table_name
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, time_column, total_deleted, "batch_cap_reached", deadline
+                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "batch_cap_reached", deadline
                 )
             # Find rows and delete them in one go without fetching to application
             batch_started_at = self._clock()
@@ -872,20 +901,26 @@ class SpendLogCleanup:
                     # That is the bound working, not a database fault, and
                     # counting it would both inflate the failure metric and push
                     # every budget-exhausted run toward the abort threshold.
-                    verbose_proxy_logger.info(
+                    verbose_db_logger.info(
                         "Run budget exhausted mid-batch during %s cleanup after %d rows; "
                         "the next run resumes from here",
                         table_name,
                         total_deleted,
                     )
                     return await self._finish_table(
-                        prisma_client, cutoff_date, table_name, time_column, total_deleted, "budget_exhausted", deadline
+                        prisma_client,
+                        cutoff_date,
+                        table_name,
+                        expired_rows,
+                        total_deleted,
+                        "budget_exhausted",
+                        deadline,
                     )
                 # A single batch failure (e.g. Prisma/DB timeout) must not abort
                 # the whole run — subsequent batches may still succeed.
                 consecutive_failures += 1
                 SpendLogCleanupMetrics.record_batch_failure(table_name)
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "%s cleanup batch failed "
                     "(run_count=%d, consecutive_failures=%d, batch_size=%d, "
                     "cutoff=%s, total_deleted_so_far=%d): %s: %s",
@@ -899,36 +934,36 @@ class SpendLogCleanup:
                     batch_exc,
                 )
                 if consecutive_failures >= SPEND_LOG_CLEANUP_MAX_CONSECUTIVE_BATCH_FAILURES:
-                    verbose_proxy_logger.error(
+                    verbose_db_logger.error(
                         "Aborting %s cleanup after %d consecutive batch failures; total deleted before abort: %d",
                         table_name,
                         consecutive_failures,
                         total_deleted,
                     )
                     return await self._finish_table(
-                        prisma_client, cutoff_date, table_name, time_column, total_deleted, "aborted", deadline
+                        prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "aborted", deadline
                     )
                 await asyncio.sleep(SPEND_LOG_CLEANUP_BATCH_FAILURE_BACKOFF_SECONDS)
                 continue
 
             if batch_result is None:
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "Unexpected execute_raw return type for %s cleanup; aborting cleanup to avoid infinite loop",
                     table_name,
                 )
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, time_column, total_deleted, "aborted", deadline
+                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "aborted", deadline
                 )
 
             consecutive_failures = 0
             deleted_count = batch_result
             SpendLogCleanupMetrics.record_batch(table_name, deleted_count, self._clock() - batch_started_at)
-            verbose_proxy_logger.info("Deleted %s %s rows in this batch", deleted_count, table_name)
+            verbose_db_logger.info("Deleted %s %s rows in this batch", deleted_count, table_name)
 
             if deleted_count == 0:
-                verbose_proxy_logger.info("No more %s rows to delete. Total deleted: %s", table_name, total_deleted)
+                verbose_db_logger.info("No more %s rows to delete. Total deleted: %s", table_name, total_deleted)
                 return await self._finish_table(
-                    prisma_client, cutoff_date, table_name, time_column, total_deleted, "exhausted", deadline
+                    prisma_client, cutoff_date, table_name, expired_rows, total_deleted, "exhausted", deadline
                 )
 
             total_deleted += deleted_count
@@ -943,7 +978,7 @@ class SpendLogCleanup:
         prisma_client: PrismaClient,
         cutoff_date: Cutoff,
         table_name: str,
-        time_column: str,
+        expired_rows: str,
         rows_deleted: int,
         stop_reason: StopReason,
         deadline: float,
@@ -961,7 +996,7 @@ class SpendLogCleanup:
         """
         if self._clock() >= deadline:
             return TableCleanupResult(table_name=table_name, rows_deleted=rows_deleted, stop_reason=stop_reason)
-        remaining: Final = await self._count_remaining(prisma_client, cutoff_date, table_name, time_column, deadline)
+        remaining: Final = await self._count_remaining(prisma_client, cutoff_date, table_name, expired_rows, deadline)
         if remaining is not None:
             SpendLogCleanupMetrics.set_rows_remaining(table_name, remaining)
         return TableCleanupResult(table_name=table_name, rows_deleted=rows_deleted, stop_reason=stop_reason)
@@ -990,6 +1025,19 @@ class SpendLogCleanup:
             key_columns=("request_id", "tool_name"),
             time_column="start_time",
             deadline=deadline,
+        )
+
+    async def _delete_old_guardrail_index_rows(
+        self, prisma_client: PrismaClient, cutoff_date: datetime, deadline: float
+    ) -> TableCleanupResult:
+        return await self._delete_old_rows_batched(
+            prisma_client,
+            cutoff_date,
+            table_name="LiteLLM_SpendLogGuardrailIndex",
+            key_columns=("request_id", "guardrail_id"),
+            time_column="start_time",
+            deadline=deadline,
+            expired_rows_sql=_EXPIRED_GUARDRAIL_INDEX_ROWS_SQL.format(cutoff_cast=_cutoff_cast(cutoff_date)),
         )
 
     async def _delete_old_autorouter_session_rows(
@@ -1056,7 +1104,7 @@ class SpendLogCleanup:
         self, prisma_client: PrismaClient, deadline: float
     ) -> tuple[TableCleanupResult, ...]:
         """
-        Prune the spend logs and the tool index rows derived from them.
+        Prune the spend logs and the tool and guardrail index rows derived from them.
 
         When the table is range-partitioned, whole expired partitions are dropped
         first because that reclaims disk immediately. Expired rows can still sit in
@@ -1064,7 +1112,7 @@ class SpendLogCleanup:
         the cutoff, so retention still deletes those stragglers row-wise.
         """
         cutoff_date: Final = datetime.now(timezone.utc) - timedelta(seconds=float(self.retention_seconds or 0))
-        verbose_proxy_logger.info("Removing logs older than %s", cutoff_date.isoformat())
+        verbose_db_logger.info("Removing logs older than %s", cutoff_date.isoformat())
 
         # Partition maintenance is DDL taking an ACCESS EXCLUSIVE lock, so it is
         # only STARTED while the run still has budget, and each statement carries
@@ -1073,7 +1121,7 @@ class SpendLogCleanup:
         # is the one way this job could still outlast its budget without bound.
         remaining_timeout_ms: Final = self._remaining_timeout_ms(deadline)
         if self._clock() >= deadline:
-            verbose_proxy_logger.info("Run budget already spent, skipping partition maintenance this run")
+            verbose_db_logger.info("Run budget already spent, skipping partition maintenance this run")
         elif self.general_settings.get(
             "use_spend_logs_partitioning", False
         ) and await self.partition_manager.is_partitioned(prisma_client, remaining_timeout_ms):
@@ -1081,16 +1129,21 @@ class SpendLogCleanup:
             dropped: Final = await self.partition_manager.drop_partitions_older_than(
                 prisma_client, cutoff_date, remaining_timeout_ms
             )
-            verbose_proxy_logger.info("Dropped %d expired spend-log partitions: %s", len(dropped), dropped)
+            verbose_db_logger.info("Dropped %d expired spend-log partitions: %s", len(dropped), dropped)
 
         logs_result: Final = await self._delete_old_logs(
+            prisma_client, cutoff_date, self._group_deadline(deadline, groups_remaining=3, now=self._clock())
+        )
+        verbose_db_logger.info("Deleted %s logs", logs_result.rows_deleted)
+
+        index_result: Final = await self._delete_old_tool_index_rows(
             prisma_client, cutoff_date, self._group_deadline(deadline, groups_remaining=2, now=self._clock())
         )
-        verbose_proxy_logger.info("Deleted %s logs", logs_result.rows_deleted)
+        verbose_db_logger.info("Deleted %s expired tool index rows", index_result.rows_deleted)
 
-        index_result: Final = await self._delete_old_tool_index_rows(prisma_client, cutoff_date, deadline)
-        verbose_proxy_logger.info("Deleted %s expired tool index rows", index_result.rows_deleted)
-        return (logs_result, index_result)
+        guardrail_result: Final = await self._delete_old_guardrail_index_rows(prisma_client, cutoff_date, deadline)
+        verbose_db_logger.info("Deleted %s expired guardrail index rows", guardrail_result.rows_deleted)
+        return (logs_result, index_result, guardrail_result)
 
     async def _clean_spend_logs_by_size(
         self, prisma_client: PrismaClient, rule: SizeRule, deadline: float
@@ -1129,7 +1182,7 @@ class SpendLogCleanup:
         SpendLogCleanupMetrics.set_storage_bytes("allocated", before.allocated_bytes)
         SpendLogCleanupMetrics.set_storage_bytes("estimated_live", before.estimated_live_bytes)
         if before.estimated_live_bytes <= rule.limit_bytes:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend-log storage is under maximum_spend_logs_size (estimated_live=%s allocated=%s reclaimable=%s "
                 "limit=%s bytes)",
                 before.estimated_live_bytes,
@@ -1140,7 +1193,7 @@ class SpendLogCleanup:
             SpendLogCleanupMetrics.set_storage_bytes("above_target", 0)
             await self._save_size_state(prisma_client, deadline, state)
             return SizePassReport(rule=rule, before=before, after=before, partitions_dropped=(), results=())
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend-log storage is over maximum_spend_logs_size (estimated_live=%s allocated=%s reclaimable=%s "
             "limit=%s bytes); deleting the oldest spend logs down to %s bytes",
             before.estimated_live_bytes,
@@ -1173,7 +1226,7 @@ class SpendLogCleanup:
             prisma_client, deadline, still_over_target
         )
         if remeasure_failed[0]:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend-log storage could not be re-measured after dropping partitions %s; the row step and the saved "
                 "count wait for the next check rather than run on the pre-drop numbers",
                 partitions_dropped,
@@ -1220,7 +1273,7 @@ class SpendLogCleanup:
         dropped: Final = await self.partition_manager.drop_oldest_partitions_while(
             prisma_client, datetime.now(timezone.utc), remaining_timeout_ms, still_over_target
         )
-        verbose_proxy_logger.info("Dropped %d oldest spend-log partitions for the size rule: %s", len(dropped), dropped)
+        verbose_db_logger.info("Dropped %d oldest spend-log partitions for the size rule: %s", len(dropped), dropped)
         return tuple(dropped)
 
     async def _delete_oldest_rows_for_size(
@@ -1318,21 +1371,21 @@ class SpendLogCleanup:
                     remaining_ms,
                 )
             except Exception:  # noqa: BLE001  # retained observations are retried by the next cleanup job
-                verbose_proxy_logger.warning("Auto-router baseline retention remains pending")
+                verbose_db_logger.warning("Auto-router baseline retention remains pending")
         sessions_result: Final = await self._delete_old_autorouter_session_rows(
             prisma_client, session_cutoff, self._group_deadline(deadline, 3, self._clock())
         )
-        verbose_proxy_logger.info("Deleted %s expired auto-router session rollup rows", sessions_result.rows_deleted)
+        verbose_db_logger.info("Deleted %s expired auto-router session rollup rows", sessions_result.rows_deleted)
         user_sessions_result: Final = await self._delete_old_autorouter_user_session_rows(
             prisma_client, session_cutoff, self._group_deadline(deadline, 2, self._clock())
         )
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "Deleted %s expired auto-router user session rollup rows", user_sessions_result.rows_deleted
         )
         days_result: Final = await self._delete_old_autorouter_daily_rows(
             prisma_client, session_cutoff.date().isoformat(), deadline
         )
-        verbose_proxy_logger.info("Deleted %s expired auto-router daily rollup rows", days_result.rows_deleted)
+        verbose_db_logger.info("Deleted %s expired auto-router daily rollup rows", days_result.rows_deleted)
         return (sessions_result, user_sessions_result, days_result)
 
     async def _clean_health_checks(
@@ -1342,7 +1395,7 @@ class SpendLogCleanup:
         health_checks_result: Final = await self._delete_old_health_check_rows(
             prisma_client, health_check_cutoff, deadline
         )
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "Deleted %s expired health-check rows",
             health_checks_result.rows_deleted,
         )
@@ -1357,7 +1410,7 @@ class SpendLogCleanup:
         horizon: Final = datetime.now(timezone.utc) - timedelta(seconds=float(retention_seconds))
         cutoff_day: Final = horizon.date().isoformat()
         result: Final = await self._delete_old_daily_tag_spend_rows(prisma_client, cutoff_day, deadline)
-        verbose_proxy_logger.info("Deleted %s expired daily tag spend rows", result.rows_deleted)
+        verbose_db_logger.info("Deleted %s expired daily tag spend rows", result.rows_deleted)
         return (result,)
 
     @staticmethod
@@ -1416,40 +1469,35 @@ class SpendLogCleanup:
         message: Final = "Spend log cleanup run finished: outcome=%s elapsed=%.1fs [%s]%s"
         storage: Final = cls._storage_summary(size_report)
         if outcome == "completed" and (size_report is None or size_report.target_reached):
-            verbose_proxy_logger.info(message, outcome, elapsed_seconds, per_table, storage)
+            verbose_db_logger.info(message, outcome, elapsed_seconds, per_table, storage)
             return
-        verbose_proxy_logger.warning(message, outcome, elapsed_seconds, per_table, storage)
+        verbose_db_logger.warning(message, outcome, elapsed_seconds, per_table, storage)
 
-    async def cleanup_old_spend_logs(self, prisma_client: PrismaClient) -> None:
-        """
-        The scheduled retention run: every age rule, plus the size rule when one cron drives both.
-        If pod_lock_manager is available, ensures only one pod runs cleanup.
-        If no pod_lock_manager, runs cleanup without distributed locking.
-        """
-        await self._run(prisma_client, age_rules=True, size_rule=self._size_pass_runs_with_age_pass())
+    async def cleanup_old_spend_logs(self, prisma_client: PrismaClient) -> RunOutcome:
+        """The scheduled retention run: every age rule, plus the size rule when one cron drives both."""
+        return await self._run(prisma_client, age_rules=True, size_rule=self._size_pass_runs_with_age_pass())
 
-    async def cleanup_spend_logs_by_size(self, prisma_client: PrismaClient) -> None:
+    async def cleanup_spend_logs_by_size(self, prisma_client: PrismaClient) -> RunOutcome:
         """The size-check run scheduled on maximum_spend_logs_size_check_interval: the size rule only."""
-        await self._run(prisma_client, age_rules=False, size_rule=True)
+        return await self._run(prisma_client, age_rules=False, size_rule=True)
 
-    async def _run(self, prisma_client: PrismaClient, age_rules: bool, size_rule: bool) -> None:
+    async def _run(self, prisma_client: PrismaClient, age_rules: bool, size_rule: bool) -> RunOutcome:
         """
-        One pass at a time per pod. The age job and the size job fire from separate schedules, and the pod
-        lock only exists with Redis, so this is what keeps them apart in a pod without it. The later one waits
-        rather than skips, because the other job applies a different rule and would not do its work for it.
+        One pass at a time per pod, so a pass started outside the job claim (a manual call) cannot overlap a
+        scheduled one in the same pod. The later one waits rather than skips, because the other job applies a
+        different rule and would not do its work for it.
         """
         if _PASS_LOCK.locked():
-            verbose_proxy_logger.info("Another cleanup pass is running in this pod; waiting for it to finish")
+            verbose_db_logger.info("Another cleanup pass is running in this pod; waiting for it to finish")
         async with _PASS_LOCK:
-            await self._run_passes(prisma_client, age_rules, size_rule)
+            return await self._run_passes(prisma_client, age_rules, size_rule)
 
-    async def _run_passes(self, prisma_client: PrismaClient, age_rules: bool, size_rule: bool) -> None:
-        lock_acquired = False
+    async def _run_passes(self, prisma_client: PrismaClient, age_rules: bool, size_rule: bool) -> RunOutcome:
         run_started_at: Final = self._clock()
         progress: Final = _RunProgress()
         progress_token: Final = _run_progress.set(progress)
         try:
-            verbose_proxy_logger.info("Cleanup job triggered at %s", datetime.now())
+            verbose_db_logger.info("Cleanup job triggered at %s", datetime.now())
             self._refresh_bounds()
 
             delete_spend_logs: Final = age_rules and self._should_delete_spend_logs()
@@ -1471,29 +1519,12 @@ class SpendLogCleanup:
                 and active_size_rule is None
             ):
                 SpendLogCleanupMetrics.record_run("skipped_disabled")
-                return
+                return "skipped_disabled"
 
             if delete_spend_logs and self.retention_seconds is None:
-                verbose_proxy_logger.error("Retention seconds is None, cannot proceed with cleanup")
+                verbose_db_logger.error("Retention seconds is None, cannot proceed with cleanup")
                 SpendLogCleanupMetrics.record_run("skipped_disabled")
-                return
-
-            # If we have a pod lock manager, try to acquire the lock
-            if self.pod_lock_manager and self.pod_lock_manager.redis_cache:
-                lock_acquired = (
-                    await self.pod_lock_manager.acquire_lock(
-                        cronjob_id=SPEND_LOG_CLEANUP_JOB_NAME,
-                    )
-                    or False
-                )
-                verbose_proxy_logger.info(
-                    "Lock acquisition attempt: %s  at %s", "successful" if lock_acquired else "failed", datetime.now()
-                )
-
-                if not lock_acquired:
-                    verbose_proxy_logger.info("Another pod is already running cleanup")
-                    SpendLogCleanupMetrics.record_run("skipped_locked")
-                    return
+                return "skipped_disabled"
 
             deadline: Final = self._clock() + self.run_budget_seconds
             size_group: Final = int(active_size_rule is not None)
@@ -1566,7 +1597,7 @@ class SpendLogCleanup:
             self._log_run_summary(outcome, results, self._clock() - run_started_at, size_report)
 
         except asyncio.CancelledError:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend log cleanup cancelled after %.2fs (rows_deleted=%d, batches=%d); the next run resumes from here",
                 self._clock() - run_started_at,
                 progress.rows_deleted,
@@ -1577,16 +1608,69 @@ class SpendLogCleanup:
         except Exception as e:
             # .exception() captures the traceback; str(e) alone on a Prisma/DB
             # timeout is often empty and gives operators no signal to diagnose.
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "Error during spend log cleanup: %s: %s",
                 type(e).__name__,
                 e,
             )
             SpendLogCleanupMetrics.record_run("aborted")
-            return  # Return after error handling
+            return "aborted"
+        else:
+            return outcome
         finally:
             _run_progress.reset(progress_token)
-            # Only release the lock if it was actually acquired
-            if lock_acquired and self.pod_lock_manager and self.pod_lock_manager.redis_cache:
-                await self.pod_lock_manager.release_lock(cronjob_id=SPEND_LOG_CLEANUP_JOB_NAME)
-                verbose_proxy_logger.info("Released cleanup lock")
+
+
+def retention_schedule(settings: Mapping[str, object]) -> Schedule | InvalidSchedule:
+    cron: Final = settings.get("maximum_spend_logs_cleanup_cron")
+    if cron:
+        return cron_schedule("maximum_spend_logs_cleanup_cron", cron)
+    return interval_schedule(
+        "maximum_spend_logs_retention_interval", settings.get("maximum_spend_logs_retention_interval", "1d")
+    )
+
+
+def size_check_schedule(settings: Mapping[str, object]) -> Schedule | InvalidSchedule:
+    return interval_schedule(
+        "maximum_spend_logs_size_check_interval",
+        settings.get("maximum_spend_logs_size_check_interval", SPEND_LOG_SIZE_CHECK_INTERVAL),
+    )
+
+
+def _live_settings() -> Mapping[str, object]:
+    from litellm.proxy.proxy_server import general_settings
+
+    return general_settings  # pyright: ignore[reportUnknownVariableType]  # general_settings is an untyped module dict
+
+
+def _cleanup_lease() -> timedelta:
+    run_budget: Final = SpendLogCleanup(general_settings=_live_settings()).run_budget_seconds
+    return timedelta(seconds=run_budget + SCHEDULED_JOB_LEASE_GRACE_SECONDS)
+
+
+def _job_result(outcome: RunOutcome) -> JobResult:
+    return "FAILED" if outcome == "aborted" else "SUCCEEDED"
+
+
+async def _run_retention(prisma_client: PrismaClient) -> JobResult:
+    return _job_result(await SpendLogCleanup().cleanup_old_spend_logs(prisma_client))
+
+
+async def _run_size_check(prisma_client: PrismaClient) -> JobResult:
+    return _job_result(await SpendLogCleanup().cleanup_spend_logs_by_size(prisma_client))
+
+
+SPEND_LOG_RETENTION_JOB: Final = ScheduledJob(
+    name=SPEND_LOG_CLEANUP_JOB_NAME,
+    lock_group=SPEND_LOG_CLEANUP_JOB_NAME,
+    schedule=lambda: retention_schedule(_live_settings()),
+    lease=_cleanup_lease,
+    run=_run_retention,
+)
+SPEND_LOG_SIZE_CHECK_JOB: Final = ScheduledJob(
+    name=SPEND_LOG_SIZE_CHECK_JOB_NAME,
+    lock_group=SPEND_LOG_CLEANUP_JOB_NAME,
+    schedule=lambda: size_check_schedule(_live_settings()),
+    lease=_cleanup_lease,
+    run=_run_size_check,
+)

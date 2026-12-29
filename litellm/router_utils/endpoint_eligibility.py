@@ -1,13 +1,12 @@
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Final, TypeVar
+from typing import Final
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator
 
 from litellm._logging import verbose_router_logger
-from litellm.exceptions import EndpointNotSupportedByModelError
 
 CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -18,9 +17,14 @@ CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
         "text_completion": "/v1/completions",
         "atext_completion": "/v1/completions",
         "_atext_completion": "/v1/completions",
+        "aadapter_completion": "/v1/chat/completions",
+        "_aadapter_completion": "/v1/chat/completions",
         "anthropic_messages": "/v1/messages",
+        "responses": "/v1/responses",
         "aresponses": "/v1/responses",
+        "generate_content": "generateContent",
         "agenerate_content": "generateContent",
+        "generate_content_stream": "streamGenerateContent",
         "agenerate_content_stream": "streamGenerateContent",
         "acreate_interaction": "/v1beta/interactions",
         "litellm.interactions.main.acreate": "/v1beta/interactions",
@@ -31,14 +35,6 @@ CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _endpoint_path(endpoint: str) -> str:
-    rooted: Final = "/" + endpoint.strip().strip("/").casefold()
-    path: Final = rooted.removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
-    return "/" + path.rsplit(":", 1)[-1] if ":" in path else path
-
-
-CHAT_ENDPOINTS: Final = frozenset(_endpoint_path(endpoint) for endpoint in CHAT_ENDPOINT_BY_CALL.values())
-_Deployment: Final = TypeVar("_Deployment", bound=Mapping[str, object])
 _ENFORCE_FLAG: Final = TypeAdapter(bool | None)
 _REQUEST_SELECTION: Final[ContextVar[tuple[str | None, str | None]]] = ContextVar(
     "router_request_endpoint", default=(None, None)
@@ -97,32 +93,3 @@ def warn_on_unenforced_endpoint_flag(model_name: str, model_info: Mapping[str, o
     )
     verbose_router_logger.warning(warning)
     return warning
-
-
-def non_chat_endpoints(deployment: Mapping[str, object]) -> frozenset[str] | None:
-    declared: Final = _enforced_endpoints(deployment.get("model_info"))
-    if declared is None:
-        return None
-    endpoints: Final = frozenset(declared)
-    normalized: Final = frozenset(_endpoint_path(endpoint) for endpoint in endpoints)
-    return endpoints if normalized.isdisjoint(CHAT_ENDPOINTS) else None
-
-
-def eligible_deployments(
-    model: str, deployments: Sequence[_Deployment]
-) -> tuple[_Deployment, ...] | EndpointNotSupportedByModelError:
-    endpoint, requested_model = _REQUEST_SELECTION.get()
-    if endpoint is None or not deployments:
-        return tuple(deployments)
-    eligible: Final = tuple(deployment for deployment in deployments if non_chat_endpoints(deployment) is None)
-    if eligible:
-        return eligible
-    requested: Final = requested_model or model
-    supported: Final = ", ".join(
-        sorted(frozenset[str]().union(*(non_chat_endpoints(deployment) or frozenset() for deployment in deployments)))
-    )
-    return EndpointNotSupportedByModelError(
-        message=f"{endpoint} is not supported by model={requested}. Supported endpoints: {supported or 'none'}",
-        model=model,
-        llm_provider="",
-    )

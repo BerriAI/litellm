@@ -11,16 +11,22 @@ its parent. Each scope here is one such dict. The root level's dict is the calle
 reads a failed request's walk off it), so a fresh call's root writes reach that dict as well.
 """
 
+import contextlib
+import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from functools import partial
+from typing import TYPE_CHECKING, Final, NamedTuple, TypeAlias
 
+from litellm.exceptions import logged_class_name
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_rust.invoke.streaming import StreamAttempt, provider_error
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
     from litellm.router_api import RoutingContext
     from litellm.router_utils.fallback_event_handlers import AttemptedFallbackTargets
+    from litellm.rust_bridge._rust import AttemptShape
 
 # `RETRY_BREADCRUMB_LIMIT`: how many failures `previous_models` keeps.
 RETRY_BREADCRUMB_LIMIT: Final = 4
@@ -39,6 +45,12 @@ _WALK_KEYS: Final = (
 _SERVED_KEYS: Final = ("model_info", "deployment")
 # The walk state `run_async_fallback` hands every hop as kwargs.
 _HOP_KWARGS: Final = ("fallback_depth", "max_fallbacks", "attempted_targets", "include_fallback_errors")
+_RETRY_RECORD_KEYS: Final = (
+    "previous_models",
+    "request_retry_count",
+    "failed_fallback_attempts",
+    "client_seen_attempt",
+)
 
 
 def _reentrant_hop_stamps(request: Mapping[str, object], field: str) -> Mapping[str, object]:
@@ -64,6 +76,11 @@ class _Scope:
         self.kwargs: Final = kwargs
 
 
+class _Crumb(NamedTuple):
+    error: weakref.ref[BaseException]
+    record: Mapping[str, object]
+
+
 def _breadcrumb(
     metadata: Mapping[str, object], model: str, error: BaseException, params_base_model: Callable[[str], str | None]
 ) -> dict[str, object]:  # mutable-ok: a fresh RetryAttemptRecord
@@ -83,7 +100,7 @@ def _breadcrumb(
         "deployment_id": known_id,
         "model": deployment if isinstance(deployment, str) else None,
         "base_model": base_model,
-        "exception_type": type(error).__name__,
+        "exception_type": logged_class_name(provider_error(error)),
         "exception_string": str(error),
         "attempted_retries": attempted if type(attempted) is int else None,
     }
@@ -130,7 +147,7 @@ def log_retry_into(
             {
                 "litellm.routing.router_model_name": router_name,
                 "litellm.retry.count": request_retry_count,
-                "error.type": type(error).__name__,
+                "error.type": logged_class_name(error),
                 **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
                 **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
             },
@@ -143,7 +160,16 @@ def log_retry_into(
 class WalkMetadata:
     """The metadata each level of one call's walk holds, by scope."""
 
-    __slots__ = ("_attempted", "_field", "_live", "_params_base_model", "_request", "_scopes")
+    __slots__ = (
+        "_attempted",
+        "_crumbs",
+        "_failed_hops",
+        "_field",
+        "_live",
+        "_params_base_model",
+        "_request",
+        "_scopes",
+    )
 
     def __init__(
         self,
@@ -163,6 +189,8 @@ class WalkMetadata:
         self._params_base_model: Final = params_base_model
         self._scopes: Final[dict[int, _Scope]] = {0: _Scope(root, {})}  # mutable-ok: filled as the walk hops
         self._attempted: AttemptedFallbackTargets | None = None
+        self._crumbs: Final[dict[int, _Crumb]] = {}  # mutable-ok: filled as attempts fail
+        self._failed_hops: tuple[Mapping[str, object], ...] = ()
         # A call whose retry and fallback wrappers stamp the request itself; a stream's recovery
         # re-enters below them.
         self._live: Final = live
@@ -179,11 +207,13 @@ class WalkMetadata:
             return
         sibling: Final = request.get("metadata" if self._field == "litellm_metadata" else "litellm_metadata")
         if isinstance(sibling, dict):
-            sibling.pop("attempted_fallbacks", None)  # pyright: ignore[reportUnknownMemberType]  # the caller's metadata dict
-            sibling.pop("original_model_group", None)  # pyright: ignore[reportUnknownMemberType]  # see above
+            for key in ("attempted_fallbacks", "original_model_group", *_RETRY_RECORD_KEYS):
+                sibling.pop(key, None)  # pyright: ignore[reportUnknownMemberType]  # the caller's metadata dict
         bucket: Final = request.get(self._field)
         if not isinstance(bucket, dict):
             return
+        for key in _RETRY_RECORD_KEYS:
+            bucket.pop(key, None)  # pyright: ignore[reportUnknownMemberType]  # see above
         bucket["attempted_fallbacks"] = 0
         model: Final = request.get("model")
         if model is not None:
@@ -288,6 +318,7 @@ class WalkMetadata:
         if error is None:
             return
         record: Final = _breadcrumb(metadata, str(event.get("model")), error, self._params_base_model)
+        self._remember(error, record)
         earlier: Final = metadata.get("previous_models")
         kept: Final = _kept_breadcrumbs(earlier)
         count: Final = metadata.get("request_retry_count")
@@ -297,6 +328,56 @@ class WalkMetadata:
             scope,
             {"previous_models": metadata["previous_models"], "request_retry_count": metadata["request_retry_count"]},
         )
+
+    def _remember(self, error: BaseException, record: Mapping[str, object]) -> None:
+        """``record`` is ``error``'s breadcrumb. Held weakly, since an error holds its request through
+        its traceback; a builtin error takes no weak reference and is not remembered."""
+        with contextlib.suppress(TypeError):
+            self._crumbs[id(error)] = _Crumb(weakref.ref(error), record)
+
+    def _record_of(self, error: BaseException) -> Mapping[str, object] | None:
+        """The breadcrumb recorded for ``error`` itself, not for a freed error whose id it reuses."""
+        crumb: Final = self._crumbs.get(id(error))
+        return crumb.record if crumb is not None and crumb.error() is error else None
+
+    def _logged_bucket(self) -> dict[str, object] | None:  # mutable-ok: the logging object's own dict
+        """The metadata the request's logging object holds, which each SDK call replaces."""
+        litellm_params: Final = getattr(self._request.get("litellm_logging_obj"), "litellm_params", None)
+        logged: Final = litellm_params.get(self._field) if isinstance(litellm_params, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.litellm_params is untyped
+        return logged if isinstance(logged, dict) else None  # pyright: ignore[reportUnknownVariableType]  # same untyped dict
+
+    def log_failed_hop(self, event: Mapping[str, object], error: BaseException | None) -> None:
+        """A ``fallback_done`` event for a hop that failed: the hop's last attempt joins the walk's
+        failed hops. No SDK call follows that attempt, so the ``previous_models`` the logging object
+        holds never has it, and it is kept apart so it takes none of the ``RETRY_BREADCRUMB_LIMIT`` slots."""
+        if error is None:
+            return
+        metadata: Final = self._scope(event.get("scope")).metadata
+        recorded: Final = self._record_of(error)
+        record: Final = (
+            _breadcrumb(metadata, str(metadata.get("model_group")), error, self._params_base_model)
+            if recorded is None
+            else recorded
+        )
+        if any(hop is record for hop in self._failed_hops):
+            return
+        self._remember(error, record)
+        self._failed_hops = (*self._failed_hops, record)
+
+    def log_client_seen(self, error: BaseException) -> None:
+        """The request failed with ``error``: the logging object's metadata gets every failed hop's
+        last attempt (``failed_fallback_attempts``) and, when ``error`` is one a recorded attempt
+        raised, that attempt (``client_seen_attempt``). An error no attempt raised, like a deadline
+        that cut a call short, names none."""
+        logged: Final = self._logged_bucket()
+        if logged is None:
+            return
+        seen: Final = self._record_of(error)
+        logged["failed_fallback_attempts"] = self._failed_hops
+        if seen is None:
+            _ = logged.pop("client_seen_attempt", None)
+        else:
+            logged["client_seen_attempt"] = seen
 
     def deployment_that_just_failed(self, step: Mapping[str, object]) -> str | None:
         """``_deployment_that_just_failed``: the deployment the metadata an attempt inherits names,
@@ -310,10 +391,9 @@ class WalkMetadata:
         return self._scope(step.get("scope")).metadata.get("request_retry_count")
 
     def stamp(
-        self, step: Mapping[str, object], kwargs: Mapping[str, object], deployment: Mapping[str, object] | None = None
+        self, step: Mapping[str, object], kwargs: Mapping[str, object], shape: "AttemptShape"
     ) -> Mapping[str, object]:
-        """The attempt's kwargs with its level's walk metadata and hop kwargs laid over them.
-        ``deployment``: the deployment the attempt calls, whose own ``mock_timeout`` a hop keeps."""
+        """The attempt's kwargs with its level's walk metadata and hop kwargs laid over them."""
         scope: Final = self._scope(step.get("scope"))
         metadata: Final = scope.metadata
         metadata["attempted_retries"] = step.get("retry")
@@ -326,24 +406,20 @@ class WalkMetadata:
         hop: Final = {
             key: scope.kwargs[key] for key in _HOP_KWARGS if key in scope.kwargs and key != "include_fallback_errors"
         }
-        depth: Final = hop.get("fallback_depth")
         given: Final = kwargs.get(self._field)
         # The requested group's attempts stamp the caller's own dict in place, as
         # `_update_kwargs_with_deployment` stamps it: the proxy's post-call write-backs land in the dict
         # its spend row reads. A fallback hop stamps its own copy (`run_async_fallback`'s kwargs).
         served: Final = (
             given  # pyright: ignore[reportUnknownVariableType]  # the caller's metadata dict
-            if isinstance(given, dict) and not (isinstance(depth, int) and depth > 0)
+            if isinstance(given, dict) and not shape.is_fallback
             else dict(as_str_mapping(given) or {})
         )
         served.update({key: metadata[key] for key in _WALK_KEYS if key in metadata})
         metadata.update({key: served.get(key) for key in _SERVED_KEYS})
-        # `async_function_with_fallbacks` pops the request's `mock_timeout` for the requested group's own
-        # retries: no hop sees it. A deployment's own `mock_timeout` is merged in per call, so it stays.
-        own: Final = as_str_mapping((deployment or {}).get("litellm_params")) or {}
         sent: Final = (
             {key: value for key, value in kwargs.items() if key != "mock_timeout"}
-            if isinstance(depth, int) and depth > 0 and "mock_timeout" not in own
+            if shape.drops_mock_timeout
             else kwargs
         )
         return {**sent, **hop, self._field: served}
@@ -365,6 +441,21 @@ async def _log_failed_fallbacks(ctx: "RoutingContext", detail: str, parent_otel_
     )
 
 
+_Logging: TypeAlias = Coroutine[object, object, None]
+
+
+def _log_hop(original: str, kwargs: Mapping[str, object], error: Exception, succeeded: bool) -> _Logging:
+    from litellm.router_utils import fallback_event_handlers as handlers
+
+    if succeeded:
+        return handlers.log_success_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
+            original_model_group=original, kwargs=dict(kwargs), original_exception=error
+        )
+    return handlers.log_failure_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # see above
+        original_model_group=original, kwargs=dict(kwargs), original_exception=error
+    )
+
+
 class FallbackOutcomes:
     """What ``run_async_fallback`` does when a hop returns: it logs the hop to the process's
     custom loggers and, under ``include_fallback_errors``, lists the level's errors (its own
@@ -376,7 +467,7 @@ class FallbackOutcomes:
         self._include: Final = request.get("include_fallback_errors", False) is True
         self._failed: Final[dict[object, list[object]]] = {}  # mutable-ok: each level's failed hops, in order
         self._header_errors: Final[list[list[object]]] = []  # mutable-ok: each successful hop's errors, innermost first
-        self._pending: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: logger calls not yet awaited
+        self._pending: Final[list[_Logging | partial[_Logging]]] = []  # mutable-ok: logger calls not yet awaited
 
     def done(
         self,
@@ -386,7 +477,6 @@ class FallbackOutcomes:
         kwargs: Mapping[str, object],
     ) -> None:
         from litellm.litellm_core_utils.add_retry_fallback_headers import get_fallback_error_info
-        from litellm.router_utils import fallback_event_handlers as handlers
 
         if level_error is None or not isinstance(level_error, Exception):
             return
@@ -396,19 +486,11 @@ class FallbackOutcomes:
         if event.get("succeeded") is True:
             if self._include:
                 self._header_errors.append([get_fallback_error_info(level_error), *failed])
-            self._pending.append(
-                handlers.log_success_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
-                    original_model_group=original, kwargs=dict(kwargs), original_exception=level_error
-                )
-            )
+            self._pending.append(partial(_log_hop, original, dict(kwargs), level_error))
             return
         if isinstance(hop_error, Exception):
             failed.append(get_fallback_error_info(hop_error))
-        self._pending.append(
-            handlers.log_failure_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # see above
-                original_model_group=original, kwargs=dict(kwargs), original_exception=level_error
-            )
-        )
+        self._pending.append(_log_hop(original, kwargs, level_error, False))
 
     def failed_fallbacks(self, ctx: "RoutingContext", detail: str, parent_otel_span: "Span | None") -> None:
         """The ``except`` around the regular fallbacks of ``async_function_with_fallbacks_common_utils``:
@@ -416,9 +498,17 @@ class FallbackOutcomes:
         self._pending.append(_log_failed_fallbacks(ctx, detail, parent_otel_span))
 
     def take_pending(self) -> tuple[Coroutine[object, object, None], ...]:
-        pending: Final = tuple(self._pending)
+        pending: Final = tuple(call(True) if isinstance(call, partial) else call for call in self._pending)
         self._pending.clear()
         return pending
+
+    def hand_to_stream(self, served: "StreamAttempt | None") -> None:
+        """A served stream that logs its own fallbacks takes the hops that led to it, to log each as
+        the stream turns out when it ends."""
+        if served is None or served.fallback_hops is None:
+            return
+        served.take_fallbacks(*(call for call in self._pending if isinstance(call, partial)))
+        self._pending[:] = [call for call in self._pending if not isinstance(call, partial)]
 
     def add_headers(self, response: object, attempted_fallbacks: int) -> object:
         """``add_fallback_headers_to_response`` for each successful hop, innermost first."""

@@ -19,10 +19,10 @@ from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_cooldowns import CooldownCacheValue, RouterCooldownStore
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import NativeRedisClient, NativeRouterCooldowns
+from litellm.rust_bridge._rust import RedisClient, RustRouterCooldowns
 from litellm.rust_bridge.host import settings
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
-from tests.unit.caching.test_redis_batch import (
+from tests.unit.caching.redis_batch_double import (
     FakeNativePending,
     FakeNatives,
     ReadyPending,
@@ -34,7 +34,7 @@ from tests.unit.caching.test_redis_batch import (
 @dataclass(frozen=True, slots=True)
 class _WireCooldown:
     """One cooldown as main's ``RedisCache`` writes it (``str(value)``) and reads it (``json.loads`` then
-    ``ast.literal_eval``). The same literals sit in ``litellm-rust/crates/redis-store/tests/support/mod.rs``,
+    ``ast.literal_eval``). The same literals sit in ``litellm/rust/crates/redis-store/tests/support/mod.rs``,
     where real Redis is checked to hold them after the Rust store writes."""
 
     cooldown: CooldownCacheValue
@@ -85,7 +85,7 @@ class FakeCooldowns:
     smallest: float | None = None
     declared: list[tuple[str, ...]] = field(default_factory=list)
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         attached: Final = not self.has_redis
         self.has_redis = True
         return attached
@@ -116,7 +116,7 @@ class FakeCooldowns:
         self.declared.append(tuple(model_ids))
         return fake_pending(send, lambda: self.active_sync(model_ids))
 
-    def minimum(self, model_ids: Sequence[str]) -> float | None:
+    def get_min_cooldown(self, model_ids: Sequence[str]) -> float | None:
         return self.smallest
 
     def delete_local(self, model_id: str) -> None:
@@ -235,11 +235,11 @@ def test_the_native_client_reads_redis_secrets_through_the_secret_manager(monkey
 
 def test_the_native_breaker_counts_in_the_redis_breaker_state_gauge() -> None:
     open_before: Final = redis_breaker_state_counts().get("open", 0)
-    store: Final = NativeRouterCooldowns(
-        NativeRedisClient.connect(
+    store: Final = RustRouterCooldowns(
+        RedisClient.connect(
             RedisStoreSettings(
-                redis_kwargs={"host": "127.0.0.1", "port": 1},
-                namespace=f"breaker-gauge-test-{uuid.uuid4()}",
+                redis_kwargs={"host": f"breaker-gauge-{uuid.uuid4()}.invalid", "port": 1},
+                namespace=None,
                 default_ttl=60,
                 breaker=RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0),
             )

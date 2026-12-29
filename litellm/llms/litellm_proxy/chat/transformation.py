@@ -2,12 +2,14 @@
 Translate from OpenAI's `/v1/chat/completions` to VLLM's `/v1/chat/completions`
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_CHAT_COMPLETION_PARAMS
+from litellm.litellm_core_utils.prompt_templates.common_utils import with_text_offsets_beside_thinking_blocks
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.router import LiteLLM_Params
 from litellm.utils import add_path_to_api_base
@@ -31,18 +33,18 @@ class _ProxyModelList(BaseModel):
 
 
 class LiteLLMProxyChatConfig(OpenAIGPTConfig):
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         params_list: Final = super().get_supported_openai_params(model)
         params_list.extend(OPENAI_CHAT_COMPLETION_PARAMS)
         return params_list
 
     def _map_openai_params(
         self,
-        non_default_params: dict,
+        non_default_params: Mapping[str, object],
         optional_params: dict,
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model)
         for param, value in non_default_params.items():
             if param == "thinking":
@@ -143,14 +145,14 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         self,
         model: str,
         messages: list["AllMessageValues"],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         # don't transform the request
         return {
             "model": model,
-            "messages": messages,
+            "messages": [with_text_offsets_beside_thinking_blocks(message) for message in messages],
             **optional_params,
         }
 
@@ -158,13 +160,13 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         self,
         model: str,
         messages: list["AllMessageValues"],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         # don't transform the request
         return {
             "model": model,
-            "messages": messages,
+            "messages": [with_text_offsets_beside_thinking_blocks(message) for message in messages],
             **optional_params,
         }

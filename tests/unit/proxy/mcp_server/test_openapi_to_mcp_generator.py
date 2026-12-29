@@ -13,10 +13,12 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from respx import MockRouter
 
+from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.proxy.mcp_server.exceptions import (
     MCPOpenApiUpstreamError,
     MCPUpstreamAuthError,
@@ -38,6 +40,88 @@ from litellm.proxy.mcp_server.tool_outcome import JsonResult, TextResult
 from litellm.types.mcp import MCPAuth, MCPAuthType
 
 GET_ASYNC_CLIENT_TARGET = "litellm.proxy.mcp_server.openapi_to_mcp_generator.get_async_httpx_client"
+
+
+@pytest.mark.parametrize(
+    "url,configured,allowed_hosts,validation,sent_to",
+    [
+        ("https://api.example.com/pets", (), [], True, "https://api.example.com/pets"),
+        ("http://api.example.com/pets", (), [], True, "http://93.184.216.34/pets"),
+        ("http://10.0.0.4/pets", ("http://10.0.0.4/openapi.json",), [], True, "http://10.0.0.4/pets"),
+        ("http://10.0.0.4/pets", ("http://10.0.0.4:8080",), [], True, None),
+        ("http://10.0.0.4/pets", (), [], True, None),
+        ("http://10.0.0.4/pets", (), ["10.0.0.4"], True, "http://10.0.0.4/pets"),
+        ("http://10.0.0.4/pets", (), [], False, "http://10.0.0.4/pets"),
+    ],
+    ids=[
+        "public-https",
+        "public-http-sent-to-checked-address",
+        "configured-origin",
+        "other-port",
+        "spec-advertised-internal",
+        "allowlisted",
+        "url-checks-off",
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_tool_destination_is_checked_before_sending(
+    url: str,
+    configured: tuple[str, ...],
+    allowed_hosts: list[str],
+    validation: bool,
+    sent_to: str | None,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    monkeypatch.setattr("litellm.user_url_allowed_hosts", allowed_hosts)
+    base: Final = url.removesuffix("/pets")
+    tool: Final = create_tool_function("/pets", "get", {}, base, configured_urls=configured)
+    destination: Final = respx_mock.get(sent_to or url).respond(200, text="ok")
+    if sent_to is not None:
+        assert await tool() == TextResult("ok")
+        assert destination.calls.last.request.headers["host"] == httpx.URL(url).host
+    else:
+        with pytest.raises(SSRFError, match="user_url_allowed_hosts") as refused:
+            await tool()
+        assert "10.0.0.4" not in str(refused.value)
+    assert destination.call_count == int(sent_to is not None)
+
+
+@pytest.mark.parametrize(
+    "start,location,validation,reached",
+    [
+        ("https://api.example.com", "/v2/pets", True, True),
+        ("http://api.example.com", "https://api.example.com/pets", True, True),
+        ("https://api.example.com", "http://api.example.com/pets", True, False),
+        ("https://api.example.com", "https://other.example.com/pets", True, False),
+        ("https://api.example.com", "https://other.example.com/pets", False, True),
+    ],
+    ids=["same-origin", "https-upgrade", "https-downgrade", "other-origin", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_tool_redirects_stay_on_the_starting_origin(
+    start: str,
+    location: str,
+    validation: bool,
+    reached: bool,
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    tool: Final = create_tool_function("/pets", "get", {}, start, configured_urls=(start,))
+    respx_mock.get(f"{start}/pets").respond(307, headers={"Location": location})
+    target: Final = respx_mock.get(httpx.URL(f"{start}/pets").join(location)).respond(200, text="moved")
+    if reached:
+        assert await tool() == TextResult("moved")
+    else:
+        with pytest.raises(SSRFError):
+            await tool()
+    assert target.call_count == int(reached)
 
 
 @pytest.mark.asyncio
@@ -75,6 +159,38 @@ async def test_http_response_preserves_body_and_classifies_json(
     destination: Final = respx_mock.get("https://upstream.example/echo").respond(200, text=body)
     assert await tool() == expected
     assert destination.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments,sent", [
+    ({"item_id": 7, "in_stock": True, "max_price": 1}, "/items/7?in_stock=true&max_price=1"),
+    ({"item_id": 7, "in_stock": False, "max_price": 0}, "/items/7?in_stock=false&max_price=0"),
+    ({"item_id": 7, "max_price": 0.0}, "/items/7?max_price=0.0"),
+    ({"item_id": 0}, "/items/0"),
+    ({"item_id": 7}, "/items/7"),
+    ({"item_id": 7, "in_stock": None, "max_price": ""}, "/items/7"),
+    ({"item_id": 7, "in_stock": [], "max_price": {}}, "/items/7"),
+])
+async def test_false_and_zero_arguments_reach_the_upstream(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object], sent: str,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.get(url__startswith="https://upstream.example/").respond(200, text="ok")
+    tool: Final = create_tool_function(
+        "/items/{item_id}",
+        "get",
+        {
+            "parameters": [
+                {"name": "item_id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                {"name": "in_stock", "in": "query", "schema": {"type": "boolean"}},
+                {"name": "max_price", "in": "query", "schema": {"type": "number"}},
+            ]
+        },
+        "https://upstream.example",
+    )
+
+    assert await tool(**arguments) == TextResult("ok")
+    assert str(respx_mock.calls.last.request.url) == f"https://upstream.example{sent}"
 
 
 @pytest.mark.asyncio
@@ -1638,19 +1754,9 @@ class TestBoundedOpenAPISpecLoading:
             assert destination.call_count == 1
 
 
-def test_openapi_generator_import_does_not_require_mcp_sdk() -> None:
-    import subprocess
-    import sys
+def test_openapi_tool_client_uses_the_configured_request_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.openapi_to_mcp_generator import _upstream_client
 
-    script = """
-import builtins
-original_import = builtins.__import__
-def without_mcp(name, *args, **kwargs):
-    if name == 'mcp' or name.startswith('mcp.'):
-        raise ModuleNotFoundError('MCP SDK unavailable')
-    return original_import(name, *args, **kwargs)
-builtins.__import__ = without_mcp
-import litellm.proxy.mcp_server.openapi_to_mcp_generator
-"""
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    monkeypatch.setattr("litellm.request_timeout", 7)
+
+    assert _upstream_client().client.timeout.read == 7

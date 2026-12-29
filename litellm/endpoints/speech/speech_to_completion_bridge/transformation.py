@@ -5,12 +5,19 @@ from typing import TYPE_CHECKING, Final, cast
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
+from litellm.litellm_core_utils.audio_utils.utils import speech_media_type_from_audio_bytes
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_param
+from litellm.types.files import FILE_MIME_TYPES, FileType
 
 if TYPE_CHECKING:
     from litellm import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import ChatCompletionUserMessage, HttpxBinaryResponseContent
+    from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected
+    from litellm.types.llms.openai import (
+        ChatCompletionTextObject,
+        ChatCompletionUserMessage,
+        HttpxBinaryResponseContent,
+    )
     from litellm.types.utils import ModelResponse, Usage
 
 
@@ -125,6 +132,64 @@ class SpeechToCompletionBridgeTransformationHandler:
         audio: Final[ChatAudioParam] = {"voice": voice, "format": audio_format}
         return audio
 
+    def _speech_style(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        instructions: object,
+        voice: str | Mapping[str, object] | None,
+        drop_params: bool,
+    ) -> "str | SpeechMetadataRejected | None":
+        import litellm
+
+        tts_model: Final = litellm.model_alias_map.get(model, model)
+        if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
+            return None
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, gemini_takes_speech_metadata
+        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import mapped_gemini_speech_config
+
+        if not isinstance(instructions, str):
+            return (
+                None
+                if drop_params
+                else SpeechMetadataRejected(
+                    f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it."
+                )
+            )
+        if isinstance(voice, Mapping) and "multiSpeakerVoiceConfig" in mapped_gemini_speech_config(voice):
+            return (
+                None
+                if drop_params
+                else SpeechMetadataRejected(
+                    "/v1/audio/speech cannot send instructions with a multi-speaker voice, since "
+                    f"{model} needs a speaker on each text part. Use /v1/chat/completions with one text block "
+                    "per speaker carrying speech_metadata, or set drop_params to ignore them."
+                )
+            )
+        catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
+        if gemini_takes_speech_metadata(tts_model, catalog_provider, drop_params):
+            return instructions
+        return (
+            None
+            if drop_params
+            else SpeechMetadataRejected(
+                f"{model} on {custom_llm_provider} does not support instructions. "
+                "Remove them, or set drop_params to ignore them."
+            )
+        )
+
+    def _user_message(self, input: str, style: str | None) -> "ChatCompletionUserMessage":
+        if style is None:
+            plain_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
+            return plain_message
+        text_part: Final[ChatCompletionTextObject] = {
+            "type": "text",
+            "text": input,
+            "speech_metadata": {"style": style},
+        }
+        styled_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": [text_part]}
+        return styled_message
+
     def transform_request(
         self,
         model: str,
@@ -132,24 +197,25 @@ class SpeechToCompletionBridgeTransformationHandler:
         voice: str | Mapping[str, object] | None,
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
-        headers: dict,
+        headers: object,
         litellm_logging_obj: "LiteLLMLoggingObj",
         custom_llm_provider: str,
-    ) -> dict:
+    ) -> dict[str, object]:
         self._validate_response_format(model, custom_llm_provider, optional_params)
-        user_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
+        drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        style: Final = self._speech_style(
+            model, custom_llm_provider, optional_params.get("instructions"), voice, drop_params
+        )
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, raise_speech_metadata_rejected
+
+        if isinstance(style, SpeechMetadataRejected):
+            raise_speech_metadata_rejected(style, model, custom_llm_provider)
         return_kwargs: Final = {
             "model": model,
-            "messages": [user_message],
+            "messages": [self._user_message(input, style)],
             "modalities": ["audio"],
             **self._chat_completion_params(optional_params),
-            "audio": self._chat_audio_param(
-                model,
-                voice,
-                optional_params,
-                drops_unsupported_params(litellm_params.get("drop_params")),
-                custom_llm_provider,
-            ),
+            "audio": self._chat_audio_param(model, voice, optional_params, drop_params, custom_llm_provider),
             **litellm_params,
             "headers": headers,
             "litellm_logging_obj": litellm_logging_obj,
@@ -205,7 +271,10 @@ class SpeechToCompletionBridgeTransformationHandler:
     def _gemini_tts_response_body(self, decoded_audio: bytes, response_format: str | None) -> tuple[bytes, str]:
         if response_format == GEMINI_TTS_RAW_RESPONSE_FORMAT:
             return decoded_audio, "audio/pcm"
-        return self._convert_pcm16_to_wav(decoded_audio), "audio/wav"
+        wav_media_type: Final = FILE_MIME_TYPES[FileType.WAV]
+        if speech_media_type_from_audio_bytes(decoded_audio) == wav_media_type:
+            return decoded_audio, wav_media_type
+        return self._convert_pcm16_to_wav(decoded_audio), wav_media_type
 
     def transform_response(
         self, model_response: "ModelResponse", model: str, response_format: str | None

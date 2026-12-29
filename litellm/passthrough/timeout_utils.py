@@ -1,9 +1,10 @@
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, SupportsFloat, SupportsIndex
 
 from pydantic import TypeAdapter
+from typing_extensions import Buffer
 
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
@@ -14,6 +15,10 @@ DEFAULT_PASS_THROUGH_REQUEST_TIMEOUT_SECONDS: Final = 600.0
 
 _SECONDS: Final = TypeAdapter(float)
 _NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _is_blank(value: object) -> bool:
+    return isinstance(value, str) and not value.strip()
 
 
 def resolve_pass_through_request_timeout(
@@ -34,7 +39,7 @@ def resolve_pass_through_request_timeout(
         proxy_server: Final = sys.modules.get("litellm.proxy.proxy_server")
         if proxy_server is not None:
             global_timeout: Final = getattr(proxy_server, "general_settings", {}).get("pass_through_request_timeout")
-            if global_timeout is not None:
+            if isinstance(global_timeout, (str, Buffer, SupportsFloat, SupportsIndex)):
                 return float(global_timeout)
     except Exception:
         pass
@@ -87,5 +92,5 @@ def resolve_llm_passthrough_timeout(
         router_timeout,
         get_configured_request_timeout(),
     )
-    winner: Final = next((val for val in candidates if val is not None), None)
+    winner: Final = next((val for val in candidates if val is not None and not _is_blank(val)), None)
     return resolve_pass_through_request_timeout() if winner is None else _SECONDS.validate_python(winner)

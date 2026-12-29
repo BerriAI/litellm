@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
 
 IndexField: TypeAlias = Literal[
     "id_map",
@@ -308,8 +308,9 @@ class HostedPatternRouter(PatternMatchRouter):
 
         if not isinstance(model, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # a caller's non-string model goes to the base class
             return super().get_models_by_pattern(model, custom_llm_provider)
-        provider: Final = custom_llm_provider or inferred_provider(model)
-        return self._owner.models_by_pattern(self._team, [model, f"{provider}/{model}"])
+        return self._owner.models_by_pattern(self._team, [model]) or self._owner.models_by_pattern(
+            self._team, [f"{custom_llm_provider or inferred_provider(model)}/{model}"]
+        )
 
 
 class _TeamRouters(dict[str, HostedPatternRouter]):
