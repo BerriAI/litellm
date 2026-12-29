@@ -688,6 +688,46 @@ async def test_caller_api_base_with_its_own_oauth_pair_mints_there(respx_mock: r
 
 @responses.activate
 @pytest.mark.asyncio
+async def test_caller_pair_replaces_a_configured_api_key(respx_mock: respx.MockRouter) -> None:
+    _token_endpoint_accepting(("caller-id", "caller-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router({"api_key": "deployment-pat"})
+
+    response: Final = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        databricks_client_id="caller-id",
+        databricks_client_secret="caller-secret",
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", ["api_key", "pair"])
+async def test_caller_half_pair_never_mixes_with_configured_credentials(
+    configured: str, respx_mock: respx.MockRouter
+) -> None:
+    _token_endpoint_accepting(("caller-id", "configured-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router({"api_key": "deployment-pat"} if configured == "api_key" else dict(_CONFIGURED_PAIR))
+
+    with pytest.raises(litellm.BadRequestError, match="missing databricks_client_secret"):
+        await router.acompletion(
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            databricks_client_id="caller-id",
+            num_retries=0,
+        )
+
+    assert len(responses.calls) == 0
+    assert not chat.called
+
+
+@responses.activate
+@pytest.mark.asyncio
 async def test_configured_oauth_pair_rejection_cools_down_the_deployment(respx_mock: respx.MockRouter) -> None:
     _token_endpoint_accepting(("configured-id", "rotated-secret"))
     respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)

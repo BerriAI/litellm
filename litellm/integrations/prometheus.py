@@ -608,8 +608,6 @@ _CALLER_CREDENTIAL_FIELDS: Final = frozenset(
         "azure_username",
         "client_id",
         "client_secret",
-        "databricks_client_id",
-        "databricks_client_secret",
         "gigachat_access_token",
         "litellm_credential_name",
         "oci_fingerprint",
@@ -629,6 +627,13 @@ _CALLER_CREDENTIAL_FIELDS: Final = frozenset(
 )
 
 
+_DATABRICKS_CALLER_CREDENTIAL_FIELDS: Final = frozenset({"databricks_client_id", "databricks_client_secret"})
+_NO_PROVIDER_CALLER_CREDENTIAL_FIELDS: Final[frozenset[str]] = frozenset()
+_PROVIDER_CALLER_CREDENTIAL_FIELDS: Final = MappingProxyType(
+    {"databricks": _DATABRICKS_CALLER_CREDENTIAL_FIELDS, "databricks_agent": _DATABRICKS_CALLER_CREDENTIAL_FIELDS}
+)
+
+
 _CALLER_ENDPOINT_FIELDS: Final = frozenset(
     {"aws_bedrock_runtime_endpoint", "aws_sts_endpoint", "deployment_url", "s3_endpoint_url", "sagemaker_base_url"}
 )
@@ -639,11 +644,20 @@ _CALLER_TRANSPORT_FIELDS: Final = frozenset(
 )
 
 
-def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object]) -> bool:
+def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object], provider: object) -> bool:
     """True when the caller's request body, or its ``extra_body``, carries a provider credential field or a
-    provider endpoint field."""
+    provider endpoint field, counting a provider's own credential fields only on a call to that provider."""
     sent: Final = {*_set_fields(caller_body), *_set_fields(_logged_fields(caller_body.get("extra_body")))}
-    return not (_CALLER_CREDENTIAL_FIELDS.isdisjoint(sent) and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent))
+    provider_fields: Final = (
+        _PROVIDER_CALLER_CREDENTIAL_FIELDS.get(provider, _NO_PROVIDER_CALLER_CREDENTIAL_FIELDS)
+        if isinstance(provider, str)
+        else _NO_PROVIDER_CALLER_CREDENTIAL_FIELDS
+    )
+    return not (
+        _CALLER_CREDENTIAL_FIELDS.isdisjoint(sent)
+        and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent)
+        and provider_fields.isdisjoint(sent)
+    )
 
 
 def _set_fields(fields: Mapping[str, object]) -> frozenset[str]:
@@ -664,7 +678,9 @@ def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:
             isinstance(caller_credential_fields, tuple)
             and any(field in caller_credential_fields for field in _CALLER_TRANSPORT_FIELDS)
         )
-        or _sent_a_provider_credential_or_endpoint(_logged_fields(proxy_server_request.get("body")))
+        or _sent_a_provider_credential_or_endpoint(
+            _logged_fields(proxy_server_request.get("body")), litellm_params.get("custom_llm_provider")
+        )
         or bool(litellm_params.get("token_exchange_endpoint"))
         or logged_metadata.get("used_client_oauth_token") is True
         or is_github_copilot_per_user_request(litellm_params)

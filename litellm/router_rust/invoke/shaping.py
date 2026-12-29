@@ -548,16 +548,35 @@ def _clientside_deployment(
     return built.model_info.model_dump(), built.litellm_params.model, built.litellm_params.api_base
 
 
-def _deployment_oauth_pair_a_caller_base_leaves_behind(
+_DATABRICKS_PROVIDERS: Final = frozenset({LlmProviders.DATABRICKS.value, LlmProviders.DATABRICKS_AGENT.value})
+
+
+def _configured_databricks_auth_a_caller_overrides(
     deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> tuple[str, ...]:
-    if all(kwargs.get(key) in (None, "") for key in ("api_base", "base_url")):
+    """The configured Databricks credentials to blank on this call: the pair when the caller chose the endpoint,
+    and the pair's missing half plus the configured ``api_key`` when the caller sent a pair of its own."""
+    caller_base: Final = any(kwargs.get(key) not in (None, "") for key in ("api_base", "base_url"))
+    caller_pair: Final = deployment_provider(deployment_params) in _DATABRICKS_PROVIDERS and any(
+        _sent_by_caller(key, defaults, kwargs) for key in DATABRICKS_OAUTH_KWARGS_KEYS
+    )
+    if not (caller_base or caller_pair):
         return ()
-    return tuple(
+    pair: Final = tuple(
         key
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
         if _configured_not_sent(key, deployment_params, defaults, kwargs)
     )
+    replaces_key: Final = (
+        caller_pair
+        and "api_key" not in kwargs
+        and configures_credential("api_key", kwargs, deployment_params, defaults)
+    )
+    return (*pair, "api_key") if replaces_key else pair
+
+
+def _sent_by_caller(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
+    return bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key)
 
 
 def _configured_not_sent(
@@ -863,8 +882,8 @@ def update_kwargs_with_deployment(
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
-    for key in _deployment_oauth_pair_a_caller_base_leaves_behind(deployment_params, defaults, kwargs):
-        kwargs[key] = ""  # rebind-ok: the request kwargs are shaped in place, so the deployment's pair stays home
+    for key in _configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs):
+        kwargs[key] = ""  # rebind-ok: the request kwargs are shaped in place, so configured credentials stay home
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

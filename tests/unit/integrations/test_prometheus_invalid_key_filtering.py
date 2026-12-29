@@ -38,8 +38,6 @@ PROVIDER_CREDENTIAL_FIELDS = [
     "azure_username",
     "client_id",
     "client_secret",
-    "databricks_client_id",
-    "databricks_client_secret",
     "gigachat_access_token",
     "oci_fingerprint",
     "oci_key",
@@ -376,6 +374,20 @@ class TestSkipMetricsValidation:
             **CALLED_THE_PROVIDER,
         }
         assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is skipped
+
+    @pytest.mark.parametrize(
+        ("provider", "expected"), [("databricks", True), ("databricks_agent", True), ("openai", False)]
+    )
+    def test_a_databricks_pair_the_caller_sent_counts_only_on_a_databricks_call(
+        self, prometheus_logger, provider, expected
+    ):
+        body: Final = {"model": "shared-deployment", "databricks_client_id": "caller-id", "databricks_client_secret": "x"}
+        kwargs: Final = {
+            "exception": litellm.AuthenticationError(message="Unauthorized", llm_provider=provider, model="m"),
+            "litellm_params": {"custom_llm_provider": provider, "proxy_server_request": {"body": body}},
+            **CALLED_THE_PROVIDER,
+        }
+        assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is expected
 
     @pytest.mark.parametrize("field", PROVIDER_CREDENTIAL_FIELDS + PROVIDER_ENDPOINT_FIELDS)
     def test_count_a_provider_401_on_a_provider_credential_field_the_deployment_owns(self, prometheus_logger, field):
