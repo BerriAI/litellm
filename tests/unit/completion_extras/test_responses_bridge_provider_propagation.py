@@ -258,8 +258,8 @@ _AZURE_RESPONSES_REPLY: Final = {
     ],
 )
 @respx.mock
-def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(credentials):
-    route = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
+def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(credentials: dict[str, object]) -> None:
+    route: Final = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
         return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
     )
 
@@ -271,9 +271,9 @@ def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(
         **credentials,
     )
 
-    request = route.calls.last.request
-    body = json.loads(request.content)
-    expected_extra = {"custom_key": "kept"} if "extra_body" in credentials else {}
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    expected_extra: Final = {"custom_key": "kept"} if "extra_body" in credentials else {}
     assert request.headers["authorization"] == "Bearer entra-token", dict(request.headers)
     assert body == {
         "model": "gpt-5.4-mini",
