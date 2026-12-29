@@ -9,7 +9,6 @@ from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
 from integration.translation.chat_completions.bases.openai import (
-    GPT_5_4_TEST_CASE,
     GPT_5_6_LUNA_TEST_CASE,
     GPT_5_6_SOL_TEST_CASE,
     GPT_6_1_SOL_TEST_CASE,
@@ -42,7 +41,6 @@ def _params_base(case: TranslationTestCase) -> TranslationTestCase:
     )
 
 
-GPT_5_4_PARAMS_BASE: Final = _params_base(GPT_5_4_TEST_CASE)
 GPT_5_6_SOL_PARAMS_BASE: Final = _params_base(GPT_5_6_SOL_TEST_CASE)
 GPT_5_6_LUNA_PARAMS_BASE: Final = _params_base(GPT_5_6_LUNA_TEST_CASE)
 GPT_6_1_SOL_PARAMS_BASE: Final = _params_base(
@@ -85,9 +83,9 @@ _REFUSES_TEMPERATURE: Final = RefusedWhileReasoning(
 
 _MAX_COMPLETION_TOKENS: Final = Forwarded({"max_completion_tokens": 64})
 
-GPT_5_4_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
-    "temperature": _passes_through("temperature"),
-    "top_p": _passes_through("top_p"),
+GPT_5_6_PARAM_CONTRACTS: Final[Mapping[str, ParamContract | RefusedWhileReasoning]] = {
+    "temperature": _REFUSES_TEMPERATURE,
+    "top_p": _REFUSES_SAMPLING_PARAMS,
     "n": _passes_through("n"),
     "stop": _rejected_unless_dropped("stop"),
     "max_tokens": ParamContract(drop_params_off=_MAX_COMPLETION_TOKENS, drop_params_on=_MAX_COMPLETION_TOKENS),
@@ -95,8 +93,8 @@ GPT_5_4_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "presence_penalty": _rejected_unless_dropped("presence_penalty"),
     "frequency_penalty": _rejected_unless_dropped("frequency_penalty"),
     "logit_bias": _rejected_unless_dropped("logit_bias"),
-    "logprobs": _passes_through("logprobs"),
-    "top_logprobs": _passes_through("top_logprobs"),
+    "logprobs": _REFUSES_SAMPLING_PARAMS,
+    "top_logprobs": _REFUSES_SAMPLING_PARAMS,
     "seed": _passes_through("seed"),
     "user": _passes_through("user"),
     "safety_identifier": _passes_through("safety_identifier"),
@@ -121,17 +119,8 @@ GPT_5_4_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "thinking": _rejected_unless_dropped("thinking"),
 }
 
-GPT_5_6_PARAM_CONTRACTS: Final[Mapping[str, ParamContract | RefusedWhileReasoning]] = {
-    **GPT_5_4_PARAM_CONTRACTS,
-    "temperature": _REFUSES_TEMPERATURE,
-    "top_p": _REFUSES_SAMPLING_PARAMS,
-    "logprobs": _REFUSES_SAMPLING_PARAMS,
-    "top_logprobs": _REFUSES_SAMPLING_PARAMS,
-}
-
 GPT_6_1_PARAM_CONTRACTS: Final[Mapping[str, ParamContract | RefusedWhileReasoning]] = {
-    **GPT_5_4_PARAM_CONTRACTS,
-    "temperature": _REFUSES_TEMPERATURE,
+    **GPT_5_6_PARAM_CONTRACTS,
     "top_p": _rejected_unless_dropped("top_p"),
     "logprobs": _rejected_unless_dropped("logprobs"),
     "top_logprobs": _rejected_unless_dropped("logprobs", "top_logprobs"),
@@ -140,7 +129,6 @@ GPT_6_1_PARAM_CONTRACTS: Final[Mapping[str, ParamContract | RefusedWhileReasonin
 MODEL_PARAM_CONTRACTS: Final[
     tuple[tuple[TranslationTestCase, Mapping[str, ParamContract | RefusedWhileReasoning]], ...]
 ] = (
-    (GPT_5_4_PARAMS_BASE, GPT_5_4_PARAM_CONTRACTS),
     (GPT_5_6_SOL_PARAMS_BASE, GPT_5_6_PARAM_CONTRACTS),
     (GPT_5_6_LUNA_PARAMS_BASE, GPT_5_6_PARAM_CONTRACTS),
     (GPT_6_1_SOL_PARAMS_BASE, GPT_6_1_PARAM_CONTRACTS),
