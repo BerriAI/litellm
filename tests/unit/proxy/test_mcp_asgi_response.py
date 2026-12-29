@@ -1078,6 +1078,100 @@ async def test_waiting_behind_a_slow_call_does_not_use_up_the_requests_own_30s(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arrives", "quick_requests", "while_waiting", "in_its_turn"),
+    [(31.0, 1, 90.0, 110.0), (31.0, 3, 90.0, 110.0), (61.0, 1, 91.0, 91.0)],
+)
+async def test_quick_requests_ahead_do_not_take_away_the_30s_owed_after_a_slow_call(
+    monkeypatch: pytest.MonkeyPatch, arrives: float, quick_requests: int, while_waiting: float, in_its_turn: float
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    lock: Final = asyncio.Lock()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    slow_done, quick_done = asyncio.Event(), asyncio.Event()
+
+    async def slow_call() -> None:
+        deadline: Final = MCPHeaderDeadline()
+        async with session_turn(lock, holders, "session", deadline):
+            deadline.extend(240.0)
+            await slow_done.wait()
+
+    async def quick_request(deadline: MCPHeaderDeadline) -> None:
+        async with session_turn(lock, holders, "session", deadline):
+            answered: Final = loop.create_future()
+            answered.set_result(None)
+            await deadline.wait(answered)
+            await quick_done.wait()
+
+    async def take_turn(deadline: MCPHeaderDeadline) -> float:
+        async with session_turn(lock, holders, "session", deadline):
+            return deadline.end
+
+    async def settle() -> None:
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    ahead: Final = [asyncio.create_task(slow_call())]
+    await settle()
+    now[0] = 31.0
+    ahead.extend(asyncio.create_task(quick_request(MCPHeaderDeadline())) for _ in range(quick_requests))
+    await settle()
+    if arrives > 60.0:
+        now[0] = 60.0
+        slow_done.set()
+        await settle()
+    now[0] = arrives
+    last: Final = MCPHeaderDeadline()
+    waiting: Final = asyncio.create_task(take_turn(last))
+    await settle()
+    now[0] = max(arrives, 60.0)
+    slow_done.set()
+    await settle()
+    assert last.end == while_waiting
+
+    now[0] = 80.0
+    quick_done.set()
+    assert await waiting == in_its_turn
+    await asyncio.gather(*ahead)
+
+
+@pytest.mark.asyncio
+async def test_waiting_behind_quick_requests_only_keeps_30s_from_arrival(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    lock: Final = asyncio.Lock()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    first, second, last = MCPHeaderDeadline(), MCPHeaderDeadline(), MCPHeaderDeadline()
+    second_done: Final = asyncio.Event()
+    ends: Final[list[float]] = []
+
+    async def take_turn(deadline: MCPHeaderDeadline, done: asyncio.Event | None = None) -> None:
+        async with session_turn(lock, holders, "session", deadline):
+            ends.append(deadline.end)
+            if done is not None:
+                await done.wait()
+
+    async with session_turn(lock, holders, "session", first):
+        tasks: Final = [asyncio.create_task(take_turn(second, second_done)), asyncio.create_task(take_turn(last))]
+        await asyncio.sleep(0)
+        now[0] = 10.0
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert last.end == 30.0
+    now[0] = 20.0
+    second_done.set()
+    await asyncio.gather(*tasks)
+    assert ends == [30.0, 30.0]
+
+
+@pytest.mark.asyncio
 async def test_hang_after_a_finished_slow_tool_does_not_keep_the_next_request_past_30s(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

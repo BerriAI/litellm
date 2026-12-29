@@ -56,7 +56,8 @@ HEADER_DEADLINE_KEY: Final = "litellm.mcp.header_deadline"
 class MCPHeaderDeadline:
     """When a request that has sent no response headers fails: 30s after it arrives, or 30s past the work it waits for.
 
-    A call that answers within 30s keeps its session busy without giving the requests behind it more time.
+    A call that answers within 30s keeps its session busy without giving the requests behind it more time, but it does
+    not take away the time they are owed for a slow call that ended while they waited.
     """
 
     def __init__(self) -> None:
@@ -64,14 +65,15 @@ class MCPHeaderDeadline:
         self._own_end = self._initial
         self._has_upstream_timeout = False
         self._answered_in_time = False
-        self._holder: Callable[[], MCPHeaderDeadline | None] | None = None
+        self._slow_call_ended = float("-inf")
+        self._holder: Callable[[], MCPHeaderDeadline | None] = lambda: None
 
     @property
     def end(self) -> float:
-        holder: Final = self._holder() if self._holder is not None else None
-        if holder is None or not holder.extended:
+        holder: Final = self._holder()
+        if holder is None:
             return self._own_end
-        return max(self._own_end, holder.end + _HEADER_TIMEOUT)
+        return max(self._own_end, (holder.end if holder.extended else holder._slow_call_ended) + _HEADER_TIMEOUT)
 
     @property
     def extended(self) -> bool:
@@ -89,9 +91,13 @@ class MCPHeaderDeadline:
         self._holder = holder
 
     def start_turn(self) -> None:
+        now: Final = asyncio.get_running_loop().time()
         if self.end > self._own_end:
-            self._own_end = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
-        self._holder = None
+            self._own_end = now + _HEADER_TIMEOUT
+        previous: Final = self._holder()
+        if previous is not None:
+            self._slow_call_ended = now if previous.extended else previous._slow_call_ended
+        self._holder = lambda: None
 
     async def wait(self, ready: asyncio.Future[_T]) -> _T:
         loop: Final = asyncio.get_running_loop()
