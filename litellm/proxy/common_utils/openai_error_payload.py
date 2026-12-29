@@ -324,7 +324,7 @@ def callback_response_headers(
 
 
 def _header_text(value: object) -> str:
-    return str.__str__(value) if isinstance(value, str) else str(value)
+    return (str.__str__(value) if isinstance(value, str) else str(value)).strip(" \t")
 
 
 def _merge_name(name: str) -> str:

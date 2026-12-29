@@ -168,6 +168,7 @@ async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> M
             {"Set-Cookie": "a=1", "set-cookie": "b=2"},
             id="two-cookies-kept",
         ),
+        pytest.param({"x-padded": " \tgold "}, {"x-padded": "gold"}, id="outer-spaces-trimmed"),
         pytest.param({"x-tier": _Tier.PRIORITY}, {"x-tier": "priority"}, id="string-enum"),
         pytest.param({"x-quota-openai/gpt-4o": "5"}, {"x-quota-openai/gpt-4o": "5"}, id="model-name-in-header-name"),
         pytest.param({"x-a\r\nset-cookie": "b=1", "x-ok": "1"}, {"x-ok": "1"}, id="line-break-in-name-dropped"),
