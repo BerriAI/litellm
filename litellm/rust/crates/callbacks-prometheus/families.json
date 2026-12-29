@@ -857,6 +857,18 @@
       ]
     },
     {
+      "declared": "litellm_deployment_pod_cooled_down",
+      "documentation": "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
+      "kind": "counter",
+      "labelnames": [
+        "litellm_model_name",
+        "model_id",
+        "api_base",
+        "api_provider",
+        "exception_status"
+      ]
+    },
+    {
       "declared": "litellm_deployment_success_responses",
       "documentation": "LLM Deployment Analytics - Total number of successful LLM API calls via litellm",
       "kind": "counter",
@@ -1084,6 +1096,16 @@
         "requested_model",
         "model",
         "model_id",
+        "api_provider",
+        "reason"
+      ]
+    },
+    {
+      "declared": "litellm_provider_filtered_responses_total",
+      "documentation": "Successful responses whose output the provider's content filter blocked or cut short, by the provider's finish or block reason (content_filter when it gives no known one)",
+      "kind": "counter",
+      "labelnames": [
+        "model",
         "api_provider",
         "reason"
       ]
@@ -1808,6 +1830,13 @@
       "api_provider",
       "exception_status"
     ],
+    "litellm_deployment_pod_cooled_down": [
+      "litellm_model_name",
+      "model_id",
+      "api_base",
+      "api_provider",
+      "exception_status"
+    ],
     "litellm_pod_lock_manager_size": [],
     "litellm_in_memory_daily_spend_update_queue_size": [],
     "litellm_redis_daily_spend_update_queue_size": [],
@@ -1846,6 +1875,11 @@
       "requested_model",
       "model",
       "model_id",
+      "api_provider",
+      "reason"
+    ],
+    "litellm_provider_filtered_responses_total": [
+      "model",
       "api_provider",
       "reason"
     ],
@@ -2006,6 +2040,7 @@
     ],
     "litellm_check_batch_cost_errors_total": [],
     "litellm_check_batch_cost_last_run_timestamp": [],
+    "litellm_event_loop_lag_seconds": [],
     "litellm_mcp_tool_calls_total": [
       "mcp_tool_name",
       "mcp_server_name",

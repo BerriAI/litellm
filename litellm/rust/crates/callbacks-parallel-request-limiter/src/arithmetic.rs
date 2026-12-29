@@ -91,6 +91,11 @@ fn either_set(requests: &Value, tokens: &Value) -> bool {
     !requests.is_null() || !tokens.is_null()
 }
 
+/// A user's saved parallel cap of zero or below means no cap, as it did before user caps were enforced.
+fn positive_cap(cap: &Value) -> Option<&Value> {
+    cap.as_f64().is_some_and(|limit| limit > 0.0).then_some(cap)
+}
+
 pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, ArithmeticError> {
     let mut leading = Vec::new();
     if truthy(&facts.api_key)
@@ -114,17 +119,17 @@ pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, Arithmetic
         );
         leading.push(descriptor("api_key", facts.api_key.clone(), rate_limit));
     }
-    let user_parallel = &facts.user_max_parallel_requests;
+    let user_parallel = positive_cap(&facts.user_max_parallel_requests);
     if truthy(&facts.user_id)
-        && (either_set(&facts.user_rpm_limit, &facts.user_tpm_limit) || !user_parallel.is_null())
+        && (either_set(&facts.user_rpm_limit, &facts.user_tpm_limit) || user_parallel.is_some())
     {
         let mut rate_limit = limits(
             &facts.user_rpm_limit,
             &facts.user_tpm_limit,
             &facts.window_size,
         );
-        if !user_parallel.is_null() {
-            rate_limit.insert("max_parallel_requests".to_owned(), user_parallel.clone());
+        if let Some(cap) = user_parallel {
+            rate_limit.insert("max_parallel_requests".to_owned(), cap.clone());
         }
         leading.push(descriptor("user", facts.user_id.clone(), rate_limit));
     }
@@ -341,6 +346,13 @@ mod tests {
             "requests_per_unit": 9, "tokens_per_unit": null, "window_size": 60}})]
     )]
     #[case::no_limit_at_all(json!({"user_id": "u"}), vec![])]
+    #[case::cap_of_zero(json!({"user_id": "u", "user_max_parallel_requests": 0}), vec![])]
+    #[case::negative_cap(json!({"user_id": "u", "user_max_parallel_requests": -1}), vec![])]
+    #[case::cap_of_zero_beside_a_user_rate_limit(
+        json!({"user_id": "u", "user_rpm_limit": 9, "user_max_parallel_requests": 0}),
+        vec![json!({"key": "user", "value": "u", "rate_limit": {
+            "requests_per_unit": 9, "tokens_per_unit": null, "window_size": 60}})]
+    )]
     #[case::cap_without_a_user(json!({"user_id": "", "user_max_parallel_requests": 2}), vec![])]
     fn user_parallel_cap_joins_the_user_descriptor(
         #[case] auth: Value,

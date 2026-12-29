@@ -302,7 +302,7 @@ async def test_vertex_file_upload_create_and_retrieve_batch(
     assert upload_request.headers["Content-Type"] == "application/json"
     uploaded_row: Final = json.loads(upload_request.content)
     assert uploaded_row["request"]["contents"] == [{"role": "user", "parts": [{"text": "hi"}]}]
-    assert uploaded_row["request"]["labels"]["litellm_custom_id"] == "request-1"
+    assert uploaded_row["request"]["labels"]["litellm_custom_id"] == "id-request-1"
 
     create_batch_response: Final = await litellm.acreate_batch(
         completion_window="24h",
@@ -504,7 +504,7 @@ def test_vertex_batch_response_maps_start_and_terminal_timestamps(
         ({"successfulCount": 5, "failedCount": 2}, (5, 2, 7)),
         ({"failedCount": "2"}, (0, 2, 2)),
         ({"incompleteCount": "4"}, (0, 0, 4)),
-        ({}, (0, 0, 0)),
+        ({}, None),
         ({"incompleteCount": "-1"}, None),
         ({"successfulCount": "2", "incompleteCount": "-1"}, None),
         ({"successfulCount": 2, "incompleteCount": -1}, None),

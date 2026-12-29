@@ -138,16 +138,6 @@ class VideoCreateOptionalRequestParams(TypedDict, total=False):
     extra_body: dict[str, str] | None
 
 
-class VideoCreateRequestParams(VideoCreateOptionalRequestParams, total=False):
-    """
-    TypedDict for request parameters supported by OpenAI's video creation API.
-
-    Params here: https://platform.openai.com/docs/api-reference/videos/create
-    """
-
-    prompt: str
-
-
 class DecodedVideoId(TypedDict, total=False):
     """Structure representing a decoded video ID"""
 
@@ -190,18 +180,3 @@ class CharacterObject(LiteLLMBaseModel):
             return self.model_dump(**kwargs)
         except Exception:
             return self.dict()
-
-
-class VideoEditRequestParams(TypedDict, total=False):
-    """TypedDict for video edit request parameters."""
-
-    prompt: str
-    video: dict[str, str]  # {"id": "video_123"}
-
-
-class VideoExtensionRequestParams(TypedDict, total=False):
-    """TypedDict for video extension request parameters."""
-
-    prompt: str
-    seconds: str
-    video: dict[str, str]  # {"id": "video_123"}

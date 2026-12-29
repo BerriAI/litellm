@@ -34,12 +34,13 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
 from litellm.router_strategy.budget_limiter import cost_left_after_failed_attempts
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
@@ -103,6 +104,14 @@ return amount
 DEFAULT_MAX_BUDGET_PER_SESSION_TTL: Final = 3600
 
 
+def _charged_session(metadata: Mapping[str, object]) -> str | None:
+    """The session a call is charged to: its session_id, or the one the caller's own metadata names when that is empty."""
+    session_id: Final = metadata.get("session_id")
+    requested: Final = (as_str_mapping(metadata.get("requester_metadata")) or {}).get("session_id")
+    charged: Final = requested if session_id in (None, "") and requested not in (None, "") else session_id
+    return None if charged is None else str(charged)
+
+
 class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     """
     Pre-call hook that enforces max_budget_per_session.
@@ -147,7 +156,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         max_budget = self._get_max_budget_per_session(user_api_key_dict)
 
-        session_id: Final = self._get_session_id(data)
+        session_id: Final = self._get_session_id(data, call_type)
 
         if max_budget is None or session_id is None:
             return None
@@ -184,9 +193,10 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = metadata.get("session_id")
+            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
+            litellm_params: Final = as_str_mapping(callback_fields.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+            session_id: Final = self._get_session_id(litellm_params, str(callback_fields.get("call_type")))
             if session_id is None:
                 return
 
@@ -207,7 +217,6 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if max_budget is None:
                 return
 
-            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
             response_cost: Final = cost_left_after_failed_attempts(
                 callback_fields, finite_cost(charged_poll_cost(callback_fields)) or 0.0
             )
@@ -217,7 +226,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if defers_batch_cost(callback_fields, response_obj):
                 return
 
-            cache_key: Final = self._make_cache_key(str(session_id))
+            cache_key: Final = self._make_cache_key(session_id)
             job: Final = job_to_charge_once(callback_fields, response_obj, response_cost)
             if job is None:
                 await self._increment_spend(cache_key, response_cost)
@@ -243,19 +252,15 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
-    def _get_session_id(self, data: dict) -> str | None:
-        """Extract session_id from request metadata."""
-        metadata: Final = data.get("metadata") or {}
-        session_id = metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        litellm_metadata: Final = data.get("litellm_metadata") or {}
-        session_id = litellm_metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        return None
+    def _get_session_id(self, data: Mapping[str, object], call_type: str) -> str | None:
+        """Extract the session_id a call is checked and charged under: pass-through lets metadata win, other routes litellm_metadata."""
+        metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        litellm_metadata: Final = as_str_mapping(data.get("litellm_metadata")) or {}
+        return _charged_session(
+            {**litellm_metadata, **metadata}
+            if call_type == CallTypes.pass_through.value
+            else {**metadata, **litellm_metadata}
+        )
 
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:
         """Extract max_budget_per_session from agent litellm_params."""

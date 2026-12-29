@@ -48,7 +48,7 @@ class TestMCPRegistryFile:
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
-        names = [(s["name"], s.get("preview", False)) for s in data["servers"]]
+        names = [s["name"] for s in data["servers"]]
         assert len(names) == len(
             set(names)
         ), f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
@@ -104,7 +104,7 @@ class TestMCPRegistryFile:
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        entry: Final = next(server for server in reversed(data["servers"]) if server["name"] == name)
+        entry: Final = next(server for server in data["servers"] if server["name"] == name)
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
 
@@ -112,7 +112,7 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(server for server in reversed(data["servers"]) if server["name"] == "parallel_search")
+        parallel_search: Final = next(server for server in data["servers"] if server["name"] == "parallel_search")
         # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
         # https://docs.parallel.ai/integrations/mcp/search-mcp
         assert parallel_search["url"] == "https://search.parallel.ai/mcp"

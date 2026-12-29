@@ -11,7 +11,7 @@ from litellm.proxy.agent_discovery.contracts import (
 )
 
 FOUNDRY: Final = DiscoverySource(
-    provider="azure_foundry", account="Finance", project="Core.Project_1", name="test", identity_ref="qa"
+    provider="azure_foundry", account="Finance", project="Core.Project_1", name="test", credential_name="qa"
 )
 
 
@@ -21,7 +21,7 @@ VERTEX: Final = DiscoverySource(
     project_number="123",
     region="us-central1",
     name="test",
-    identity_ref="qa",
+    credential_name="qa",
 )
 
 
@@ -36,7 +36,8 @@ VERTEX: Final = DiscoverySource(
         {"region": "us-east-1"},
         {"interval_seconds": 59},
         {"interval_seconds": 604801},
-        {"identity_ref": "unlisted/identity"},
+        {"credential_name": "  "},
+        {"credential_name": "a\x00b"},
         {"token": "fake"},
     ],
 )
@@ -86,7 +87,7 @@ def test_vertex_number_has_one_canonical_quota():
 def test_aws_account_requires_twelve_digits(account: str):
     with pytest.raises(ValidationError, match="AWS account number"):
         DiscoverySource(
-            name="Finance", provider="aws_agentcore", identity_ref="qa", account=account, region="us-east-1"
+            name="Finance", provider="aws_agentcore", credential_name="qa", account=account, region="us-east-1"
         )
 
 
@@ -96,7 +97,7 @@ def test_aws_account_requires_twelve_digits(account: str):
 )
 def test_aws_runtime_prefix_uses_region_partition(region: str, partition: str):
     aws: Final = DiscoverySource(
-        name="prod", provider="aws_agentcore", identity_ref="qa", account="123456789012", region=region
+        name="prod", provider="aws_agentcore", credential_name="qa", account="123456789012", region=region
     )
     assert aws.scope == f"aws_agentcore/123456789012/{region}"
     assert aws.quota == "aws_agentcore/123456789012"

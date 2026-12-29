@@ -21,12 +21,12 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
-    DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
-    Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
-    SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
-    build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
-    model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
+    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Cooled,
+    Deployment, DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute,
+    PreRouted, Provided, Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost,
+    RouterResponse, RoutingContext, SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts,
+    UsageWindow, build::BuiltDeployment, fallback::FallbackTarget, health::CooldownValue,
+    host::ModelInfoLookup, model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
@@ -261,6 +261,8 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        failover_excluded: Arc<[String]>,
+        attempted_targets: Vec<FallbackTarget>,
     },
     Sleep {
         seconds: f64,
@@ -470,6 +472,11 @@ impl HostCallResponse {
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),
+    /// `retry_stream`: a retry that served nothing, which Python reads as a failed step.
+    StreamRetryFailed {
+        error: Error,
+        failover_excluded: Arc<[String]>,
+    },
     /// `select`: the deployment picked and the model group it serves.
     Selected {
         deployment_id: String,
@@ -485,7 +492,7 @@ pub(crate) enum Finish {
         deployments: Vec<Value>,
     },
     /// `report_failure`: the cooldown applied, if the deployment was cooled down.
-    Reported { cooldown: Option<Duration> },
+    Reported { cooled: Option<Cooled> },
     /// `report_success`: the tokens counter's key, if usage was added.
     Counted { key: Option<String> },
     /// `count_success`: whether a success was counted.
@@ -891,6 +898,8 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            failover_excluded: attempt.failover_excluded.clone(),
+            attempted_targets: attempt.attempted_targets.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),
@@ -1129,6 +1138,7 @@ impl RouterHost for PythonRouterHost {
                 | RouterEvent::FallbackDone { .. }
                 | RouterEvent::Blocked { .. }
                 | RouterEvent::CooldownSet { .. }
+                | RouterEvent::PodCooldownSet { .. }
                 | RouterEvent::Selected { .. }
                 | RouterEvent::PickStarted { .. }
         ) {
