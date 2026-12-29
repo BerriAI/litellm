@@ -12709,7 +12709,14 @@ async def test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth(p
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_id", "cancelled_id", "argument_size", "runs"),
-    [(7, 7, 0, False), (7, "7", 0, False), ("call", "call", 10_000, False), (7, 8, 0, True), (7, None, 0, True)],
+    [
+        (7, 7, 0, False),
+        (7, "7", 0, False),
+        ("call", "call", 10_000, False),
+        (7, 8, 0, True),
+        (7, None, 0, True),
+        (7, 8, 10_000, True),
+    ],
 )
 async def test_cancelled_request_waiting_for_its_session_never_runs(
     monkeypatch: pytest.MonkeyPatch,
@@ -12735,13 +12742,14 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
             slow_started.set()
             await slow_done.wait()
 
-    def post(payload: dict[str, object]) -> tuple[asyncio.Task[None], AsyncMock]:
+    def post(payload: dict[str, object]) -> tuple[asyncio.Task[None], AsyncMock, AsyncMock]:
         body: Final = json.dumps({"jsonrpc": "2.0", **payload}).encode()
         chunks: Final = [body[i : i + 4096] for i in range(0, len(body), 4096)]
         send: Final = AsyncMock()
         receive: Final = AsyncMock(
             side_effect=[
-                {"type": "http.request", "body": chunk, "more_body": n < len(chunks)} for n, chunk in enumerate(chunks, 1)
+                {"type": "http.request", "body": chunk, "more_body": n < len(chunks)}
+                for n, chunk in enumerate(chunks, 1)
             ]
         )
         scope: Final = {
@@ -12750,7 +12758,7 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
             "path": "/mcp",
             "headers": [(b"mcp-session-id", session_id.encode())],
         }
-        return asyncio.create_task(mcp_server.handle_streamable_http_mcp(scope, receive, send)), send
+        return asyncio.create_task(mcp_server.handle_streamable_http_mcp(scope, receive, send)), send, receive
 
     def call(id_: int | str, text: str = "") -> dict[str, object]:
         return {"id": id_, "method": "tools/call", "params": {"name": "write", "arguments": {"text": text}}}
@@ -12764,16 +12772,18 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
     monkeypatch.setattr(mcp_server.session_manager_stateful, "handle_request", handle)
     monkeypatch.setattr(mcp_server.session_manager_stateful, "_server_instances", {session_id: MagicMock()})
     try:
-        slow, _ = post(call("slow"))
+        slow, _, _ = post(call("slow"))
         await asyncio.wait_for(slow_started.wait(), timeout=5)
-        waiting, sent = post(call(request_id, "x" * argument_size))
+        waiting, sent, upload = post(call(request_id, "x" * argument_size))
         await asyncio.sleep(0.05)
-        cancel, _ = post({"method": "notifications/cancelled", "params": {"requestId": cancelled_id}})
+        cancel, _, _ = post({"method": "notifications/cancelled", "params": {"requestId": cancelled_id}})
         await asyncio.wait_for(cancel, timeout=5)
+        assert upload.await_count == 1, "A waiting request must not be buffered in full"
         slow_done.set()
         await asyncio.wait_for(asyncio.gather(slow, waiting), timeout=5)
-        later, _ = post(call(request_id))
+        later, _, _ = post(call(request_id))
         await asyncio.wait_for(later, timeout=5)
+        assert mcp_server._waiting_requests._waiting == {}
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
 

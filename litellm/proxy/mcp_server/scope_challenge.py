@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
@@ -126,30 +127,37 @@ async def session_turn(
         yield
 
 
+@dataclass(eq=False, slots=True)
+class WaitingRequest:
+    """Which request ids its session's client cancelled since it started waiting.
+
+    Its own id may still be on the wire, so it is compared only once its turn comes.
+    """
+
+    cancelled_ids: set[str | int] = field(default_factory=set)  # mutable-ok: filled while the request waits
+
+
 class WaitingRequests:
     """Requests waiting for their session's turn, so that one its client cancels meanwhile does not run."""
 
     def __init__(self) -> None:
-        self._cancelled: dict[tuple[str, str | int], asyncio.Event] = {}  # mutable-ok: only requests in progress
+        self._waiting: dict[str, set[WaitingRequest]] = {}  # mutable-ok: only requests in progress
 
     @contextlib.contextmanager
-    def track(self, session_id: str, request_id: str | int | None) -> Generator[asyncio.Event]:
-        cancelled: Final = asyncio.Event()
-        if request_id is None:
-            yield cancelled
-            return
-        key: Final = (session_id, request_id)
-        self._cancelled[key] = cancelled
+    def track(self, session_id: str) -> Generator[WaitingRequest]:
+        request: Final = WaitingRequest()
+        session: Final = self._waiting.setdefault(session_id, set())
+        session.add(request)
         try:
-            yield cancelled
+            yield request
         finally:
-            if self._cancelled.get(key) is cancelled:
-                del self._cancelled[key]
+            session.discard(request)
+            if not session:
+                self._waiting.pop(session_id, None)
 
-    def cancel(self, session_id: str, request_id: str | int | None) -> None:
-        cancelled: Final = self._cancelled.get((session_id, request_id)) if request_id is not None else None
-        if cancelled is not None:
-            cancelled.set()
+    def cancel(self, session_id: str, request_id: str | int) -> None:
+        for request in self._waiting.get(session_id, ()):
+            request.cancelled_ids.add(request_id)
 
 
 def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:

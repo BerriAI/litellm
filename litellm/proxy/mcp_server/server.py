@@ -3132,21 +3132,24 @@ if MCP_AVAILABLE:
 
             try:
                 if session_lock is not None and session_id is not None:
-                    # The routing peek can cut off a large request before its id.
-                    peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES and session_lock.locked()
-                    waiting_body: Final = await peek.full_body() if peek is not None and peek_cut else body
-                    request_id: Final = _request_id(waiting_body)
-                    with _waiting_requests.track(session_id, _correlation_id(request_id)) as cancelled:
+                    with _waiting_requests.track(session_id) as waiting:
                         async with session_turn(
                             session_lock, _stateful_session_holders, session_id, header_deadline(scope)
                         ):
-                            if cancelled.is_set():
+                            # Read in full only now: the routing peek can cut off a large request before its id.
+                            request_id: Final = (
+                                _request_id(await peek.full_body())
+                                if peek is not None and waiting.cancelled_ids
+                                else None
+                            )
+                            if request_id is not None and coerce_request_id(request_id) in waiting.cancelled_ids:
                                 await _cancelled_response(request_id)(scope, receive, send)
                             else:
                                 await _dispatch()
                 else:
-                    if is_cancellation and session_id:
-                        _waiting_requests.cancel(session_id, _correlation_id(_cancelled_request_id(body)))
+                    cancelled_id: Final = _cancelled_request_id(body) if is_cancellation else None
+                    if session_id and cancelled_id is not None:
+                        _waiting_requests.cancel(session_id, coerce_request_id(cancelled_id))
                     await _dispatch()
             finally:
                 for active_request_session_id in active_request_session_ids:
@@ -3477,10 +3480,7 @@ if MCP_AVAILABLE:
 
         return CancelledNotification.model_validate_json(body).params.request_id
 
-    def _correlation_id(request_id: str | int | None) -> str | int | None:
-        return None if request_id is None else coerce_request_id(request_id)
-
-    def _cancelled_response(request_id: str | int | None) -> Response:
+    def _cancelled_response(request_id: str | int) -> Response:
         error: Final = JSONRPCError(
             jsonrpc="2.0", id=request_id, error=ErrorData(code=REQUEST_CANCELLED, message="Request cancelled")
         )
