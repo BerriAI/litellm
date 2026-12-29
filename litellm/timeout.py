@@ -12,12 +12,13 @@ Module containing "timeout" decorator for sync and async callables.
 """
 
 import asyncio
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping
 from concurrent import futures
 from functools import wraps
 from inspect import iscoroutinefunction
 from threading import Thread
-from typing import Final
+from typing import Final, SupportsFloat
 
 from litellm.exceptions import Timeout
 
@@ -66,16 +67,13 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
 
         @wraps(func)
         async def async_wrapper(*args: object, **kwargs: object):
-            local_timeout_duration = timeout_duration
-            if "force_timeout" in kwargs:
-                local_timeout_duration = kwargs["force_timeout"]
-            elif "request_timeout" in kwargs and kwargs["request_timeout"] is not None:
-                local_timeout_duration = kwargs["request_timeout"]
+            per_call_timeout: Final = _per_call_timeout_seconds(kwargs)
+            local_timeout_duration: Final = timeout_duration if per_call_timeout is None else per_call_timeout
             try:
-                value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=timeout_duration)
+                value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=local_timeout_duration)
                 return value
             except asyncio.TimeoutError:
-                model: Final = args[0] if len(args) > 0 else kwargs["model"]
+                model: Final = args[0] if len(args) > 0 else kwargs.get("model")
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
                     model=model,  # [TODO]: replace with logic for parsing out llm provider from model name
@@ -87,6 +85,20 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
         return wrapper
 
     return decorator
+
+
+def _per_call_timeout_seconds(kwargs: Mapping[str, object]) -> float | None:
+    force_timeout: Final = kwargs.get("force_timeout")
+    per_call_timeout: Final = force_timeout if force_timeout is not None else kwargs.get("request_timeout")
+    if isinstance(per_call_timeout, bool) or not isinstance(per_call_timeout, SupportsFloat):
+        return None
+    try:
+        seconds: Final = float(per_call_timeout)
+    except (OverflowError, ValueError):
+        return None
+    if math.isnan(seconds) or seconds <= 0:
+        return None
+    return per_call_timeout if isinstance(per_call_timeout, (int, float)) else seconds
 
 
 class _LoopWrapper(Thread):

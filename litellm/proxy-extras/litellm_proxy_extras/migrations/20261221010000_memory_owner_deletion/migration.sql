@@ -20,12 +20,12 @@ $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS litellm_delete_owned_memory ON "LiteLLM_UserTable";
 CREATE TRIGGER litellm_delete_owned_memory AFTER DELETE ON "LiteLLM_UserTable"
-FOR EACH ROW EXECUTE FUNCTION litellm_delete_owned_memory('personal');
+FOR EACH ROW EXECUTE PROCEDURE litellm_delete_owned_memory('personal');
 
 DROP TRIGGER IF EXISTS litellm_delete_owned_memory ON "LiteLLM_TeamTable";
 CREATE TRIGGER litellm_delete_owned_memory AFTER DELETE ON "LiteLLM_TeamTable"
-FOR EACH ROW EXECUTE FUNCTION litellm_delete_owned_memory('team');
+FOR EACH ROW EXECUTE PROCEDURE litellm_delete_owned_memory('team');
 
 DROP TRIGGER IF EXISTS litellm_delete_owned_memory ON "LiteLLM_OrganizationTable";
 CREATE TRIGGER litellm_delete_owned_memory AFTER DELETE ON "LiteLLM_OrganizationTable"
-FOR EACH ROW EXECUTE FUNCTION litellm_delete_owned_memory('org');
+FOR EACH ROW EXECUTE PROCEDURE litellm_delete_owned_memory('org');

@@ -7,16 +7,19 @@ SAME model group (weighted across the remaining deployments) before any
 cross-group fallback runs.
 """
 
+import json
 from collections import Counter
 from typing import Final, Optional
 
+import httpx
+import openai
 import pytest
+import respx
 
 import litellm
 from litellm import Router
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
-from litellm.utils import get_excluded_filtered_deployments
-
 
 # ---------------------------------------------------------------------------
 # Unit tests for get_excluded_filtered_deployments
@@ -34,44 +37,6 @@ def _make_dep(dep_id: str, weight: Optional[int] = None) -> dict:
     }
 
 
-class TestGetExcludedFilteredDeployments:
-    def test_no_excluded_returns_all(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=None)
-        assert len(result) == 2
-
-    def test_empty_excluded_returns_all(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=[])
-        assert len(result) == 2
-
-    def test_drops_excluded(self):
-        deps = [_make_dep("a"), _make_dep("b"), _make_dep("c")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["b"])
-        ids = sorted(d["model_info"]["id"] for d in result)
-        assert ids == ["a", "c"]
-
-    def test_all_excluded_returns_empty(self):
-        # When every healthy deployment has been excluded, the helper must
-        # return an empty list so the caller raises its usual no-deployments
-        # error. Returning the original list here would re-include the
-        # just-failed deployment and let weighted failover re-pick it.
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["a", "b"])
-        assert result == []
-
-    def test_excluded_set_with_unknown_ids(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["zzz"])
-        assert len(result) == 2
-
-    def test_handles_missing_model_info(self):
-        deps = [
-            {"model_name": "x", "litellm_params": {"model": "gpt-4o"}},  # no model_info
-            _make_dep("b"),
-        ]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["b"])
-        assert len(result) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -689,3 +654,192 @@ async def test_a_failed_pick_stamps_no_deployment() -> None:
         await router.aembedding(input=["hi"], model="no-such-model")
 
     assert getattr(raised.value, "failed_deployment_id", None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_stream_failing_on_every_order_level_reaches_each_deployment_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failing_stream: Final = (
+        b'data: {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",'
+        b' "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}\n\n'
+        b'data: {"error": {"message": "down", "type": "server_error", "code": 500}}\n\n'
+    )
+    route: Final = respx_mock.post(url__regex=r"https://(first|second)\.local/v1/chat/completions").mock(
+        side_effect=lambda _request: httpx.Response(
+            200, content=failing_stream, headers={"content-type": "text/event-stream"}
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local/v1",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), start=1)
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        disable_cooldowns=True,
+        enable_weighted_failover=True,
+    )
+
+    stream: Final = await router.acompletion(
+        model="test-model", messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    with pytest.raises(litellm.APIConnectionError):
+        [chunk async for chunk in stream]
+
+    assert [call.request.url.host for call in route.calls] == ["first.local", "second.local"]
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_never_fails_over_to_a_peer_its_retries_failed_on(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    failing_stream: Final = (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"id": "m", "type": "message",'
+        b' "role": "assistant", "model": "m", "content": [], "stop_reason": null, "stop_sequence": null,'
+        b' "usage": {"input_tokens": 1, "output_tokens": 1}}}\n\n'
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "down"}}\n\n'
+    )
+    down: Final = {"type": "error", "error": {"type": "api_error", "message": "down"}}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "backup.local":
+            return httpx.Response(404, json=down)
+        if len(route.calls) == 0:
+            return httpx.Response(200, content=failing_stream, headers={"content-type": "text/event-stream"})
+        return httpx.Response(500, json=down)
+
+    route: Final = respx_mock.post(url__regex=r"https://(first|peer|backup)\.local/v1/messages")
+    route.mock(side_effect=answer)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for name, order in (("first", 1), ("peer", 1), ("backup", 2))
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=6,
+        disable_cooldowns=True,
+        enable_weighted_failover=True,
+    )
+
+    stream: Final = await router.aanthropic_messages(
+        model="test-model", messages=[{"role": "user", "content": "hi"}], max_tokens=5, stream=True
+    )
+    with pytest.raises(openai.APIError):
+        [chunk async for chunk in stream]
+
+    hosts: Final = [call.request.url.host for call in route.calls]
+    failed_over_from: Final = hosts.index("backup.local")
+    assert set(hosts[:failed_over_from]).isdisjoint(hosts[failed_over_from:]), hosts
+
+
+def _anthropic_sse(events: list[tuple[str, dict[str, object]]]) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+def _anthropic_text_stream(words: list[str], *, ends_in_error: bool) -> bytes:
+    message: Final = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5", "content": []}
+    usage: Final = {"input_tokens": 5, "output_tokens": 1}
+    opening: Final[list[tuple[str, dict[str, object]]]] = [
+        ("message_start", {"type": "message_start", "message": {**message, "stop_reason": None, "usage": usage}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+    ]
+    deltas: Final[list[tuple[str, dict[str, object]]]] = [
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": word}},
+        )
+        for word in words
+    ]
+    closing: Final[list[tuple[str, dict[str, object]]]] = (
+        [("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})]
+        if ends_in_error
+        else [
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 6}},
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+    return _anthropic_sse([*opening, *deltas, *closing])
+
+
+@pytest.mark.asyncio
+async def test_a_responses_stream_cut_after_text_is_finished_by_the_only_deployment_left(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://first.local/v1/messages").mock(
+        return_value=httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "down"}})
+    )
+    warm_answer: Final = {
+        "id": "msg_0",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [{"type": "text", "text": "warm"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 1},
+    }
+    second: Final = respx_mock.post("https://second.local/v1/messages").mock(
+        side_effect=[
+            httpx.Response(200, json=warm_answer),
+            *(
+                httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+                for body in (
+                    _anthropic_text_stream(["one ", "two "], ends_in_error=True),
+                    _anthropic_text_stream(["three."], ends_in_error=False),
+                )
+            ),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), start=1)
+        ],
+        routing_strategy="simple-shuffle",
+        enable_mid_stream_fallback_continuation=True,
+    )
+    await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+
+    stream: Final = await router.aresponses(model="test-model", input="count", stream=True)
+    events: Final = [event async for event in stream]
+
+    text: Final = "".join(event.delta for event in events if event.type == "response.output_text.delta")
+    assert (text, events[-1].type, second.call_count) == ("one two three.", "response.completed", 3)

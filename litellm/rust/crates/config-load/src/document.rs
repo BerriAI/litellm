@@ -232,6 +232,55 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_stored_file_leaves_it_unset("file:///etc/prices.json", None, None)]
+    #[case::a_stored_file_leaves_the_process_one(
+        "file:///etc/prices.json",
+        Some("file:///srv/prices.json"),
+        Some("file:///srv/prices.json")
+    )]
+    #[case::a_stored_https_url_sets_it(
+        "https://prices.example.com/cost.json",
+        None,
+        Some("https://prices.example.com/cost.json")
+    )]
+    #[tokio::test]
+    async fn a_stored_config_reads_a_file_cost_map_url_only_from_the_process(
+        #[case] stored: &'static str,
+        #[case] process: Option<&'static str>,
+        #[case] url: Option<&'static str>,
+    ) {
+        let secrets = SecretResolver::new_python_compatible(
+            Arc::new(SecretManagerState::default()),
+            Arc::new(move |name: &str| {
+                (name == "LITELLM_MODEL_COST_MAP_URL")
+                    .then_some(process)
+                    .flatten()
+                    .map(str::to_owned)
+            }),
+            OidcResolver::new(litellm_http::Client::for_test()),
+        );
+        let rows = SettingsRows {
+            environment_variables: BTreeMap::from([(
+                "LITELLM_MODEL_COST_MAP_URL".to_owned(),
+                SecretValue::new(stored.to_owned()),
+            )]),
+            ..SettingsRows::default()
+        };
+        let (overlaid, _) = document("model_list: []\n").overlay(&rows);
+
+        let (config, _) = overlaid.resolve_with_stored(secrets, [], []).await.unwrap();
+
+        assert_eq!(
+            config
+                .litellm_settings
+                .model_cost_map_url
+                .as_ref()
+                .map(SecretValue::expose),
+            url
+        );
+    }
+
+    #[rstest]
     fn a_section_lists_the_files_keys_with_the_stored_ones_it_leaves_unset() {
         let rows = SettingsRows {
             router_settings: object("redis_host: stored\nnum_retries: 3"),

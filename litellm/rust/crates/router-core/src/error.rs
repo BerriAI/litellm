@@ -475,8 +475,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, kept only for the cooldown record Python writes
-    /// (`exception_received`, masked past 50 characters).
+    /// The provider's error text, for the cooldown record Python writes (`exception_received`,
+    /// masked past 50 characters) and for telling a LiteLLM proxy's model denial from a provider 404.
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
@@ -558,6 +558,16 @@ impl AttemptError {
         self.class_names().contains(&name)
     }
 
+    /// A LiteLLM proxy's 404 for a model the caller may not use. It says nothing about the
+    /// deployment, so the router handles it as the 403 that proxy answered before.
+    pub fn is_proxy_model_access_denial(&self) -> bool {
+        self.status == Some(404)
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
+    }
+
     pub fn is_retried_refusal(&self) -> bool {
         self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }
@@ -581,14 +591,19 @@ impl AttemptError {
             || self.queue_rejected()
     }
 
-    /// The request itself is invalid as sent: a follow-up to a response no provider holds, a
-    /// Responses message without a role, which OpenAI's API refuses too, or signed thinking from
-    /// another conversation. A lenient deployment would answer what the error refused, so neither
-    /// a retry nor a fallback runs.
+    /// The request itself is invalid as sent: no deployment can answer it, or it carries signed
+    /// thinking from another conversation. A lenient deployment would answer what the error
+    /// refused, so the level that raised it neither retries nor falls back.
     pub fn invalid_as_sent(&self) -> bool {
-        self.is_a("UnknownPreviousResponseError")
-            || self.is_a("MissingResponsesMessageRoleError")
-            || self.is_thinking_binding_mismatch()
+        self.invalid_on_every_deployment() || self.is_thinking_binding_mismatch()
+    }
+
+    /// A follow-up to a response no provider holds, or a Responses message without a role, which
+    /// OpenAI's API refuses too: a fallback hop that raises it ends the whole call with it. A
+    /// thinking binding mismatch is one deployment's verdict on a signature, so a hop that raises
+    /// it only fails that hop and the next fallback still runs.
+    pub fn invalid_on_every_deployment(&self) -> bool {
+        self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
     }
 
     /// Anthropic's 400 for a signed thinking block replayed under a different conversation
@@ -597,11 +612,10 @@ impl AttemptError {
     fn is_thinking_binding_mismatch(&self) -> bool {
         self.status == Some(400)
             && self.kind == FailureKind::BadRequest
-            && self.detail.as_deref().is_some_and(|detail| {
-                detail
-                    .to_ascii_lowercase()
-                    .contains("bound to a different conversation")
-            })
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_thinking_binding_mismatch)
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
@@ -648,6 +662,22 @@ mod tests {
         FailureKind::BadRequest,
         400,
         Some("messages.1.content.0: Invalid `signature` in `thinking` block"),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_phrase_from_a_tool_name(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - Tool 'bound to a different conversation' not found in provided tools"
+        ),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_whole_sentence(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - thinking: Input tag 'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.' found using 'type' does not match any of the expected tags"
+        ),
         false
     )]
     #[case::a_bad_request_without_text(FailureKind::BadRequest, 400, None, false)]

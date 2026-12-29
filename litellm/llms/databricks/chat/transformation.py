@@ -91,6 +91,27 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
 
 
+def _serves_logprobs(model: str) -> bool:
+    from litellm.utils import supports_factory
+
+    return supports_factory(model=model, custom_llm_provider="databricks", key="supports_logprobs")
+
+
+def _without_text_completion_logprobs(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    count: Final = params.get("logprobs")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return params
+    if not drops_unsupported_params(drop_params):
+        raise litellm.UnsupportedParamsError(
+            status_code=400,
+            message=f"databricks takes a boolean logprobs, not the text completion style integer, for model={model}. "
+            + "To drop it, set `litellm.drop_params=True`.",
+        )
+    return {key: value for key, value in params.items() if key != "logprobs"}
+
+
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
     """Databricks rejects assistant messages with neither content nor tool calls, e.g. a replayed
     thinking-only turn once its `thinking_blocks` are stripped."""
@@ -301,6 +322,27 @@ def _json_checked_start(messages: Sequence[AllMessageValues], model: str) -> int
     return max(len(messages) - len(trailing) - last_sent_offset, 0)
 
 
+def _message_mapping(message: AllMessageValues) -> AllMessageValues:
+    return (
+        cast(AllMessageValues, message.model_dump(exclude_none=True))  # cast-ok: SDK history holds message objects
+        if isinstance(message, BaseModel)
+        else message
+    )
+
+
+def _is_reasoning_only_assistant_turn(message: Mapping[str, object]) -> bool:
+    sanitized: Final = {**message}
+    _sanitize_empty_content(sanitized)
+    return _is_bare_assistant_message(sanitized)
+
+
+def _without_trailing_reasoning_only_turns(messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    """Databricks reads the json_object "json" check off the last message, and a replayed reasoning block has no
+    text to carry it, so a reasoning-only assistant turn may not end a json_object request."""
+    trailing: Final = sum(1 for _ in takewhile(_is_reasoning_only_assistant_turn, reversed(messages)))
+    return messages[: len(messages) - trailing]
+
+
 def _json_object_ready_messages(
     model: str,
     messages: list[AllMessageValues],  # mutable-ok: inherited transform_request contract
@@ -309,10 +351,11 @@ def _json_object_ready_messages(
 ) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
     match response_format:
         case {"type": "json_object"} if "claude" not in model and model.startswith(DATABRICKS_HOSTED_MODEL_PREFIXES):
-            checked_start: Final = _json_checked_start(messages, model)
+            sendable: Final = _without_trailing_reasoning_only_turns(tuple(map(_message_mapping, messages)))
+            checked_start: Final = _json_checked_start(sendable, model)
             return [
-                *messages[:checked_start],
-                *(_json_mode_message(message, drop_params) for message in messages[checked_start:]),
+                *sendable[:checked_start],
+                *(_json_mode_message(message, drop_params) for message in sendable[checked_start:]),
             ]
         case _:
             return messages
@@ -626,6 +669,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             "reasoning_effort",
             "thinking",
             "service_tier",
+            *(("logprobs", "top_logprobs") if model is None or _serves_logprobs(model) else ()),
         ]
 
     @staticmethod
@@ -732,7 +776,12 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             drop_params=drop_params,
             handling=self.hosted_mcp_tool_handling(model),
         )
-        mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
+        mapped_params: Final = super().map_openai_params(
+            dict(_without_text_completion_logprobs(request_params, model, drop_params)),
+            optional_params,
+            model,
+            drop_params,
+        )
         if "claude" in model:
             AnthropicConfig.map_disabled_thinking(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks"
@@ -1098,7 +1147,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 finish_reason=finish_reason,
                 index=choice["index"],
                 message=translated_message,
-                logprobs=None,
+                logprobs=choice.get("logprobs"),
                 enhancements=None,
             )
 
