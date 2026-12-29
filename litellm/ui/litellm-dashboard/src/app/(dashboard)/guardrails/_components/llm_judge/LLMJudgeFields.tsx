@@ -33,6 +33,7 @@ interface LLMJudgeFieldsProps {
   availableModels: string[];
   control: GuardrailFormControl;
   descriptionRequired?: boolean;
+  weightTolerance?: number;
 }
 
 const DEFAULT_CRITERIA: GuardrailCriterion[] = [{ name: "", weight: 100, description: "" }];
@@ -81,7 +82,12 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
   );
 };
 
-const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control, descriptionRequired = true }) => {
+const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({
+  availableModels,
+  control,
+  descriptionRequired = true,
+  weightTolerance = 0,
+}) => {
   const { t } = useTranslation();
   const { field } = useController({ control, name: "criteria", defaultValue: DEFAULT_CRITERIA });
   const watchedCriteria = useWatch({ control, name: "criteria" }) ?? field.value;
@@ -89,7 +95,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
   const setCriteria = field.onChange;
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);
-  const weightOk = llmJudgeWeightsAddUp(weightTotal);
+  const weightOk = llmJudgeWeightsAddUp(weightTotal, weightTolerance);
   const onFailureItems = ON_FAILURE_ITEMS.map(({ labelKey, value }) => ({ label: t(labelKey), value }));
 
   return (

@@ -51,7 +51,7 @@ import {
   withLatestOptionalParams,
 } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
-import { llmJudgeCriteriaProblem } from "./guardrailFormValidation";
+import { llmJudgeCriteriaProblem, PROXY_WEIGHT_TOLERANCE } from "./guardrailFormValidation";
 import LLMJudgeFields from "./llm_judge/LLMJudgeFields";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
@@ -308,7 +308,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       const criteriaProblem =
         "criteria" in llmJudgeUpdate(values, guardrailData.litellm_params) &&
-        llmJudgeCriteriaProblem(values.criteria ?? [], t);
+        llmJudgeCriteriaProblem(values.criteria ?? [], t, PROXY_WEIGHT_TOLERANCE);
       if (criteriaProblem) {
         toast.fromError(criteriaProblem);
         return;
@@ -689,6 +689,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                             availableModels={judgeModels}
                             control={form.control}
                             descriptionRequired={false}
+                            weightTolerance={PROXY_WEIGHT_TOLERANCE}
                           />
                         )}
                         {!hasOwnProviderEditor && (

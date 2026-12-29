@@ -159,14 +159,17 @@ export const validateLlmJudgeFields = (
   });
 };
 
-export const llmJudgeWeightsAddUp = (weightTotal: number): boolean => Math.abs(weightTotal - 100) <= 0.5;
+export const PROXY_WEIGHT_TOLERANCE = 0.5;
 
-export const llmJudgeCriteriaProblem = (criteria: GuardrailCriterion[], t: TFunction): string | null => {
+export const llmJudgeWeightsAddUp = (weightTotal: number, tolerance = 0): boolean =>
+  Math.abs(weightTotal - 100) <= tolerance;
+
+export const llmJudgeCriteriaProblem = (criteria: GuardrailCriterion[], t: TFunction, tolerance = 0): string | null => {
   if (criteria.length === 0) {
     return t("guardrails.addForm.toasts.criterionRequired");
   }
   const weightTotal = criteria.reduce((sum, criterion) => sum + (Number(criterion?.weight) || 0), 0);
-  return llmJudgeWeightsAddUp(weightTotal)
+  return llmJudgeWeightsAddUp(weightTotal, tolerance)
     ? null
     : t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal });
 };
