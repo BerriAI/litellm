@@ -733,10 +733,10 @@ MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB: Final = 64 * 1024
 BEDROCK_MAX_POLICY_SIZE: Final = get_env_int("BEDROCK_MAX_POLICY_SIZE", 75)
 # One entry per distinct AWS credential-argument set. Per-user cost attribution passes the attributed
 # identity as aws_session_name, so this bounds how many attributed identities keep a cached STS session.
-BEDROCK_IAM_CACHE_MAX_ENTRIES: Final = 1000
+BEDROCK_IAM_CACHE_MAX_ENTRIES: Final = get_env_int_in_range("BEDROCK_IAM_CACHE_MAX_ENTRIES", 1000, 1, sys.maxsize)
 # Single-flight lock stripes over that cache. Only keys landing on the same stripe wait for each
 # other, so a burst of distinct identities still resolves its credentials in parallel.
-BEDROCK_IAM_CACHE_FETCH_LOCK_STRIPES: Final = 64
+BEDROCK_IAM_CACHE_FETCH_LOCK_STRIPES: Final = get_env_int_in_range("BEDROCK_IAM_CACHE_FETCH_LOCK_STRIPES", 64, 1, 4096)
 # Retire a cached STS credential this many seconds before AWS expires it, so a request that reads it
 # still has a usable credential for the whole call.
 STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS: Final = 60
