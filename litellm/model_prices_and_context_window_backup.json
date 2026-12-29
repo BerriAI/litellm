@@ -124874,6 +124874,9 @@
         "output_cost_per_image_2K": 0.014,
         "output_cost_per_image_4K": 0.036,
         "output_cost_per_image_768": 0.008,
+        "provider_specific_entry": {
+            "fal_ai_uses_pixel_area_image_tiers": true
+        },
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -124891,6 +124894,9 @@
         "output_cost_per_image_2K": 0.014,
         "output_cost_per_image_4K": 0.036,
         "output_cost_per_image_768": 0.008,
+        "provider_specific_entry": {
+            "fal_ai_uses_pixel_area_image_tiers": true
+        },
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
