@@ -636,12 +636,13 @@ class TestEncryptedReasoningRoundTrip:
             },
             custom_llm_provider="anthropic",
         )
-        assert [
-            block
-            for message in request["messages"]
-            if message["role"] == "assistant"
-            for block in message.get("thinking_blocks") or ()
-        ] == [*first[-1:], *second[-1:]], (
+        assert list(
+            chain.from_iterable(
+                message.get("thinking_blocks") or ()
+                for message in request["messages"]
+                if message["role"] == "assistant"
+            )
+        ) == [*first[-1:], *second[-1:]], (
             "a remote MCP step may sit between an older model's blocks in a turn with a tool step, "
             "so each reasoning item resends only its newest block"
         )
