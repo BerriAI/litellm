@@ -45587,8 +45587,7 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
-            "/v1/realtime",
-            "/v1/batch"
+            "/v1/realtime"
         ],
         "supported_modalities": [
             "text",
@@ -45667,8 +45666,7 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
-            "/v1/realtime",
-            "/v1/batch"
+            "/v1/realtime"
         ],
         "supported_modalities": [
             "text",
@@ -45710,8 +45708,7 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
-            "/v1/realtime",
-            "/v1/batch"
+            "/v1/realtime"
         ],
         "supported_modalities": [
             "text",
@@ -45792,8 +45789,7 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
-            "/v1/realtime",
-            "/v1/batch"
+            "/v1/realtime"
         ],
         "supported_modalities": [
             "text",
@@ -48045,7 +48041,6 @@
         },
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/batch",
             "/v1/responses"
         ],
         "supported_modalities": [
@@ -124833,10 +124828,12 @@
     },
     "fal_ai/blackforestlabs/flux-3/edit-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"the page states only the 1K (1 MP) price of $0.048 and the pricing API bills in megapixels at $0.048, so the per-pixel rate is $0.048 per megapixel and the per-image price is the default 1k output; 768sq, 1.5k, 2k and 4k outputs are priced by the per-pixel rate"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
-        "output_cost_per_pixel": 4.57763671875e-08,
+        "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_4K": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -124895,10 +124892,12 @@
     },
     "fal_ai/blackforestlabs/flux-3/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"the page states only the 1K (1 MP) price of $0.048 and the pricing API bills in megapixels at $0.048, so the per-pixel rate is $0.048 per megapixel and the per-image price is the default 1k output; 768sq, 1.5k, 2k and 4k outputs are priced by the per-pixel rate"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
-        "output_cost_per_pixel": 4.57763671875e-08,
+        "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_4K": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -163155,6 +163154,22 @@
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "wandb/thinkingmachines/Inkling-2-Small": {
+        "cache_read_input_token_cost": 2.9e-08,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "wandb",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-06,
+        "source": "https://www.coreweave.com/products/coreweave-forge/serverless-inference",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,

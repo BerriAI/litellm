@@ -5252,11 +5252,16 @@ class _Driver:
         depth: Final = event.get("depth")
         self._fallback_depth = depth if isinstance(depth, int) else self._fallback_depth + 1
 
-    def _carry_superseded_usage(self) -> None:
+    def _last_error_is_content_policy(self) -> bool:
+        import litellm.exceptions as litellm_exceptions
+
+        return isinstance(self._last_error, litellm_exceptions.ContentPolicyViolationError)
+
+    def _carry_superseded_usage(self, *, content_policy_fallback: bool = False) -> None:
         """``carry_superseded_attempt_usage``, before each same-group retry and each fallback hop."""
         from litellm.router_utils.fallback_event_handlers import carry_superseded_attempt_usage
 
-        carry_superseded_attempt_usage(self._request)
+        carry_superseded_attempt_usage(self._request, content_policy_fallback=content_policy_fallback)
 
     def _order_chain_failed(self, event: Mapping[str, object]) -> None:
         """The order path of ``async_function_with_fallbacks_common_utils`` raised: the chain's last
@@ -5476,7 +5481,7 @@ class _Driver:
                 hop_to = event.get("level")
                 self._hop_first.pop(hop_to if isinstance(hop_to, int) else 0, None)
                 self._walk.hop(event)
-                self._carry_superseded_usage()
+                self._carry_superseded_usage(content_policy_fallback=self._last_error_is_content_policy())
                 hop_level = event.get("level")
                 self._level = hop_level if isinstance(hop_level, int) else self._level
                 self._remember_hop_label(event)
@@ -5689,6 +5694,7 @@ class _Driver:
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
+            generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
         )
@@ -5778,18 +5784,9 @@ class _Driver:
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
     ) -> bool:
         """Record a failure the shared logging object skipped (a retry or later hop), like the first one."""
-        from litellm.router_utils.fallback_event_handlers import (
-            _failure_callbacks_blocked_logging_object,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
-        )
-
         if not in_call or call is None:
             return False
         if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
-            return False
-        if self._plan.sync:
-            if not failure_already_logged(call.kwargs, "sync_failure"):
-                return False
-        elif _failure_callbacks_blocked_logging_object(call.kwargs) is None:
             return False
         if not self._core.outcome_callbacks(call.kwargs, sync=self._plan.sync).get("failure", True):
             return False
@@ -6052,6 +6049,7 @@ class _Driver:
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             rechecks_header_scope=shape.is_fallback or self._cut_deployment is not None,
             header_forwarding_admits=partial(client_header_forwarding_admits, group, self._request, self._core),
+            names_a_deployment=self._plan.kind != "search",
         )
 
     def _caller_key_owner(self, deployment: Mapping[str, object]) -> str | None:

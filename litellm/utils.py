@@ -12827,6 +12827,12 @@ class ProviderConfigManager:
         )
 
     @staticmethod
+    def get_custom_provider_decisions_config(model: str, provider: str | None) -> BaseDecisionsConfig | None:
+        """The Decisions config the `CustomLLM` registered for `provider` serves `model` with, if it has one."""
+        handler: Final = ProviderConfigManager.get_custom_llm_handler(provider)
+        return None if handler is None else handler.decisions_config(model)
+
+    @staticmethod
     def get_custom_provider_video_config(provider: str) -> BaseVideoConfig | None:
         """The `BaseVideoConfig` registered for `provider` in `litellm.custom_provider_map`, if its handler is one."""
         from litellm.llms.base_llm.videos.transformation import BaseVideoConfig

@@ -37,6 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
+from litellm._logging_facilities import LoggingSettings
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
@@ -3588,6 +3589,10 @@ class ConfigYAML(LiteLLMPydanticObjectBase):
         None,
         description="litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5",
     )
+    logging_settings: LoggingSettings | None = Field(
+        None,
+        description="Log levels per facility (access, database, proxy, router, sdk, server). Unset keeps today's levels",
+    )
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -4577,6 +4582,11 @@ class ProxyErrorTypes(str, enum.Enum):
     team_member_already_in_team = "team_member_already_in_team"
     """
     Team member is already in team
+    """
+
+    organization_member_already_in_organization = "organization_member_already_in_organization"
+    """
+    Organization member is already in organization
     """
 
     tool_access_denied = "tool_access_denied"
