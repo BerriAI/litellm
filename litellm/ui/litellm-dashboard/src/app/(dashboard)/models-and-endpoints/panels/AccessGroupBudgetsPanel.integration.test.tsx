@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { NuqsTestingAdapter } from "nuqs/adapters/testing";
+import { NuqsTestingAdapter, type UrlUpdateEvent } from "nuqs/adapters/testing";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,10 +41,17 @@ const FREE_GROUP = {
   budget: null,
 };
 
+const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
+
+const lastUrlUpdate = () => {
+  const event = onUrlUpdate.mock.lastCall?.[0];
+  return { url: event?.queryString, history: event?.options.history };
+};
+
 const renderPanel = (searchParams = "") => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <NuqsTestingAdapter searchParams={searchParams} hasMemory>
+    <NuqsTestingAdapter searchParams={searchParams} onUrlUpdate={onUrlUpdate} hasMemory>
       <QueryClientProvider client={queryClient}>
         <AccessGroupBudgetsPanel />
       </QueryClientProvider>
@@ -217,22 +224,32 @@ describe("AccessGroupBudgetsPanel", () => {
     );
   });
 
-  it.each(["Admin", "Admin Viewer"])("opens and closes the teams and keys of a group for %s", async (role) => {
-    userRole.current = role;
+  it("opens the teams and keys of a group as a step Back can undo, and closes without adding another", async () => {
     renderPanel();
     await openActions("premium");
     await userEvent.click(await screen.findByRole("menuitem", { name: "View teams and keys" }));
 
     expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(lastUrlUpdate()).toEqual({ url: "?access_group_usage=premium", history: "push" });
+
+    await userEvent.click(screen.getByRole("tab", { name: /Keys/ }));
+    await waitFor(() =>
+      expect(lastUrlUpdate()).toEqual({
+        url: "?access_group_usage=premium&access_group_usage_tab=keys",
+        history: "replace",
+      }),
+    );
 
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: USAGE_TITLE })).not.toBeInTheDocument());
+    expect(lastUrlUpdate()).toEqual({ url: "", history: "replace" });
   });
 
-  it("reopens the group named in the URL, so Back from a team page returns to it", async () => {
-    renderPanel("?access_group_usage=premium");
+  it("reopens the group and list named in the URL, so Back from a key page returns to them", async () => {
+    renderPanel("?access_group_usage=premium&access_group_usage_tab=keys");
 
     expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Keys/ })).toHaveAttribute("aria-selected", "true");
   });
 });

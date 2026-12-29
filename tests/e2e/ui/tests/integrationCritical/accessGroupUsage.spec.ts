@@ -13,6 +13,7 @@ test("the model access group tab shows which teams and keys have a group and lin
   const group = `ui-group-${marker}`;
   const otherGroup = `ui-group-other-${marker}`;
   const owner = `ui-owner-${marker}`;
+  const ownerName = `Owner ${marker}`;
 
   const post = async (route: string, data: object) => {
     const response = await request.post(route, { headers, data });
@@ -54,7 +55,7 @@ test("the model access group tab shows which teams and keys have a group and lin
     }
     const { user_id } = await post("/user/new", {
       user_id: owner,
-      user_alias: owner,
+      user_alias: ownerName,
       auto_create_key: false,
     });
     userIds.push(user_id);
@@ -84,7 +85,7 @@ test("the model access group tab shows which teams and keys have a group and lin
     await dismissFeedbackPopup(page);
 
     await page
-      .getByRole("button", { name: `Open budget actions for ${group}` })
+      .getByRole("button", { name: new RegExp(`actions for ${group}$`) })
       .click();
     await page.getByRole("menuitem", { name: "View teams and keys" }).click();
 
@@ -104,7 +105,7 @@ test("the model access group tab shows which teams and keys have a group and lin
     await usage.getByRole("tab", { name: "Keys 1" }).click();
     const row = usage.getByRole("row").filter({ hasText: direct });
     await expect(row.getByText(support.alias)).toBeVisible();
-    await expect(row.getByText(owner)).toBeVisible();
+    await expect(row.getByText(ownerName)).toBeVisible();
     await expect(usage.getByText(inherited)).toHaveCount(0);
 
     await usage.getByRole("tab", { name: "Teams 2" }).click();

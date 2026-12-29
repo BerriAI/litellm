@@ -21530,7 +21530,7 @@
       },
       "actions": {
         "viewUsage": "View teams and keys",
-        "open": "Open budget actions for {{accessGroup}}",
+        "open": "Open actions for {{accessGroup}}",
         "editBudget": "Edit budget",
         "setBudget": "Set budget",
         "nothingToClear": "This access group has no budget to clear",
@@ -21547,7 +21547,7 @@
     },
     "accessGroupUsageSheet": {
       "title": "Teams and keys with \"{{accessGroup}}\"",
-      "description": "Everything here has this group in its models. Teams and keys that reach the group's models another way, such as all-proxy-models or a key that inherits from its team, aren't listed.",
+      "description": "Everything here has this group in its models. Teams and keys that reach the group's models another way, such as all-proxy-models, an empty model list or a key that inherits from its team, aren't listed.",
       "tabs": {
         "teams": "Teams",
         "keys": "Keys"

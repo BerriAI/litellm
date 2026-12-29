@@ -21112,7 +21112,7 @@
       },
       "actions": {
         "viewUsage": "查看团队和密钥",
-        "open": "打开 {{accessGroup}} 的预算操作",
+        "open": "打开 {{accessGroup}} 的操作",
         "editBudget": "编辑预算",
         "setBudget": "设置预算",
         "nothingToClear": "此访问组没有可清除的预算",
@@ -21129,7 +21129,7 @@
     },
     "accessGroupUsageSheet": {
       "title": "拥有“{{accessGroup}}”的团队和密钥",
-      "description": "此处仅列出模型列表中包含此访问组的团队和密钥。通过其他方式访问组内模型的团队和密钥（例如 all-proxy-models，或从团队继承模型的密钥）不会列出。",
+      "description": "此处仅列出模型列表中包含此访问组的团队和密钥。通过 all-proxy-models、空模型列表等其他方式访问组内模型的团队和密钥，以及从团队继承模型的密钥，不会列出。",
       "tabs": {
         "teams": "团队",
         "keys": "密钥"

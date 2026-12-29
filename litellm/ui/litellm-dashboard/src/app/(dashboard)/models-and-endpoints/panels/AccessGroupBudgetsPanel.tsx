@@ -2,7 +2,7 @@
 
 import { SortingState } from "@tanstack/react-table";
 import { Inbox } from "lucide-react";
-import { parseAsString, useQueryState } from "nuqs";
+import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -19,10 +19,15 @@ import {
 } from "@/app/(dashboard)/hooks/modelAccessGroups/useSetModelAccessGroupBudget";
 import AccessGroupBudgetModal from "@/app/(dashboard)/models-and-endpoints/components/AccessGroupBudgetModal";
 import { getAccessGroupBudgetColumns } from "@/app/(dashboard)/models-and-endpoints/components/AccessGroupBudgetColumns";
-import AccessGroupUsageSheet from "@/app/(dashboard)/models-and-endpoints/components/AccessGroupUsageSheet";
+import AccessGroupUsageSheet, {
+  ACCESS_GROUP_USAGE_TABS,
+} from "@/app/(dashboard)/models-and-endpoints/components/AccessGroupUsageSheet";
 
 const DEFAULT_SORTING: SortingState = [{ id: "access_group", desc: false }];
-const usageGroupParser = parseAsString.withOptions({ history: "push" });
+const USAGE_URL_PARAMS = {
+  access_group_usage: parseAsString,
+  access_group_usage_tab: parseAsStringLiteral(ACCESS_GROUP_USAGE_TABS).withDefault("teams"),
+};
 
 function EmptyState() {
   const { t } = useTranslation();
@@ -51,14 +56,15 @@ export default function AccessGroupBudgetsPanel() {
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_SORTING);
   const [editing, setEditing] = useState<ModelAccessGroup | null>(null);
   const [clearing, setClearing] = useState<ModelAccessGroup | null>(null);
-  const [usageGroup, setUsageGroup] = useQueryState("access_group_usage", usageGroupParser);
+  const [usage, setUsage] = useQueryStates(USAGE_URL_PARAMS);
 
   const canWrite = isProxyAdminRole(userRole ?? "");
   const columns = useMemo(() => {
-    const onViewUsage = (accessGroup: ModelAccessGroup) => void setUsageGroup(accessGroup.access_group);
+    const onViewUsage = (accessGroup: ModelAccessGroup) =>
+      void setUsage({ access_group_usage: accessGroup.access_group }, { history: "push" });
     const deps = { canWrite, onViewUsage, onSetBudget: setEditing, onClearBudget: setClearing };
     return getAccessGroupBudgetColumns(deps);
-  }, [canWrite, setUsageGroup]);
+  }, [canWrite, setUsage]);
 
   const handleSubmit = (params: SetModelAccessGroupBudgetParams) => {
     if (!editing) return;
@@ -103,7 +109,12 @@ export default function AccessGroupBudgetsPanel() {
         size="compact"
       />
 
-      <AccessGroupUsageSheet accessGroup={usageGroup} onClose={() => void setUsageGroup(null)} />
+      <AccessGroupUsageSheet
+        accessGroup={usage.access_group_usage}
+        tab={usage.access_group_usage_tab}
+        onTabChange={(tab) => void setUsage({ access_group_usage_tab: tab })}
+        onClose={() => void setUsage(null)}
+      />
 
       <AccessGroupBudgetModal
         accessGroup={editing}

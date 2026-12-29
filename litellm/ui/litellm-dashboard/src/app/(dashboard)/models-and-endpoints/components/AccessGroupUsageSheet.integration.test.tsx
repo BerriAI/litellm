@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -10,7 +11,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 const push = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 
-import AccessGroupUsageSheet from "./AccessGroupUsageSheet";
+import AccessGroupUsageSheet, { type AccessGroupUsageTab } from "./AccessGroupUsageSheet";
 
 interface TeamRow {
   readonly team_id: string;
@@ -25,6 +26,7 @@ interface KeyRow {
   readonly team_id: string | null;
   readonly user_id: string | null;
   readonly user: { readonly user_id: string; readonly user_email: string; readonly user_alias: string | null } | null;
+  readonly blocked?: boolean;
   readonly models: readonly string[];
 }
 
@@ -51,6 +53,7 @@ const KEYS: readonly KeyRow[] = [
     team_id: null,
     user_id: null,
     user: null,
+    blocked: true,
     models: ["prod-models"],
   },
   {
@@ -86,19 +89,29 @@ const serve = (teams: readonly TeamRow[], keys: readonly KeyRow[]) => async (inp
   }
   if (url.pathname === "/key/list") {
     const { rows, total } = page(keys, url.searchParams, "size");
-    return Response.json({ keys: rows, total_count: total });
+    const expanded = url.searchParams.get("expand") === "user";
+    return Response.json({
+      keys: rows.map((key) => ({ ...key, user: expanded ? key.user : null })),
+      total_count: total,
+    });
   }
   return Response.json(teams);
 };
 
-const sheet = (accessGroup: string | null) => <AccessGroupUsageSheet accessGroup={accessGroup} onClose={vi.fn()} />;
+function Host({ accessGroup }: { readonly accessGroup: string }) {
+  const [tab, setTab] = useState<AccessGroupUsageTab>("teams");
+  return <AccessGroupUsageSheet accessGroup={accessGroup} tab={tab} onTabChange={setTab} onClose={vi.fn()} />;
+}
 
 const renderSheet = (accessGroup: string) => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const view = render(sheet(accessGroup), {
+  const view = render(<Host accessGroup={accessGroup} />, {
     wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
   });
-  return { showGroup: (next: string) => view.rerender(sheet(next)) };
+  return {
+    showGroup: (next: string) => view.rerender(<Host accessGroup={next} />),
+    refresh: () => queryClient.invalidateQueries(),
+  };
 };
 
 describe("AccessGroupUsageSheet", () => {
@@ -131,7 +144,9 @@ describe("AccessGroupUsageSheet", () => {
     );
     expect(await within(row).findByText("Support")).toBeInTheDocument();
     expect(within(row).getByText("dev@example.com")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "sk-...bbbb" })).toBeInTheDocument();
+    expect(within(row).getByText("Active")).toBeInTheDocument();
+    const unnamed = screen.getByRole("row", { name: /sk-\.\.\.bbbb/ });
+    expect(within(unnamed).getByText("Blocked")).toBeInTheDocument();
     expect(screen.queryByText("other-key")).not.toBeInTheDocument();
   });
 
@@ -143,18 +158,41 @@ describe("AccessGroupUsageSheet", () => {
     expect(await screen.findByText("No key has this group in its models")).toBeInTheDocument();
   });
 
-  it("reports a failed lookup instead of claiming nobody has the group, and recovers on retry", async () => {
-    network.mockImplementation(async () => Response.json({ error: { message: "database is down" } }, { status: 500 }));
-    renderSheet("prod-models");
+  it.each([
+    ["Teams", "/v2/team/list", "No team has this group in its models", /Research/],
+    ["Keys", "/key/list", "No key has this group in its models", /ci-key/],
+  ])(
+    "reports a failed %s lookup instead of claiming nobody has the group, and recovers on retry",
+    async (tab, failing, emptyMessage, recovered) => {
+      const working = serve(TEAMS, KEYS);
+      network.mockImplementation(async (input) =>
+        String(input).includes(failing)
+          ? Response.json({ error: "database is down" }, { status: 500 })
+          : working(input),
+      );
+      renderSheet("prod-models");
+      await userEvent.click(await screen.findByRole("tab", { name: tab }));
 
-    const retry = await screen.findByRole("button", { name: /try again|retry/i });
-    expect(screen.queryByText("No team has this group in its models")).not.toBeInTheDocument();
+      const retry = await screen.findByRole("button", { name: /try again|retry/i });
+      expect(screen.queryByText(emptyMessage)).not.toBeInTheDocument();
+
+      network.mockImplementation(working);
+      await userEvent.click(retry);
+
+      expect(await screen.findByRole("link", { name: recovered })).toBeInTheDocument();
+    },
+  );
+
+  it("drops the old rows and count when a refresh fails", async () => {
+    const { refresh } = renderSheet("prod-models");
+    await screen.findByRole("link", { name: /Research/ });
+
+    network.mockImplementation(async () => Response.json({ error: "database is down" }, { status: 500 }));
+    await refresh();
+
+    expect(await screen.findByText("Teams could not be loaded")).toBeInTheDocument();
+    expect(screen.queryByText("Research")).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Teams" })).toBeInTheDocument();
-
-    network.mockImplementation(serve(TEAMS, KEYS));
-    await userEvent.click(retry);
-
-    expect(await screen.findByRole("link", { name: /Research/ })).toBeInTheDocument();
   });
 
   it("never shows one group's teams under another group while the next lookup is loading", async () => {
@@ -169,20 +207,28 @@ describe("AccessGroupUsageSheet", () => {
     expect(screen.queryByRole("tab", { name: "Teams 2" })).not.toBeInTheDocument();
   });
 
-  it("pages through every team that has the group", async () => {
-    const many = Array.from({ length: 12 }, (_, index) => ({
-      team_id: `team-${index + 1}`,
-      team_alias: `Squad ${index + 1}`,
-      models: ["prod-models"],
-    }));
-    network.mockImplementation(serve(many, []));
+  it.each([
+    ["Teams", "Squad"],
+    ["Keys", "robot"],
+  ])("pages through every one of the %s, never showing the previous page as the next", async (tab, name) => {
+    const numbered = Array.from({ length: 27 }, (_, index) => index + 1);
+    const teams = numbered.map((n) => ({ team_id: `team-${n}`, team_alias: `Squad ${n}`, models: ["prod-models"] }));
+    const keys = numbered.map((n) => ({ ...KEYS[0], token: `hash-${n}`, key_alias: `robot ${n}` }));
+    const working = serve(teams, keys);
+    const gate = Promise.withResolvers<void>();
+    network.mockImplementation(async (input) => {
+      if (String(input).includes("page=2")) await gate.promise;
+      return working(input);
+    });
     renderSheet("prod-models");
+    await userEvent.click(await screen.findByRole("tab", { name: `${tab} 27` }));
 
-    expect(await screen.findByText("Squad 10")).toBeInTheDocument();
-    expect(screen.queryByText("Squad 11")).not.toBeInTheDocument();
+    expect(await screen.findByText(`${name} 25`)).toBeInTheDocument();
+    expect(screen.queryByText(`${name} 26`)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /next/i }));
 
-    expect(await screen.findByText("Squad 12")).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByText("Squad 1")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(`${name} 25`)).not.toBeInTheDocument());
+    gate.resolve();
+    expect(await screen.findByText(`${name} 27`)).toBeInTheDocument();
   });
 });
