@@ -382,7 +382,7 @@ def _google_request(
         and _sent_systemone_fields(sent) == carried.systemone_fields
     ):
         refused_clips: Final = _refused_clips(
-            carried.as_sent_clips, provider_config, model, custom_llm_provider, kwargs
+            carried.as_sent_clips, kwargs.get("model_info"), model, custom_llm_provider
         )
         return _google_body(carried, kwargs, refused_clips)
     if carried.unsupported and not _drops_params(kwargs):
@@ -685,35 +685,27 @@ def _takes_videos(
     )
 
 
-def _takes_clip(
-    clip: GoogleClip,
-    provider_config: BaseDecisionsConfig,
-    model: str,
-    custom_llm_provider: str,
-    deployment: _DeploymentCapabilities,
-) -> bool:
+def _clip_flag(clip: GoogleClip, deployment: _DeploymentCapabilities) -> bool | None:
     match clip:
         case "audio":
-            return _takes_audio(provider_config, model, custom_llm_provider, deployment)
+            return deployment.supports_audio_input
         case "video":
-            return _takes_videos(provider_config, model, custom_llm_provider, deployment)
+            return deployment.supports_video_input
         case _:
             assert_never(clip)
 
 
+def _turns_off(clip: GoogleClip, deployment: _DeploymentCapabilities, model: str, custom_llm_provider: str) -> bool:
+    return deployment.decisions_media_flag(_clip_flag(clip, deployment), model, custom_llm_provider) is False
+
+
 def _refused_clips(
-    clips: frozenset[GoogleClip],
-    provider_config: BaseDecisionsConfig,
-    model: str,
-    custom_llm_provider: str,
-    kwargs: Mapping[str, object],
+    clips: frozenset[GoogleClip], model_info: object, model: str, custom_llm_provider: str
 ) -> frozenset[GoogleClip]:
     if not clips:
         return frozenset()
-    deployment: Final = _DeploymentCapabilities.model_validate(kwargs.get("model_info") or {})
-    return frozenset(
-        clip for clip in clips if not _takes_clip(clip, provider_config, model, custom_llm_provider, deployment)
-    )
+    deployment: Final = _DeploymentCapabilities.model_validate(model_info or {})
+    return frozenset(clip for clip in clips if _turns_off(clip, deployment, model, custom_llm_provider))
 
 
 def _takes_pdf(
@@ -736,6 +728,7 @@ def deployment_refuses_media(
     videos: bool,
     documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
+    as_sent_clips: frozenset[GoogleClip] = frozenset(),
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
     file_input: Final = decision_input is not None and has_file_input(decision_input)
@@ -763,6 +756,7 @@ def deployment_refuses_media(
         or (documents and not takes_documents)
         or (file_input and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
+        or bool(_refused_clips(as_sent_clips, model_info, canonical_model, custom_llm_provider))
     )
 
 

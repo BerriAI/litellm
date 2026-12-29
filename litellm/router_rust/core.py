@@ -346,6 +346,7 @@ if TYPE_CHECKING:
 
     from litellm.caching.dual_cache import DualCache
     from litellm.caching.redis_cache import RedisCache
+    from litellm.decisions.google_format import GoogleClip
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
@@ -3748,9 +3749,9 @@ class RustCore(
         group: Final = str(step.get("model_group"))
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         sent: Final = {**defaults, **request}
-        clips: Final = _google_as_sent_clips(request)
-        audio: Final = bool(request.get("audio")) or "audio" in clips
-        videos: Final = bool(request.get("videos")) or "video" in clips
+        as_sent_clips: Final = _google_as_sent_clips(request)
+        audio: Final = bool(request.get("audio"))
+        videos: Final = bool(request.get("videos"))
         documents: Final = bool(request.get("documents"))
         decision_input: Final = routed_decision_input(request.get("input"))
         return [
@@ -3764,6 +3765,7 @@ class RustCore(
                 videos=videos,
                 documents=documents,
                 decision_input=decision_input,
+                as_sent_clips=as_sent_clips,
             )
         ]
 
@@ -4838,7 +4840,7 @@ def _is_batch_api_call(plan: Plan) -> bool:
     )
 
 
-def _google_as_sent_clips(request: Mapping[str, object]) -> frozenset[str]:
+def _google_as_sent_clips(request: Mapping[str, object]) -> frozenset["GoogleClip"]:
     google_request: Final = request.get(GOOGLE_DECISIONS_REQUEST_KWARG)
     if google_request is None:
         return frozenset()

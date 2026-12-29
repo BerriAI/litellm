@@ -3788,8 +3788,16 @@ def test_a_google_clip_gemini_gets_as_sent_reaches_only_a_deployment_that_takes_
     ]
 
 
+@pytest.mark.parametrize(
+    "takes_audio_info",
+    ({"supports_audio_input": True}, {}),
+    ids=("flagged_on", "unflagged_beside_an_opted_out_sibling"),
+)
 def test_an_untyped_google_clip_routes_to_the_deployment_in_its_group_that_takes_that_media(
-    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    takes_audio_info: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setattr(
@@ -3800,9 +3808,12 @@ def test_an_untyped_google_clip_routes_to_the_deployment_in_its_group_that_takes
                 {
                     "model_name": "decider",
                     "litellm_params": {"model": "gemini/gemini-decision-2", "api_key": "test-key"},
-                    "model_info": {"id": deployment_id, "supports_audio_input": takes_audio},
+                    "model_info": {"id": deployment_id, **info},
                 }
-                for deployment_id, takes_audio in (("takes-audio", True), ("no-audio", False))
+                for deployment_id, info in (
+                    ("takes-audio", takes_audio_info),
+                    ("no-audio", {"supports_audio_input": False}),
+                )
             ]
         ),
     )
