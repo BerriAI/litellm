@@ -2,11 +2,15 @@
 Test Azure OpenAI cost calculator — service_tier pricing.
 """
 
+from typing import Final
+
 import pytest
 
 import litellm
 from litellm.cost.chat.providers.azure import cost_per_token
-from litellm.types.utils import Usage
+from litellm.cost.entry import response_cost_calculator
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage
 
 
 # Register a test model with tier-specific pricing
@@ -73,3 +77,102 @@ class TestAzureServiceTierCostCalculation:
 
         assert abs(none_prompt - standard_prompt) < 1e-10
         assert abs(none_completion - standard_completion) < 1e-10
+
+
+def _azure_flex_request_cost(deployment: str, served_model: str, call_type: str, prompt_tokens: int) -> float:
+    if call_type == "aresponses":
+        response = ResponsesAPIResponse(
+            id="resp_test",
+            created_at=1700000000,
+            output=[],
+            model=deployment,
+            service_tier="flex",
+            usage=ResponseAPIUsage(input_tokens=prompt_tokens, output_tokens=100, total_tokens=prompt_tokens + 100),
+        )
+        response._hidden_params = {"headers": {"x-ms-served-model": served_model}}
+    else:
+        response = ModelResponse(
+            model=served_model,
+            service_tier="flex",
+            usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100),
+        )
+    return response_cost_calculator(
+        response_object=response,
+        model=f"azure/{deployment}",
+        custom_llm_provider="azure",
+        call_type=call_type,
+        optional_params={"service_tier": "flex"},
+    )
+
+
+@pytest.mark.parametrize("prompt_tokens", [1000, 300000])
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses"])
+@pytest.mark.parametrize(
+    ("deployment", "served_model"),
+    [
+        ("gpt-6-astra", "gpt-6-astra-2026-09-03"),
+        ("gpt-6.2-astra", "gpt-6.2-astra-2026-11-17"),
+        ("gpt-6.2-sol", "gpt-6.2-sol-2026-11-17"),
+    ],
+)
+def test_azure_flex_request_is_charged_the_flex_rate_of_its_deployment_row(
+    deployment: str, served_model: str, call_type: str, prompt_tokens: int
+):
+    row: Final = litellm.model_cost[f"azure/{deployment}"]
+    long_context: Final = "_above_272k_tokens" if prompt_tokens > 272000 else ""
+    input_rate: Final = row[f"input_cost_per_token{long_context}_flex"]
+    output_rate: Final = row[f"output_cost_per_token{long_context}_flex"]
+
+    cost: Final = _azure_flex_request_cost(deployment, served_model, call_type, prompt_tokens)
+
+    assert input_rate < row[f"input_cost_per_token{long_context}"], f"{deployment} flex input rate is not a discount"
+    assert cost == pytest.approx(prompt_tokens * input_rate + 100 * output_rate), (
+        f"{deployment} {call_type} flex request with {prompt_tokens} prompt tokens was not charged the flex rate"
+    )
+
+
+AZURE_GPT_6_FLEX_ROWS: Final = [
+    "azure/gpt-6-astra",
+    "azure/gpt-6.2-astra",
+    "azure/gpt-6.2-sol",
+    "azure_ai/gpt-6-astra",
+    "azure_ai/gpt-6.2-astra",
+    "azure_ai/gpt-6.2-sol",
+]
+
+
+@pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
+@pytest.mark.parametrize("prompt_tokens", [1_000, 300_000])
+def test_flex_request_on_azure_gpt_6_row_costs_less_than_standard(model: str, prompt_tokens: int):
+    usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100)
+
+    standard: Final = litellm.cost_per_token(model=model, usage_object=usage)
+    flex: Final = litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")
+
+    assert flex[0] < standard[0], f"{model} bills Flex input at the Standard rate"
+    assert flex[1] < standard[1], f"{model} bills Flex output at the Standard rate"
+
+
+@pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
+@pytest.mark.parametrize("prompt_tokens", [10_000, 300_000])
+@pytest.mark.parametrize("service_tier", [None, "flex"])
+def test_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_write(
+    model: str, prompt_tokens: int, service_tier: str | None
+):
+    def prompt_cost(write_details: CacheCreationTokenDetails) -> float:
+        usage: Final = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cache_creation_tokens=5_000, cache_creation_token_details=write_details
+            ),
+        )
+        return litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier)[0]
+
+    default_ttl: Final = prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
+    twelve_hour: Final = prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
+
+    assert twelve_hour > default_ttl, (
+        f"{model} bills a 12 hour cache write at the default TTL write rate on tier {service_tier}"
+    )

@@ -17,11 +17,11 @@ use parking_lot::Mutex;
 pub use self::keys::AuthObject;
 pub use self::local::TeamRoster;
 pub use self::types::{
-    Bag, BudgetEntry, BudgetFullEntry, BudgetLimitEntry, BudgetScopeEntry, Dict, EndUserEntry,
+    AppDefinitionEntry, Bag, BudgetEntry, BudgetFullEntry, BudgetLimitEntry, Dict, EndUserEntry,
     ExcludedIfNone, Ints, KeyEntry, Lists, MemberEntry, MemberRole, ModelAliases, ModelRegion,
     ModelTableEntry, ObjectPermissionEntry, OrganizationEntry, OrganizationMembershipEntry,
-    ProfileGrants, ProjectEntry, RestrictedEndUsers, ScopeMatchEntry, Settings, TeamEntry,
-    TeamMembershipEntry, TeamMembershipReservation, UserEntry,
+    ProfileGrants, ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
+    TeamMembershipReservation, UserEntry,
 };
 use crate::{
     Error, IntoValue, Number, Pending, RequestRedis, Send, codec,

@@ -37,6 +37,13 @@ def _is_forwarded_pass_through_header(header_name: str) -> bool:
     )
 
 
+def _client_header_text(value: str) -> str:
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
 class BasePassthroughUtils:
     @staticmethod
     def get_merged_query_parameters(
@@ -52,6 +59,12 @@ class BasePassthroughUtils:
         updated_existing_query_params: Final = {k: v[0] if len(v) == 1 else v for k, v in existing_query_params.items()}
 
         return {**(default_query_params or {}), **updated_existing_query_params, **request_query_params}
+
+    @staticmethod
+    def client_header_text(request_headers: Mapping[str, str]) -> Mapping[str, str]:
+        """Re-read header values an ASGI server decoded as latin-1 as the UTF-8 text the client sent, keeping
+        values that are not valid UTF-8 as latin-1 text."""
+        return {name: _client_header_text(value) for name, value in request_headers.items()}
 
     @staticmethod
     def pass_through_prefixed_headers(request_headers: Mapping[str, str]) -> Mapping[str, str]:

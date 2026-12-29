@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -295,6 +295,44 @@ class _MCPResponseStream(httpx2.AsyncByteStream):
         except Exception as error:
             self._record_error(error)
             raise
+
+
+_ABANDONED_STDIO_SESSIONS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: keeps teardown tasks referenced
+
+
+def _forget_abandoned_stdio_session(session: asyncio.Task[object]) -> None:
+    _ABANDONED_STDIO_SESSIONS.discard(session)
+    if not session.cancelled() and (error := session.exception()) is not None:
+        verbose_logger.warning("MCP stdio session failed while closing after its caller was cancelled: %s", error)
+
+
+async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[TSessionResult]) -> TSessionResult:
+    with scope:
+        return await call
+    raise asyncio.CancelledError
+
+
+async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResult:
+    """Run a stdio session in its own task, so a cancelled caller cannot interrupt the session's teardown.
+
+    A caller awaited through asyncio.gather inside a cancelled AnyIO scope gets Task.cancel on every pass of
+    the event loop, which keeps breaking the stdio teardown's shield and spins the loop. The session is
+    cancelled once through its own scope instead. A caller cancelled once, like a timeout, still waits for the
+    server process to close, and one cancelled again leaves the session closing in the background."""
+    scope: Final = anyio.CancelScope()
+    session: Final = asyncio.create_task(_run_in_cancel_scope(scope, call))
+    try:
+        return await asyncio.shield(session)
+    except asyncio.CancelledError:
+        if session.cancelled():
+            return session.result()
+        scope.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((session,))
+        if not session.done():
+            _ABANDONED_STDIO_SESSIONS.add(session)
+        session.add_done_callback(_forget_abandoned_stdio_session)
+        raise
 
 
 def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> AbstractContextManager[None]:
@@ -952,7 +990,9 @@ class MCPClient:
                 else self._execute_session_operation(transport_ctx, operation, http_client=http_client)
             )
             with _operation_trace_scope(self.transport_type, queued=False):
-                result: Final = await execution
+                result: Final = await (
+                    _await_stdio_session(execution) if self.transport_type == MCPTransport.stdio else execution
+                )
         except Exception as e:
             read_timeout: Final = as_mcp_read_timeout(e)
             if read_timeout is not None:
@@ -1059,8 +1099,7 @@ class MCPClient:
             auth: httpx2.Auth | None = None,
         ) -> httpx2.AsyncClient:
             """Create an httpx2.AsyncClient with LiteLLM's SSL configuration."""
-            # Get unified SSL configuration using the same logic as http_handler.py
-            ssl_config: Final = get_ssl_configuration(self.ssl_verify)
+            ssl_config: Final = True if transport is not None else get_ssl_configuration(self.ssl_verify)
             verbose_logger.debug("MCP client using SSL configuration: %s", type(ssl_config).__name__)
             # The MCP SDK's sse_client and streamable_http_client call this factory without
             # passing auth=, so the fallback is used: a v2-resolved auth if present, else the

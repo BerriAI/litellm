@@ -27,6 +27,7 @@ export interface DailyActivityRequest {
   includeCurrentUtcDay?: boolean;
   apiKeyLimit?: number;
   includeEntityBreakdown?: boolean;
+  signal?: AbortSignal;
 }
 
 export const EMPTY_DAILY_ACTIVITY_METADATA: DailyActivityMetadata = {
@@ -60,6 +61,58 @@ export const EMPTY_DAILY_ACTIVITY_RESPONSE: DailyActivityAggregatedResponse = {
   results: [],
   metadata: EMPTY_DAILY_ACTIVITY_METADATA,
 };
+
+const DAILY_ACTIVITY_PAGE_CONCURRENCY = 3;
+const DAILY_ACTIVITY_MAX_PAGES = 105;
+
+export async function fetchDailyActivityPages(
+  fetchPage: (page?: number) => Promise<DailyActivityAggregatedResponse>,
+): Promise<DailyActivityAggregatedResponse> {
+  const first = await fetchPage(1);
+  const metadata = first.metadata;
+  if (metadata && metadata.total_pages > DAILY_ACTIVITY_MAX_PAGES) {
+    return fetchPage();
+  }
+  if (!metadata?.has_more) return first;
+
+  const results = [...first.results];
+  const seenDates = new Set(results.map((day) => day.date));
+  const entityKeyCounts = new Map(Object.entries(metadata.entity_total_api_keys ?? {}));
+  let hasEntityKeyCounts = metadata.entity_total_api_keys != null;
+  let totalPtuHours = metadata.total_ptu_hours ?? 0;
+  for (let start = 2; start <= metadata.total_pages; start += DAILY_ACTIVITY_PAGE_CONCURRENCY) {
+    const length = Math.min(DAILY_ACTIVITY_PAGE_CONCURRENCY, metadata.total_pages - start + 1);
+    const pages = await Promise.all(Array.from({ length }, (_, offset) => fetchPage(start + offset)));
+    for (const [offset, next] of pages.entries()) {
+      if (
+        next.metadata?.page !== start + offset ||
+        next.metadata.total_pages !== metadata.total_pages ||
+        next.results.some((day) => seenDates.has(day.date))
+      ) {
+        throw new Error("Daily activity pagination changed during the request. Please retry.");
+      }
+      for (const day of next.results) seenDates.add(day.date);
+      results.push(...next.results);
+      if (next.metadata.entity_total_api_keys != null) {
+        hasEntityKeyCounts = true;
+        for (const [entity, count] of Object.entries(next.metadata.entity_total_api_keys)) {
+          entityKeyCounts.set(entity, count);
+        }
+      }
+      totalPtuHours += next.metadata.total_ptu_hours ?? 0;
+    }
+  }
+  return {
+    results,
+    metadata: {
+      ...metadata,
+      total_pages: 1,
+      has_more: false,
+      total_ptu_hours: totalPtuHours,
+      entity_total_api_keys: hasEntityKeyCounts ? Object.fromEntries(entityKeyCounts) : metadata.entity_total_api_keys,
+    },
+  };
+}
 
 type SchemaMetricWithMetadata = components["schemas"]["MetricWithMetadata"];
 type SchemaKeyMetricWithMetadata = components["schemas"]["KeyMetricWithMetadata"];

@@ -5,8 +5,10 @@ Translate from OpenAI's `/v1/chat/completions` to VLLM's `/v1/chat/completions`
 import copy
 import json
 from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Final, Literal, cast, overload
 
+import litellm
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -19,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking,
 )
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -300,3 +303,6 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
             return part
         file_part: Final = cast(ChatCompletionFileObject, part)  # cast-ok: the type tag says this is a file part
         return self._convert_file_to_video_url(file_part) if self._is_video_file(file_part) else part
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(target, api_base=target.api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE"))

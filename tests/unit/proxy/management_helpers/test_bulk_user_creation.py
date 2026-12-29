@@ -1,6 +1,7 @@
 import json
 from contextlib import asynccontextmanager
 from typing import Final
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
 from litellm.types.utils import CredentialItem
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+ORG_ADMIN: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
 INTERNAL: Final = UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)
 
 
@@ -233,6 +235,33 @@ async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys)
         user_api_key_cache=DualCache(),
         generate_key=generate_key,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_ips", "expected"),
+    [(None, ["192.0.2.0/24"]), (["192.0.2.7"], ["192.0.2.7"]), ([], None), (["198.51.100.7"], None)],
+)
+async def test_bulk_new_user_keys_respect_org_admin_allowlist(
+    monkeypatch: pytest.MonkeyPatch, default_ips: list[str] | None, expected: list[str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"allowed_ips": default_ips})
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN, allowed_ips=["192.0.2.0/24"])
+    writes: Final = []
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        writes.append(kwargs["allowed_ips"])
+        return {"token": "issued"}
+
+    result: Final = await _run(
+        _FakePrisma(),
+        [{"user_id": "new-user", "user_role": "internal_user", "auto_create_key": True}],
+        caller=caller,
+        generate_key=generate_key,
+    )
+    assert result.data[0].success is (expected is not None)
+    assert writes == ([] if expected is None else [expected])
+    assert result.data[0].key == (None if expected is None else "issued")
 
 
 @pytest.mark.asyncio
@@ -644,3 +673,35 @@ def test_request_rejects_unknown_fields_at_both_levels():
         BulkNewUserRequest(users=[{"user_email": "a@example.com", "user_emial": "typo"}])
     with pytest.raises(ValidationError, match="extra_forbidden"):
         BulkNewUserRequest(users=[{"user_email": "a@example.com"}], dry_run=True)
+
+@pytest.mark.asyncio
+async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -> None:
+    metadata: Final = {"opted_out_global_guardrails": ["pii"]}
+    generate_key: Final = AsyncMock(return_value={"token": "test-u1-token"})
+    rows: Final = [
+        {"user_id": "u1", "auto_create_key": True, "metadata": metadata},
+        {"user_id": "u2", "auto_create_key": False, "metadata": metadata},
+    ]
+
+    prisma: Final = _FakePrisma()
+    response: Final = await _run(prisma, rows, caller=ORG_ADMIN, generate_key=generate_key)
+
+    assert [r.success for r in response.data] == [False, True]
+    assert "Only proxy admins can set" in (response.data[0].error or "")
+    assert generate_key.await_count == 0
+
+    admin_response: Final = await _run(_FakePrisma(), rows[:1], caller=ADMIN, generate_key=generate_key)
+
+    assert [r.key for r in admin_response.data] == ["test-u1-token"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() -> None:
+    generate_key: Final = AsyncMock(return_value={"token": "test-u1-token"})
+    row: Final = {"user_id": "u1", "auto_create_key": True, "metadata": {"disable_global_guardrails": True}}
+
+    response: Final = await _run(_FakePrisma(), [row], caller=ORG_ADMIN, generate_key=generate_key)
+
+    assert [r.key for r in response.data] == ["test-u1-token"]
+
+
