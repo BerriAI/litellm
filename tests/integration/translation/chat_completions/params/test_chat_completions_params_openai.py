@@ -146,6 +146,7 @@ MODEL_PARAM_CONTRACTS: Final[
     (GPT_6_1_SOL_PARAMS_BASE, GPT_6_1_PARAM_CONTRACTS),
 )
 
+
 def _param_cases(
     base: TranslationTestCase, contracts: Mapping[str, ParamContract | RefusedWhileReasoning]
 ) -> tuple[ParameterSet, ...]:
