@@ -74,7 +74,7 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     can_customer_access_model,
-    check_end_user_budget,
+    check_end_user_spend,
     get_team_object,
     is_model_cost_zero,
     requests_guardrail_modification,
@@ -141,6 +141,7 @@ from litellm.proxy.utils import (
     count_request_input_tokens,
     handle_exception_on_proxy,
 )
+from litellm.redis.stores.spend_counters import end_user_counter
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.litellm_completion_transformation.count_request import MODEL_FILE_ID_MAPPING_FIELD
@@ -2560,7 +2561,9 @@ async def _managed_file_ids_the_key_may_read(
     return _MODEL_FILE_ID_MAPPING.validate_python(mapped.get(MODEL_FILE_ID_MAPPING_FIELD) or {})
 
 
-_TurnEndUserAuth: TypeAlias = Callable[[UserAPIKeyAuth, str, object], Awaitable[UserAPIKeyAuth]]
+_TurnEndUserAuth: TypeAlias = Callable[
+    [UserAPIKeyAuth, str, object, Mapping[str, object] | None], Awaitable[UserAPIKeyAuth]
+]
 _NO_TURN_END_USER: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -2580,6 +2583,7 @@ def _responses_ws_frame_guard(
     managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
     turn_end_user_auth: _TurnEndUserAuth | None = None,
     frames_name_end_user: bool = True,
+    opened_model: str | None = None,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2664,11 +2668,17 @@ def _responses_ws_frame_guard(
 
         frame_end_user: Final = _frame_end_user_id(selection_sources) if frames_name_end_user else None
         turn_end_user: Final = frame_end_user or user_api_key_dict.end_user_id
+        requested_model: Final = next(
+            (name for name in (*map(_frame_model_name, reversed(selection_sources)), opened_model) if name is not None),
+            model,
+        )
         try:
             turn_auth: Final = (
                 rejected_frame_auth
                 if turn_end_user_auth is None or turn_end_user is None
-                else await turn_end_user_auth(rejected_frame_auth, turn_end_user, model)
+                else await turn_end_user_auth(
+                    rejected_frame_auth, turn_end_user, requested_model, user_api_key_dict.budget_reservation
+                )
             )
         except Exception as e:
             refused_as: Final = rejected_frame_auth.model_copy(update={"end_user_id": turn_end_user})
@@ -2744,6 +2754,45 @@ def _frame_end_user_id(sources: tuple[Mapping[str, object], ...]) -> str | None:
     )
 
 
+def _frame_model_name(source: Mapping[str, object]) -> str | None:
+    name: Final = source.get("model")
+    return name if isinstance(name, str) and name != "" else None
+
+
+class _HeldCounter(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    counter_key: str | None = None
+    reserved_cost: float | None = None
+    applied_adjustment: float | None = None
+
+
+class _SocketBudgetHold(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    finalized: bool = False
+    reserved_cost: float | None = None
+    entries: tuple[_HeldCounter, ...] = ()
+
+
+def _unsettled_hold(reservation: Mapping[str, object] | None, counter_key: str) -> float:
+    """What the socket's admission still holds on ``counter_key``. The spend counter carries it until the socket's
+    first started turn settles it, and HTTP never counts a request's own hold against that request"""
+    if not reservation:
+        return 0.0
+    try:
+        hold: Final = _SocketBudgetHold.model_validate(reservation)
+    except ValidationError:
+        return 0.0
+    if hold.finalized:
+        return 0.0
+    return sum(
+        entry.reserved_cost if entry.reserved_cost is not None else hold.reserved_cost or 0.0
+        for entry in hold.entries
+        if entry.counter_key == counter_key and entry.applied_adjustment is None
+    )
+
+
 def _turn_end_user_fields(turn_auth: UserAPIKeyAuth) -> Mapping[str, object]:
     return MappingProxyType(
         {
@@ -2767,7 +2816,11 @@ def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAut
 
 
 async def _turn_auth_for_end_user(
-    request: Request, user_api_key_dict: UserAPIKeyAuth, raw_end_user_id: str, model: object
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    raw_end_user_id: str,
+    model: object,
+    socket_reservation: Mapping[str, object] | None,
 ) -> UserAPIKeyAuth:
     """Admits a turn as HTTP ``/v1/responses`` admits a request's end user. An id ``validate_end_user_id_in_db``
     drops keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked
@@ -2817,12 +2870,12 @@ async def _turn_auth_for_end_user(
     )
     settings: Final = general_settings_view()
     runs_common_checks: Final = not is_no_auth_dev_mode(master_key, settings) and (
-        user_custom_auth is None or settings.get("custom_auth_run_common_checks", False) is True
+        user_custom_auth is None or bool(settings.get("custom_auth_run_common_checks", False))
     )
     runs_post_custom_auth_checks: Final = (
         user_custom_auth is not None
         and end_user_id == user_api_key_dict.end_user_id
-        and getattr(litellm, "enable_post_custom_auth_checks", False) is True
+        and bool(getattr(litellm, "enable_post_custom_auth_checks", False))
     )
     if not isinstance(model, str) or not (runs_common_checks or runs_post_custom_auth_checks):
         return turn_auth
@@ -2832,8 +2885,21 @@ async def _turn_auth_for_end_user(
         )
     if is_model_cost_zero(model=model, llm_router=llm_router):
         return turn_auth
-    if end_user_object is not None:
-        await check_end_user_budget(end_user_obj=end_user_object, route=route)
+    budget: Final = min(
+        (
+            limit
+            for limit in (own_budget.max_budget if own_budget is not None else None, turn_auth.end_user_max_budget)
+            if limit is not None
+        ),
+        default=None,
+    )
+    if budget is not None:
+        await check_end_user_spend(
+            end_user_id,
+            budget,
+            end_user_object.spend if end_user_object is not None else 0.0,
+            _unsettled_hold(socket_reservation, end_user_counter(end_user_id)),
+        )
     model_caps: Final = turn_auth.end_user_model_max_budget
     if model_caps:
         await model_max_budget_limiter.is_end_user_within_model_budget(
@@ -3350,6 +3416,7 @@ async def _responses_websocket_session(
             refused_turns.add,
             turn_end_user_auth=partial(_turn_auth_for_end_user, request),
             frames_name_end_user=_frames_may_name_end_user(request, user_api_key_dict),
+            opened_model=resolved_model,
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         responses_ws_socket_model_check=socket_model_check,
