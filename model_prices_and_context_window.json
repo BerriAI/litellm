@@ -151780,11 +151780,6 @@
         },
         "output_cost_per_token": 0.00011,
         "output_cost_per_token_above_272k_tokens": 0.000165,
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -151805,7 +151800,6 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": false,
-        "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6-cyber": {
@@ -151832,11 +151826,6 @@
         },
         "output_cost_per_token": 0.0001,
         "output_cost_per_token_above_272k_tokens": 0.00015,
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -151857,7 +151846,6 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": false,
-        "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
     },
     "bedrock_mantle/openai.gpt-6-cyber": {
@@ -151873,11 +151861,6 @@
         "mode": "responses",
         "output_cost_per_token": 0.00011,
         "output_cost_per_token_above_272k_tokens": 0.000165,
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -151897,7 +151880,6 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": false,
-        "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
     },
