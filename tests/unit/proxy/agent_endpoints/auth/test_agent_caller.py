@@ -1,10 +1,16 @@
 from typing import Final
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth, agent_caller_from_headers
+from litellm.proxy.agent_endpoints.auth.agent_caller import (
+    agent_caller_auth,
+    agent_caller_from_headers,
+    load_agent_caller_user,
+)
 from litellm.types.agents import AgentCaller
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 _AGENT_KEY: Final = UserAPIKeyAuth(api_key="agent-key", user_id="agent-owner", team_id="agent-team", agent_id="agent-1")
 
@@ -55,3 +61,13 @@ def test_agent_caller_cannot_be_set_from_a_request_payload() -> None:
 
     assert forged.agent_caller is None
     assert "agent_caller" not in forged.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_an_echoed_user_with_no_row_puts_no_user_ceiling_on_the_agent_key() -> None:
+    agent_key: Final = _AGENT_KEY.model_copy(update={"agent_caller": AgentCaller(user_id="ghost-user")})
+
+    with patch(  # test-quality-ok: get_user_object reads proxy_server globals, no seam
+        "litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(side_effect=UserNotFoundError("ghost-user"))
+    ):
+        assert await load_agent_caller_user(agent_key) is None

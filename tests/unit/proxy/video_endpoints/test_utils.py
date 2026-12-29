@@ -15,7 +15,7 @@ are checked by the genuine decode round-trip.
 """
 
 from typing import Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -34,7 +34,8 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import NO_TEAM_MEMBERSHIP_SENTINEL
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.agents import AgentResponse
+from litellm.types.agents import AgentCaller, AgentResponse
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.litellm_pre_call_utils import PinnedDeployment
 from litellm.types.videos.main import DecodedVideoId
 from litellm.proxy.video_endpoints.utils import (
@@ -1692,6 +1693,21 @@ async def test_video_list_target_lends_nothing_to_an_agent_key_without_model_gra
     with pytest.raises(ProxyException) as refused:
         await video_list_target("sora-video", None, _video_list_router(), agent_key)
     assert str(refused.value.code) == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested_model", [None, "sora-video"])
+async def test_video_list_target_lends_an_agent_acting_for_an_unknown_user_what_its_agent_may_call(
+    requested_model: str | None,
+) -> None:
+    agent_key: Final = _agent_key(["sora-video"]).model_copy(update={"agent_caller": AgentCaller(user_id="ghost-user")})
+
+    with patch(  # test-quality-ok: get_user_object reads proxy_server globals, no seam
+        "litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(side_effect=UserNotFoundError("ghost-user"))
+    ):
+        target: Final = await video_list_target(requested_model, "openai", _video_list_router(), agent_key)
+
+    assert _listed_with(target) == "dep-sora"
 
 
 @pytest.mark.asyncio
