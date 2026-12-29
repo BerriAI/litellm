@@ -74465,13 +74465,13 @@
         "supports_vision": true
     },
     "unbound/grok-4-20-multi-agent": {
-        "cache_read_input_token_cost": 2.185e-07,
-        "input_cost_per_token": 1.349e-06,
+        "cache_read_input_token_cost": 2.23214287e-07,
+        "input_cost_per_token": 1.395089287e-06,
         "litellm_provider": "unbound",
         "max_input_tokens": 200000,
-        "max_output_tokens": 131072,
+        "max_output_tokens": 200000,
         "mode": "chat",
-        "output_cost_per_token": 2.6885e-06,
+        "output_cost_per_token": 2.790178573e-06,
         "source": "https://useunbound.ai/opencode/models.json",
         "supports_function_calling": false,
         "supports_vision": true
