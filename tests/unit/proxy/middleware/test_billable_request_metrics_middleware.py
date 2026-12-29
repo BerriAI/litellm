@@ -66,6 +66,7 @@ def _make_app(recorder: Optional[FakeRecorder], status_code: int = 200, model_id
         "/v1/a2a/discover",
         "/health",
         "/ui",
+        "/azure/openai/files",
     ]
     app = Starlette(routes=[Route(p, handler, methods=["GET", "POST"]) for p in paths])
     app.add_middleware(BillableRequestMetricsMiddleware, recorder=recorder)
@@ -131,9 +132,6 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/bedrock/model/files/converse", (BillableCategory.LLM, "/bedrock")),
         ("/watsonx/ml/v1/deployments/files/text/generation", (BillableCategory.LLM, "/watsonx")),
         ("/nvidia_nim/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
-        ("/nvidia_nim/v1/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
-        ("/vllm/v1/files/v1/infer", (BillableCategory.LLM, "/vllm")),
-        ("/gigachat/v1/files/v1/infer", (BillableCategory.LLM, "/gigachat")),
         ("/bedrock/model-invocation-job/model/claude/converse", (BillableCategory.LLM, "/bedrock")),
         (
             "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
@@ -322,6 +320,35 @@ def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> Non
     assert classify_billable_request(path) is None
 
 
+@pytest.mark.parametrize(
+    "path, model_group, route",
+    [
+        ("/azure/openai/files", "files", "/azure"),
+        ("/nvidia_nim/v1/files/v1/infer", "v1/files", "/nvidia_nim"),
+        ("/vllm/v1/files/v1/infer", "v1/files", "/vllm"),
+        ("/gigachat/v1/files/v1/infer", "v1/files", "/gigachat"),
+    ],
+)
+def test_a_management_path_that_names_a_model_group_counts_as_the_relay_it_is(
+    path: str, model_group: str, route: str
+) -> None:
+    assert classify_billable_request(path, "POST", lambda: frozenset({model_group})) == (BillableCategory.LLM, route)
+    assert classify_billable_request(path, "POST", lambda: frozenset({"other-group"})) is None
+
+
+@pytest.mark.parametrize(
+    "path, model_group",
+    [
+        ("/azure/openai/fine_tuning/jobs", "gpt-4.1-mini"),
+        ("/azure/v1/files", "files"),
+        ("/azure/v1/files", "v1/files"),
+        ("/azure/openai/files", "openai/files/extra"),
+    ],
+)
+def test_a_management_path_that_names_no_relayed_model_group_still_does_not_count(path: str, model_group: str) -> None:
+    assert classify_billable_request(path, "POST", lambda: frozenset({model_group})) is None
+
+
 @pytest.mark.usefixtures("configured_eu_jev_route")
 def test_a_pass_through_configured_at_the_eu_jev_decision_path_is_still_billed() -> None:
     assert classify_billable_request("/eu_jev/v1/systemone") == (BillableCategory.LLM, "/eu_jev/v1/systemone")
@@ -370,7 +397,7 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock", "/gigachat", "/nvidia_nim", "/vllm"})
+_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock"})
 _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
     *(
         (prefix, None)
@@ -760,6 +787,18 @@ def test_billing_recorder_still_2xx_only_when_sink_present():
     client.post("/v1/chat/completions")
     assert len(recorder.calls) == 1
     assert len(sink.calls) == 1
+
+
+@pytest.mark.parametrize("model_groups, recorded_routes", [(frozenset({"files"}), ["/azure"]), (frozenset(), [])])
+def test_sink_counts_a_management_path_only_when_it_names_a_model_group(
+    model_groups: frozenset[str], recorded_routes: list[str]
+) -> None:
+    sink: Final = FakeSink()
+    app: Final = _make_app(None, status_code=200)
+    app.user_middleware.clear()
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink, model_groups=lambda: model_groups)
+    TestClient(app).post("/azure/openai/files")
+    assert [call["route"] for call in sink.calls] == recorded_routes
 
 
 def test_sink_ignores_non_billable_paths():

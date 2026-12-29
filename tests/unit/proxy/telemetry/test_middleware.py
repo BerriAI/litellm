@@ -1,4 +1,4 @@
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from dataclasses import dataclass
 from typing import Final
 
@@ -91,7 +91,11 @@ async def _rejected(request: Request) -> Response:
 
 
 def _client(
-    sink: _RecordingSink | Callable[[], _RecordingSink | None], spawned: _Spawned, *, settle_timeout_s: float = 0.0
+    sink: _RecordingSink | Callable[[], _RecordingSink | None],
+    spawned: _Spawned,
+    *,
+    settle_timeout_s: float = 0.0,
+    model_groups: Callable[[], Collection[str]] = frozenset,
 ) -> AsyncClient:
     app: Final = Starlette(
         routes=[
@@ -100,6 +104,7 @@ def _client(
             Route("/v1/embeddings", _rejected, methods=["POST"]),
             Route("/v1/responses", _served_by_rust, methods=["POST"]),
             Route("/health", _rejected, methods=["GET"]),
+            Route("/azure/openai/files", _rejected, methods=["POST"]),
         ]
     )
     wrapped: Final = TelemetryMiddleware(
@@ -108,6 +113,7 @@ def _client(
         spawn=spawned,
         settle_timeout_s=lambda: settle_timeout_s,
         clock=_Clock(),
+        model_groups=model_groups,
     )
     return AsyncClient(transport=ASGITransport(app=wrapped), base_url="http://proxy")
 
@@ -161,6 +167,19 @@ async def test_a_request_rejected_before_any_provider_call_has_no_provider_statu
 
     (record,) = sink.requests
     assert (record.litellm_status, record.provider_status) == (StatusClass.CLIENT_ERROR, StatusClass.NONE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_groups, recorded_endpoints", [(frozenset({"files"}), ("/azure",)), (frozenset(), ())])
+async def test_a_management_path_is_recorded_only_when_it_names_a_model_group(
+    model_groups: frozenset[str], recorded_endpoints: tuple[str, ...]
+) -> None:
+    sink: Final = _RecordingSink()
+    spawned: Final = _Spawned()
+    async with _client(sink, spawned, model_groups=lambda: model_groups) as client:
+        await client.post("/azure/openai/files", json={})
+    await spawned.drain()
+    assert tuple(record.endpoint for record in sink.requests) == recorded_endpoints
 
 
 @pytest.mark.asyncio

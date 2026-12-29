@@ -3105,6 +3105,10 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
 )
 
 
+def _router_model_groups(router: Router | None) -> Collection[str]:
+    return frozenset() if router is None else router.registry().names(kind="group_set")
+
+
 app.add_middleware(
     RequestBodyDecompressionMiddleware,
     get_max_request_size_mb=lambda: configured_max_request_size_mb() if premium_user is True else None,
@@ -3149,6 +3153,7 @@ app.add_middleware(
     # since without one the fold would never be drained. Read at call time, so
     # it sees prisma_client as of the first request rather than import time.
     sink_factory=lambda: gateway_request_accumulator if prisma_client is not None else None,
+    model_groups=lambda: _router_model_groups(llm_router),
 )
 telemetry_runtime: Final = TelemetryRuntime()
 
@@ -3164,6 +3169,7 @@ app.add_middleware(
     sink_provider=lambda: telemetry_runtime.sink,
     spawn=telemetry_runtime.spawn,
     settle_timeout_s=lambda: telemetry_runtime.settings.settle_timeout_seconds,
+    model_groups=lambda: _router_model_groups(llm_router),
 )
 app.add_middleware(BudgetReservationReleaseMiddleware, release=release_unbound_budget_reservation)
 app.add_middleware(RedisRequestBatchMiddleware)

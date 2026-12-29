@@ -152,11 +152,6 @@ const PREFIXES_THAT_FILL_IN_THE_ROOT: [&str; 4] =
 const BEDROCK: &str = "/bedrock";
 const BEDROCK_BATCH_JOB: &str = "model-invocation-job";
 const BEDROCK_BATCH_JOB_STOP: &str = "stop";
-/// These pass-throughs relay to a router model group the path or body names, and a NIM, Azure, or
-/// Azure AI deployment behind it drops the group, whose name may hold any segment (`v1/files`),
-/// from the path before it forwards, so nothing below them is read. `/azure` relays only to Azure
-/// deployments, whose inference routes all end in a counted suffix.
-const PREFIXES_THAT_RELAY_A_MODEL_GROUP: [&str; 3] = ["/gigachat", "/nvidia_nim", "/vllm"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
 /// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
@@ -289,7 +284,6 @@ fn calls_a_bedrock_batch_job(below_prefix: &str) -> bool {
 
 fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
     match prefix {
-        _ if PREFIXES_THAT_RELAY_A_MODEL_GROUP.contains(&prefix) => false,
         BEDROCK => calls_a_bedrock_batch_job(below_prefix),
         _ => names_a_management_api(prefix, below_prefix),
     }
@@ -376,6 +370,23 @@ pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
         return None;
     }
     llm_route(path).map(|route| (Category::Llm, route))
+}
+
+/// The pass-through prefix a `POST` to `path` counts nothing under only because its path reads as
+/// a management call there. A pass-through that relays to a router model group the path names
+/// swaps or drops the group's segments before it forwards, so a caller that knows the groups can
+/// still count such a call under this prefix.
+pub fn management_call_prefix(path: &str, method: &str) -> Option<&'static str> {
+    if !method.eq_ignore_ascii_case("POST")
+        || is_native_provider_scoped_file_or_batch_route(path)
+        || classify(path, method).is_some()
+    {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    PASSTHROUGH_PREFIXES
+        .into_iter()
+        .find(|prefix| below(path, prefix).is_some_and(|rest| calls_a_management_api(prefix, rest)))
 }
 
 #[cfg(test)]
@@ -533,22 +544,6 @@ mod tests {
     #[case::nvidia_nim_model_group_named_like_a_file_api(
         "/nvidia_nim/files/v1/infer",
         Some((Category::Llm, "/nvidia_nim"))
-    )]
-    #[case::nvidia_nim_model_group_named_like_a_versioned_file_api(
-        "/nvidia_nim/v1/files/v1/infer",
-        Some((Category::Llm, "/nvidia_nim"))
-    )]
-    #[case::nvidia_nim_model_group_named_like_a_versioned_batch_api(
-        "/nvidia_nim/v1/batches/v1/infer",
-        Some((Category::Llm, "/nvidia_nim"))
-    )]
-    #[case::vllm_body_model_group_named_like_a_versioned_file_api(
-        "/vllm/v1/files/v1/infer",
-        Some((Category::Llm, "/vllm"))
-    )]
-    #[case::gigachat_body_model_group_named_like_a_versioned_file_api(
-        "/gigachat/v1/files/v1/infer",
-        Some((Category::Llm, "/gigachat"))
     )]
     #[case::gemini_openai_compatible_file_upload("/gemini/v1beta/openai/files", None)]
     #[case::gemini_openai_compatible_batch_create("/gemini/v1beta/openai/batches", None)]
@@ -771,6 +766,34 @@ mod tests {
         #[case] expected: Option<(Category, &'static str)>,
     ) {
         assert_eq!(classify(path, "GET"), expected);
+    }
+
+    #[rstest]
+    #[case::azure_file_upload("/azure/openai/files", "POST", Some("/azure"))]
+    #[case::trailing_slash("/azure/openai/files/", "POST", Some("/azure"))]
+    #[case::nvidia_nim_model_group_named_like_a_versioned_file_api(
+        "/nvidia_nim/v1/files/v1/infer",
+        "POST",
+        Some("/nvidia_nim")
+    )]
+    #[case::vllm_model_group_named_like_a_versioned_file_api(
+        "/vllm/v1/files/v1/infer",
+        "POST",
+        Some("/vllm")
+    )]
+    #[case::bedrock_batch_job("/bedrock/model-invocation-job", "POST", Some("/bedrock"))]
+    #[case::counted_inference("/azure/openai/deployments/x/chat/completions", "POST", None)]
+    #[case::counted_through_a_dot_segment("/anthropic/v1/files/../messages", "POST", None)]
+    #[case::served_by_the_native_file_route("/azure/v1/files", "POST", None)]
+    #[case::native_file_route("/v1/files", "POST", None)]
+    #[case::not_a_pass_through("/key/generate", "POST", None)]
+    #[case::read("/azure/openai/files", "GET", None)]
+    fn a_management_call_names_the_pass_through_prefix_it_skipped(
+        #[case] path: &str,
+        #[case] method: &str,
+        #[case] expected: Option<&'static str>,
+    ) {
+        assert_eq!(management_call_prefix(path, method), expected);
     }
 
     #[rstest]

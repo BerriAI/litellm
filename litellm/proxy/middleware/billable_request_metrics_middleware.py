@@ -16,14 +16,14 @@ pass-through.
 """
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from enum import Enum
 from typing import Final, Literal, Protocol, runtime_checkable
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
-from litellm.rust_bridge._rust import classify_billable_route
+from litellm.rust_bridge._rust import billable_route_management_call_prefix, classify_billable_route
 
 
 class BillableCategory(str, Enum):
@@ -55,20 +55,39 @@ class GatewayRequestSink(Protocol):
 _MODEL_ID_HEADER: Final = b"x-litellm-model-id"
 
 
-def classify_billable_request(path: str, method: str = "POST") -> tuple[BillableCategory, str] | None:
+def _segment_runs(segments: tuple[str, ...]) -> Iterator[str]:
+    for start in range(len(segments)):
+        for end in range(start + 1, len(segments) + 1):
+            yield "/".join(segments[start:end])
+
+
+def _names_a_model_group(below_prefix: str, model_groups: Collection[str]) -> bool:
+    segments: Final = tuple(part for part in below_prefix.split("/") if part)
+    return any(run in model_groups for run in _segment_runs(segments))
+
+
+def classify_billable_request(
+    path: str, method: str = "POST", model_groups: Callable[[], Collection[str]] = frozenset
+) -> tuple[BillableCategory, str] | None:
     """
     Map a request path to its (category, normalized route), or None if not billable.
 
     The route table lives in Rust (litellm-core-utils billable_route) and is
     shared with the Rust gateway's request volume middleware, so both sides of
     a gateway in front of the proxy count the same requests under the same
-    routes.
+    routes. A management call below a pass-through prefix still counts there
+    when its path names one of the router's model groups, since the
+    pass-through then relays it to that group's deployment and rewrites the
+    path before it forwards.
     """
     classified: Final = classify_billable_route(path, method)
-    if classified is None:
+    if classified is not None:
+        category, route = classified
+        return (BillableCategory(category), route)
+    prefix: Final = billable_route_management_call_prefix(path, method)
+    if prefix is None or not _names_a_model_group(path.removeprefix(prefix), model_groups()):
         return None
-    category, route = classified
-    return (BillableCategory(category), route)
+    return (BillableCategory.LLM, prefix)
 
 
 def _extract_model_id(headers: Sequence[tuple[bytes, bytes]]) -> str | None:
@@ -114,8 +133,10 @@ class BillableRequestMetricsMiddleware:
         recorder_factory: Callable[[], BillingRecorder | None] | None = None,
         sink: GatewayRequestSink | None = None,
         sink_factory: Callable[[], GatewayRequestSink | None] | None = None,
+        model_groups: Callable[[], Collection[str]] = frozenset,
     ) -> None:
         self.app = app
+        self._model_groups: Final = model_groups
         self.recorder = recorder
         # The factory defers recorder construction to the first request, AFTER the
         # startup event has loaded the YAML config's environment_variables (license
@@ -167,7 +188,7 @@ class BillableRequestMetricsMiddleware:
 
         request_line: Final = _request_line_fields(scope)
         classification: Final = classify_billable_request(
-            request_line.get("path", ""), request_line.get("method", "POST")
+            request_line.get("path", ""), request_line.get("method", "POST"), self._model_groups
         )
         if classification is None:
             await self.app(scope, receive, send)
