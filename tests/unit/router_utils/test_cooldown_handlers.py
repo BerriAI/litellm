@@ -167,7 +167,9 @@ def _ctx_double(
     ctx.settings.return_value.allowed_fails_policy = None
     ctx.settings.return_value.allowed_fails_for.return_value = None
     ctx.health.return_value.store = store if store is not None else DualCache(in_memory_cache=InMemoryCache())
-    ctx.health.return_value.cooldowns = CooldownCache(RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+    ctx.health.return_value.cooldowns = CooldownCache(
+        RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+    )
     return ctx
 
 
@@ -457,7 +459,9 @@ class TestShouldCooldownBasedOnDeploymentPolicy:
 class TestShouldCooldownBasedOnAllowedFailsPolicy:
     def _make_router(self, cooldown_time: float = 60.0, store: RouterCooldowns | None = None) -> MagicMock:
         ctx: Final = _ctx_double(cooldown_time=cooldown_time, allowed_fails=0)
-        ctx.health.return_value.cooldowns = CooldownCache(store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+        ctx.health.return_value.cooldowns = CooldownCache(
+            store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+        )
         return ctx
 
     def test_cooldown_time_override_zero_is_not_falsy(self):
@@ -928,8 +932,6 @@ class TestCooldownCacheTTLCorrection:
         assert result == ([("deployment", value)] if active else [])
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestSingleDeploymentModelGroupProtection:
     def test_generic_allowed_fails_does_not_bypass_single_deployment_protection(self):
@@ -1179,8 +1181,6 @@ class TestCallerScopedOAuthAuthFailureCooldown:
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestPerUserCopilotAuthFailureCooldown:
     @staticmethod
@@ -1263,10 +1263,6 @@ class TestPerUserCopilotAuthFailureCooldown:
             )
         assert get_deployment_failures_for_current_minute(RoutingContext(router), model_id) == 1
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
-
-
-
-
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -3502,3 +3498,192 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+class TestLastAvailableDeploymentCooldownProtection:
+    @staticmethod
+    def _two_deployment_router() -> Router:
+        return _make_router(
+            model_list=[
+                {
+                    "model_name": "m",
+                    "litellm_params": {"model": "openai/m", "api_key": "synthetic-key"},
+                    "model_info": {"id": "dep-healthy"},
+                },
+                {
+                    "model_name": "m",
+                    "litellm_params": {"model": "openai/m", "api_key": "synthetic-key"},
+                    "model_info": {"id": "dep-dead"},
+                },
+            ],
+        )
+
+    @staticmethod
+    def _record_outcomes(ctx: RoutingContext, deployment_id: str, successes: int, fails: int) -> None:
+        for _ in range(successes):
+            increment_deployment_successes_for_current_minute(ctx=ctx, deployment_id=deployment_id)
+        for _ in range(fails):
+            increment_deployment_failures_for_current_minute(ctx=ctx, deployment_id=deployment_id)
+
+    @pytest.mark.asyncio
+    async def test_skips_503_error_rate_cooldown_when_peer_is_in_cooldown(self) -> None:
+        router: Final = self._two_deployment_router()
+        ctx: Final = RoutingContext(router)
+        dead_exc: Final = litellm.InternalServerError(message="down", llm_provider="openai", model="m")
+        ctx.health().cooldowns.add_deployment_to_cooldown(
+            model_id="dep-dead",
+            original_exception=dead_exc,
+            exception_status=500,
+            cooldown_time=30.0,
+        )
+        self._record_outcomes(ctx, "dep-healthy", successes=4, fails=6)
+
+        busy_exc: Final = litellm.ServiceUnavailableError(message="busy", llm_provider="openai", model="m")
+        assert (
+            _should_cooldown_deployment(
+                ctx=ctx,
+                deployment="dep-healthy",
+                exception_status=503,
+                original_exception=busy_exc,
+                requested_model_group="m",
+            )
+            is False
+        )
+        # Also verify the Rust router-core failure callback path keeps dep-healthy out of cooldown.
+        cooled_via_callback: Final = router.deployment_callback_on_failure(
+            kwargs={
+                "exception": busy_exc,
+                "litellm_params": {"model_info": {"id": "dep-healthy"}},
+            },
+            completion_response=None,
+            start_time=0,
+            end_time=1,
+        )
+        assert cooled_via_callback is False
+        assert get_cooldown_deployments(ctx, parent_otel_span=None) == ["dep-dead"]
+
+    @pytest.mark.asyncio
+    async def test_still_cools_429_in_multi_deployment_group_even_when_peer_is_in_cooldown(self) -> None:
+        router: Final = self._two_deployment_router()
+        ctx: Final = RoutingContext(router)
+        dead_exc: Final = litellm.InternalServerError(message="down", llm_provider="openai", model="m")
+        ctx.health().cooldowns.add_deployment_to_cooldown(
+            model_id="dep-dead",
+            original_exception=dead_exc,
+            exception_status=500,
+            cooldown_time=30.0,
+        )
+        rate_exc: Final = litellm.RateLimitError(message="limit", llm_provider="openai", model="m")
+        assert (
+            _should_cooldown_deployment(
+                ctx=ctx,
+                deployment="dep-healthy",
+                exception_status=429,
+                original_exception=rate_exc,
+                requested_model_group="m",
+            )
+            is True
+        )
+        cooled_via_callback: Final = router.deployment_callback_on_failure(
+            kwargs={
+                "exception": rate_exc,
+                "litellm_params": {"model_info": {"id": "dep-healthy"}},
+            },
+            completion_response=None,
+            start_time=0,
+            end_time=1,
+        )
+        assert cooled_via_callback is True
+        assert sorted(get_cooldown_deployments(ctx, parent_otel_span=None)) == ["dep-dead", "dep-healthy"]
+
+    @pytest.mark.asyncio
+    async def test_skips_503_cooldown_while_only_peer_is_all_failing_after_expiry_but_recools_dead_peer(self) -> None:
+        router: Final = self._two_deployment_router()
+        ctx: Final = RoutingContext(router)
+        # Simulate the window right after dep-dead's cooldown expired: no active cooldown yet,
+        # dep-dead has 0 successes and >= 5 failures, while dep-healthy is serving successes.
+        self._record_outcomes(ctx, "dep-dead", successes=0, fails=6)
+        self._record_outcomes(ctx, "dep-healthy", successes=4, fails=6)
+
+        busy_exc: Final = litellm.ServiceUnavailableError(message="busy", llm_provider="openai", model="m")
+        assert (
+            _should_cooldown_deployment(
+                ctx=ctx,
+                deployment="dep-healthy",
+                exception_status=503,
+                original_exception=busy_exc,
+                requested_model_group="m",
+            )
+            is False
+        )
+        assert (
+            router.deployment_callback_on_failure(
+                kwargs={
+                    "exception": busy_exc,
+                    "litellm_params": {"model_info": {"id": "dep-healthy"}},
+                },
+                completion_response=None,
+                start_time=0,
+                end_time=1,
+            )
+            is False
+        )
+        assert get_cooldown_deployments(ctx, parent_otel_span=None) == []
+
+        # Conversely, when dep-dead fails again, dep-healthy is an available working peer so dep-dead re-cools.
+        dead_exc: Final = litellm.InternalServerError(message="down", llm_provider="openai", model="m")
+        assert (
+            router.deployment_callback_on_failure(
+                kwargs={
+                    "exception": dead_exc,
+                    "litellm_params": {"model_info": {"id": "dep-dead"}},
+                },
+                completion_response=None,
+                start_time=0,
+                end_time=1,
+            )
+            is True
+        )
+        assert get_cooldown_deployments(ctx, parent_otel_span=None) == ["dep-dead"]
+
+    @pytest.mark.asyncio
+    async def test_still_cools_503_when_healthy_peer_is_available(self) -> None:
+        router: Final = self._two_deployment_router()
+        ctx: Final = RoutingContext(router)
+        self._record_outcomes(ctx, "dep-healthy", successes=4, fails=6)
+        # dep-dead is healthy (no failures, not in cooldown).
+        busy_exc: Final = litellm.ServiceUnavailableError(message="busy", llm_provider="openai", model="m")
+        assert (
+            _should_cooldown_deployment(
+                ctx=ctx,
+                deployment="dep-healthy",
+                exception_status=503,
+                original_exception=busy_exc,
+                requested_model_group="m",
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_still_cools_non_retryable_401_even_when_last_available(self) -> None:
+        router: Final = self._two_deployment_router()
+        ctx: Final = RoutingContext(router)
+        dead_exc: Final = litellm.InternalServerError(message="down", llm_provider="openai", model="m")
+        ctx.health().cooldowns.add_deployment_to_cooldown(
+            model_id="dep-dead",
+            original_exception=dead_exc,
+            exception_status=500,
+            cooldown_time=30.0,
+        )
+        auth_exc: Final = litellm.AuthenticationError(message="bad key", llm_provider="openai", model="m")
+        assert (
+            _should_cooldown_deployment(
+                ctx=ctx,
+                deployment="dep-healthy",
+                exception_status=401,
+                original_exception=auth_exc,
+                requested_model_group="m",
+            )
+            is True
+        )
