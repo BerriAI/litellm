@@ -4,6 +4,7 @@ spends the subscription first, and the API key while the subscription is rate li
 """
 
 import hashlib
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import Final, TypeVar
 
 import httpx
 
+import litellm
 from litellm._internal_context import resent_on
 from litellm.exceptions import RateLimitError, RateLimitErrorCategory
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -25,19 +27,26 @@ T = TypeVar("T")
 
 def _number(value: str) -> float | None:
     try:
-        return float(value)
+        number: Final = float(value)
     except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _http_date(value: str) -> float | None:
+    try:
+        date: Final = parsedate_tz(value)
+        return None if date is None else float(mktime_tz(date))
+    except (ValueError, OverflowError):
         return None
 
 
 def _resume_times(headers: httpx.Headers, now: float) -> Iterator[float]:
     retry_after: Final[str] = headers.get("retry-after", "")
     seconds: Final = _number(retry_after)
-    date: Final = parsedate_tz(retry_after) if seconds is None else None
-    if seconds is not None:
-        yield now + seconds
-    if date is not None:
-        yield mktime_tz(date)
+    resumes: Final = _http_date(retry_after) if seconds is None else now + seconds
+    if resumes is not None:
+        yield resumes
     unified_reset: Final[str] = headers.get("anthropic-ratelimit-unified-reset", "")
     reset: Final = _number(unified_reset)
     if reset is not None:
@@ -113,7 +122,8 @@ def subscription_with_api_key(
     credential: Final = CredentialAccessor.find_credential(name)
     if credential is None or credential.credential_values.get("anthropic_auth_type") != "claude_subscription":
         return None
-    provider: Final = request.get("custom_llm_provider") or inferred_provider(model if isinstance(model, str) else None)
+    called_model: Final = litellm.model_alias_map.get(model, model) if isinstance(model, str) else None
+    provider: Final = request.get("custom_llm_provider") or inferred_provider(called_model)
     if provider != "anthropic":
         return None
     token: Final = str(credential.credential_values.get("api_key"))

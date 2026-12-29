@@ -210,6 +210,9 @@ class _Upstream:
         ({"retry-after": "Thu, 01 Jan 1970 00:21:40 GMT"}, 300),
         ({}, 60),
         ({"retry-after": "soon"}, 60),
+        ({"retry-after": "inf"}, 60),
+        ({"retry-after": "Thu, 01 Jan 99999 00:00:00 GMT"}, 60),
+        ({"retry-after": "Thu, 01 Jan 99999999999999 00:00:00 GMT"}, 60),
     ],
 )
 def test_subscription_resumes_when_its_limit_resets(
@@ -305,6 +308,17 @@ async def test_a_positional_model_spends_the_subscription(
         f"anthropic/{MODEL}", MESSAGES, api_key=API_KEY, litellm_credential_name=subscription, client=client
     )
     assert used_credentials(upstream) == ["subscription"]
+
+
+@pytest.mark.asyncio
+async def test_an_aliased_model_spends_the_subscription_then_the_api_key(
+    subscription: str, transport: tuple[respx.MockRouter, AsyncHTTPHandler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"house-model": f"anthropic/{MODEL}"})
+    mocked, _ = transport
+    upstream: Final = mocked.post(MESSAGES_URL).mock(side_effect=[limited_response(), message_response()])
+    litellm.completion(model="house-model", messages=MESSAGES, api_key=API_KEY, litellm_credential_name=subscription)
+    assert used_credentials(upstream) == ["subscription", "api_key"]
 
 
 def test_a_shorter_overlapping_limit_does_not_end_the_pause_early(subscription: str) -> None:
