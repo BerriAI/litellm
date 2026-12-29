@@ -124879,9 +124879,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/edit-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 per image"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
+        "output_cost_per_image_1.5K": 0.07,
         "output_cost_per_image_1K": 0.048,
         "output_cost_per_image_2K": 0.1,
         "output_cost_per_image_4K": 0.607,
@@ -124943,9 +124944,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 per image"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
+        "output_cost_per_image_1.5K": 0.07,
         "output_cost_per_image_1K": 0.048,
         "output_cost_per_image_2K": 0.1,
         "output_cost_per_image_4K": 0.607,
