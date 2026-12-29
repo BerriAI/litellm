@@ -321,10 +321,22 @@ async def test_streaming_ttft_ranking_ignores_completion_length(sync_mode: bool)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("first_token_dropped", "call_start_seconds", "first_token_seconds", "expected_ttft"),
-    [(True, 5.0, 5.5, 0.5), (False, 0.3, 0.8, 0.8), (False, 3.0, 1.0, 1.0)],
-    ids=["fallback_after_a_failed_attempt", "single_attempt_keeps_request_start", "tool_round_after_the_first_token"],
+    [
+        (True, 5.0, 5.5, 0.8),
+        (False, 0.3, 0.8, 0.8),
+        (False, 2.0, 2.5, 2.5),
+        (False, 3.0, 1.0, 1.0),
+        (True, 3.0, 1.0, 1.0),
+    ],
+    ids=[
+        "fallback_after_a_failed_attempt",
+        "single_attempt_keeps_request_start",
+        "second_call_without_a_reset_keeps_request_start",
+        "tool_round_after_the_first_token",
+        "tool_round_after_a_fallback",
+    ],
 )
-async def test_streaming_ttft_counts_from_the_call_that_sent_the_first_token(
+async def test_streaming_ttft_leaves_out_only_the_failed_attempts(
     sync_mode: bool,
     first_token_dropped: bool,
     call_start_seconds: float,
@@ -349,6 +361,8 @@ async def test_streaming_ttft_counts_from_the_call_that_sent_the_first_token(
     kwargs: Final = {
         **logging_obj.model_call_details,
         **_streaming_kwargs(FAST_TTFT_ID, start_time, first_token_seconds),
+        "start_time": start_time,
+        "first_api_call_start_time": start_time + timedelta(seconds=0.3),
         "api_call_start_time": start_time + timedelta(seconds=call_start_seconds),
     }
     response_obj: Final = _chat_response(completion_tokens=1)
