@@ -4,7 +4,8 @@ from typing import Final
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
+import litellm
+from litellm.cost.shared.response_usage import ResponseTokenCounts, get_usage_object, response_token_counts
 from litellm.types.llms.openai import ResponseAPIUsage
 from litellm.types.utils import ModelResponse, Usage
 
@@ -91,3 +92,54 @@ def test_response_token_counts_replaces_an_unknown_usage_model_with_litellm_usag
 
     assert (counts.prompt_tokens, counts.completion_tokens) == (6, 2)
     assert isinstance(response.usage, Usage)
+
+
+@pytest.mark.parametrize(("inputs", "outputs"), [(0, 0), (16, 0), (0, 28)])
+def test_mixed_chat_pricing_matches_the_same_response_without_placeholders(inputs: int, outputs: int) -> None:
+    usage: Final = {"prompt_tokens": 16, "completion_tokens": 28, "total_tokens": 44}
+    chat: Final = {"object": "chat.completion", "model": "gpt-4o", "usage": usage}
+    mixed: Final = {**chat, "usage": {**usage, "input_tokens": inputs, "output_tokens": outputs}}
+    expected: Final = litellm.completion_cost(completion_response=chat, model="gpt-4o")
+    assert expected > 0
+    assert litellm.completion_cost(completion_response=mixed, model="gpt-4o") == expected
+    assert response_token_counts(mixed) == ResponseTokenCounts(16, 28, 0, 0)
+
+
+def test_mixed_chat_pricing_keeps_chat_and_responses_token_details() -> None:
+    usage: Final = {
+        "prompt_tokens": 16,
+        "completion_tokens": 28,
+        "total_tokens": 44,
+        "input_tokens": 16,
+        "output_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 4},
+        "completion_tokens_details": {"accepted_prediction_tokens": 7},
+    }
+    normalized: Final = get_usage_object({"object": "chat.completion", "usage": usage})
+    assert normalized is not None
+    assert normalized.prompt_tokens_details is not None and normalized.prompt_tokens_details.cached_tokens == 4
+    assert normalized.completion_tokens_details is not None
+    assert normalized.completion_tokens_details.accepted_prediction_tokens == 7
+    assert usage["output_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"input_tokens": 9},
+        {"total_tokens": None},
+        {"completion_tokens": -1, "total_tokens": 15},
+        {"completion_tokens": True, "total_tokens": 17},
+    ],
+)
+def test_mixed_chat_pricing_keeps_reported_input_for_ambiguous_counts(overrides: dict[str, int | None]) -> None:
+    usage: Final = {
+        "prompt_tokens": 16,
+        "completion_tokens": 28,
+        "total_tokens": 44,
+        "input_tokens": 16,
+        "output_tokens": 0,
+        **overrides,
+    }
+    counts: Final = response_token_counts({"object": "chat.completion", "usage": usage})
+    assert (counts.prompt_tokens, counts.completion_tokens) == (usage["input_tokens"], 0)
