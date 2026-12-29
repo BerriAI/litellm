@@ -39,6 +39,7 @@ PROXY_ADMIN_ONLY: Final = frozenset(
         "token_exchange_endpoint",
         "token_exchange_profile",
         "subject_token_type",
+        "authorization_servers",
     }
 )
 # The endpoint overwrites these whatever the caller sends.

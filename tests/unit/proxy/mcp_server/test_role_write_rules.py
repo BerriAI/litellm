@@ -176,6 +176,7 @@ def _new(**fields: object) -> NewMCPServerRequest:
         {"mcp_info": {"display_name": {"not": "text"}}},
         {"auth_type": "oauth2", "credentials": {"token_exchange_endpoint": "https://id.example.com/token"}},
         {"auth_type": "oauth2", "credentials": {"token_exchange_profile": "rfc8693"}},
+        {"authorization_servers": ["https://login.example.com/oauth2/front-end"]},
     ],
     ids=str,
 )
