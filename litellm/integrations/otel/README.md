@@ -409,25 +409,13 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible. It belongs on spans, where cardinality is free:
-  `user_api_key_end_user_id` and `requester_ip_address` are stamped by default, and
-  a `requester_metadata` or `spend_logs_metadata` key is stamped only when the
-  operator lists it. `baggage_metadata_keys` reads a listed `requester_metadata.<key>`
-  at auth and puts it on every span. `server_span_metadata_keys`
-  (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`) puts a listed `spend_logs_metadata.<key>`
-  on the server span alone, as `litellm.spend_logs_metadata.<key>`, stamped once the
-  values are final on routes that run the proxy's post-call step (`/v1/chat/completions`,
-  `/v1/messages`, `/v1/responses`, embeddings, images and files among them): after the post-call
-  guardrails of a non-streaming response, when a stream starts and again after its last chunk,
-  and when a request that passed auth fails. Routes without that step, such as pass-through, MCP
-  and realtime, are stamped only when they fail. Values are sent whole, and
-  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` caps them. A dotted key reads a nested value, an escaped
-  dot (`a\.b`) reads a key that holds the dot, numbers and booleans are stamped as text, and a
-  request refused at auth or sent with `no-log` gets none of them. An entry not written
-  `spend_logs_metadata.<key>` is logged and ignored. A string setting is read as a
-  comma-separated list, `null` as an empty one, and
-  any other setting that is not a list is logged and ignored. The one
-  way onto metrics is a `requester_metadata.<key>` the operator lists in
+  metric-ineligible and belongs on spans, where cardinality is free. To put a
+  `spend_logs_metadata` key on the server span, list it as `spend_logs_metadata.<key>` in
+  `server_span_metadata_keys` (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`). It lands as
+  `litellm.spend_logs_metadata.<key>` once guardrails have set its final value. Routes
+  without the proxy's post-call step, such as pass-through, MCP and realtime, get it only
+  when they fail, and a request refused at auth or sent with `no-log` never gets it. The
+  only way onto metrics is a `requester_metadata.<key>` the operator lists in
   `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
   label sets that carry listed values, each counted with the metric's other labels;

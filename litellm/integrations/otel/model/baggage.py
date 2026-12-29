@@ -84,7 +84,7 @@ MAX_METRIC_METADATA_KEYS: Final = 20
 _RESERVED_METADATA_PREFIX: Final = "user_api_key_"
 _REQUEST_HEADERS_KEY: Final = "headers"
 _METRIC_METADATA_ENTRIES: Final = TypeAdapter(list[object])
-SPEND_LOGS_METADATA_PATH: Final = "spend_logs_metadata."
+_SPEND_LOGS_METADATA_PREFIX: Final = "spend_logs_metadata."
 
 
 def destination_metadata_keys_error(value: str) -> str | None:
@@ -146,14 +146,14 @@ def usable_server_span_metadata_keys(value: object) -> tuple[str, ...]:
     Every other entry, and a value of any other shape, is logged and dropped, as ``metric_metadata_keys`` does.
     """
     entries: Final = tuple(
-        dict.fromkeys(_metadata_key_entries("server_span_metadata_keys", SPEND_LOGS_METADATA_PATH, value))
+        dict.fromkeys(_metadata_key_entries("server_span_metadata_keys", _SPEND_LOGS_METADATA_PREFIX, value))
     )
     ignored: Final = tuple(
-        key for key in entries if not key.startswith(SPEND_LOGS_METADATA_PATH) or key == SPEND_LOGS_METADATA_PATH
+        key for key in entries if not key.startswith(_SPEND_LOGS_METADATA_PREFIX) or key == _SPEND_LOGS_METADATA_PREFIX
     )
     if ignored:
         verbose_logger.error(
-            "server_span_metadata_keys entries %r ignored: use %s<key>", ignored, SPEND_LOGS_METADATA_PATH
+            "server_span_metadata_keys entries %r ignored: use %s<key>", ignored, _SPEND_LOGS_METADATA_PREFIX
         )
     return tuple(key for key in entries if key not in ignored)
 
