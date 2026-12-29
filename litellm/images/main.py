@@ -624,7 +624,7 @@ def image_generation(
                 prompt=prompt,
                 model_response=model_response,
                 optional_params=optional_params,
-                litellm_params=litellm_params_dict,
+                litellm_params={**litellm_params_dict, "api_key": api_key, "api_base": api_base},
                 logging_obj=litellm_logging_obj,
                 timeout=timeout_limit,
                 extra_headers=require_attributes(extra_headers, dict[str, str], "keys") if extra_headers else None,

@@ -7,6 +7,7 @@ Common utilities, constants, and error handling for Black Forest Labs API.
 from typing import Final
 from urllib.parse import urlparse
 
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 
@@ -21,6 +22,11 @@ DEFAULT_API_BASE: Final = "https://api.bfl.ai"
 # differ from the submission host (api.bfl.ai). We validate against the
 # registered domain rather than doing a strict same-origin check.
 _BFL_REGISTERED_DOMAIN: Final = "bfl.ai"
+
+
+def bfl_submit_url(api_base: str, endpoint: str) -> str:
+    """Join a ``/v1/<model>`` endpoint to a base that may already end in ``/v1`` or in the endpoint itself."""
+    return ensure_api_route(api_base.rstrip("/").removesuffix("/v1"), endpoint)
 
 
 def assert_bfl_polling_url(polling_url: str) -> None:

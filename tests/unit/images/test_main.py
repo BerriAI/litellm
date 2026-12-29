@@ -1174,3 +1174,41 @@ def test_image_generation_sends_only_the_caller_authorization_header_to_another_
     )
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_black_forest_labs_image_generation_uses_the_deployment_key_and_base_over_the_environment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("BFL_API_KEY", "environment-value")
+    submit: Final = respx_mock.post("https://gateway.internal/v1/flux-pro-1.1").mock(
+        return_value=httpx.Response(200, json={"id": "task", "polling_url": "https://api.bfl.ai/v1/get_result?id=task"})
+    )
+    poll: Final = respx_mock.get("https://api.bfl.ai/v1/get_result?id=task").mock(
+        return_value=httpx.Response(
+            200, json={"status": "Ready", "result": {"sample": "https://provider.internal/image.png"}}
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "flux",
+                "litellm_params": {
+                    "model": "black_forest_labs/flux-pro-1.1",
+                    "api_key": "deployment-value",
+                    "api_base": "https://gateway.internal",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = (
+        asyncio.run(router.aimage_generation(prompt="ping", model="flux"))
+        if is_async
+        else router.image_generation(prompt="ping", model="flux")
+    )
+
+    assert response.data[0].url == "https://provider.internal/image.png"
+    assert [call.request.headers["x-key"] for call in (*submit.calls, *poll.calls)] == ["deployment-value"] * 2
