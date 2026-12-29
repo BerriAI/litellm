@@ -875,15 +875,19 @@ async def handle_mcp_proxy_tool(
     )
 
 
-def non_object_tool_arguments_error(tool_arguments: object) -> HTTPException | None:
-    if not tool_arguments or isinstance(tool_arguments, Mapping):
-        return None
+def _arguments_not_an_object_error() -> HTTPException:
     from fastapi import HTTPException
 
     return HTTPException(
         status_code=400,
         detail={"error": "invalid_parameter", "message": "arguments must be an object"},
     )
+
+
+def non_object_tool_arguments_error(tool_arguments: object) -> HTTPException | None:
+    if not tool_arguments or isinstance(tool_arguments, Mapping):
+        return None
+    return _arguments_not_an_object_error()
 
 
 async def handle_mcp_tool_call(
@@ -929,9 +933,10 @@ async def handle_mcp_tool_call(
 
         raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
 
-    arguments_error: Final = non_object_tool_arguments_error(arguments)
-    if arguments_error is not None:
-        raise arguments_error
+    try:
+        dict(arguments)
+    except (TypeError, ValueError) as e:
+        raise _arguments_not_an_object_error() from e
     result: Final = await execute_mcp_tool(
         name=tool_name,
         arguments=arguments,
