@@ -649,8 +649,9 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_cost", [0.0, 0.2])
+@pytest.mark.parametrize("earlier_attempt_cost", [0.0, 0.25])
 async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_once(
-    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, guardrail_cost: float
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, guardrail_cost: float, earlier_attempt_cost: float
 ) -> None:
     from unittest.mock import create_autospec
 
@@ -718,6 +719,10 @@ async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_onc
             skip_pre_call_logic=True,
         )
     assert logging_obj.async_success_log_enqueued, "the success log bills this call"
+    if earlier_attempt_cost:
+        logging_obj.model_call_details["failed_attempts_usage"] = (
+            (Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10), earlier_attempt_cost),
+        )
     with pytest.raises(ProxyException):
         await processor.handle_llm_api_exception(
             e=rejection.value, user_api_key_dict=auth, proxy_logging_obj=proxy_logging
@@ -727,7 +732,7 @@ async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_onc
         for call in writer.update_database.call_args_list
         if call.kwargs["completion_response"] is rejection.value
     ]
-    assert charged_by_the_failure == [0.0], charged_by_the_failure
+    assert charged_by_the_failure == [earlier_attempt_cost], charged_by_the_failure
 
 
 @pytest.mark.asyncio

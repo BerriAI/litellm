@@ -2142,11 +2142,11 @@ def _usage_the_success_left_unbilled(logging_obj: Logging) -> tuple[Usage, float
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def _without_the_cost_the_success_log_bills(logged: object) -> object:
+def _without_the_cost_the_success_log_bills(logged: object, left_unbilled: float | None) -> object:
     if not isinstance(logged, dict):
         return logged
     payload: Final = _REQUEST_FIELDS.validate_python(logged)
-    return {**payload, "response_cost": 0.0} if payload.get("cost_finalized") is True else payload
+    return {**payload, "response_cost": left_unbilled or 0.0} if payload.get("cost_finalized") is True else payload
 
 
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
@@ -2569,9 +2569,14 @@ def _failure_fields_to_lift(
         if _client_seen is None
         else _record_pricing(_model_call_details, _client_seen, _base_model)
     )
-    _usage_to_lift: Final = (
+    _unbilled_by_the_success: Final = (
         _usage_the_success_left_unbilled(_logging_obj)
         if isinstance(_logging_obj, Logging) and _success_already_logged
+        else None
+    )
+    _usage_to_lift: Final = (
+        _unbilled_by_the_success
+        if _success_already_logged
         else _failure_usage_to_lift(
             model_call_details=_row_pricing_details,
             request_body=request_data,
@@ -2600,7 +2605,10 @@ def _failure_fields_to_lift(
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         (
             "standard_logging_object",
-            _without_the_cost_the_success_log_bills(_model_call_details.get("standard_logging_object"))
+            _without_the_cost_the_success_log_bills(
+                _model_call_details.get("standard_logging_object"),
+                None if _unbilled_by_the_success is None else _unbilled_by_the_success[1],
+            )
             if _success_already_logged
             else _model_call_details.get("standard_logging_object"),
         ),
