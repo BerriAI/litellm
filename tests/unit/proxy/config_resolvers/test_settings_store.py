@@ -9,6 +9,57 @@ from litellm.proxy.config_resolvers.settings_rules import JsonValue
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError, SettingsStore
 
 
+def test_general_settings_view_reuses_resolution_but_not_the_callers_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    store: Final = SettingsStore("general_settings")
+    store.load_yaml({"max_file_size_mb": 5})
+    monkeypatch.setattr(proxy_server, "general_settings", store)
+    first: Final = proxy_server.general_settings_view()
+    original: Final = SettingsStore._resolution_for
+    resolutions: Final[list[str]] = []
+
+    def counted(self: SettingsStore, key: str):
+        resolutions.append(key)
+        return original(self, key)
+
+    with patch.object(
+        SettingsStore, "_resolution_for", counted
+    ):  # test-quality-ok: count redundant work on a warm read
+        second: Final = proxy_server.general_settings_view()
+
+    assert first == second == {"max_file_size_mb": 5}
+    assert first is not second
+    assert resolutions == []
+
+
+def test_settings_snapshots_follow_writes_without_changing_earlier_reads() -> None:
+    store: Final = SettingsStore("general_settings")
+    empty: Final = store.resolved()
+    store.load_yaml({"configured": None})
+    configured: Final = store.resolved()
+    store.apply_db_row("general_settings", {"stored": 1, "configured": 2})
+    stored: Final = store.resolved()
+    store.apply_runtime_values({"stored": 3})
+    runtime: Final = store.resolved()
+    store["temporary"] = False
+    added: Final = store.resolved()
+    del store["stored"]
+    removed: Final = store.resolved()
+    store.clear()
+    cleared: Final = store.resolved()
+    store.apply_db_row("general_settings", {"stored": 4})
+
+    assert empty == {}
+    assert configured == {"configured": None}
+    assert stored == {"configured": None, "stored": 1}
+    assert runtime == {"configured": None, "stored": 3}
+    assert added == {"configured": None, "stored": 3, "temporary": False}
+    assert removed == {"configured": None, "temporary": False}
+    assert cleared == {"configured": None}
+    assert store.resolved() == {"configured": None, "stored": 4}
+
+
 def test_settings_store_matches_plain_dict_mapping_operations() -> None:
     store: Final = SettingsStore("general_settings")
 

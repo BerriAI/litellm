@@ -42,6 +42,13 @@ _EMPTY_VALUES: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _EMPTY_ROWS: Final[Mapping[DbRow, Mapping[str, JsonValue]]] = MappingProxyType({})
 
 
+class _SettingsSnapshot:
+    """A writer replaces the holder so an in-flight reader can only populate its own generation."""
+
+    def __init__(self) -> None:
+        self.values: Mapping[str, JsonValue] | None = None
+
+
 class SettingsStore(MutableMapping[str, JsonValue]):
     def __init__(self, section: Section, *, managed_db_keys: frozenset[str] | None = None) -> None:
         self._section: Final = section
@@ -51,6 +58,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         self._unmanaged_db_keys: frozenset[str] = frozenset()
         self._runtime_values: Mapping[str, JsonValue] = _EMPTY_VALUES
         self._deleted_runtime_keys: frozenset[str] = frozenset()
+        self._snapshot = _SettingsSnapshot()
 
     def load_yaml(self, mapping: Mapping[str, JsonValue]) -> None:
         values: Final = {key: value for key, value in mapping.items() if not is_resource_list(self._section, key)}
@@ -61,6 +69,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             {key: value for key, value in self._runtime_values.items() if is_resource_list(self._section, key)}
         )
         self._deleted_runtime_keys = frozenset()
+        self._snapshot = _SettingsSnapshot()
 
     def config_value(self, key: str) -> JsonValue:
         return self._yaml_values.get(key)
@@ -92,6 +101,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         if row == self._section:
             self._unmanaged_db_keys = frozenset(key for key in db_row if key not in applied_row)
         self._clear_runtime_keys(changed)
+        self._snapshot = _SettingsSnapshot()
 
     def unmanaged_db_keys(self) -> tuple[str, ...]:
         return tuple(sorted(self._unmanaged_db_keys))
@@ -100,11 +110,15 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         return row != self._section or self._managed_db_keys is None or key in self._managed_db_keys
 
     def resolved(self) -> Mapping[str, JsonValue]:
-        return MappingProxyType(dict(self))
+        snapshot: Final = self._snapshot
+        if snapshot.values is None:
+            snapshot.values = MappingProxyType(dict(self))
+        return snapshot.values
 
     def apply_runtime_values(self, values: Mapping[str, JsonValue]) -> None:
         self._runtime_values = MappingProxyType(dict(values))
         self._deleted_runtime_keys = frozenset()
+        self._snapshot = _SettingsSnapshot()
 
     def source(self, key: str) -> FieldSource:
         return self._resolution_for(key).source
@@ -124,6 +138,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             raise ConfigOwnedKeyError(self._section, key, shadows_db_value=self._db_value_is_shadowed(key))
         self._runtime_values = MappingProxyType({**self._runtime_values, key: value})
         self._deleted_runtime_keys = self._deleted_runtime_keys - frozenset((key,))
+        self._snapshot = _SettingsSnapshot()
 
     def __delitem__(self, key: str) -> None:
         if key not in self:
@@ -134,12 +149,14 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             {key_: value for key_, value in self._runtime_values.items() if key_ != key}
         )
         self._deleted_runtime_keys = self._deleted_runtime_keys | frozenset((key,))
+        self._snapshot = _SettingsSnapshot()
 
     def clear(self) -> None:
         self._deleted_runtime_keys = frozenset(key for key in self._keys() if not self.owned_by_config(key))
         self._runtime_values = MappingProxyType(
             {key: value for key, value in self._runtime_values.items() if self.owned_by_config(key)}
         )
+        self._snapshot = _SettingsSnapshot()
 
     def __iter__(self) -> Iterator[str]:
         return iter(
