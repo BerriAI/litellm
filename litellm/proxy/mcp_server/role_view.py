@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from litellm.litellm_core_utils.untyped import is_mapping
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
-from litellm.proxy._types import MCPApprovalStatus
+from litellm.proxy._types import MCP_TOKEN_CHECK_FIELDS, MCPApprovalStatus
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -65,7 +65,7 @@ _ADDRESSES: Final = frozenset(
 _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_token_type", "token_exchange_profile"})
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
-NEVER: Final = frozenset(
+NEVER: Final = MCP_TOKEN_CHECK_FIELDS | frozenset(
     {
         "credentials",
         "command",

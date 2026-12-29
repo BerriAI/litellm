@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
-from litellm.proxy._types import MCPApprovalStatus, NewMCPServerRequest
+from litellm.proxy._types import MCPApprovalStatus, NewMCPServerRequest, set_token_checks
 from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import resolve_configured_oauth2_flow
@@ -273,5 +273,7 @@ def add_needs(server: NewMCPServerRequest) -> Needs:
     titled: Final = isinstance(info.get("display_name"), (str, type(None)))
     settable: Final = set_info <= INFO_PERMISSION.keys() | {"display_name"} and titled
     if reaches or beyond_any_role(server) or not settable:
+        return NeedsProxyAdmin()
+    if set_token_checks(server):
         return NeedsProxyAdmin()
     return NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))

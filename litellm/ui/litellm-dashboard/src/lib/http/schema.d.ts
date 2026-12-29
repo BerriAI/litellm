@@ -29043,6 +29043,21 @@ export interface components {
         };
         /** AdminNewMCPServerRequest */
         AdminNewMCPServerRequest: {
+            /**
+             * Accepted Audiences
+             * @default []
+             */
+            accepted_audiences: string[];
+            /**
+             * Accepted Issuers
+             * @default []
+             */
+            accepted_issuers: components["schemas"]["MCPAcceptedIssuer"][];
+            /**
+             * Accepted Scopes
+             * @default []
+             */
+            accepted_scopes: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -29133,8 +29148,15 @@ export interface components {
             per_server_oauth_discovery: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
             /** Rpm */
             rpm?: number | null;
+            /** Scopes Jwt Field */
+            scopes_jwt_field?: string | null;
             /** Server Id */
             server_id?: string | null;
             /** Server Name */
@@ -41213,6 +41235,21 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /**
+             * Accepted Audiences
+             * @default []
+             */
+            accepted_audiences: string[];
+            /**
+             * Accepted Issuers
+             * @default []
+             */
+            accepted_issuers: components["schemas"]["MCPAcceptedIssuer"][];
+            /**
+             * Accepted Scopes
+             * @default []
+             */
+            accepted_scopes: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -41337,12 +41374,19 @@ export interface components {
             } | null;
             /** Registration Url */
             registration_url?: string | null;
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
             /** Review Notes */
             review_notes?: string | null;
             /** Reviewed At */
             reviewed_at?: string | null;
             /** Rpm */
             rpm?: number | null;
+            /** Scopes Jwt Field */
+            scopes_jwt_field?: string | null;
             /** Server Id */
             server_id: string;
             /** Server Name */
@@ -44333,6 +44377,17 @@ export interface components {
             candidates: components["schemas"]["LogprobsCandidate"][];
         };
         /**
+         * MCPAcceptedIssuer
+         * @description One issuer whose forwarded tokens a server takes. Without ``jwks_url`` the keys come from the matching
+         *     ``litellm_jwtauth`` issuer, else OIDC discovery.
+         */
+        MCPAcceptedIssuer: {
+            /** Issuer */
+            issuer: string;
+            /** Jwks Url */
+            jwks_url?: string | null;
+        };
+        /**
          * MCPAllowedClient
          * @description One entry of `general_settings.mcp_allowed_clients`.
          */
@@ -46100,6 +46155,21 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /**
+             * Accepted Audiences
+             * @default []
+             */
+            accepted_audiences: string[];
+            /**
+             * Accepted Issuers
+             * @default []
+             */
+            accepted_issuers: components["schemas"]["MCPAcceptedIssuer"][];
+            /**
+             * Accepted Scopes
+             * @default []
+             */
+            accepted_scopes: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -46189,8 +46259,15 @@ export interface components {
             per_server_oauth_discovery: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
             /** Rpm */
             rpm?: number | null;
+            /** Scopes Jwt Field */
+            scopes_jwt_field?: string | null;
             /** Server Id */
             server_id?: string | null;
             /** Server Name */
@@ -58037,6 +58114,21 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /**
+             * Accepted Audiences
+             * @default []
+             */
+            accepted_audiences: string[];
+            /**
+             * Accepted Issuers
+             * @default []
+             */
+            accepted_issuers: components["schemas"]["MCPAcceptedIssuer"][];
+            /**
+             * Accepted Scopes
+             * @default []
+             */
+            accepted_scopes: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -58128,8 +58220,15 @@ export interface components {
             preserve_explicit_oauth_settings: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
             /** Rpm */
             rpm?: number | null;
+            /** Scopes Jwt Field */
+            scopes_jwt_field?: string | null;
             /** Server Id */
             server_id: string;
             /** Server Name */

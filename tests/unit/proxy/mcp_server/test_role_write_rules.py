@@ -33,7 +33,7 @@ ASKS: Final = {
         token_exchange_profile allow_all_keys available_on_public_internet delegate_auth_to_upstream
         oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok
         preserve_explicit_oauth_settings
-        auth_profiles""".split(),
+        auth_profiles accepted_issuers accepted_audiences accepted_scopes required_scopes scopes_jwt_field""".split(),
         "admin",
     ),
 }
@@ -199,3 +199,23 @@ def test_adding_a_plain_remote_server_takes_only_the_create_permission() -> None
     )
 
     assert add_needs(sent) == NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"accepted_audiences": ["billing-api"]},
+        {"accepted_issuers": [{"issuer": "https://idp.example.com"}]},
+        {"accepted_scopes": ["billing"]},
+        {"required_scopes": ["billing"]},
+        {"scopes_jwt_field": "scp"},
+    ],
+    ids=str,
+)
+def test_only_a_token_check_with_a_value_is_more_than_a_role_may_add(fields: dict[str, object]) -> None:
+    create_only: Final = NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))
+    ((name, _),) = fields.items()
+    empty: Final = None if name == "scopes_jwt_field" else []
+
+    assert add_needs(_new(**fields)) == NeedsProxyAdmin()
+    assert add_needs(_new(**{name: empty})) == create_only
