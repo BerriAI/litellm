@@ -2878,10 +2878,12 @@ class AmazonConverseConfig(BaseConfig):
             additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
         outgoing_task_budget_betas: Final = task_budget_betas(additional_request_params.get("output_config"))  # pyright: ignore[reportUnknownMemberType]  # same bare dict
-        unused_task_budget_betas: Final = TASK_BUDGET_BETAS - outgoing_task_budget_betas
-        client_beta_list: Final = [beta for beta in header_beta_list if beta not in unused_task_budget_betas] or [
-            *filter_and_transform_beta_headers(sorted(body_beta_values), provider="bedrock_converse"),
-            *sorted(body_beta_values & outgoing_task_budget_betas),
+        other_client_betas: Final = [
+            beta for beta in header_beta_list if beta not in TASK_BUDGET_BETAS
+        ] or filter_and_transform_beta_headers(sorted(body_beta_values), provider="bedrock_converse")
+        client_beta_list: Final = [
+            *other_client_betas,
+            *sorted(outgoing_task_budget_betas & (body_beta_values | frozenset(header_beta_list))),
         ]
         eager_beta: Final = (
             (ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,)

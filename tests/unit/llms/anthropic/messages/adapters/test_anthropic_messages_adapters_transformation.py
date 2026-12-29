@@ -7715,6 +7715,26 @@ async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_reques
 
 
 @pytest.mark.asyncio
+async def test_bedrock_converse_claude_keeps_the_body_betas_next_to_a_task_budgets_beta_header(
+    _converse_route: respx.Route,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low", "task_budget": _TASK_BUDGET},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+        anthropic_beta=["context-1m-2025-08-07"],
+    )
+
+    assert sorted(_sent_converse_fields(_converse_route)["anthropic_beta"]) == [
+        "context-1m-2025-08-07",
+        "task-budgets-2026-03-13",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_bedrock_converse_claude_drops_the_task_budgets_beta_with_the_task_budget_drop_params_removes(
     _converse_route: respx.Route,
 ) -> None:
