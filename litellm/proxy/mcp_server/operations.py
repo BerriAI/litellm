@@ -2328,12 +2328,18 @@ def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: Serve
         response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
 
 
-def _guardrails_for_listed_call(server_name: str, tool_name: str, listing: ServerOutcome | None) -> tuple[str, ...]:
-    """Only a listing with tools proves this one is missing: an OpenAPI server whose spec did not load lists none."""
+def _listing_proves_tool_missing(server: MCPServer, listed: MCPServer | None, listing: ServerOutcome | None) -> bool:
+    """A listing can succeed with every tool absent: an OpenAPI spec did not load, or a guardrail withheld them all."""
+    if not isinstance(listing, ServerListOk) or listed is None or listed.server_id != server.server_id:
+        return False
+    return listing.tool_count > 0 or global_mcp_server_manager.has_mapped_tools(server)
+
+
+def _guardrails_for_call(server_name: str, tool_name: str, *, missing_if_unknown: bool) -> tuple[str, ...]:
     try:
         return global_mcp_server_manager.guardrails_for_tool_call(server_name, tool_name)
     except ValueError as e:
-        if isinstance(listing, ServerListOk) and listing.tool_count > 0:
+        if missing_if_unknown:
             raise MCPToolNotFoundError(str(e)) from e
         raise
 
@@ -2609,12 +2615,10 @@ async def _execute_mcp_tool(
     local_tool: Final = global_mcp_tool_registry.get_tool(name)
     checked_server: Final = mcp_server or _server_named(allowed_mcp_servers, server_name)
     call_guardrails: Final = (
-        _guardrails_for_listed_call(
+        _guardrails_for_call(
             server_name,
             original_tool_name,
-            first_call_outcome
-            if first_call_target is not None and first_call_target.server_id == mcp_server.server_id
-            else None,
+            missing_if_unknown=_listing_proves_tool_missing(mcp_server, first_call_target, first_call_outcome),
         )
         if mcp_server and not local_tool
         else tuple(checked_server.guardrails or ())

@@ -3802,6 +3802,12 @@ class MCPServerManager:
         )
         return any(owner is not None and normalize_server_name(owner) in owned for owner in mapped_owners)
 
+    def has_mapped_tools(self, server: MCPServer) -> bool:
+        owned: Final = self.owned_mapping_values(server)
+        return any(
+            normalize_server_name(owner) in owned for owner in self.tool_name_to_mcp_server_name_mapping.values()
+        )
+
     def _known_prefix_to_server(self) -> Mapping[str, MCPServer]:
         """Every prefix form a tool name may carry, keyed to its server; a form two servers share
         stays with the one registered first."""

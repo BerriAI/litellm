@@ -5414,10 +5414,24 @@ async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_liste
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
-async def test_a_tool_of_an_openapi_server_whose_spec_did_not_load_is_not_reported_missing(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("server_fields", "expected"),
+    [
+        pytest.param(
+            {"spec_path": "https://plain.example.com/openapi.json"},
+            (500, "internal_server_error"),
+            id="its-openapi-spec-did-not-load",
+        ),
+        pytest.param(
+            {"guardrails": ["not-loaded"]}, (500, "internal_server_error"), id="a-guardrail-withheld-every-tool"
+        ),
+        pytest.param({"allowed_tools": ["another-tool"]}, (404, "tool_not_found"), id="its-tools-are-hidden"),
+    ],
+)
+async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_published_some(
+    monkeypatch: pytest.MonkeyPatch, server_fields: dict[str, object], expected: tuple[int, str]
 ) -> None:
-    server: Final = plain_server().model_copy(update={"spec_path": "https://plain.example.com/openapi.json"})
+    server: Final = plain_server().model_copy(update=server_fields)
     install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream(), warm=False))
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
 
@@ -5425,4 +5439,4 @@ async def test_a_tool_of_an_openapi_server_whose_spec_did_not_load_is_not_report
         stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
     )
 
-    assert (response.status_code, response.json()["detail"]["error"]) == (500, "internal_server_error")
+    assert (response.status_code, response.json()["detail"]["error"]) == expected
