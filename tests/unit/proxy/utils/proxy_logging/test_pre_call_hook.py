@@ -1312,26 +1312,21 @@ def _template_entry(topic: str) -> dict[str, object]:
 
 @pytest.mark.parametrize("model_line", ["backup-chat", "openai/some-other-model"])
 @pytest.mark.asyncio
-async def test_a_masked_fallbacks_entry_template_is_sent_as_its_masked_text_on_the_entrys_model(
+async def test_a_fallbacks_entry_template_a_guardrail_would_mask_refuses_the_request(
     proxy_logging, make_user_api_key_auth, monkeypatch, model_line: str
 ):
     _register_topic_template(monkeypatch, model_line)
     monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
 
-    out: Final = await proxy_logging.pre_call_hook(
-        user_api_key_dict=make_user_api_key_auth(),
-        data={**_request_with_fallback_entry("unused"), "fallbacks": [_template_entry("pineapple")]},
-        call_type="acompletion",
-    )
-    (entry,) = out["fallbacks"]
-    assert entry["prompt_id"] is None
-    assert entry["model"] == "backup-chat"
-    assert [message["content"] for message in entry["messages"]] == [
-        "Tell me about [KEYWORD_REDACTED]",
-        "hello there",
-    ]
-    assert out["messages"] == [{"role": "user", "content": "hello there"}]
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data={**_request_with_fallback_entry("unused"), "fallbacks": [_template_entry("pineapple")]},
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+    assert "prompt template" in str(refused.value.detail)
 
 
 @pytest.mark.parametrize("model_line", ["backup-chat", "openai/some-other-model"])

@@ -491,13 +491,22 @@ async def _render_topic_template(entry_request: dict[str, object]) -> None:  # m
 
 
 @pytest.mark.asyncio
-async def test_a_masked_entry_after_a_template_entry_clears_the_template_the_router_would_carry_over() -> None:
+async def test_a_guardrail_change_to_rendered_template_text_refuses_and_a_clean_template_list_is_left_as_sent() -> None:
     template: Final = {"model": "backup", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "mango"}}
-    variables_only: Final = {"model": "backup-2", "prompt_variables": {"topic": BLOCKED_WORD}}
+    clean: Final = [template, {"model": "backup-2", "prompt_variables": {"topic": "cats"}}, {"model": "backup-3"}]
     rebuilt: Final = await scan_request_fallback_entries(
-        _request(fallbacks=[template, variables_only]), _RecordingScanner(), _render_topic_template
+        _request(fallbacks=copy.deepcopy(clean)), _RecordingScanner(), _render_topic_template
     )
-    assert rebuilt["fallbacks"] == [template, {"model": "backup-2", "messages": MASKED_MESSAGES, "prompt_id": None}]
+    assert rebuilt["fallbacks"] == clean
+
+    masked_later: Final = [
+        template,
+        {"model": "backup-2", "prompt_variables": {"topic": BLOCKED_WORD}},
+        {"model": "backup-3", "prompt_variables": {"topic": "cats"}},
+    ]
+    with pytest.raises(HTTPException) as refused:
+        await scan_request_fallback_entries(_request(fallbacks=masked_later), _RecordingScanner(), _render_topic_template)
+    assert refused.value.status_code == 400
 
 
 class _LoggingObj:

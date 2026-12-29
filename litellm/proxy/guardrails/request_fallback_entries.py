@@ -425,13 +425,24 @@ async def _scan_once(
     return _Scanned(scanned=scanned, rerouted=rerouted, rendered=rendered)
 
 
+def _changed_template_entry() -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": (
+                "Rejected Request: a guardrail would change the text a fallbacks entry's prompt template renders. "
+                "Send that entry's text as messages instead of a prompt template."
+            )
+        },
+    )
+
+
 def _entry_after_rendered_scan(
     target: Mapping[str, object], scanned: Mapping[str, object], rendered: Mapping[str, object]
 ) -> Mapping[str, object]:
     if all(scanned.get(key) == value for key, value in rendered.items()):
         return target
-    kept: Final = {key: value for key, value in target.items() if key not in _TEMPLATE_FIELDS}
-    return {**kept, **{key: scanned[key] for key in rendered if key in scanned}, "prompt_id": None}
+    raise _changed_template_entry()
 
 
 @dataclass(frozen=True, slots=True)
