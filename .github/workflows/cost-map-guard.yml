@@ -39,6 +39,8 @@ jobs:
           git checkout -q --detach "$target"
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
           echo "target=$target" >> "$GITHUB_OUTPUT"
+      - name: Scratch only, keep the run in progress
+        run: sleep 900
       - name: Set up uv
         uses: ./.github/actions/setup-uv-with-retries
         with:
