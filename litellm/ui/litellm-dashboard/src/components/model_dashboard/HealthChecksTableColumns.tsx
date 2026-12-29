@@ -22,7 +22,7 @@ export interface HealthStatus {
   inFullRun?: boolean;
   canRerun?: boolean;
   checkId?: symbol;
-  finishedAt?: number;
+  asOf?: number;
   error?: string;
   fullError?: string;
   successResponse?: unknown;

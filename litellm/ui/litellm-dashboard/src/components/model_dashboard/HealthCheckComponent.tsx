@@ -188,20 +188,25 @@ const finishCheck =
   (statuses: HealthStatusMap): HealthStatusMap => {
     if (statuses[modelId]?.checkId !== checkId) return statuses;
     const updated = update(statuses);
-    return { ...updated, [modelId]: { ...updated[modelId], checkId, finishedAt: Date.now() } };
+    return { ...updated, [modelId]: { ...updated[modelId], checkId, asOf: Date.now() } };
   };
 
 const isBlocking = (status: HealthStatus | undefined): boolean => Boolean(status?.loading && !status.canRerun);
+
+const canLoadStoredResult = (current: HealthStatus | undefined, checkId: symbol, requestedAt: number): boolean =>
+  current?.checkId === checkId && (current.asOf ?? 0) <= requestedAt;
 
 const mergeStoredStatus = (
   current: HealthStatus | undefined,
   stored: HealthStatus,
   requestedAt: number,
 ): HealthStatus => {
-  if (!current) return stored;
-  const hasNewerStoredResult = stored.lastCheck !== "None" && (current.finishedAt ?? 0) <= requestedAt;
+  const hasStoredResult = stored.lastCheck !== "None";
+  if (!current) return hasStoredResult ? { ...stored, asOf: requestedAt } : stored;
+  const hasNewerStoredResult = hasStoredResult && (current.asOf ?? 0) <= requestedAt;
   if (!hasNewerStoredResult || isBlocking(current)) return current;
-  return current.loading ? { ...stored, loading: true, canRerun: true, checkId: current.checkId } : stored;
+  const { loading, canRerun, checkId } = current;
+  return { ...stored, loading, canRerun, checkId, asOf: requestedAt };
 };
 
 const allowRerunOfUnfinishedChecks = (statuses: HealthStatusMap): HealthStatusMap =>
@@ -270,9 +275,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   useEffect(() => {
     if (!accessToken || !modelData?.data) return;
 
-    let isSuperseded = false;
     const initializeHealthStatuses = async () => {
-      const requestedAt = Date.now();
+      const requestedAt = new Date().getTime();
       const healthStatusMap: HealthStatusMap = {};
 
       // Initialize all models with default state using model ids
@@ -325,7 +329,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         console.warn("Failed to load health check history (using default states):", healthError);
       }
 
-      if (isSuperseded) return;
       setModelHealthStatuses((prev) => ({
         ...prev,
         ...Object.fromEntries(
@@ -338,9 +341,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     };
 
     initializeHealthStatuses();
-    return () => {
-      isSuperseded = true;
-    };
   }, [accessToken, modelData, setModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
@@ -388,13 +388,14 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         }
 
         try {
+          const requestedAt = new Date().getTime();
           const latestHealthChecks = await latestHealthChecksCall(accessToken);
           const checkData = latestHealthChecks.latest_health_checks?.[modelId] as LatestHealthCheck | undefined;
 
           if (checkData) {
             const fullError = checkData.error_message || undefined;
             setModelHealthStatuses((prev) => {
-              if (prev[modelId]?.checkId !== checkId) return prev;
+              if (!canLoadStoredResult(prev[modelId], checkId, requestedAt)) return prev;
               return {
                 ...prev,
                 [modelId]: {
@@ -405,7 +406,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
                   error: fullError ? extractMeaningfulError(fullError) : prev[modelId]?.error,
                   fullError: fullError || prev[modelId]?.fullError,
                   successResponse: checkData.status === "healthy" ? checkData : prev[modelId]?.successResponse,
-                  finishedAt: prev[modelId]?.finishedAt,
+                  asOf: requestedAt,
                 },
               };
             });
@@ -533,6 +534,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
     try {
       if (!accessToken) return;
+      const requestedAt = new Date().getTime();
       const latestHealthChecks = await latestHealthChecksCall(accessToken);
 
       if (latestHealthChecks.latest_health_checks) {
@@ -543,7 +545,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           setModelHealthStatuses((prev) => {
             const currentStatus = prev[modelId];
-            if (currentStatus?.checkId !== checkId) return prev;
+            if (!canLoadStoredResult(currentStatus, checkId, requestedAt)) return prev;
             return {
               ...prev,
               [modelId]: {
@@ -554,7 +556,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
                 error: fullError ? extractMeaningfulError(fullError, t) : currentStatus?.error,
                 fullError: fullError || currentStatus?.fullError,
                 successResponse: checkData.status === "healthy" ? checkData : currentStatus?.successResponse,
-                finishedAt: currentStatus?.finishedAt,
+                asOf: requestedAt,
               },
             };
           });
