@@ -38,7 +38,6 @@ from litellm.constants import (
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
-    OPENAI_TRANSCRIPTION_PARAMS,
     OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
@@ -67,7 +66,6 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
-_TRANSCRIPTION_TOP_LEVEL_PARAMS: Final = frozenset((*OPENAI_TRANSCRIPTION_PARAMS, "prompt", "temperature"))
 MAX_JSON_NESTING: Final = 1024
 _FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
     {
@@ -797,18 +795,35 @@ def decode_form_routing_fields(form: Mapping[str, object]) -> Mapping[str, objec
 
 def decode_transcription_form_fields(form: Mapping[str, object]) -> Mapping[str, object]:
     """A form carries `extra_body` as JSON text. A JSON object there is sent like the OpenAI SDK's
-    `extra_body`, except the transcription params LiteLLM itself reads move to the top level, and a
-    field the form also sends top-level keeps the top-level value."""
+    `extra_body`, except a transcription param LiteLLM itself reads moves to the top level when its
+    value has that param's type, a field the form also sends top-level keeps the top-level value, and
+    `extra_headers` is left out, as it is from the form's own fields."""
     fields: Final = decode_form_routing_fields(form)
     extra_body: Final = _form_extra_body_object(fields.get("extra_body"))
     if extra_body is None:
         return fields
-    nested: Final = {key: value for key, value in extra_body.items() if key not in _TRANSCRIPTION_TOP_LEVEL_PARAMS}
+    lifted: Final = {key: value for key, value in extra_body.items() if _is_top_level_transcription_param(key, value)}
+    nested: Final = {key: value for key, value in extra_body.items() if key not in lifted and key != "extra_headers"}
     return {
-        **{key: value for key, value in extra_body.items() if key in _TRANSCRIPTION_TOP_LEVEL_PARAMS},
+        **lifted,
         **{key: value for key, value in fields.items() if key != "extra_body"},
         **({"extra_body": nested} if nested else {}),
     }
+
+
+def _is_top_level_transcription_param(key: str, value: object) -> bool:
+    match key:
+        case "language" | "prompt" | "response_format":
+            return isinstance(value, str)
+        case "temperature":
+            return isinstance(value, int | float) and not isinstance(value, bool)
+        case "stream":
+            return isinstance(value, bool)
+        case "timestamp_granularities" | "languages" | "keywords":
+            items: Final = as_object_list(value)
+            return items is not None and all(isinstance(item, str) for item in items)
+        case _:
+            return False
 
 
 def _form_extra_body_object(value: object) -> Mapping[str, object] | None:

@@ -824,7 +824,27 @@ def onprem_transcription_upstream(
                         "max_retries": 0,
                         "extra_body": {"chunking_strategy": "auto"},
                     },
-                }
+                },
+                {
+                    "model_name": "stt-onprem-json-text-defaults",
+                    "litellm_params": {
+                        "model": "hosted_vllm/stt-model",
+                        "api_base": _PROVIDER_API_BASE,
+                        "api_key": "provider-key",
+                        "max_retries": 0,
+                        "extra_body": '{"chunking_strategy": "auto"}',
+                    },
+                },
+                {
+                    "model_name": "stt-onprem-drops-extra-body",
+                    "litellm_params": {
+                        "model": "hosted_vllm/stt-model",
+                        "api_base": _PROVIDER_API_BASE,
+                        "api_key": "provider-key",
+                        "max_retries": 0,
+                        "additional_drop_params": ["extra_body"],
+                    },
+                },
             ],
             num_retries=0,
         ),
@@ -951,6 +971,82 @@ def test_a_form_extra_body_with_only_top_level_fields_keeps_the_deployment_extra
 
     assert response.status_code == 200, response.text
     assert ("chunking_strategy", "auto") in _upstream_text_fields(onprem_transcription_upstream.calls.last.request)
+
+
+def test_a_deployment_that_drops_extra_body_drops_a_form_extra_body_that_is_not_a_json_object(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem-drops-extra-body", "extra_body": "num_speakers=2"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [("model", "stt-model")]
+
+
+def test_a_deployment_extra_body_set_as_json_text_reaches_the_backend(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem-json-text-defaults"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("chunking_strategy", "auto"),
+        ("model", "stt-model"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"extra_body": '{"response_format": ["text"]}'}, {"response_format[]": "text"}],
+    ids=["inside-extra-body", "top-level"],
+)
+def test_a_list_response_format_keeps_the_json_response(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    fields: dict[str, str],
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", **fields},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["text"] == "hello world"
+    assert ("response_format[]", "text") in _upstream_text_fields(onprem_transcription_upstream.calls.last.request)
+
+
+def test_a_form_extra_body_never_sends_extra_headers_upstream(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "extra_body": '{"extra_headers": {"x-probe": "1"}, "num_speakers": 2}'},
+        )
+
+    assert response.status_code == 200, response.text
+    upstream_request: Final = onprem_transcription_upstream.calls.last.request
+    assert "x-probe" not in upstream_request.headers
+    assert _upstream_text_fields(upstream_request) == [("model", "stt-model"), ("num_speakers", "2")]
 
 
 @pytest.mark.parametrize("raw", ["", " "])

@@ -15929,8 +15929,10 @@ async def audio_transcriptions(
                 headers=response_headers,
             )
 
-        if requested_response_format in PLAIN_TEXT_TRANSCRIPTION_FORMATS and isinstance(
-            response, TranscriptionResponse
+        if (
+            isinstance(requested_response_format, str)
+            and requested_response_format in PLAIN_TEXT_TRANSCRIPTION_FORMATS
+            and isinstance(response, TranscriptionResponse)
         ):
             return PlainTextResponse(content=response.text or "", headers=response_headers)
 

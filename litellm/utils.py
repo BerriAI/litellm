@@ -116,6 +116,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     iter_items,
     json_contains,
+    loads_json_object,
     normalize_drop_params,
     require_attributes,
     subscript,
@@ -5432,13 +5433,21 @@ def _get_non_default_params(
 _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS: Final = frozenset(("languages", "keywords", "stream"))
 
 
-def _keeps_transcription_extra_body(extra_body: object, drops_unsupported_params: bool) -> bool:
-    if extra_body is None or isinstance(extra_body, Mapping):
-        return True
+def _transcription_extra_body(
+    extra_body: object, drops_unsupported_params: bool, additional_drop_params: object
+) -> Mapping[str, object] | None:
+    if extra_body is None:
+        return None
+    mapping: Final = as_str_mapping(extra_body)
+    if mapping is not None:
+        return mapping
+    decoded: Final = loads_json_object(extra_body) if isinstance(extra_body, str) else None
+    if decoded is not None:
+        return decoded
     if isinstance(extra_body, str) and not extra_body.strip():
-        return False
-    if drops_unsupported_params:
-        return False
+        return None
+    if drops_unsupported_params or _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params):
+        return None
     raise UnsupportedParamsError(
         status_code=400,
         message="`extra_body` must be a JSON object. To drop it from the call, set `litellm.drop_params = True`.",
@@ -5518,8 +5527,13 @@ def get_optional_params_transcription(
             message="`stream` must be a boolean. To drop it from the call, set `litellm.drop_params = True`.",
         )
 
-    if not _keeps_transcription_extra_body(passed_params.get("extra_body"), drops_unsupported_params):
-        passed_params.pop("extra_body")
+    transcription_extra_body: Final = _transcription_extra_body(
+        _OPAQUE_VALUE.validate_python(passed_params.pop("extra_body", None)),
+        drops_unsupported_params,
+        special_params.get("additional_drop_params"),
+    )
+    if transcription_extra_body is not None:
+        passed_params["extra_body"] = transcription_extra_body
 
     gnani_stream_off: Final = custom_llm_provider == "gnani" and transcription_stream_flag(stream) is False
     stream_ignored: Final = stream_unset or malformed_stream or gnani_stream_off
