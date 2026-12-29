@@ -8,6 +8,7 @@ import { ModelSelect } from "./ModelSelect";
 
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
+  useModelAccessGroupMembers: vi.fn(),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
@@ -22,12 +23,13 @@ vi.mock("@/app/(dashboard)/hooks/users/useCurrentUser", () => ({
   useCurrentUser: vi.fn(),
 }));
 
-import { useAllProxyModels } from "@/app/(dashboard)/hooks/models/useModels";
+import { useAllProxyModels, useModelAccessGroupMembers } from "@/app/(dashboard)/hooks/models/useModels";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useTeam } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 
 const mockUseAllProxyModels = vi.mocked(useAllProxyModels);
+const mockUseModelAccessGroupMembers = vi.mocked(useModelAccessGroupMembers);
 const mockUseTeam = vi.mocked(useTeam);
 const mockUseOrganization = vi.mocked(useOrganization);
 const mockUseCurrentUser = vi.mocked(useCurrentUser);
@@ -72,6 +74,10 @@ describe("ModelSelect", () => {
     vi.clearAllMocks();
     mockUseAllProxyModels.mockReturnValue({
       data: { data: mockProxyModels },
+      isLoading: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
       isLoading: false,
     } as any);
     mockUseTeam.mockReturnValue({
@@ -869,5 +875,173 @@ describe("ModelSelect", () => {
 
     expect(screen.getByRole("option", { name: "gpt-4" })).toHaveAttribute("aria-selected", "true");
     expectNotOffered("Unavailable");
+  });
+
+  it("should offer concrete member models when an organization grants an access group", async () => {
+    const user = userEvent.setup();
+    mockUseAllProxyModels.mockReturnValue({
+      data: {
+        data: [
+          { id: "model-A", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "model-B", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "model-outside", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "group-X", object: "model", created: 1234567890, owned_by: "openai" },
+        ],
+      },
+      isLoading: false,
+    } as any);
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["group-X"]),
+      isLoading: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: {
+        membersByGroup: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+        deployedModelNames: new Set(["model-A", "model-B", "model-outside"]),
+      },
+      isLoading: false,
+    } as any);
+
+    renderWithProviders(
+      <ModelSelect
+        onChange={mockOnChange}
+        context="team"
+        organizationID="org-1"
+        options={{ includeSpecialOptions: true }}
+      />,
+    );
+
+    expect(mockUseModelAccessGroupMembers).toHaveBeenCalledWith({ enabled: true });
+
+    await openModelList(user);
+
+    expectOffered("model-A");
+    expectOffered("model-B");
+    expectOffered("group-X");
+    expectNotOffered("model-outside");
+  });
+
+  it("should not mark a team model granted via an organization access group as Unavailable when editing", async () => {
+    const user = userEvent.setup();
+    mockUseAllProxyModels.mockReturnValue({
+      data: {
+        data: [
+          { id: "model-A", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "model-B", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "model-outside", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "group-X", object: "model", created: 1234567890, owned_by: "openai" },
+        ],
+      },
+      isLoading: false,
+    } as any);
+    mockUseTeam.mockReturnValue({
+      data: { team_id: "team-1", models: ["model-A"], organization_models: ["group-X"] },
+      isLoading: false,
+      isFetching: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: {
+        membersByGroup: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+        deployedModelNames: new Set(["model-A", "model-B", "model-outside"]),
+      },
+      isLoading: false,
+    } as any);
+
+    renderWithProviders(
+      <ModelSelect
+        onChange={mockOnChange}
+        value={["model-A"]}
+        context="team"
+        teamID="team-1"
+        organizationID="org-1"
+        options={{ includeSpecialOptions: true }}
+      />,
+    );
+
+    await openModelList(user);
+
+    expectNotOffered("Unavailable");
+    expect(screen.getByRole("option", { name: "model-A" })).toHaveAttribute("aria-selected", "true");
+    expectOffered("model-B");
+    expectNotOffered("model-outside");
+  });
+
+  it("should offer matching concrete models when an organization grants a wildcard pattern", async () => {
+    const user = userEvent.setup();
+    mockUseAllProxyModels.mockReturnValue({
+      data: {
+        data: [
+          { id: "openai/*", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "openai/gpt-4o", object: "model", created: 1234567890, owned_by: "openai" },
+          { id: "anthropic/claude-3", object: "model", created: 1234567890, owned_by: "anthropic" },
+        ],
+      },
+      isLoading: false,
+    } as any);
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["openai/*"]),
+      isLoading: false,
+    } as any);
+
+    renderWithProviders(<ModelSelect onChange={mockOnChange} context="team" organizationID="org-1" />);
+
+    await openModelList(user);
+
+    expectOffered("openai/gpt-4o");
+    expectOffered("All Openai models");
+    expectNotOffered("anthropic/claude-3");
+  });
+
+  it("should disable access-group member lookup when the organization ceiling is uncapped", () => {
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["all-proxy-models"]),
+      isLoading: false,
+    } as any);
+
+    renderWithProviders(<ModelSelect onChange={mockOnChange} context="team" organizationID="org-1" />);
+
+    expect(mockUseModelAccessGroupMembers).toHaveBeenCalledWith({ enabled: false });
+  });
+
+  it("should show loading state while access-group members are loading for a capped org team", () => {
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["group-X"]),
+      isLoading: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: undefined,
+      isLoading: true,
+    } as any);
+
+    renderWithProviders(<ModelSelect onChange={mockOnChange} context="team" organizationID="org-1" />);
+
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("should not label existing team models as Unavailable when access-group member lookup fails", async () => {
+    const user = userEvent.setup();
+    mockUseAllProxyModels.mockReturnValue({
+      data: { data: [{ id: "model-A" }, { id: "group-X" }] },
+      isLoading: false,
+    } as any);
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["group-X"]),
+      isLoading: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isError: true,
+    } as any);
+
+    renderWithProviders(
+      <ModelSelect onChange={mockOnChange} value={["model-A"]} context="team" organizationID="org-1" />,
+    );
+
+    await openModelList(user);
+
+    expect(screen.getByLabelText("model-A")).toBeInTheDocument();
+    expectNotOffered("Unavailable");
+    expectOffered("group-X");
   });
 });

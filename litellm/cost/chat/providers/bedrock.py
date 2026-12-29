@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.cost.shared.pricing_bridge import price_model
-from litellm.cost.shared.utils import (
-    generic_cost_per_token,
-    get_provider_specific_geo_multiplier,
-)
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier
 
 if TYPE_CHECKING:
     from litellm.types.utils import Usage

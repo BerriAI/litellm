@@ -557,6 +557,22 @@ def test_langfuse_mapper_observation_attrs():
     assert attrs["langfuse.trace.metadata.team_id"] == "t1"
 
 
+def test_langfuse_mapper_keeps_non_ascii_text_readable_and_leaves_the_genai_attributes_escaped():
+    data: Final = _llm_call(
+        messages_in=({"role": "user", "content": "Какая погода в Токио?"},),
+        choices_out=({"finish_reason": "stop", "message": {"role": "assistant", "content": "half \ud83d 東京"}},),
+    )
+
+    attrs: Final = LangfuseMapper().map(data)
+
+    assert attrs["langfuse.observation.input"] == '[{"role": "user", "content": "Какая погода в Токио?"}]'
+    assert attrs["langfuse.observation.output"] == '[{"role": "assistant", "content": "half \\ud83d 東京"}]'
+    assert str(attrs["langfuse.observation.output"]).encode("utf-8")
+    assert GenAIMapper().map(data)["gen_ai.input.messages"] == json.dumps(
+        [{"role": "user", "content": "Какая погода в Токио?"}]
+    )
+
+
 def _langfuse_usage_details(usage_object: Mapping[str, object]) -> dict[str, object]:
     payload: Final = {
         "call_type": "acompletion",

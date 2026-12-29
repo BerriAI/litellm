@@ -94,6 +94,7 @@ def _cached_capabilities(model: str, custom_llm_provider: str | None) -> Mapping
 def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str) -> Mapping[str, object]:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.utils import is_known_non_reasoning_model
 
     model: Final = fingerprint[0]
 
@@ -105,6 +106,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
 
     return {
         "supports_reasoning": supports("supports_reasoning"),
+        "known_non_reasoning": is_known_non_reasoning_model(resolved_model, provider),
         "supports_adaptive_thinking": supports("supports_adaptive_thinking"),
         "thinking_always_on": supports("thinking_always_on"),
         "supports_between_tools_thinking": supports("supports_between_tools_thinking"),

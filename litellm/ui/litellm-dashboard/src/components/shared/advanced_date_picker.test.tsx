@@ -277,7 +277,7 @@ describe("AdvancedDatePicker", () => {
 
   it("preserves the parent preset label when applying an unchanged range", async () => {
     const value = {
-      from: moment().subtract(30, "days").startOf("day").toDate(),
+      from: moment().subtract(29, "days").startOf("day").toDate(),
       to: moment().endOf("day").toDate(),
     };
     const { container } = render(

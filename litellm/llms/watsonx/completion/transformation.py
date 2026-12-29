@@ -1,5 +1,6 @@
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
@@ -11,6 +12,8 @@ from typing_extensions import TypedDict
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, subscript, sum_of
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUsageBlock, OpenAIChatCompletionFinishReason
 from litellm.types.llms.watsonx import WatsonXAIEndpoint
 from litellm.types.utils import GenericStreamingChunk, ModelResponse, Usage
@@ -384,6 +387,35 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        params: Final = target.optional_params
+        api_key: Final = (
+            target.api_key
+            or params.pop("apikey", None)
+            or get_secret_str("WATSONX_APIKEY")
+            or get_secret_str("WATSONX_API_KEY")
+            or get_secret_str("WX_API_KEY")
+        )
+        api_base: Final = (
+            target.api_base
+            or params.pop("url", params.pop("api_base", params.pop("base_url", None)))
+            or get_secret_str("WATSONX_API_BASE")
+            or get_secret_str("WATSONX_URL")
+            or get_secret_str("WX_URL")
+            or get_secret_str("WML_URL")
+        )
+        credentials: Final = params.pop("wx_credentials", params.pop("watsonx_credentials", None))
+        if not isinstance(credentials, Mapping):
+            return replace(target, api_key=api_key, api_base=api_base)
+        token: Final = credentials.get("token", credentials.get("watsonx_token"))
+        if token is not None:
+            params["token"] = token
+        return replace(
+            target,
+            api_key=credentials.get("apikey", credentials.get("api_key", api_key)),
+            api_base=credentials.get("url", api_base),
         )
 
 

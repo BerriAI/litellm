@@ -35,7 +35,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    messages_with_file_parts_as_image_urls,
+    strip_litellm_response_only_fields,
+    strip_replayed_tool_call_response_only_fields,
     system_messages_first,
+    with_text_offsets_beside_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -120,18 +124,38 @@ def _pdf_data_url(url: str) -> str:
     return prefetched if prefetched is not None else convert_url_to_base64(url)
 
 
+def _resolved_openai_api_base(api_base: str | None) -> str | None:
+    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+
+
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider != "openai":
         return False
-    resolved_api_base: Final = (
-        api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
-    )
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return True
     hostname: Final = urlparse(resolved_api_base).hostname
     if hostname is None:
         return True
     return hostname == "openai.com" or hostname.endswith(".openai.com")
+
+
+GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
+VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
+VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
+GENERIC_OPENAI_COMPATIBLE_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
+
+
+def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
+    if not resolved_api_base:
+        return False
+    hostname: Final = urlparse(resolved_api_base).hostname
+    if hostname is None:
+        return False
+    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -167,6 +191,7 @@ def translate_developer_role_for_openai_compatible_endpoint(
 _OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _CHOICE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
 
 
 class _ModelResponseStreamFields(TypedDict, total=False, extra_items=object):
@@ -186,7 +211,7 @@ def _drops_params(litellm_params: Mapping[str, object]) -> bool:
     return drops_unsupported_params(litellm_params.get("drop_params"))
 
 
-def _names_claude(model: str, litellm_params: Mapping[str, object]) -> bool:
+def names_claude(model: str, litellm_params: Mapping[str, object]) -> bool:
     base_model: Final = litellm_params.get("base_model")
     return "claude" in model.lower() or (isinstance(base_model, str) and "claude" in base_model.lower())
 
@@ -198,11 +223,20 @@ def _claude_messages_within_cache_control_cap(
     litellm_params: Mapping[str, object],
     request_params: Mapping[str, object],
 ) -> Sequence[AllMessageValues]:
-    if not _names_claude(model, litellm_params) or not _drops_params(litellm_params):
+    if not names_claude(model, litellm_params) or not _drops_params(litellm_params):
         return messages
     from litellm.integrations.anthropic_cache_control_hook import messages_within_cache_control_cap
 
     return list(messages_within_cache_control_cap(messages, tools, request_params.get("cache_control"), request_params))
+
+
+def _tools_without_prompt_cache_breakpoints(tools: object) -> object:
+    if not isinstance(tools, list):
+        return tools
+    return [
+        without_prompt_cache_breakpoints(_OBJECT_MAPPING.validate_python(tool)) if isinstance(tool, dict) else tool
+        for tool in _OBJECTS.validate_python(tools)
+    ]
 
 
 def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | None:
@@ -544,6 +578,20 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     # fmt: on
 
+    @staticmethod
+    def _without_litellm_reply_fields(message: AllMessageValues) -> AllMessageValues:
+        stripped: Final = strip_replayed_tool_call_response_only_fields(strip_litellm_response_only_fields(message))
+        return message if stripped == message else stripped
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """
+        A custom OpenAI-compatible endpoint can be another LiteLLM proxy, which needs a
+        replayed Claude turn's signed thinking_blocks, so only those routes keep them.
+        """
+        return custom_llm_provider == "custom_openai" or (
+            custom_llm_provider == "openai" and not self._targets_openai_hosted_endpoint(custom_llm_provider, api_base)
+        )
+
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
@@ -655,6 +703,33 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         ``prompt_cache_breakpoint`` under drop_params."""
         return False
 
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return False
+
+    def _prompt_cache_breakpoints_as_cache_control(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> Sequence[AllMessageValues]:
+        if not self.translates_prompt_cache_breakpoint_to_cache_control(model, litellm_params):
+            return messages
+        from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
+
+        sent_tool_params: Final = {
+            **optional_params,
+            "tools": _tools_without_prompt_cache_breakpoints(optional_params.get("tools")),
+        }
+        return AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
+            messages,
+            _drops_params(litellm_params),
+            cache_control_count,
+            lambda: AnthropicCacheControlHook.count_chat_external_cache_breakpoints(sent_tool_params),
+        )
+
     def _messages_and_tools_in_cache_mark_dialect(
         self,
         model: str,
@@ -671,10 +746,25 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         Anthropic ``cache_control`` mark rewritten in place, and under drop_params each
         content part's ``prompt_cache_breakpoint`` cut down to what chat completions
         accepts. Any other endpoint keeps or strips the marks as before, and under
-        drop_params also loses every ``prompt_cache_breakpoint`` it cannot read.
+        drop_params also loses every ``prompt_cache_breakpoint`` it cannot read. A target that translates the marker
+        to Claude's ``cache_control`` keeps every ``cache_control`` and loses every marker left untranslated.
         """
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, routed_model_info
 
+        if self.translates_prompt_cache_breakpoint_to_cache_control(model, litellm_params):
+            unmarked_tools: Final = (
+                None if tools is None else [without_prompt_cache_breakpoints(tool) for tool in tools]
+            )
+            return (
+                _claude_messages_within_cache_control_cap(
+                    model,
+                    [without_prompt_cache_breakpoints(message) for message in messages],
+                    unmarked_tools,
+                    litellm_params,
+                    request_params,
+                ),
+                unmarked_tools,
+            )
         custom_llm_provider: Final = _litellm_params_str(litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
         reads_breakpoints: Final = AnthropicCacheControlHook.targets_openai_prompt_cache_breakpoint(
@@ -778,15 +868,38 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
+        request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
+        request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        endpoint_messages: Final = (
+            list(messages_with_file_parts_as_image_urls(messages))
+            if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
+            else messages
+        )
+        raw_transformed_messages: Final = self._transform_messages(
+            messages=list(
+                self._prompt_cache_breakpoints_as_cache_control(
+                    model,
+                    self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
+                    request_params,
+                    request_litellm_params,
+                )
+            ),
+            model=model,
+        )
+        cleaned_messages: Final = (
+            [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
+            if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
+            else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
-            messages=self._transform_messages(
-                messages=self._prompt_cache_ordered_messages(messages, litellm_params), model=model
-            ),
+            messages=cleaned_messages,
             tools=optional_params.get("tools", []),
-            prompt_cache_options=_prompt_cache_options(optional_params),
-            litellm_params=litellm_params,
-            request_params=optional_params,
+            prompt_cache_options=_prompt_cache_options(request_params),
+            litellm_params=request_litellm_params,
+            request_params=request_params,
         )
         if tools is not None and len(tools) > 0:
             optional_params["tools"] = tools
@@ -1059,6 +1172,12 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         return self._fetch_model_ids(
             api_base=api_base, bearer_token=get_secret_str("OPENAI_API_KEY") if api_key is None else api_key
+        )
+
+    def lists_served_model_ids(self) -> bool:
+        return (
+            type(self).get_models is OpenAIGPTConfig.get_models
+            and type(self).discover_models is OpenAIGPTConfig.discover_models
         )
 
     def discover_models(

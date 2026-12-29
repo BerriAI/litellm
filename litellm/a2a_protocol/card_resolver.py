@@ -53,7 +53,19 @@ if TYPE_CHECKING:
         ) -> AgentCard: ...
 
 else:
-    _SdkCardResolver: Final = _A2ACardResolver
+
+    class _MissingA2ACardResolver:
+        def __init__(
+            self,
+            httpx_client: object,
+            base_url: str,
+            agent_card_path: str = AGENT_CARD_WELL_KNOWN_PATH,
+        ) -> None:
+            raise ImportError(
+                "The 'a2a' package is required for A2A agent invocation. Install it with: pip install a2a-sdk"
+            )
+
+    _SdkCardResolver: Final = _A2ACardResolver if _A2ACardResolver is not None else _MissingA2ACardResolver
 
 
 @runtime_checkable
@@ -193,37 +205,6 @@ def set_agent_card_url(agent_card: "AgentCard", url: str) -> None:
     interfaces: Final = getattr(agent_card, "supported_interfaces", None)
     if interfaces:
         interfaces[0].url = normalized
-
-
-def fix_agent_card_url(agent_card: "AgentCard", base_url: str) -> "AgentCard":
-    """
-    Fix the agent card URL if it contains a localhost/internal address.
-
-    Many A2A agents are deployed with agent cards that contain internal URLs
-    like "http://0.0.0.0:8001/" or "http://localhost:8000/". This function
-    replaces such URLs with the provided base_url.
-
-    Args:
-        agent_card: The agent card to fix
-        base_url: The base URL to use as replacement
-
-    Returns:
-        The agent card with the URL fixed if necessary
-    """
-    card_url: Final = _url_of(agent_card)
-
-    if card_url and is_localhost_or_internal_url(card_url):
-        # Normalize base_url to ensure it ends with /
-        fixed_url: Final = base_url.rstrip("/") + "/"
-        agent_card.url = fixed_url
-
-    interfaces: Final = _supported_interfaces(agent_card)
-    if interfaces:
-        interface_url: Final = _url_of(interfaces[0])
-        if interface_url and is_localhost_or_internal_url(interface_url):
-            interfaces[0].url = base_url.rstrip("/") + "/"
-
-    return agent_card
 
 
 class LiteLLMA2ACardResolver(_SdkCardResolver):

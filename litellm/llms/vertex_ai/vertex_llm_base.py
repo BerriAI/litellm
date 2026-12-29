@@ -5,6 +5,7 @@ Handles Authentication and generating request urls for Vertex AI and Google AI S
 """
 
 import asyncio
+import functools
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexPartner
 
 from .common_utils import (
     all_gemini_url_modes,
+    containing_multi_region,
     get_gemini_url,
     get_vertex_base_model_name,
     get_vertex_base_url,
@@ -81,6 +83,12 @@ GOOGLE_IMPORT_ERROR_MESSAGE: Final = (
     "Google Cloud SDK not found. Install it with: pip install 'litellm[google]' or pip install google-cloud-aiplatform"
 )
 
+
+class GoogleProjectNotResolvedError(ValueError):
+    def __init__(self, message: str = "Could not resolve project_id") -> None:
+        super().__init__(message)
+
+
 if TYPE_CHECKING:
     from google.auth.credentials import Credentials as GoogleCredentialsObject
     from google.auth.credentials import TokenState
@@ -130,6 +138,16 @@ def _is_other_version_of_key_file(
         bool(separator)
         and candidate_project_id == project_id
         and key_file == identity.partition(_KEY_FILE_VERSION_SEPARATOR)[0]
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _log_served_from_multi_region(model: str, vertex_region: str, multi_region: str) -> None:
+    verbose_logger.warning(
+        "Vertex AI model '%s' has no '%s' endpoint, so it is served from the '%s' multi-region.",
+        model,
+        vertex_region,
+        multi_region,
     )
 
 
@@ -185,6 +203,10 @@ class VertexBase:
                 return supported_regions[0]
             # If user specified a region not supported by this model, override it
             if vertex_region not in supported_regions:
+                multi_region: Final = containing_multi_region(vertex_region)
+                if multi_region in supported_regions:
+                    _log_served_from_multi_region(model, vertex_region, multi_region)
+                    return multi_region
                 verbose_logger.warning(
                     "Vertex AI model '%s' does not support region '%s' (supported: %s). Routing to '%s'.",
                     model,
@@ -230,7 +252,7 @@ class VertexBase:
         self.refresh_auth(creds)
 
         if not project_id:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         if not isinstance(project_id, str):
             raise TypeError(f"Expected project_id to be a str but got {type(project_id)}")
@@ -352,6 +374,19 @@ class VertexBase:
             raise ImportError(GOOGLE_IMPORT_ERROR_MESSAGE)
 
         return google_auth.default(scopes=scopes)
+
+    def default_credentials_project(self) -> str | None:
+        try:
+            from google.auth.exceptions import DefaultCredentialsError
+        except ImportError:
+            raise ImportError(GOOGLE_IMPORT_ERROR_MESSAGE)
+        try:
+            credentials, project = self._credentials_from_default_auth(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+        except DefaultCredentialsError:
+            return None
+        return project or credentials.quota_project_id
 
     def get_default_vertex_location(self) -> str:
         return "us-central1"
@@ -1056,7 +1091,7 @@ class VertexBase:
                     f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                 )
             if project_id is None:
-                raise ValueError("Could not resolve project_id")
+                raise GoogleProjectNotResolvedError()
 
             return _credentials.token, project_id
         except Exception as retry_error:
@@ -1176,7 +1211,7 @@ class VertexBase:
             )
 
         if project_id is None:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         return _credentials.token, project_id
 
@@ -1247,7 +1282,7 @@ class VertexBase:
 
                 if token_state == TokenState.STALE:
                     if project_id is None:
-                        raise ValueError("Could not resolve project_id")
+                        raise GoogleProjectNotResolvedError()
                     current_token: Final = _credentials.token
                     if current_token is None or not isinstance(current_token, str):
                         # Token is malformed despite STALE state — block on a full
@@ -1292,7 +1327,7 @@ class VertexBase:
                         f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                     )
                 if project_id is None:
-                    raise ValueError("Could not resolve project_id")
+                    raise GoogleProjectNotResolvedError()
 
                 return _credentials.token, project_id
         finally:

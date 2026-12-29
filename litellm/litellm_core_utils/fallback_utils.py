@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, ParamSpec, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -105,7 +105,8 @@ class _FallbackAttempt:
 class _FallbackPlan:
     original_model: str
     base_kwargs: Mapping[str, object]
-    fallbacks: FallbackChain
+    nested_fallbacks: FallbackChain | None
+    top_level_fallbacks: object
     logging_obj: object
 
 
@@ -175,25 +176,39 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
 def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     nested_kwargs: Final = _REQUEST_KWARGS.validate_python(runner_kwargs.get("kwargs") or {})
     merged: Final = {**runner_kwargs, **nested_kwargs}
+    nested_fallbacks: Final = nested_kwargs.get("fallbacks")
     return _FallbackPlan(
         original_model=str(runner_kwargs["model"]),
         base_kwargs={
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(nested_kwargs.get("fallbacks") or ()),
+        nested_fallbacks=None if nested_fallbacks is None else _FALLBACK_CHAIN.validate_python(nested_fallbacks or ()),
+        top_level_fallbacks=runner_kwargs.get("fallbacks"),
         logging_obj=merged.get("litellm_logging_obj"),
     )
-
-
-def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
-    return (_fallback_attempt(plan, fallback) for fallback in plan.fallbacks)
 
 
 def _all_attempts_failed(last_error: Exception) -> Exception:
     return Exception(
         f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
     )
+
+
+def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
+    try:
+        return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
+    except ValidationError as malformed_fallbacks:
+        verbose_logger.warning(
+            "Ignoring malformed top-level fallbacks: %s",
+            malformed_fallbacks.errors(include_input=False, include_url=False, include_context=False),
+        )
+        return ()
+
+
+def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
+    fallbacks: Final = _top_level_fallbacks(plan) if plan.nested_fallbacks is None else plan.nested_fallbacks
+    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
 
 
 async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:
