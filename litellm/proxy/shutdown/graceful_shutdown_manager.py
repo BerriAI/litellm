@@ -24,9 +24,9 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
@@ -49,7 +49,7 @@ class GracefulShutdownManager:
     _is_shutting_down: bool = False
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
-    _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
+    _exit_signal_handlers: Mapping[signal.Signals, Callable[[int, FrameType | None], None]] = MappingProxyType({})
 
     @classmethod
     def is_shutting_down(cls) -> bool:
@@ -92,6 +92,32 @@ class GracefulShutdownManager:
         )
 
     @classmethod
+    async def wait_for_shutdown(cls, poll_interval: float = _DRAIN_POLL_INTERVAL) -> None:
+        while not cls._is_shutting_down:
+            await asyncio.sleep(poll_interval)
+
+    @staticmethod
+    @contextmanager
+    def keep_sse_responses_open_on_exit_signal() -> Generator[None, None, None]:
+        """
+        sse-starlette ends every response it serves as soon as uvicorn gets an exit signal, which
+        cuts an in-flight MCP ``tools/call`` off before its result. Turning that off lets those
+        requests drain like any other, within ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+        """
+        try:
+            from sse_starlette.sse import AppStatus
+        except ImportError:
+            yield
+            return
+
+        previous: Final = AppStatus.enable_automatic_graceful_drain
+        AppStatus.enable_automatic_graceful_drain = False
+        try:
+            yield
+        finally:
+            AppStatus.enable_automatic_graceful_drain = previous
+
+    @classmethod
     def remaining(cls, cap: float | None = None, *, clock: Callable[[], float] = time.monotonic) -> float:
         elapsed: Final = 0.0 if cls._shutdown_started_at is None else clock() - cls._shutdown_started_at
         remaining: Final = max(0.0, cls.get_timeout() - elapsed)
@@ -99,27 +125,37 @@ class GracefulShutdownManager:
 
     @classmethod
     @contextmanager
-    def capture_sigterm(cls, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
+    def capture_exit_signal(
+        cls, signum: signal.Signals, clock: Callable[[], float] = time.monotonic
+    ) -> Generator[None, None, None]:
         if threading.current_thread() is not threading.main_thread():
             yield
             return
-        previous: Final = signal.getsignal(signal.SIGTERM)
-        if not callable(previous) or previous is cls._sigterm_handler:
+        previous: Final = signal.getsignal(signum)
+        if not callable(previous) or previous is cls._exit_signal_handlers.get(signum):
             yield
             return
 
-        def handle_sigterm(signum: int, frame: FrameType | None) -> None:
+        def handle_exit_signal(received: int, frame: FrameType | None) -> None:
             cls.start_shutdown(clock)
-            previous(signum, frame)
+            previous(received, frame)
 
-        cls._sigterm_handler = handle_sigterm
-        signal.signal(signal.SIGTERM, handle_sigterm)
+        cls._exit_signal_handlers = {**cls._exit_signal_handlers, signum: handle_exit_signal}
+        signal.signal(signum, handle_exit_signal)
         try:
             yield
         finally:
-            if signal.getsignal(signal.SIGTERM) is handle_sigterm:
-                signal.signal(signal.SIGTERM, previous)
-            cls._sigterm_handler = None
+            if signal.getsignal(signum) is handle_exit_signal:
+                signal.signal(signum, previous)
+            cls._exit_signal_handlers = {
+                captured: handler for captured, handler in cls._exit_signal_handlers.items() if captured is not signum
+            }
+
+    @classmethod
+    @contextmanager
+    def capture_sigterm(cls, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
+        with cls.capture_exit_signal(signal.SIGTERM, clock):
+            yield
 
     @classmethod
     async def wait_for_drain(

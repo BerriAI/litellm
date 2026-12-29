@@ -7,13 +7,23 @@ sleeping for a fixed worst-case duration.
 """
 
 import asyncio
+import json
 import signal
 import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from fastapi import FastAPI
+from mcp.server.lowlevel import Server as MCPServer
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.types import CallToolResult, TextContent
+from starlette.types import Message, Scope
 from uvicorn import Config
+from uvicorn import Server as UvicornServer
 
 from litellm.proxy.shutdown.graceful_shutdown_manager import (
     DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
@@ -370,3 +380,93 @@ async def test_lifespan_request_drain_does_not_restart_an_exhausted_budget(monke
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
     GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
     assert await GracefulShutdownManager.wait_for_drain(count_fn=lambda: 2, clock=lambda: 130.0) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_in_flight_mcp_tool_call_still_returns_its_result_after_an_exit_signal(
+    monkeypatch: pytest.MonkeyPatch, exit_signal: signal.Signals
+) -> None:
+    from litellm.proxy import proxy_server
+
+    @asynccontextmanager
+    async def no_startup(app: FastAPI, resources: AsyncExitStack) -> AsyncIterator[dict[str, object]]:
+        yield {}
+
+    monkeypatch.setattr(proxy_server, "_proxy_lifespan", no_startup)
+    tool_started: Final = asyncio.Event()
+    release_tool: Final = asyncio.Event()
+
+    async def call_tool(_context: object, _params: object) -> CallToolResult:
+        tool_started.set()
+        await release_tool.wait()
+        return CallToolResult(content=[TextContent(type="text", text="tool-completed-result")])
+
+    sessions: Final = StreamableHTTPSessionManager(app=MCPServer("slow", on_call_tool=call_tool), stateless=True)
+    body: Final = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "slow"}})
+    inbound: Final[asyncio.Queue[Message]] = asyncio.Queue()
+    inbound.put_nowait({"type": "http.request", "body": body.encode(), "more_body": False})
+    sent: Final[list[bytes]] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message.get("body", b""))
+
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:4000"),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+        ],
+    }
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_handler: Final = signal.signal(exit_signal, uvicorn_server.handle_exit)
+    try:
+        async with proxy_server.proxy_startup_event(FastAPI()), sessions.run():
+            request: Final = asyncio.create_task(sessions.handle_request(scope, inbound.get, send))
+            await asyncio.wait_for(tool_started.wait(), timeout=5)
+            signal.raise_signal(exit_signal)
+            shutdown_started: Final = GracefulShutdownManager.is_shutting_down()
+            # sse-starlette's shutdown watcher polls every 0.5s
+            await asyncio.wait((request,), timeout=1)
+            release_tool.set()
+            await asyncio.wait_for(request, timeout=5)
+    finally:
+        signal.signal(exit_signal, original_handler)
+
+    assert b"tool-completed-result" in b"".join(sent)
+    assert shutdown_started
+
+
+@pytest.mark.asyncio
+async def test_idle_legacy_sse_stream_is_closed_once_shutdown_starts() -> None:
+    from litellm.proxy.mcp_server.server import _serve_legacy_sse_until_shutdown
+
+    write_stream, client_stream = anyio.create_memory_object_stream[str]()
+    serving: Final = asyncio.create_task(_serve_legacy_sse_until_shutdown(asyncio.Event().wait(), write_stream))
+    async with client_stream:
+        await asyncio.sleep(0)
+        assert not serving.done()
+
+        GracefulShutdownManager.start_shutdown()
+        await asyncio.wait_for(serving, timeout=5)
+
+        with pytest.raises(anyio.EndOfStream):
+            await client_stream.receive()
+
+
+@pytest.mark.asyncio
+async def test_legacy_sse_serving_errors_still_reach_the_caller() -> None:
+    from litellm.proxy.mcp_server.server import _serve_legacy_sse_until_shutdown
+
+    write_stream, client_stream = anyio.create_memory_object_stream[str]()
+
+    async def fail() -> None:
+        raise RuntimeError("session broke")
+
+    async with client_stream:
+        with pytest.raises(RuntimeError, match="session broke"):
+            await _serve_legacy_sse_until_shutdown(fail(), write_stream)
