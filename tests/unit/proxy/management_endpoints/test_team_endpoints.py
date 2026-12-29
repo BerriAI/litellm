@@ -5057,27 +5057,33 @@ async def test_list_team_v2_search_builds_or_clause():
 
 _ACCESS_GROUP_TEAMS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
     {
-        "named": {"organization_id": "org-1", "models": ["prod-models"]},
-        "named-with-others": {"organization_id": "org-1", "models": ["gpt", "prod-models"]},
-        "similar-name": {"organization_id": "org-1", "models": ["prod-models-eu"]},
-        "all-models": {"organization_id": "org-1", "models": ["all-proxy-models"]},
-        "other-org": {"organization_id": "org-2", "models": ["prod-models"]},
+        "named": {"team_id": "named", "organization_id": "org-1", "models": ["prod-models"]},
+        "named-with-others": {
+            "team_id": "named-with-others",
+            "organization_id": "org-1",
+            "models": ["gpt", "prod-models"],
+        },
+        "similar-name": {"team_id": "similar-name", "organization_id": "org-1", "models": ["prod-models-eu"]},
+        "all-models": {"team_id": "all-models", "organization_id": "org-1", "models": ["all-proxy-models"]},
+        "other-org": {"team_id": "other-org", "organization_id": "org-2", "models": ["prod-models"]},
     }
 )
 
 
 @pytest.mark.parametrize(
-    ("access_group", "expected"),
+    ("own_team_ids", "access_group", "expected"),
     (
-        ("prod-models", {"named", "named-with-others"}),
-        ("missing", set()),
-        (None, {"named", "named-with-others", "similar-name", "all-models"}),
+        ((), "prod-models", {"named", "named-with-others"}),
+        ((), "missing", set()),
+        ((), None, {"named", "named-with-others", "similar-name", "all-models"}),
+        (("other-org",), "prod-models", {"named", "named-with-others", "other-org"}),
+        (("other-org",), None, {"named", "named-with-others", "similar-name", "all-models", "other-org"}),
     ),
 )
 @pytest.mark.parametrize("use_deleted_table", (False, True))
 @pytest.mark.asyncio
 async def test_org_admin_lists_only_their_teams_that_name_the_access_group(
-    access_group: str | None, expected: set[str], use_deleted_table: bool
+    own_team_ids: tuple[str, ...], access_group: str | None, expected: set[str], use_deleted_table: bool
 ) -> None:
     where: Final = await _build_team_list_where_conditions(
         prisma_client=MagicMock(),
@@ -5087,6 +5093,7 @@ async def test_org_admin_lists_only_their_teams_that_name_the_access_group(
         user_id=None,
         use_deleted_table=use_deleted_table,
         org_admin_org_ids=["org-1"],
+        own_team_ids=own_team_ids,
         access_group=access_group,
     )
     assert where is not None

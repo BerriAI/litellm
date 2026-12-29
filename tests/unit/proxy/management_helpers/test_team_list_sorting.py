@@ -31,6 +31,7 @@ from litellm.proxy.management_helpers.team_list_sorting import UnsupportedTeamFi
         ({"team_id": "a' OR 1=1 --"}, ()),
         ({"models": {"has": "prod-models"}}, ("a", "c")),
         ({"models": {"has": "prod-models"}, "organization_id": {"in": ["org-1"]}}, ("a",)),
+        ({"team_id": "c", "models": {"has": "prod-models"}}, ("c",)),
         ({"models": {"has": "prod"}}, ()),
     ),
 )
