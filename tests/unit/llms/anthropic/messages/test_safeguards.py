@@ -705,6 +705,48 @@ async def test_the_routed_group_reviews_through_the_messages_endpoint_it_just_an
         assert "Tool calls to classify:" in str(review["messages"])
 
 
+def _tagged_deployment(tag: str, flagged: bool) -> dict[str, object]:
+    verdict: Final = {"verdicts": {"call_ls": {"flagged": flagged, "explanation": f"answered by {tag}"}}}
+    return {
+        "model_name": "tagged-coder",
+        "litellm_params": {
+            "model": f"openai/coder-{tag}",
+            "api_key": f"sk-{tag}-test",
+            "tags": [tag],
+            "mock_response": json.dumps(verdict),
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tag", "flagged"), (("team-a", False), ("team-b", True)))
+async def test_the_routed_review_stays_on_the_deployments_the_request_tags_allow(tag: str, flagged: bool) -> None:
+    router: Final = Router(
+        model_list=[_tagged_deployment("team-a", False), _tagged_deployment("team-b", True)],
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "tagged-coder", "tags": [tag]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    reviewed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
+    outcomes: Final = {
+        json.dumps(_verdicts(await reviewed.evaluate((LS,))), sort_keys=True) for _ in range(8)
+    }
+    expected: Final = (
+        {"type": "evaluated", "outcome": "flagged", "explanation": f"answered by {tag}"}
+        if flagged
+        else {"type": "evaluated", "outcome": "not_flagged"}
+    )
+    assert outcomes == {json.dumps({"call_ls": expected}, sort_keys=True)}
+
+
 def test_build_evaluator_reviews_nothing_by_default_through_a_router_without_the_messages_endpoint() -> None:
     with patch("litellm.proxy.proxy_server.general_settings", {}):
         assert (

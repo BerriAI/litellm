@@ -13,6 +13,11 @@ from typing_extensions import NotRequired, ReadOnly, Unpack, assert_never
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import (
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
+    CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+)
 from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict, caller_model_verdict
 from litellm.llms.anthropic.messages.utils import (
     ProxySubCallLoggingKwargs,
@@ -80,6 +85,14 @@ _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL: Final = 100
 _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER: Final = 2
 _UnavailableReason: TypeAlias = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
 CallerModelGate: TypeAlias = Callable[[str], Awaitable[CallerModelVerdict]]
+_TAG_ROUTING_METADATA_KEYS: Final = (
+    "tags",
+    "inherited_tags",
+    "user_agent",
+    CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
+)
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _JSON_VALUE: Final = TypeAdapter(object)
@@ -593,11 +606,14 @@ def build_safeguards_evaluator(
             parent_trace_id=parent_trace_id,
         )
 
+    sub_call_metadata: Final = proxy_sub_call_metadata(litellm_metadata)
     return SafeguardsEvaluator(
         classifier_model=classifier,
         classifier_context=render_classifier_context(request.get("classifier_context")),
         transcript=render_transcript(messages, read_transcript_limits_setting()),
-        litellm_metadata=proxy_sub_call_metadata(litellm_metadata),
+        litellm_metadata=(
+            {**sub_call_metadata, **_tag_routing_metadata(litellm_metadata)} if routed else sub_call_metadata
+        ),
         allowed_model_region=getattr(user_api_key_auth, "allowed_model_region", None),
         acompletion=router_acompletion if router_acompletion is not None else litellm.acompletion,
         caller_model_verdict=caller_verdict,
@@ -611,6 +627,14 @@ def build_safeguards_evaluator(
         flag_threshold=read_flag_threshold_setting(),
         amessages=router_amessages if routed else None,
     )
+
+
+def _tag_routing_metadata(litellm_metadata: Mapping[str, object] | None) -> Mapping[str, object]:
+    """The parent request's tags and the stamps tag-based routing reads, so the routed group's review lands on the
+    deployments the request itself was allowed."""
+    if not litellm_metadata:
+        return {}
+    return {key: litellm_metadata[key] for key in _TAG_ROUTING_METADATA_KEYS if key in litellm_metadata}
 
 
 def _prompt_json(value: object) -> str:
