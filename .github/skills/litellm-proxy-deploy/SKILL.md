@@ -18,7 +18,7 @@ Download the official quickstart stack and generate both required keys in `.env`
 
 ```bash
 curl -sSLO https://github.com/BerriAI/litellm/raw/main/litellm/deploy/docker/docker-compose.quickstart.yml
-printf 'LITELLM_MASTER_KEY=%s\nLITELLM_SALT_KEY=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+[ -f .env ] || printf 'LITELLM_BIND=127.0.0.1:\nLITELLM_MASTER_KEY=sk-%s\nLITELLM_SALT_KEY=sk-%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
 docker compose -f docker-compose.quickstart.yml up -d
 ```
 
