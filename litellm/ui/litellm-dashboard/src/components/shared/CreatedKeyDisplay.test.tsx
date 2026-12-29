@@ -9,7 +9,7 @@ import { toast } from "@/lib/toast";
 
 const mockCopy = vi.hoisted(() => vi.fn<(text: string) => void>());
 
-const gateway = vi.hoisted(() => ({ pinned: false, uiSettings: {} as Record<string, unknown> }));
+const gateway = vi.hoisted(() => ({ pinned: false, isLoading: false, uiSettings: {} as Record<string, unknown> }));
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://admin.test:4000/",
@@ -18,7 +18,10 @@ vi.mock("@/components/networking", () => ({
 }));
 
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: { values: gateway.uiSettings } }),
+  useUISettings: () => ({
+    data: gateway.isLoading ? undefined : { values: gateway.uiSettings },
+    isLoading: gateway.isLoading,
+  }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
@@ -51,6 +54,7 @@ describe("CreatedKeyDisplay", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockCopy.mockReset();
     gateway.pinned = false;
+    gateway.isLoading = false;
     gateway.uiSettings = {};
     vi.mocked(toast.success).mockClear();
   });
@@ -173,6 +177,26 @@ describe("CreatedKeyDisplay", () => {
       await user.click(screen.getByRole("button", { name: "Show" }));
       expect(screen.getByText(/ANTHROPIC_BASE_URL=https:\/\/eu\.example\.com and/)).toBeInTheDocument();
       expect(screen.queryByText(/us\.example\.com/)).not.toBeInTheDocument();
+    });
+
+    it("offers only the key until the list has loaded", () => {
+      gateway.isLoading = true;
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
+
+      expect(screen.getByRole("button", { name: "Copy Virtual Key" })).toBeEnabled();
+      expect(screen.queryByText("http://gw.test:4000")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Copy URL" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Copy instructions" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Show" })).toBeDisabled();
+    });
+
+    it("does not wait for the list when a control plane picks the gateway", () => {
+      gateway.pinned = true;
+      gateway.isLoading = true;
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
+
+      expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Copy URL" })).toBeEnabled();
     });
 
     it("keeps the worker URL and ignores the list when a control plane picks the gateway", () => {
