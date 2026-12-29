@@ -6393,7 +6393,7 @@ def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> N
 
 def _replaced_with(target: str, contents: str) -> bool:
     current: Final = os.stat(target) if os.path.exists(target) else None
-    if current is not None and not os.access(target, os.W_OK):
+    if current is not None and (current.st_nlink > 1 or not os.access(target, os.W_OK)):
         return False
     try:
         with tempfile.NamedTemporaryFile(
@@ -6407,7 +6407,7 @@ def _replaced_with(target: str, contents: str) -> bool:
         return False
     try:
         if current is not None:
-            _match_owner_and_mode(staged.name, current)
+            _match_file_metadata(staged.name, target, current)
         os.replace(staged.name, target)
     except OSError as replace_error:
         verbose_proxy_logger.debug("Writing %s in place, since it cannot be replaced: %s", target, replace_error)
@@ -6416,10 +6416,13 @@ def _replaced_with(target: str, contents: str) -> bool:
     return True
 
 
-def _match_owner_and_mode(path: str, original: os.stat_result) -> None:
-    os.chmod(path, stat.S_IMODE(original.st_mode))
+def _match_file_metadata(path: str, original_path: str, original: os.stat_result) -> None:
+    if hasattr(os, "listxattr"):
+        for name in os.listxattr(original_path):
+            os.setxattr(path, name, os.getxattr(original_path, name))
     if hasattr(os, "chown"):
         os.chown(path, original.st_uid, original.st_gid)
+    os.chmod(path, stat.S_IMODE(original.st_mode))
 
 
 def _with_only_file_pass_through_endpoints(

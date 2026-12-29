@@ -5403,6 +5403,45 @@ async def test_an_admin_save_leaves_a_read_only_config_yaml_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_an_admin_save_updates_every_hard_link_to_config_yaml(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    other_name = Path(config_file).with_name("linked-config.yaml")
+    os.link(config_file, other_name)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert yaml.safe_load(other_name.read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_keeps_config_yaml_extended_attributes(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    try:
+        os.setxattr(config_file, "user.litellm-test", b"kept")
+    except (AttributeError, OSError):
+        pytest.skip("this filesystem has no user extended attributes")
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert (
+        os.getxattr(config_file, "user.litellm-test"),
+        yaml.safe_load(Path(config_file).read_text())["litellm_settings"],
+    ) == (b"kept", {"drop_params": False})
+
+
+@pytest.mark.asyncio
 async def test_an_admin_save_keeps_a_symlinked_config_yaml_a_symlink_with_its_file_mode(
     worker_serving_a_saved_open_pass_through, monkeypatch
 ):
