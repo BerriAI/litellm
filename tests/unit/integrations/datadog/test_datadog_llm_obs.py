@@ -219,17 +219,26 @@ def test_a_caller_span_id_and_name_the_intake_takes_reach_the_span_as_sent(
 
 
 @pytest.mark.parametrize(
-    "parent_id",
-    [["a"], True, 1.5, "", "\x00\x00", None],
-    ids=["list", "bool", "float", "empty-string", "nul-only", "null"],
+    "parent_id", [0, "", "\x00\x00", 10**5000, None], ids=["zero", "empty-string", "nul-only", "integer-too-long", "null"]
 )
-def test_a_caller_parent_id_no_caller_span_id_could_match_leaves_the_span_a_root(
+def test_a_caller_parent_id_that_names_no_parent_leaves_the_span_a_root(
     logger: DataDogLLMObsLogger, parent_id: object
 ) -> None:
     assert _span_for_request(logger, {"parent_id": parent_id})["parent_id"] == "undefined"
 
 
-@pytest.mark.parametrize("caller_id", [0, 8675309, "caller-span-7"], ids=["zero", "integer", "text"])
+@pytest.mark.parametrize(
+    ("parent_id", "expected"),
+    [("caller-span-7", "caller-span-7"), (8675309, "8675309"), (True, "True"), (1.5, "1.5"), (["a"], "['a']")],
+    ids=["text", "integer", "bool", "float", "list"],
+)
+def test_a_caller_parent_id_reaches_the_span_as_its_text(
+    logger: DataDogLLMObsLogger, parent_id: object, expected: str
+) -> None:
+    assert _span_for_request(logger, {"parent_id": parent_id})["parent_id"] == expected
+
+
+@pytest.mark.parametrize("caller_id", [8675309, "caller-span-7"], ids=["integer", "text"])
 def test_a_child_names_its_parent_by_the_same_id_the_parent_span_carries(
     logger: DataDogLLMObsLogger, caller_id: object
 ) -> None:
@@ -240,10 +249,13 @@ def test_a_child_names_its_parent_by_the_same_id_the_parent_span_carries(
 
 
 @pytest.mark.parametrize("trace_id", ["\x00", "", None], ids=["nul-only", "empty-string", "null"])
-def test_a_trace_id_datadog_would_refuse_is_replaced_with_a_minted_one(
+def test_a_trace_id_datadog_would_refuse_is_replaced_with_a_minted_one_everywhere_on_the_span(
     logger: DataDogLLMObsLogger, trace_id: object
 ) -> None:
-    assert _is_uuid(_span_for_request(logger, {}, trace_id=trace_id)["trace_id"])
+    span: Final = _span_for_request(logger, {}, trace_id=trace_id)
+
+    assert _is_uuid(span["trace_id"])
+    assert span["meta"]["metadata"]["trace_id"] == span["trace_id"]
 
 
 def test_a_request_trace_id_reaches_the_span(logger: DataDogLLMObsLogger) -> None:
