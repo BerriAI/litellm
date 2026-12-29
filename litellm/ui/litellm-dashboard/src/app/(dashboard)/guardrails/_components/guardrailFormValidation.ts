@@ -161,8 +161,10 @@ export const validateLlmJudgeFields = (
 
 const PROXY_WEIGHT_TOLERANCE = 0.5;
 
+const FLOAT_SUM_NOISE = 1e-9;
+
 export const llmJudgeWeightsAddUp = (weightTotal: number, tolerance = 0): boolean =>
-  Math.abs(weightTotal - 100) <= tolerance;
+  Math.abs(weightTotal - 100) <= tolerance + FLOAT_SUM_NOISE;
 
 export const llmJudgeCriteriaProblem = (criteria: GuardrailCriterion[], t: TFunction, tolerance = 0): string | null => {
   if (criteria.length === 0) {

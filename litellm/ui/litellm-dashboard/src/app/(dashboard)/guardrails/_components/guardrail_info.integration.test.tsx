@@ -245,3 +245,25 @@ it("drops a cancelled minimum score and refuses a newly typed weight total of 99
   expect(await screen.findByText(/99.6%/)).toBeInTheDocument();
   expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
 });
+
+it("leaves an untouched out-of-range weight alone after an edited criterion above it is removed", async () => {
+  const saved = [
+    { name: "Tone", weight: 0, description: "Tone check" },
+    { name: "Accuracy", weight: 120, description: "Accuracy check" },
+    { name: "Clarity", weight: -20, description: "Clarity check" },
+  ];
+  const user = await openSavedJudgeGuardrail(saved);
+
+  fireEvent.change(screen.getByDisplayValue("0"), { target: { value: "0.1" } });
+  fireEvent.change(screen.getByDisplayValue("0.1"), { target: { value: "0" } });
+  await user.click(screen.getAllByRole("button", { name: /remove/i })[0]);
+  await user.click(screen.getByDisplayValue("120"));
+  await user.tab();
+  expect(screen.getByDisplayValue("120")).toBeInTheDocument();
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { criteria: [saved[1], saved[2]] },
+  });
+});

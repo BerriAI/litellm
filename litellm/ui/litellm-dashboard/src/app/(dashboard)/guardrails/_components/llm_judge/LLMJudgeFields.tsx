@@ -97,6 +97,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({
   const watchedCriteria = useWatch({ control, name: "criteria" }) ?? field.value;
   const criteria: GuardrailCriterion[] = Array.isArray(watchedCriteria) ? watchedCriteria : [];
   const setCriteria = field.onChange;
+  const [removals, setRemovals] = React.useState(0);
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);
   const weightOk = llmJudgeWeightsAddUp(weightTotal, weightTolerance);
@@ -174,7 +175,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({
         </FieldLabel>
 
         {criteria.map((_, index) => (
-          <div key={index} className="mb-2 rounded-md border border-border p-3">
+          <div key={`${removals}-${index}`} className="mb-2 rounded-md border border-border p-3">
             <div className="flex items-end gap-2">
               <GuardrailField
                 control={control}
@@ -218,7 +219,10 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({
                 size="sm"
                 aria-label={t("guardrails.llmJudge.criteria.remove")}
                 className="mb-1 text-destructive hover:text-destructive/80"
-                onClick={() => setCriteria(criteria.filter((_, position) => position !== index))}
+                onClick={() => {
+                  setCriteria(criteria.filter((_, position) => position !== index));
+                  setRemovals(removals + 1);
+                }}
               >
                 <X className="size-4" />
               </Button>

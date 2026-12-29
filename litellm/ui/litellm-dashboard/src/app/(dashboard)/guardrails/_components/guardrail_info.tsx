@@ -756,9 +756,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                               setIsEditing(false);
                               setHasUnsavedContentFilterChanges(false);
                               resetToolPermissionEditor();
-                              Object.entries(llmJudgeFormValues(guardrailData.litellm_params)).forEach(([key, value]) =>
-                                setValue(key, value),
-                              );
+                              const savedJudgeValues = llmJudgeFormValues(guardrailData.litellm_params);
+                              Object.entries(savedJudgeValues).forEach(([key, value]) => setValue(key, value));
+                              form.clearErrors(Object.keys(savedJudgeValues));
                             }}
                           >
                             {t("guardrails.info.settings.cancel")}
