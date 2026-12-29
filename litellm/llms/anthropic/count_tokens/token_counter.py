@@ -155,7 +155,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
             messages_format,
             self._chat_translator or AnthropicConfig(),
             chat_params,
-            translate_later_system_turns=self._chat_translator is not None,
+            translate_every_chat_request=self._chat_translator is not None,
         ):
             case ChatCountTranslationError():
                 return translated.response(request_model, model_to_use, "anthropic_api")

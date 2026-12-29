@@ -1350,6 +1350,30 @@ _STRICT_WEATHER_TOOL: Final = {
             None,
             id="system-last-without-tools",
         ),
+        pytest.param(
+            [
+                {"role": "developer", "content": "Answer in one sentence."},
+                {"role": "user", "content": "What is the weather in Lyon?"},
+            ],
+            None,
+            id="developer-message-without-tools",
+        ),
+        pytest.param(
+            [
+                {"role": "developer", "content": "Answer in one sentence."},
+                {"role": "user", "content": "What is the weather in Lyon?"},
+            ],
+            [_STRICT_WEATHER_TOOL],
+            id="developer-message-with-strict-tool",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "user", "content": "Answer in one sentence."},
+            ],
+            None,
+            id="two-user-messages-in-a-row",
+        ),
     ],
 )
 async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_chat_sends(
