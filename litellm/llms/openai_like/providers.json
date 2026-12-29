@@ -472,5 +472,11 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "nexroute": {
+    "base_url": "https://nexroute.run/v1",
+    "api_key_env": "NEXROUTE_API_KEY",
+    "api_base_env": "NEXROUTE_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   }
 }
