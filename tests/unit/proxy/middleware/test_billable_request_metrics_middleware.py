@@ -132,6 +132,8 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/watsonx/ml/v1/deployments/files/text/generation", (BillableCategory.LLM, "/watsonx")),
         ("/nvidia_nim/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
         ("/nvidia_nim/v1/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
+        ("/vllm/v1/files/v1/infer", (BillableCategory.LLM, "/vllm")),
+        ("/gigachat/v1/files/v1/infer", (BillableCategory.LLM, "/gigachat")),
         ("/bedrock/model-invocation-job/model/claude/converse", (BillableCategory.LLM, "/bedrock")),
         (
             "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
@@ -368,7 +370,7 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock", "/nvidia_nim"})
+_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock", "/gigachat", "/nvidia_nim", "/vllm"})
 _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
     *(
         (prefix, None)

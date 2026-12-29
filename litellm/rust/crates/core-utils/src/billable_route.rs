@@ -152,9 +152,11 @@ const PREFIXES_THAT_FILL_IN_THE_ROOT: [&str; 4] =
 const BEDROCK: &str = "/bedrock";
 const BEDROCK_BATCH_JOB: &str = "model-invocation-job";
 const BEDROCK_BATCH_JOB_STOP: &str = "stop";
-/// The NVIDIA NIM pass-through takes a model group from the front of the path, whose name may hold
-/// any segment (`v1/files`), and forwards only what follows it, so nothing below it is read.
-const NVIDIA_NIM: &str = "/nvidia_nim";
+/// These pass-throughs relay to a router model group the path or body names, and a NIM, Azure, or
+/// Azure AI deployment behind it drops the group, whose name may hold any segment (`v1/files`),
+/// from the path before it forwards, so nothing below them is read. `/azure` relays only to Azure
+/// deployments, whose inference routes all end in a counted suffix.
+const PREFIXES_THAT_RELAY_A_MODEL_GROUP: [&str; 3] = ["/gigachat", "/nvidia_nim", "/vllm"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
 /// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
@@ -287,7 +289,7 @@ fn calls_a_bedrock_batch_job(below_prefix: &str) -> bool {
 
 fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
     match prefix {
-        NVIDIA_NIM => false,
+        _ if PREFIXES_THAT_RELAY_A_MODEL_GROUP.contains(&prefix) => false,
         BEDROCK => calls_a_bedrock_batch_job(below_prefix),
         _ => names_a_management_api(prefix, below_prefix),
     }
@@ -539,6 +541,14 @@ mod tests {
     #[case::nvidia_nim_model_group_named_like_a_versioned_batch_api(
         "/nvidia_nim/v1/batches/v1/infer",
         Some((Category::Llm, "/nvidia_nim"))
+    )]
+    #[case::vllm_body_model_group_named_like_a_versioned_file_api(
+        "/vllm/v1/files/v1/infer",
+        Some((Category::Llm, "/vllm"))
+    )]
+    #[case::gigachat_body_model_group_named_like_a_versioned_file_api(
+        "/gigachat/v1/files/v1/infer",
+        Some((Category::Llm, "/gigachat"))
     )]
     #[case::gemini_openai_compatible_file_upload("/gemini/v1beta/openai/files", None)]
     #[case::gemini_openai_compatible_batch_create("/gemini/v1beta/openai/batches", None)]
