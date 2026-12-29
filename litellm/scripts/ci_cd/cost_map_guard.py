@@ -272,8 +272,8 @@ def launch_failures(base: Snapshot, head: Snapshot, head_map: CostMap, merged: S
         return (covered,)
     return tuple(
         f"{key} is a new model that this pull request does not launch test; add {name} to models in "
-        f"{LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave neither "
-        "empty"
+        f"{LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason it "
+        "cannot run there, and leave neither empty"
         for key, entry in _entries(head_map).items()
         if key not in base_map
         and _needs_launch(entry)
