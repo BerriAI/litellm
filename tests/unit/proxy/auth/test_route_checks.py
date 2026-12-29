@@ -1,4 +1,5 @@
 import os
+import re
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
@@ -115,6 +116,42 @@ def test_daily_activity_routes_preserve_route_access_outcomes(
     existing_path: str, new_path: str, user_role: LitellmUserRoles
 ) -> None:
     assert _daily_activity_route_outcome(new_path, user_role) == _daily_activity_route_outcome(existing_path, user_role)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        LiteLLMRoutes.management_routes,
+        LiteLLMRoutes.passthrough_routes_wildcard,
+        LiteLLMRoutes.mcp_inference_routes,
+        LiteLLMRoutes.agent_inference_routes,
+    ],
+)
+def test_repeated_inference_paths_do_not_rescan_builtin_templates(group: LiteLLMRoutes) -> None:
+    path: Final = "/v1/audio/transcriptions"
+    expected: Final = RouteChecks.check_route_access(path, group.value)
+    with patch.object(re, "sub", wraps=re.sub) as substitutions:
+        assert RouteChecks.check_route_access(path, group.value) == expected
+    assert substitutions.call_count == 0
+
+
+def test_builtin_route_classification_tracks_template_changes() -> None:
+    path: Final = "/v1/chat/completions"
+    routes: Final = LiteLLMRoutes.mcp_inference_routes.value
+    assert not RouteChecks.check_route_access(path, routes)
+    routes.append("/v1/{kind}/completions")
+    try:
+        assert RouteChecks.check_route_access(path, routes)
+    finally:
+        routes.pop()
+    assert not RouteChecks.check_route_access(path, routes)
+
+
+def test_custom_route_lists_remain_independent_of_builtin_classification() -> None:
+    path: Final = "/v1/chat/completions"
+    assert not RouteChecks.check_route_access(path, LiteLLMRoutes.mcp_inference_routes.value)
+    assert RouteChecks.check_route_access(path, ["/v1/chat/*"])
+    assert not RouteChecks.check_route_access(path, ["/v1/audio/*"])
 
 
 def test_non_admin_config_update_route_rejected():
