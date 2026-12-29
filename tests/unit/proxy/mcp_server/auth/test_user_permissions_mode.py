@@ -1850,7 +1850,7 @@ async def test_a_listing_reads_again_after_a_swallowed_toolset_fault(world: Worl
 
 @pytest.mark.parametrize("together", [False, True], ids=["one-by-one", "together"])
 @pytest.mark.parametrize("toolset_id", ["deleted", "hollow"])
-@pytest.mark.parametrize(("holder", "expected"), [("key", ALL), ("team", frozenset())])
+@pytest.mark.parametrize(("holder", "expected"), [("key", frozenset()), ("team", frozenset())])
 @pytest.mark.parametrize("fresh", [False, True], ids=["cached", "fresh"])
 async def test_a_toolset_that_grants_nothing(
     world: World, holder: str, expected: frozenset[str], toolset_id: str, together: bool, fresh: bool
@@ -1859,3 +1859,12 @@ async def test_a_toolset_that_grants_nothing(
     auth: Final = _toolset_caller(world, holder, toolset_id, fresh=fresh)
 
     assert await _tools_of_every_server(auth, together) == [expected] * len(SERVERS)
+
+
+@pytest.mark.parametrize("toolset_id", ["deleted", "hollow"])
+async def test_a_user_grant_does_not_reopen_a_key_whose_toolsets_grant_nothing(world: World, toolset_id: str) -> None:
+    _toolsets({"hollow": {}})
+    world.user("alice", "servers", teams=["team"])
+    auth: Final = _toolset_caller(world, "key", toolset_id)
+
+    assert await _reach(auth) == frozenset()
