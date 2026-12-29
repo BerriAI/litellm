@@ -472,5 +472,19 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "genmagic": {
+    "base_url": "https://genmagic.co/api/v1",
+    "api_key_env": "GENMAGIC_API_KEY",
+    "api_base_env": "GENMAGIC_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/images/generations",
+      "/v1/audio/speech"
+    ]
   }
 }
