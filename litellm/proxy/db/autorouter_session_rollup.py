@@ -25,7 +25,7 @@ from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
@@ -571,7 +571,7 @@ async def _drain_session_partition(
 
 
 def _log_dropped_turns(stopped: _StoppedPartition, partition_size: int) -> None:
-    verbose_proxy_logger.error(
+    verbose_db_logger.error(
         "Spend tracking - auto-router session rollup flush failed for router %s; "
         "%s of %s turn writes stopped in this partition: %s",
         stopped.turns[0].router_name,

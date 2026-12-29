@@ -55,6 +55,7 @@ from litellm.constants import (
     AZURE_SPEECH_SUBSCRIPTION_KEY_HEADER,
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_bills_from_result,
@@ -1604,6 +1605,14 @@ async def anthropic_proxy_route(
     """
     [Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)
     """
+    if endpoint.split("/", 1)[0] == "claude-code":
+        from litellm.proxy.credential_endpoints.claude_code import relay_claude_code
+
+        return await relay_claude_code(endpoint, request, user_api_key_dict)
+    if "x-litellm-claude-connection-token" in request.headers and is_anthropic_oauth_key(
+        request.headers.get("authorization")
+    ):
+        raise HTTPException(400, "Invalid personal Claude Code route.")
     base_target_url = anthropic_pass_through_api_base()
     encoded_endpoint = httpx.URL(endpoint).path
 
@@ -2958,6 +2967,35 @@ def is_azure_ai_search_service_level_index_create(method: str, endpoint: str) ->
     return path == "indexes" or path.endswith("/indexes")
 
 
+def azure_ai_search_endpoint_on_index(endpoint: str, index_name: str) -> str:
+    segments: Final = endpoint.split("/")
+    index_position: Final = segments.index("indexes") + 1
+    return "/".join((*segments[:index_position], index_name, *segments[index_position + 1 :]))
+
+
+_AZURE_AI_SEARCH_INDEX_DEFINITION: Final = TypeAdapter(Mapping[str, object])
+
+
+async def name_azure_ai_search_index_definition(
+    request: Request, endpoint: str, virtual_index: str, vector_store_index: str
+) -> None:
+    if endpoint.strip("/") != f"indexes/{virtual_index}":
+        return
+    body: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(await read_request_body(request))
+    if isinstance(body.get("custom_body"), Mapping):
+        custom_body: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(body["custom_body"])
+        if custom_body.get("name") == virtual_index:
+            setattr(
+                request.state,
+                LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
+                {**custom_body, "name": vector_store_index},
+            )
+        return
+    if body.get("name") != virtual_index:
+        return
+    safe_set_request_parsed_body(request, {**body, "name": vector_store_index})
+
+
 async def _relay_upstream_bytes(upstream: AsyncGenerator[bytes, bytes]) -> AsyncGenerator[bytes, None]:
     try:
         async for chunk in upstream:
@@ -3295,7 +3333,11 @@ async def azure_proxy_route(
                         vector_store,
                         user_api_key_dict,
                         provider="azure_ai",
-                        build_request=partial(_azure_search_fallback_request, provider_config, endpoint),
+                        build_request=partial(
+                            _azure_search_fallback_request,
+                            provider_config,
+                            azure_ai_search_endpoint_on_index(endpoint, index_object.litellm_params.vector_store_index),
+                        ),
                     )
                 litellm_params = vector_store.get("litellm_params") or {}
                 auth_credentials = provider_config.get_auth_credentials(litellm_params=litellm_params)
@@ -3305,14 +3347,23 @@ async def azure_proxy_route(
                 base_target_url = _optional_str(litellm_params.get("api_base"))
                 if base_target_url is None:
                     raise Exception(f"API base not found for {part}")
-                return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+                await name_azure_ai_search_index_definition(
+                    request=request,
                     endpoint=endpoint,
+                    virtual_index=part,
+                    vector_store_index=index_object.litellm_params.vector_store_index,
+                )
+                return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+                    endpoint=azure_ai_search_endpoint_on_index(
+                        endpoint, index_object.litellm_params.vector_store_index
+                    ),
                     request=request,
                     fastapi_response=fastapi_response,
                     user_api_key_dict=user_api_key_dict,
                     base_target_url=base_target_url,
                     api_key=None,
                     custom_llm_provider=litellm.LlmProviders.AZURE_AI,
+                    is_streaming_request=False,
                     extra_headers=extra_headers,
                 )
 
@@ -3703,6 +3754,22 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     )
 
 
+def _caller_key_header_names() -> frozenset[str]:
+    return frozenset((_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names()))
+
+
+def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    key_headers: Final = _caller_key_header_names()
+    return {
+        name: REDACTED_HEADER_VALUE
+        if name.lower() in key_headers
+        or name.lower().startswith(PASS_THROUGH_HEADER_PREFIX)
+        or _is_authenticated_caller_secret(value, user_api_key_dict)
+        else value
+        for name, value in headers.items()
+    }
+
+
 async def caller_headers_without_litellm_secrets(
     request: Request, user_api_key_dict: UserAPIKeyAuth, never_forwarded: frozenset[str]
 ) -> Mapping[str, str]:
@@ -3710,9 +3777,7 @@ async def caller_headers_without_litellm_secrets(
     from litellm.proxy.proxy_server import general_settings_view
 
     incoming: Final = safe_get_request_headers(request)
-    dropped_by_name: Final = never_forwarded.union(
-        (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
-    )
+    dropped_by_name: Final = never_forwarded | _caller_key_header_names()
     caller_headers: Final = {
         name: value
         for name, value in incoming.items()
@@ -3739,6 +3804,9 @@ async def anthropic_route_auth_header() -> Mapping[str, str] | None:
 
 
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    route: Final = normalize_route_for_root_path(request.url.path) or request.url.path
+    if route.startswith("/anthropic/claude-code/"):
+        return is_anthropic_oauth_key(request.headers.get("authorization"))
     await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
     return getattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, False) is True
 
@@ -4712,14 +4780,12 @@ class BaseOpenAIPassThroughHandler:
         api_key: str | None,
         custom_llm_provider: litellm.LlmProviders,
         extra_headers: Mapping[str, str] | None = None,
+        is_streaming_request: bool | None = None,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
         await _enforce_batch_input_file_ownership(request, urlsplit(updated_url).path, user_api_key_dict)
 
-        ## check for streaming
-        is_streaming_request = False
-        if "stream" in str(updated_url):
-            is_streaming_request = True
+        relay_as_stream: Final = "stream" in str(updated_url) if is_streaming_request is None else is_streaming_request
 
         ## CREATE PASS-THROUGH
         endpoint_func: Final = create_pass_through_route(
@@ -4732,7 +4798,7 @@ class BaseOpenAIPassThroughHandler:
                 custom_llm_provider=custom_llm_provider,
                 extra_headers=extra_headers,
             ),
-            is_streaming_request=is_streaming_request,
+            is_streaming_request=relay_as_stream,
             custom_llm_provider=(
                 custom_llm_provider.value
                 if hasattr(custom_llm_provider, "value")

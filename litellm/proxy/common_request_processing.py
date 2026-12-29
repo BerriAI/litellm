@@ -98,7 +98,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
-from litellm.integrations.otel.runtime import phase_event
+from litellm.integrations.otel.runtime import phase_event, stamp_server_span_metadata
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     HiddenParamsAsyncIteratorWrapper,
     get_hidden_params_dict,
@@ -1441,7 +1441,9 @@ def resolve_counted_tool_fields(
     return resolved
 
 
-def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: dict[str, str]) -> ProxyException:
+def proxy_exception_from_http_exception(
+    exc: StarletteHTTPException, headers: dict[str, str], *, keep_status: bool = False
+) -> ProxyException:
     raw_detail: Final = attribute_of(exc, "detail", str(exc))
     message, structured_fields = serialize_http_exception_detail(raw_detail)
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
@@ -1454,7 +1456,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         code=error_status,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
-        keep_status=_message_beside_kind(raw_detail) is not None,
+        keep_status=keep_status or _message_beside_kind(raw_detail) is not None,
     )
 
 
@@ -1669,6 +1671,7 @@ def _local_rate_limit_fallback_target(
             model=served_model,
             route=get_request_route(request),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError:
         return None
@@ -3915,57 +3918,6 @@ class ProxyBaseLLMRequestProcessing:
             key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
         }
 
-    @staticmethod
-    async def build_litellm_proxy_success_headers_from_llm_response(
-        *,
-        response: object,
-        request_data: dict[str, object],
-        request: Request,
-        user_api_key_dict: UserAPIKeyAuth,
-        logging_obj: LiteLLMLoggingObj,
-        version: str | None,
-        proxy_logging_obj: ProxyLogging,
-    ) -> dict[str, str]:
-        """
-        Build LiteLLM proxy response headers for routes that call the LLM directly
-        (e.g. Google native :generateContent) instead of base_process_llm_request.
-        """
-        hidden_params: Final = get_hidden_params_dict(response)
-        model_id: Final = ProxyBaseLLMRequestProcessing._get_model_id_from_response(hidden_params, request_data)
-
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-        response_cost: Final = _response_cost_header_value(hidden_params)
-        fastest_response_batch_completion: Final = hidden_params.get("fastest_response_batch_completion", None)
-        additional_headers: Final = hidden_params.get("additional_headers", {}) or {}
-
-        custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
-            user_api_key_dict=user_api_key_dict,
-            call_id=logging_obj.litellm_call_id,
-            model_id=model_id,
-            cache_key=cache_key,
-            api_base=api_base,
-            version=version,
-            response_cost=response_cost,
-            model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-            fastest_response_batch_completion=fastest_response_batch_completion,
-            request_data=request_data,
-            hidden_params=hidden_params,
-            litellm_logging_obj=logging_obj,
-            **additional_headers,
-        )
-
-        callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-            data=request_data,
-            user_api_key_dict=user_api_key_dict,
-            response=response,
-            request_headers=dict(request.headers),
-        )
-        if callback_headers:
-            custom_headers.update(callback_headers)
-
-        return custom_headers
-
     async def common_processing_pre_call_logic(
         self,
         request: Request,
@@ -4985,6 +4937,10 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
             if streams or self._is_streaming_response(response):  # use generate_responses to stream responses
+                if self._is_streaming_response(response):  # pyright: ignore[reportUnknownArgumentType]  # response is the untyped router result
+                    stamp_server_span_metadata(
+                        self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    )
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -6022,7 +5978,11 @@ class ProxyBaseLLMRequestProcessing:
         - CustomStreamWrapper (chat completions) stores
           (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
-          _run_deferred_stream_guardrails. A chat stream bridged to the
+          _run_deferred_stream_guardrails. A TextCompletionStreamWrapper
+          replaying a cached /v1/completions stream converts the chunks of
+          the cached CustomStreamWrapper, which stores the same pair, and
+          gets the same closure, so a cached reply keeps those hooks. A chat
+          stream bridged to the
           Responses API that a client leaves before the wrapper finishes
           holds only its inner Responses stream's dispatch, which is logged
           as it is without those hooks, the way a plain chat stream the
@@ -6031,9 +5991,9 @@ class ProxyBaseLLMRequestProcessing:
           gets a closure that dispatches on the stored args shape, because the
           arming site cannot tell the producers apart: native iterators store
           a single ready-made logging coroutine to enqueue, while bridged
-          streams (LiteLLMCompletionStreamingIterator, TextCompletionStreamWrapper,
-          and the plain SSE generator AnthropicStreamWrapper returns for bridged
-          /v1/messages) share their inner CustomStreamWrapper's logging_obj and so store
+          streams (LiteLLMCompletionStreamingIterator, a TextCompletionStreamWrapper
+          over a live stream, and the plain SSE generator AnthropicStreamWrapper
+          returns for bridged /v1/messages) share their inner CustomStreamWrapper's logging_obj and so store
           (assembled_response, cache_hit); for those the closure only
           dispatches success logging, matching the route's pre-existing
           hook surface.
@@ -6047,10 +6007,13 @@ class ProxyBaseLLMRequestProcessing:
         """
         from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+        from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 
         unwrapped: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
-        if isinstance(unwrapped, CustomStreamWrapper):
+        if isinstance(unwrapped, CustomStreamWrapper) or (
+            isinstance(unwrapped, TextCompletionStreamWrapper) and unwrapped.replays_cached_stream
+        ):
             # Intentionally a live reference (not a copy) — mirrors
             # ProxyLogging.post_call_success_hook which also mutates
             # data["guardrail_to_apply"] during iteration.

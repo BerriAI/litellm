@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +35,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.proto.common.v1.common_pb2 import KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from websockets.sync.client import connect
+from websockets.sync.server import ServerConnection, serve
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -490,6 +492,123 @@ def test_key_metadata_disabled_callbacks_stops_the_global_langfuse_callback_for_
 
         names: Final = held(exported, lambda values: sorted(values) == [marker + "-control"], holding=5, seconds=30)
         assert sorted(names) == [marker + "-control"], names
+
+
+def _answer_responses_socket(connection: ServerConnection) -> None:
+    for frame in connection:
+        body: Final = object_value(json.loads(frame))
+        connection.send(
+            json.dumps(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_" + uuid.uuid4().hex,
+                        "object": "response",
+                        "created_at": 1,
+                        "model": body["model"],
+                        "status": "completed",
+                        "output": [],
+                        "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+                    },
+                }
+            )
+        )
+
+
+def _anthropic_message(_: Request) -> Reply:
+    return Reply(
+        body=json.dumps(
+            {
+                "id": "msg_" + uuid.uuid4().hex,
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 11, "output_tokens": 4},
+            }
+        ).encode()
+    )
+
+
+def _http_passthrough(candidate: Gateway, key: str) -> None:
+    response: Final = candidate.request(
+        "POST",
+        "/anthropic/v1/messages",
+        {"model": "claude-haiku-5-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        key=key,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _websocket_passthrough(candidate: Gateway, key: str) -> None:
+    url: Final = str(candidate.client.base_url).rstrip("/").replace("http://", "ws://")
+    with connect(
+        url + "/openai_passthrough/v1/responses", additional_headers={"Authorization": f"Bearer {key}"}
+    ) as connection:
+        connection.send(json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": "hi"}))
+        assert json.loads(connection.recv(timeout=20))["type"] == "response.completed"
+
+
+@pytest.mark.parametrize("call", (_http_passthrough, _websocket_passthrough))
+def test_key_metadata_disabled_callbacks_stops_the_global_langfuse_callback_on_passthrough_routes(
+    gateway: Gateway, tmp_path: Path, call: Callable[[Gateway, str], None]
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "passthroughdisabled" + uuid.uuid4().hex
+    disabled: Final = marker + "-disabled"
+    control: Final = marker + "-control"
+
+    def langfuse(request: Request) -> Reply:
+        if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
+            return _projects()
+        return Reply(body=b"", content_type="application/x-protobuf")
+
+    with (
+        wire_server(_anthropic_message) as http_provider,
+        serve(_answer_responses_socket, "127.0.0.1", 0) as socket_provider,
+        wire_server(langfuse) as destination,
+    ):
+        threading.Thread(target=socket_provider.serve_forever, daemon=True).start()
+        environment: Final = {
+            **_langfuse_environment(destination),
+            "ANTHROPIC_API_KEY": "synthetic",
+            "ANTHROPIC_API_BASE": http_provider.url,
+            "OPENAI_API_KEY": "synthetic",
+            "OPENAI_API_BASE": f"http://127.0.0.1:{socket_provider.socket.getsockname()[1]}",
+        }
+        config: Final = _langfuse_config(tmp_path, {"enable_openai_websocket_passthrough": True})
+        with (
+            owned_proxy(gateway, tmp_path, environment, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            call(candidate, scenario.key(key_alias=disabled, metadata={"litellm_disabled_callbacks": ["langfuse"]}))
+            call(candidate, scenario.key(key_alias=control))
+            received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+            def exported() -> frozenset[str]:
+                received.extend(destination.drain())
+                spans: Final = tuple(span.SerializeToString() for span in _spans(received))
+                return frozenset(
+                    alias for alias in (disabled, control) if any(alias.encode() in span for span in spans)
+                )
+
+            assert held(exported, lambda aliases: control in aliases, holding=5, seconds=30) == {control}
+            spend: Final = eventually(
+                lambda: candidate.rows(
+                    "SELECT metadata->>'user_api_key_alias' AS alias, spend, total_tokens FROM \"LiteLLM_SpendLogs\" "
+                    "WHERE metadata->>'user_api_key_alias' IN (%s, %s) ORDER BY alias",
+                    (disabled, control),
+                ),
+                lambda rows: len(rows) == 2,
+                seconds=70,
+            )
+            assert [row["alias"] for row in spend] == [control, disabled]
+            assert [row["total_tokens"] for row in spend] == [15, 15]
+            assert float(spend[0]["spend"]) == float(spend[1]["spend"]) > 0
 
 
 def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_headers_off_the_client(

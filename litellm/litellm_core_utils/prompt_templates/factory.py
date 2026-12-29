@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -865,38 +866,6 @@ def construct_format_tool_for_claude_prompt(name: object, description: object, p
     return constructed_prompt
 
 
-def construct_tool_use_system_prompt(
-    tools: Iterable[object],
-):  # from https://github.com/anthropics/anthropic-cookbook/blob/main/function_calling/function_calling.ipynb
-    tool_str_list: Final = []
-    for tool in tools:
-        tool_function = get_attribute_or_key(tool, "function")
-        tool_str = construct_format_tool_for_claude_prompt(
-            get_attribute_or_key(tool_function, "name"),
-            get_attribute_or_key(tool_function, "description", ""),
-            get_attribute_or_key(tool_function, "parameters", {}),
-        )
-        tool_str_list.append(tool_str)
-    tool_use_system_prompt: Final = (
-        "In this environment you have access to a set of tools you can use to answer the user's question.\n"
-        "\n"
-        "You may call them like this:\n"
-        "<function_calls>\n"
-        "<invoke>\n"
-        "<tool_name>$TOOL_NAME</tool_name>\n"
-        "<parameters>\n"
-        "<$PARAMETER_NAME>$PARAMETER_VALUE</$PARAMETER_NAME>\n"
-        "...\n"
-        "</parameters>\n"
-        "</invoke>\n"
-        "</function_calls>\n"
-        "\n"
-        "Here are the tools available:\n"
-        "<tools>\n" + "\n".join([tool_str for tool_str in tool_str_list]) + "\n</tools>"
-    )
-    return tool_use_system_prompt
-
-
 def convert_generic_image_chunk_to_openai_image_obj(
     image_chunk: GenericImageParsingChunk,
 ) -> str:
@@ -1242,33 +1211,6 @@ def convert_to_azure_openai_messages(
 
 
 # ------------------------------------------------------------------------------
-
-
-def infer_protocol_value(
-    value: object,
-) -> Literal[
-    "string_value",
-    "number_value",
-    "bool_value",
-    "struct_value",
-    "list_value",
-    "null_value",
-    "unknown",
-]:
-    if value is None:
-        return "null_value"
-    if isinstance(value, int) or isinstance(value, float):
-        return "number_value"
-    if isinstance(value, str):
-        return "string_value"
-    if isinstance(value, bool):
-        return "bool_value"
-    if isinstance(value, dict):
-        return "struct_value"
-    if isinstance(value, list):
-        return "list_value"
-
-    return "unknown"
 
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
@@ -1670,6 +1612,12 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def gemini_file_detail(part: Mapping[str, object]) -> str | None:
+    file: Final = {**part, **(as_str_mapping(part.get("file")) or {})}
+    detail: Final = file.get("resolution") or file.get("detail")
+    return detail if isinstance(detail, str) else None
+
+
 def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
     processing: Final = fields.get("processing")
     return processing.upper() if isinstance(processing, str) and processing else None
@@ -1754,11 +1702,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     if source is None:
         return None
     file_format: Final = _gemini_media_format(file)
-    file_detail: Final = file.get("resolution") or file.get("detail")
     return GeminiMediaSource(
         url=_gemini_inline_url(source, file_format) if source == file_data else source,
         format=file_format,
-        detail=file_detail if isinstance(file_detail, str) else None,
+        detail=gemini_file_detail(content),
         video_metadata=as_str_mapping(file.get("video_metadata")),
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
@@ -1784,6 +1731,7 @@ def _gemini_tool_media_part(
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import (
         encode_gemini_media_source,
+        size_gemini_image_part,
         vertex_supported_media_source,
     )
 
@@ -1840,8 +1788,13 @@ def _gemini_tool_media_part(
             or (inline_only and kept_source.url.startswith(("http://", "https://")))
             else kept_source
         )
-        part: Final = encode_gemini_media_source(
-            encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+        part: Final = size_gemini_image_part(
+            encode_gemini_media_source(
+                encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            ),
+            checked_source.detail,
+            model,
+            custom_llm_provider,
         )
         if vertex_nested and "file_data" in part and not part["file_data"].get("mime_type"):
             raise litellm.BadRequestError(
@@ -3022,6 +2975,26 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    if file is None or not isinstance(file_id, str) or not file_id:
+        return False
+    format: Final = file.get("format", get_format_from_file_id(file_id))
+    return _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -3051,11 +3024,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None
@@ -4543,21 +4512,6 @@ def anthropic_messages_pt(
     return [_with_known_tool_callers(message, server_tool_use_ids) for message in new_messages]
 
 
-def extract_between_tags(tag: str, string: str, strip: bool = False) -> list[str]:
-    ext_list = re.findall(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL)
-    if strip:
-        ext_list = list(_stripped(ext_list))
-    return ext_list
-
-
-def _stripped(values: Iterable[str]) -> Iterator[str]:
-    return (value.strip() for value in values)
-
-
-def contains_tag(tag: str, string: str) -> bool:
-    return bool(re.search(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL))
-
-
 def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
     """
     Compare the xml output to the json schema
@@ -4606,19 +4560,6 @@ def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
 
 
 ### GEMINI HELPER FUNCTIONS ###
-
-
-def get_system_prompt(messages):
-    system_prompt_indices: Final = []
-    system_prompt = ""
-    for idx, message in enumerate(messages):
-        if message["role"] == "system":
-            system_prompt += message["content"]
-            system_prompt_indices.append(idx)
-    if len(system_prompt_indices) > 0:
-        for idx in reversed(system_prompt_indices):
-            messages.pop(idx)
-    return system_prompt, messages
 
 
 from litellm.types.llms.cohere import (
@@ -6131,7 +6072,7 @@ def _thinking_follows_earlier_text(
     message followed by the message with the thinking, whose blocks keep
     ``text_offset`` to say they do not open the turn.
     """
-    thinking_blocks: Final = message.get("thinking_blocks")
+    thinking_blocks: Final = with_forwarded_text_offsets(message, message.get("thinking_blocks"))
     return (
         isinstance(thinking_blocks, (list, tuple))
         and any(

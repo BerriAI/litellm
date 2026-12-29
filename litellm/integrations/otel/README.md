@@ -409,9 +409,14 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible and stays on the span, where cardinality is free, unless the
-  operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
-  (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
+  metric-ineligible and belongs on spans, where cardinality is free. To put a
+  `spend_logs_metadata` key on the server span, list it as `spend_logs_metadata.<key>` in
+  `server_span_metadata_keys` (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`). It lands as
+  `litellm.spend_logs_metadata.<key>` once guardrails have set its final value. Routes
+  without the proxy's post-call step, such as pass-through, MCP and realtime, get it only
+  when they fail, and a request refused at auth or sent with `no-log` never gets it. The
+  only way onto metrics is a `requester_metadata.<key>` the operator lists in
+  `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
   label sets that carry listed values, each counted with the metric's other labels;
   later requests are recorded without the listed keys, so the setting adds at most 100

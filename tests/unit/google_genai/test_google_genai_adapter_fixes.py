@@ -3,6 +3,7 @@
 Test to verify the Google GenAI adapter fixes
 """
 import json
+from typing import Final
 import unittest
 from unittest.mock import patch
 
@@ -328,3 +329,28 @@ def test_extra_headers_not_present():
     # Verify metadata is still forwarded
     assert "metadata" in completion_kwargs
     assert completion_kwargs["metadata"]["user_id"] == "test-user"
+
+
+def test_inner_completion_call_gets_the_request_message_logging_and_no_log_settings() -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    parent_logging: Final = Logging(
+        model="gemini-fixture",
+        messages=[],
+        stream=False,
+        call_type="agenerate_content",
+        start_time=None,
+        litellm_call_id="parent-call",
+        function_id="fixture",
+        kwargs={"turn_off_message_logging": True},
+    )
+
+    completion_kwargs: Final = GenerateContentToCompletionHandler._prepare_completion_kwargs(
+        model="gemini-fixture",
+        contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+        extra_kwargs={"litellm_logging_obj": parent_logging, "no-log": True},
+    )
+
+    assert completion_kwargs.get("turn_off_message_logging") is True, completion_kwargs
+    assert completion_kwargs.get("no-log") is True, completion_kwargs
+    assert "litellm_logging_obj" not in completion_kwargs

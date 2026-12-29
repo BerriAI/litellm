@@ -1,6 +1,7 @@
 import { test, expect, type Page as PlaywrightPage } from "@playwright/test";
 import { ADMIN_STORAGE_PATH, E2E_TEAM_CRUD_ID } from "../../constants";
 import { Page } from "../../fixtures/pages";
+import { showModelsColumn } from "../../helpers/models";
 import { navigateToPage } from "../../helpers/navigation";
 import { readBack } from "../../helpers/roundTrip";
 import { masterKey } from "../../helpers/traffic";
@@ -45,6 +46,7 @@ test.describe("Delete team model", () => {
 
     const row = page.getByRole("row").filter({ hasText: modelName });
     await expect(row).toHaveCount(1, { timeout: 15_000 });
+    await showModelsColumn(page, "Team ID");
     await expect(row.getByText(E2E_TEAM_CRUD_ID)).toBeVisible({ timeout: 10_000 });
 
     await row.getByRole("button", { name: "Delete model" }).click();

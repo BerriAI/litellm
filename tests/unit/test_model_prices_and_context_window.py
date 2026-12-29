@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from datetime import date
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -16,7 +16,11 @@ import litellm
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
-from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    resolve_supported_reasoning_efforts,
+)
+from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
@@ -25,6 +29,7 @@ from litellm.proxy.common_utils.token_count_settings import resolve_token_count_
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
+    LlmProviders,
     PromptTokensDetailsWrapper,
     SearchFreeRequests,
     Usage,
@@ -88,6 +93,7 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fireworks_ai/rune", "decisions", ("/v1/systemone",)),
         ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
         ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
@@ -812,6 +818,73 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
     assert resolve_supported_reasoning_efforts(prices[row], deployment_is_mapped=True) == openai_efforts
 
 
+AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
+# TODO: drop each row once a live Azure deployment of its model shows the data zone row takes its global row's efforts
+AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
+    ("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex", "azure/eu/gpt-5.2-pro", "azure/us/gpt-5.2-pro")
+)
+# TODO: align these once the Codex catalog lists only the efforts Azure's Responses API takes. Aligning them today
+# lists minimal there, which that API refuses, while refusing minimal breaks chat requests Azure accepts
+AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION: Final = frozenset(
+    f"azure/{zone}/{model}" for zone, model in product(("eu", "us"), ("gpt-5.2", "gpt-5.4-mini", "gpt-5.4-nano"))
+)
+# TODO: align these once accepting none no longer makes LiteLLM refuse top_p on requests that set no effort, which
+# these rows answer 200 today
+AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION: Final = frozenset(
+    ("azure/eu/gpt-5.5-2026-04-23", "azure/us/gpt-5.5-2026-04-23")
+)
+AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN: Final = (
+    AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION
+)
+
+
+def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
+    parts: Final = name.split("/")
+    if len(parts) != 3 or parts[0] != "azure" or parts[1] not in AZURE_DATA_ZONES:
+        return None
+    global_row: Final = f"azure/{parts[2]}"
+    return global_row if global_row in prices and AzureOpenAIGPT5Config.is_model_gpt_5_model(name) else None
+
+
+def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, global_row)
+        for name in prices
+        if name not in AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN
+        and (global_row := _azure_data_zone_global_row(name, prices)) is not None
+    )
+
+
+def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_row_accepts(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = _azure_data_zone_pairs(prices)
+    assert pairs
+    refused: Final = tuple(
+        f"{zone} refuses {level}, which {twin} accepts"
+        for (zone, twin), level in product(pairs, REASONING_EFFORT_ADVERTISEMENT_ORDER)
+        if AzureOpenAIGPT5Config.refuses_reasoning_effort_level(zone, level)
+        and not AzureOpenAIGPT5Config.refuses_reasoning_effort_level(twin, level)
+    )
+    assert refused == ()
+
+
+def test_azure_data_zone_gpt_5_rows_default_to_the_same_reasoning_effort_as_their_global_row(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = _azure_data_zone_pairs(prices)
+    assert pairs
+    drifted: Final = tuple(
+        f"{zone} and {twin} disagree on whether an omitted reasoning_effort means none"
+        for zone, twin in pairs
+        if AzureOpenAIGPT5Config.effort_resolves_to_none(zone, None)
+        != AzureOpenAIGPT5Config.effort_resolves_to_none(twin, None)
+    )
+    assert drifted == ()
+
+
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
 @pytest.mark.parametrize("model", ["gemini/deep-research-preview-04-2026", "gemini/deep-research-max-preview-04-2026"])
 def test_gemini_deep_research_previews_accept_the_documented_input_window(prices: dict, model: str):
@@ -862,6 +935,19 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
         _ShutdownRow.model_validate(prices[snapshot]) for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
     assert snapshot_shutdowns == {_ShutdownRow.model_validate(prices[alias])}
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_gpt_4o_mini_realtime_preview_snapshot_retired_before_its_live_successor(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices["gpt-4o-mini-realtime-preview-2024-12-17"])
+    # openai-python d0aebdd (2026-12-16) announces 2026-05-07 for this snapshot, and
+    # https://developers.openai.com/api/docs/models/gpt-4o-mini-realtime-preview marks it Shut down (2026-12-27)
+    assert retired.deprecation_date == "2026-05-07"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "openai"
+    assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -2048,6 +2134,36 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def _bedrock_claude_fields_sent_to_aws(model: str) -> Mapping[str, object]:
+    optional_params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        reasoning_effort="max",
+        context_management={"edits": [{"type": "clear_tool_uses_20250919"}]},
+    )
+    config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders.BEDROCK)
+    assert config is not None
+    body: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "How many primes are below 60?"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    converse_fields: Final = body.get("additionalModelRequestFields")
+    fields: Final = converse_fields if isinstance(converse_fields, dict) else body
+    return MappingProxyType({key: fields.get(key) for key in ("thinking", "output_config", "context_management")})
+
+
+def test_india_sonnet_5_6_profile_sends_aws_its_reasoning_effort_and_context_management() -> None:
+    india: Final = _bedrock_claude_fields_sent_to_aws("in.anthropic.claude-sonnet-5-6")
+    us: Final = _bedrock_claude_fields_sent_to_aws("us.anthropic.claude-sonnet-5-6")
+
+    assert (india["thinking"], india["output_config"]) == (us["thinking"], us["output_config"])
+    assert india["output_config"] == {"effort": "max"}
+    assert india["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
 
 
 def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
