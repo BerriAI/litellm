@@ -180,4 +180,45 @@ describe("SwitchyardRouterForm", () => {
     expect(recentWindowInput).toHaveAttribute("aria-invalid", "true");
     await waitFor(() => expect(recentWindowInput).toHaveFocus());
   });
+
+  it("auto-opens Advanced settings and focuses the first invalid classifier number on client validation", async () => {
+    const user = userEvent.setup();
+    const initialWithClassifier = {
+      ...VALID_INITIAL,
+      config: {
+        ...VALID_INITIAL.config,
+        models: {
+          ...VALID_INITIAL.config.models,
+          judge: "gpt-4o-mini",
+        },
+        classifier: {
+          kind: "llm" as const,
+          base_threshold: 0.5,
+          max_output_tokens: 4096,
+        },
+      },
+    };
+
+    renderWithProviders(
+      <SwitchyardRouterForm accessToken="token" initial={initialWithClassifier} onSuccess={vi.fn()} />,
+    );
+
+    const advancedToggle = screen.getByText("Advanced settings");
+    await user.click(advancedToggle);
+
+    const capabilityThreshold = screen.getByLabelText("Capability threshold");
+    const maxOutputTokens = screen.getByLabelText("Maximum output tokens");
+    fireEvent.change(capabilityThreshold, { target: { value: "1.5" } });
+    fireEvent.change(maxOutputTokens, { target: { value: "0" } });
+
+    await user.click(advancedToggle);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText("Enter a number between 0 and 1.")).toBeVisible();
+    expect(screen.getByText("Enter a whole number greater than 0.")).toBeVisible();
+    expect(capabilityThreshold).toHaveAttribute("aria-invalid", "true");
+    expect(maxOutputTokens).toHaveAttribute("aria-invalid", "true");
+    await waitFor(() => expect(capabilityThreshold).toHaveFocus());
+    expect(apiPatch).not.toHaveBeenCalled();
+  });
 });
