@@ -4243,6 +4243,51 @@ async def test_apply_guardrail_chunk_retries_after_throttling_then_succeeds():
     assert output_texts == ["chunk-1", "chunk-2"]
 
 
+@pytest.mark.parametrize(
+    "policy",
+    ["denied topic policy (Standard tier) ", "content filter policy (Classic tier) ", ""],
+)
+@pytest.mark.asyncio
+async def test_apply_guardrail_text_units_per_second_throttle_retries_without_splitting(policy: str):
+    """The per-second text-unit quota error mentions text units but is a transient
+    throttle, so the same content must be retried whole instead of being split."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+    text = "first sentence of the message. second sentence of the message."
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    throttled = _throttling_httpx_response()
+    throttled.json.return_value = {
+        "message": f"Too many requests sent to ApplyGuardrail: On-demand ApplyGuardrail {policy}"
+        "text units per second limit exceeded."
+    }
+    throttled.text = json.dumps(throttled.json.return_value)
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch(
+            "litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as mock_sleep,
+    ):
+        mock_post.side_effect = [throttled, _passing_bedrock_httpx_response("scanned")]
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=[{"role": "user", "content": text}],
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert mock_post.await_count == 2
+    mock_sleep.assert_awaited_once()
+    assert [output.get("text") for output in result.get("outputs") or []] == ["scanned"]
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_chunking_logs_exactly_once_as_success():
     """A too-large 400 that is recovered by chunking must not leave behind a
