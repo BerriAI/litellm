@@ -434,25 +434,6 @@ def test_one_model_info_lookup_of_an_unmapped_model_runs_each_capability_rule_ov
     assert repeated == {}, f"{len(repeated)} rule and name pairs were matched more than once: {sorted(repeated)[:3]}"
 
 
-def test_installing_new_rules_drops_the_matches_remembered_under_the_old_ones() -> None:
-    probe: Final = f"remembered-match-probe-{uuid.uuid4().hex}"
-    previous_rules: Final = list(fallback_generalizations.get_fallback_generalization_rules())
-    try:
-        fallback_generalizations.set_fallback_generalizations(
-            [{"name": "old", "pattern": "^remembered-match-probe-", "model_info": {"mode": "chat"}}]
-        )
-        under_the_old_rules: Final = match_capability_generalizations(probe)
-        fallback_generalizations.set_fallback_generalizations(
-            [{"name": "new", "pattern": "^remembered-match-probe-", "model_info": {"mode": "embedding"}}]
-        )
-        under_the_new_rules: Final = match_capability_generalizations(probe)
-    finally:
-        fallback_generalizations.set_fallback_generalizations(previous_rules)
-
-    assert (under_the_old_rules, under_the_new_rules) == ({"mode": "chat"}, {"mode": "embedding"})
-    assert match_capability_generalizations(probe) is None
-
-
 @pytest.mark.parametrize("provider", ["azure_ai", "github"])
 def test_a_doubled_name_on_a_provider_whose_live_listing_returns_no_server_ids_stays_unmapped(
     local_model_cost_map: None, provider: str

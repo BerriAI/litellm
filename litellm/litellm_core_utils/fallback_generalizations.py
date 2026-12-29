@@ -210,6 +210,8 @@ class _FallbackGeneralizations:
     def match_fill_missing(self, model: str, provider: str) -> Mapping[str, object] | None:
         if not model or not provider:
             return None
+        if not any(provider in rule.fill_missing_for_providers for rule in self.fill_missing_rules):
+            return None
         matched = tuple(
             rule.model_info
             for rule in self._matching_capability_rules(model)
