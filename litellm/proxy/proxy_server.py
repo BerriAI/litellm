@@ -449,7 +449,7 @@ from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
-from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+from litellm.integrations.otel.runtime import background_job_span, stamp_server_span_metadata, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -5121,6 +5121,7 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
 
 
 _CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_NO_LOG_MODE: Final[TypeAdapter[Literal["skip", "redact"]]] = TypeAdapter(Literal["skip", "redact"])
 _REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
     {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
 )
@@ -7934,6 +7935,8 @@ class ProxyConfig:
                     setattr(litellm, key, value)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
+                elif key == "no_log_mode":
+                    litellm.no_log_mode = _NO_LOG_MODE.validate_python(value)
                 elif key == "suppress_startup_output":
                     continue
                 elif key == "model_fallbacks":
@@ -12464,6 +12467,7 @@ async def async_data_generator(
             # The iterator-wrap path fires deferred logging itself; fire it
             # here for the no-wrap fast path so non-callback deployments
             # still flush their post-stream logging.
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
 
         if raw_sse_buffer:

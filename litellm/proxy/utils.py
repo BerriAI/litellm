@@ -90,7 +90,7 @@ from litellm.cost.shared.model_resolution import (
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
-from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
+from litellm.integrations.otel.runtime import background_job_span, seed_request_identity, stamp_server_span_metadata
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     should_report_bug,
@@ -259,6 +259,7 @@ from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
     drop_token_ids,
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
 )
@@ -1592,7 +1593,7 @@ def _estimated_prompt_usage(
     (e.g. /v1/messages on a chat-completions provider) without filling optional_params."""
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
-    dispatched_input: Final = model_call_details.get("messages")
+    dispatched_input: Final = _unredacted_request_input(model_call_details, request_body)
     optional_params: Final = model_call_details.get("optional_params")
     dispatched_params: Final = object_mapping(optional_params) or {}
     dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
@@ -1613,6 +1614,15 @@ def _estimated_prompt_usage(
         tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
         tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
+
+
+def _unredacted_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
+    """The prompt to estimate. A ``no-log`` request that ``no_log_mode: redact`` logs has its logged messages
+    replaced by the failure handler, so its prompt is read from the logging object, which keeps the one it sent."""
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if is_redacted_no_log_call(request_body) and isinstance(logging_obj, Logging) and logging_obj.messages is not None:
+        return logging_obj.messages
+    return model_call_details.get("messages")
 
 
 def _dispatched_tool_param(
@@ -5893,9 +5903,11 @@ class ProxyLogging:
         3. /image/generation
         4. /files
         """
-        return await without_hidden_token_data(
+        guarded: Final = await without_hidden_token_data(
             response, self._post_call_success_response(data, response, user_api_key_dict)
         )
+        stamp_server_span_metadata(data)
+        return guarded
 
     async def _post_call_success_response(
         self,
@@ -6426,6 +6438,7 @@ class ProxyLogging:
                 if not ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, e):
                     ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
             return
 
@@ -6544,6 +6557,7 @@ class ProxyLogging:
             )
             raise
 
+        stamp_server_span_metadata(request_data)
         await ProxyLogging._log_finished_stream(
             request_data,
             partial(
@@ -6628,6 +6642,7 @@ class ProxyLogging:
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)
             raise
+        stamp_server_span_metadata(merged_request_data)
 
     async def _pipeline_gated_stream(
         self,
@@ -6841,7 +6856,7 @@ class ProxyLogging:
     @staticmethod
     async def _record_served_stream_output(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging):
+        if not isinstance(logging_obj, Logging) or is_redacted_no_log_call(request_data):
             return
         texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
         record_served_output_texts(logging_obj.model_call_details, texts)
