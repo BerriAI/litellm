@@ -4,6 +4,7 @@ import re
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from itertools import dropwhile, islice, takewhile
 from pathlib import Path
 from typing import Final
 
@@ -339,8 +340,9 @@ def test_a_login_rerun_keeps_an_entry_holding_a_static_key_and_says_how_to_chang
     assert tools.codex.read_text().startswith(codex_entry)
     assert tools.codex_servers()["jira"] == {"url": jira, "http_headers_helper": command}
     output: Final = capsys.readouterr().out
-    kept: Final = "since your entry holds a static key: github. Remove the entry, or rerun with --api-key, to change it"
-    assert output.count(kept) == 2, output
+    kept: Final = "since your entry holds a static key: github. Remove the entry, or rerun with --api-key"
+    assert output.count(f"{kept}, to change it") == 1, output
+    assert output.count(f"{kept} on Codex 0.149.0 or newer, to change it") == 1, output
     assert "refreshed" not in output
 
 
@@ -425,7 +427,30 @@ def test_an_entry_sending_its_own_authorization_is_kept_on_every_run_so_no_other
     output: Final = capsys.readouterr().out
     kept: Final = "since your entry sends an Authorization of its own: github. Remove the entry to change it"
     assert output.count(kept) == 2, output
-    assert "refreshed" not in output
+    assert "refreshed" not in output and "holds a static key" not in output
+
+
+@pytest.mark.parametrize("credential", ["login", "key"])
+def test_an_entry_running_the_helper_lite_writes_beside_its_own_authorization_is_kept_on_every_run(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], credential: str
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    helper: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
+    authorization: Final = {"Authorization": f"Bearer {ROTATED_KEY}"}
+    claude_entry: Final = {"type": "http", "url": url, "headersHelper": helper, "headers": authorization}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    codex_entry: Final = (
+        f'[mcp_servers.github]\nurl = "{url}"\nhttp_headers_helper = {json.dumps(helper)}\n'
+        f'http_headers = {{ Authorization = "Bearer {ROTATED_KEY}" }}\n'
+    )
+    tools.codex.write_text(codex_entry)
+
+    _run(tools, credential, "github")
+
+    assert tools.claude_servers() == {"github": claude_entry}
+    assert tools.codex.read_text() == codex_entry
+    assert capsys.readouterr().out.count("sends an Authorization of its own: github") == 2
 
 
 def test_an_entry_with_its_own_helper_and_a_static_key_is_named_once_for_its_helper(
@@ -443,7 +468,7 @@ def test_an_entry_with_its_own_helper_and_a_static_key_is_named_once_for_its_hel
 
     output: Final = capsys.readouterr().out
     assert output.count("runs its own headers helper: github") == 2
-    assert "static key" not in output
+    assert "static key" not in output and "Authorization of its own" not in output
 
 
 def test_a_rerun_never_removes_a_server_the_gateway_stopped_listing(tools: _Tools) -> None:
@@ -1361,6 +1386,7 @@ def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_dir
         ("codex-cli 0.147.0\n", {"base_url_explicit": False}, False),
         ("codex-cli 0.149.0\n", {"api_key": VIRTUAL_KEY}, True),
         ("codex-cli 0.148.0\n", {"api_key": VIRTUAL_KEY}, False),
+        ("codex-cli 0.148.9\n", {"api_key": VIRTUAL_KEY}, False),
         ("codex-cli 0.150.0-alpha.1\n", {"base_url_explicit": False}, False),
     ],
 )
@@ -1447,18 +1473,39 @@ def _login_codex_would_move_into_the_keychain() -> str | None:
     return codex_login_refusal(platform="darwin", opted_out=lambda: True)
 
 
+_CODEX_STATIC_KEY_ENTRY: Final = (
+    f'[mcp_servers.github]\nurl = "{GATEWAY}/github/mcp"\nhttp_headers = {{ {HEADER} = "Bearer {ROTATED_KEY}" }}\n'
+)
+
+
+def _codex_lines(output: str) -> tuple[str, ...]:
+    """The Codex skip notes, then the lines printed under the Codex settings file."""
+    lines: Final = output.splitlines()
+    under_codex: Final = dropwhile(lambda line: not line.startswith("Codex ("), lines)
+    report: Final = takewhile(lambda line: line.startswith("  "), islice(under_codex, 1, None))
+    return (*(line for line in lines if line.startswith("Codex: skipped")), *report)
+
+
 @pytest.mark.parametrize(
-    ("version", "codex_login"),
+    ("version", "codex_login", "codex_settings"),
     [
-        ("codex-cli 0.147.0\n", _login_readable),
-        ("codex-cli 0.148.0\n", _login_kept_in_a_keyring_codex_cannot_reach),
-        ("codex-cli 0.148.0\n", _login_codex_would_move_into_the_keychain),
-        ("codex-cli 0.149.0\n", _login_kept_in_a_keyring_codex_cannot_reach),
+        ("codex-cli 0.147.0\n", _login_readable, ""),
+        ("codex-cli 0.148.0\n", _login_kept_in_a_keyring_codex_cannot_reach, ""),
+        ("codex-cli 0.148.0\n", _login_codex_would_move_into_the_keychain, ""),
+        ("codex-cli 0.149.0\n", _login_kept_in_a_keyring_codex_cannot_reach, ""),
+        ("codex-cli 0.148.0\n", _login_readable, _CODEX_STATIC_KEY_ENTRY),
+        ("codex-cli 0.149.0\n", _login_readable, _CODEX_STATIC_KEY_ENTRY),
     ],
 )
-def test_a_codex_skip_note_offers_a_key_run_only_where_it_would_write_codex_or_with_the_codex_it_needs(
-    tools: _Tools, capsys: pytest.CaptureFixture[str], version: str, codex_login: Callable[[], str | None]
+def test_a_login_run_offers_codex_a_key_run_only_where_it_would_change_codex_or_with_the_codex_it_needs(
+    tools: _Tools,
+    capsys: pytest.CaptureFixture[str],
+    version: str,
+    codex_login: Callable[[], str | None],
+    codex_settings: str,
 ) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(codex_settings)
     configure_mcp_servers(
         _context(base_url_explicit=False),
         _logged_in(),
@@ -1467,7 +1514,8 @@ def test_a_codex_skip_note_offers_a_key_run_only_where_it_would_write_codex_or_w
         codex_version=lambda: version,
         codex_login=codex_login,
     )
-    notes: Final = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Codex: skipped")]
+    shown: Final = _codex_lines(capsys.readouterr().out)
+    after_login_run: Final = tools.codex.read_bytes()
 
     configure_mcp_servers(
         _context(api_key=VIRTUAL_KEY),
@@ -1477,9 +1525,9 @@ def test_a_codex_skip_note_offers_a_key_run_only_where_it_would_write_codex_or_w
         codex_login=codex_login,
     )
 
-    key_run_wrote_codex: Final = tools.codex.exists()
-    assert len(notes) == 1, notes
-    assert "--api-key" not in notes[0] or key_run_wrote_codex or "0.149.0" in notes[0], notes[0]
+    key_run_changed_codex: Final = tools.codex.read_bytes() != after_login_run
+    assert shown, "the login run said nothing about Codex"
+    assert all("--api-key" not in line or key_run_changed_codex or "0.149.0" in line for line in shown), shown
 
 
 @pytest.mark.parametrize(

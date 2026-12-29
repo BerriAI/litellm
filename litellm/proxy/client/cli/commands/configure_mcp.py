@@ -160,6 +160,7 @@ class _Plan:
     sync: McpSync
     stage: Callable[[], str]
     land: Callable[[str, Callable[[str, str], None]], None]
+    key_rerun: str
 
 
 def claude_mcp_path(environ: Mapping[str, str]) -> Path:
@@ -378,7 +379,7 @@ def _sync(
     """An entry is ours to refresh only while it points at the URL this run writes, runs no headers helper but the
     one `lite` writes, sends no `Authorization` of its own and holds no static key this run must keep, and then only
     its url and credential are. Every other entry, field and header stays the user's. The gateway takes a key header
-    as the caller's credential and passes an `Authorization` beside it on to the MCP server, so a key header never
+    as the caller's credential and can pass an `Authorization` beside it on to the MCP server, so a key header never
     joins an `Authorization` that may itself be a gateway key."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
     owner_of_url: Final = {_existing_url(entry): name for name, entry in owners.items()}
@@ -453,6 +454,7 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
         sync,
         partial(stage_claude_settings, path, merged),
         partial(_land_if_untouched, path, read, ClaudeSettingsError, partial(land_claude_settings, path)),
+        "rerun with --api-key",
     )
 
 
@@ -476,6 +478,7 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
         sync,
         partial(stage_codex_settings, path, updated),
         partial(_land_if_untouched, path, read, CodexSettingsError, partial(land_codex_settings, path)),
+        "rerun with --api-key on Codex 0.149.0 or newer",
     )
 
 
@@ -580,7 +583,7 @@ def _report(plan: _Plan) -> None:
     if plan.sync.kept_static:
         click.echo(
             f"  kept as it is, since your entry holds a static key: {', '.join(plan.sync.kept_static)}. "
-            "Remove the entry, or rerun with --api-key, to change it."
+            f"Remove the entry, or {plan.key_rerun}, to change it."
         )
     if plan.sync.kept_authorization:
         click.echo(
