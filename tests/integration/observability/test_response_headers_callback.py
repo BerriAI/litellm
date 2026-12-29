@@ -1,0 +1,84 @@
+import uuid
+from collections.abc import Iterator
+from typing import Final
+
+import httpx
+import pytest
+from integration._support.client import Gateway, gateway_from_environment
+from integration._support.hook_counts import STREAMING_SURFACES, provider, send, write_hook_count_config
+from integration._support.process import owned_proxy
+from integration._support.response_headers_probe import CASE_HEADER
+from integration._support.wire import wire_server
+
+pytestmark = pytest.mark.timeout(240)
+
+SUCCESSES: Final = tuple(
+    pytest.param(surface, stream, id=f"{surface}-{'stream' if stream else 'json'}")
+    for surface, stream in (
+        *((surface, stream) for surface in STREAMING_SURFACES for stream in (False, True)),
+        ("embedding", False),
+        ("speech", False),
+        ("transcription", False),
+        ("image_generation", False),
+    )
+)
+
+
+@pytest.fixture(scope="module")
+def headers_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    tmp_path: Final = tmp_path_factory.mktemp("response-headers-callback")
+    with wire_server(provider) as upstream, gateway_from_environment() as rig:
+        config: Final = write_hook_count_config(
+            tmp_path / "response-headers.yaml",
+            upstream.url,
+            {
+                "callbacks": [
+                    "integration._support.response_headers_probe.first",
+                    "integration._support.response_headers_probe.second",
+                ]
+            },
+        )
+        with owned_proxy(rig, tmp_path, {"STORE_MODEL_IN_DB": "False"}, config=config, workers=2) as proxy:
+            yield proxy
+
+
+def _call(proxy: Gateway, case: str, surface: str, outcome: str, stream: bool = False) -> httpx.Response:
+    return send(proxy, surface, outcome, str(uuid.uuid4()), stream=stream, extra_headers={CASE_HEADER: case})
+
+
+@pytest.mark.parametrize(("surface", "stream"), SUCCESSES)
+def test_an_integer_header_value_does_not_fail_a_call_the_provider_answered(
+    headers_proxy: Gateway, surface: str, stream: bool
+) -> None:
+    response: Final = _call(headers_proxy, "integer", surface, "success", stream)
+    assert response.status_code == 200, response.text
+    assert response.headers.get_list("x-callback-count") == ["5"]
+
+
+@pytest.mark.parametrize(("surface", "stream"), SUCCESSES)
+def test_a_success_carries_one_line_for_a_header_two_callbacks_spell_differently(
+    headers_proxy: Gateway, surface: str, stream: bool
+) -> None:
+    response: Final = _call(headers_proxy, "respelled", surface, "success", stream)
+    assert response.status_code == 200, response.text
+    assert response.headers.get_list("retry-after") == ["60"]
+
+
+@pytest.mark.parametrize("surface", ["chat", "embedding", "responses"])
+def test_an_error_carries_one_line_for_a_header_two_callbacks_spell_differently(
+    headers_proxy: Gateway, surface: str
+) -> None:
+    response: Final = _call(headers_proxy, "respelled", surface, "failure")
+    assert response.status_code == 400, response.text
+    assert response.headers.get_list("retry-after") == ["60"]
+
+
+@pytest.mark.parametrize(("surface", "stream"), SUCCESSES)
+def test_a_success_keeps_its_own_framing_when_a_callback_returns_unsafe_headers(
+    headers_proxy: Gateway, surface: str, stream: bool
+) -> None:
+    response: Final = _call(headers_proxy, "unsafe", surface, "success", stream)
+    assert response.status_code == 200, response.text
+    assert response.headers.get_list("x-trace-id") == ["kept"]
+    assert "1" not in response.headers.get_list("content-length")
+    assert "ALLOWALL" not in response.headers.get_list("x-frame-options")

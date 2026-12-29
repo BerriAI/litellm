@@ -6,12 +6,17 @@ into success (streaming and non-streaming) and failure responses.
 """
 
 import pytest
-from typing import Any, Dict, Optional
+from collections.abc import Callable, Mapping
+from typing import Any, Dict, Final, Optional
 from unittest.mock import patch
 
 
+import litellm
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import ProxyLogging
 
 
 class HeaderInjectorLogger(CustomLogger):
@@ -120,6 +125,72 @@ async def test_response_headers_hook_later_callback_overrides():
         )
 
         assert result == {"x-request-id": "second"}
+
+
+class _V2Headers(CustomLoggerV2):
+    """Merges its headers and records the headers earlier callbacks returned."""
+
+    def __init__(self, headers: Mapping[str, object]) -> None:
+        self.headers: Final = headers
+        self.seen: Final[list[dict[str, object]]] = []
+
+    @on(Hook.response_headers, reads={Field.response_headers}, writes={Field.response_headers})
+    async def response_headers(self, view: object, ctx: CallContext[object]) -> Patch:
+        self.seen.append(dict(view.response_headers))
+        return Patch().merge(Field.response_headers, self.headers)
+
+
+async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> Mapping[str, str]:
+    monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+    return await ProxyLogging(user_api_key_cache=DualCache()).post_call_response_headers_hook(
+        data={"model": "test-model"}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returned", "sent"),
+    [
+        pytest.param({"x-count": 5}, {"x-count": "5"}, id="int"),
+        pytest.param({"x-list": ["a", "b"]}, {"x-list": "['a', 'b']"}, id="list"),
+        pytest.param({"x-none": None}, {"x-none": "None"}, id="none"),
+        pytest.param({"x-latin": "caf\u00e9"}, {"x-latin": "caf\u00e9"}, id="latin-1"),
+        pytest.param({"x-split": "a\r\nset-cookie: b=1", "x-ok": "1"}, {"x-ok": "1"}, id="line-break-dropped"),
+        pytest.param({"x-cjk": "\u4e2d", "x-ok": "1"}, {"x-ok": "1"}, id="unencodable-dropped"),
+        pytest.param({5: "a", b"x-bytes": "b", "x-ok": "1"}, {"x-ok": "1"}, id="non-string-names-dropped"),
+        pytest.param(
+            {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-ok": "1"}, {"x-ok": "1"}, id="unsafe-names-dropped"
+        ),
+        pytest.param({"X-Once": "1", "x-once": "2"}, {"x-once": "2"}, id="one-callback-two-spellings"),
+    ],
+)
+async def test_response_headers_hook_returns_only_headers_a_response_can_send(
+    monkeypatch: pytest.MonkeyPatch, returned: dict[str, object], sent: dict[str, str]
+) -> None:
+    assert await _hook_result(monkeypatch, HeaderInjectorLogger(headers=returned)) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("middle", [HeaderInjectorLogger, _V2Headers], ids=["legacy", "v2"])
+async def test_response_headers_hook_later_callback_wins_across_spellings(
+    monkeypatch: pytest.MonkeyPatch, middle: Callable[[dict[str, str]], object]
+) -> None:
+    first: Final = HeaderInjectorLogger(headers={"Retry-After": "20"})
+    second: Final = middle({"retry-after": "60"})
+    third: Final = HeaderInjectorLogger(headers={"Retry-After": "10"})
+
+    assert await _hook_result(monkeypatch, first, second) == {"retry-after": "60"}
+    assert await _hook_result(monkeypatch, first, second, third) == {"retry-after": "10"}
+    assert await _hook_result(monkeypatch, second, first, second) == {"retry-after": "60"}
+
+
+@pytest.mark.asyncio
+async def test_response_headers_hook_shows_later_callbacks_the_headers_as_they_were_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader: Final = _V2Headers({})
+    _ = await _hook_result(monkeypatch, HeaderInjectorLogger(headers={"X-Count": 5}), reader)
+    assert reader.seen == [{"X-Count": 5}]
 
 
 @pytest.mark.asyncio
