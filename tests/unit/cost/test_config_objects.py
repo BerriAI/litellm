@@ -140,6 +140,22 @@ def test_a_realtime_key_reads_as_written_on_the_gemini_realtime_model_config() -
         pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_second": True}, id="price_written_as_flag"),
         pytest.param(
             AnthropicChatModelCostMapConfig,
+            {"computer_use_tool_type": 20250124},
+            id="computer_use_tool_type_written_as_a_number",
+        ),
+        pytest.param(
+            AnthropicChatModelCostMapConfig,
+            {"computer_use_tool_type": "computer_2025124"},
+            id="misspelled_computer_use_tool_type",
+        ),
+        pytest.param(AnthropicChatModelCostMapConfig, {"computer_use_tool_type": ""}, id="empty_computer_use_tool_type"),
+        pytest.param(
+            AnthropicChatModelCostMapConfig,
+            {"computer_use_tool_type": "bash_20250124"},
+            id="another_tools_version_as_computer_use_tool_type",
+        ),
+        pytest.param(
+            AnthropicChatModelCostMapConfig,
             {"cache_creation_input_token_cost_above_12hr": 6e-6},
             id="openai_price_on_anthropic",
         ),

@@ -54,6 +54,9 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return False
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return True
+
     def get_complete_url(
         self,
         api_base: str | None,

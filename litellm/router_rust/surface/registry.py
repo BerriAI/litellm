@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate, flat_batch_field
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -68,7 +69,11 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import (
+    FLAT_CACHE_RATE_KEYS,
+    SERVICE_TIER_COST_KEY_SUFFIXES,
+    is_threshold_variant_of_set_cache_rate,
+)
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -83,6 +88,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
+    inferred_provider,
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
@@ -159,11 +165,11 @@ from litellm.utils import (
     catalog_with_runtime_registrations,
     declares_foreign_provider,
     deployment_row_registered_alone,
-    get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_batch,
     model_cost_registration_key,
+    potential_model_names_in_lookup_order,
     pricing_with_overrides,
 )
 
@@ -184,6 +190,7 @@ _PTUMemo: TypeAlias = tuple[
 ]
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_RATE_TIERS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _BACKEND_NEUTRAL_PARAMS: Final = frozenset(
     {"tpm", "rpm", "max_parallel_requests", "input_cost_per_token", "output_cost_per_token"}
 )
@@ -193,12 +200,18 @@ _CLIP_RATE_FIELDS: Final = ("input_cost_per_audio_per_second", "input_cost_per_v
 _CACHE_PRICING_FIELDS: Final = (
     "cache_creation_input_token_cost",
     "cache_creation_input_token_cost_above_1hr",
-    "cache_creation_input_token_cost_above_200k_tokens",
     "cache_read_input_token_cost",
-    "cache_read_input_token_cost_above_200k_tokens",
+)
+_TOKEN_THRESHOLD_SUFFIX: Final = re.compile(r"_above_\d+k?_tokens$")
+_TIER_CACHE_RATE_FIELDS: Final = (
+    *FLAT_CACHE_RATE_KEYS,
+    "explicit_cache_read_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+    "cache_creation_input_token_cost_above_12hr",
 )
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
+_DISCOUNT_MULTIPLIER_MARKER: Final = "_discount_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -337,10 +350,17 @@ def _inherited_cache_pricing(
     if not missing_fields:
         return {}
     try:
-        backend_info: Final = _backend_model_info(host, backend_model, provider)
+        backend_info: Final[Mapping[str, object]] = _backend_model_info(host, backend_model, provider)
     except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
         return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
+    threshold_variants: Final = tuple(
+        field for field in backend_info if _TOKEN_THRESHOLD_SUFFIX.sub("", field) in missing_fields
+    )
+    return {
+        field: backend_info[field]
+        for field in (*missing_fields, *threshold_variants)
+        if backend_info.get(field) is not None and model_info.get(field) is None
+    }
 
 
 def _inherited_clip_rates(
@@ -403,21 +423,31 @@ def _inherited_off_peak_base_rates(
     return {
         field: copy.deepcopy(value)
         for field, value in backend_entry.items()
-        if model_info.get(field) is None and value is not None and field not in superseded
+        if model_info.get(field) is None
+        and value is not None
+        and field not in superseded
+        and not is_threshold_variant_of_set_cache_rate(field, model_info)
     }
 
 
 def _inherited_base_rates_for_service_tier_only(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
-    """The whole backend entry copied by an entry whose only prices are service-tier rates."""
-    declared_prices: Final = tuple(
+    """The whole backend entry copied by an entry whose only prices are service-tier rates, or that sets a discount
+    multiplier and no other price, since the discount scales rates the entry does not have."""
+    declared_fields: Final = tuple(
         field
         for field, value in model_info.items()
         if value is not None
         and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
     )
-    if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
+    sets_discount: Final = any(_DISCOUNT_MULTIPLIER_MARKER in field for field in declared_fields)
+    declared_prices: Final = (
+        tuple(field for field in declared_fields if not _is_price_multiplier(field))
+        if sets_discount
+        else declared_fields
+    )
+    if not declared_fields or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
     if backend_entry is None:
@@ -429,8 +459,40 @@ def _inherited_base_rates_for_service_tier_only(
     }
 
 
+def _is_price_multiplier(field: str) -> bool:
+    return _UPLIFT_MULTIPLIER_MARKER in field or _DISCOUNT_MULTIPLIER_MARKER in field
+
+
 def _is_token_rate(field: str) -> bool:
     return "token" in field and "cost" in field
+
+
+def _tiers_billing_set_cache_rates(entry: Mapping[str, object], declared: Mapping[str, object]) -> Mapping[str, object]:
+    set_cache_rates: Final = {
+        field: declared[field] for field in _TIER_CACHE_RATE_FIELDS if declared.get(field) is not None
+    }
+    inherited_tiers: Final = None if declared.get("tiered_pricing") is not None else entry.get("tiered_pricing")
+    if not set_cache_rates or inherited_tiers is None:
+        return {}
+    return {
+        "tiered_pricing": [{**tier, **set_cache_rates} for tier in _RATE_TIERS_ADAPTER.validate_python(inherited_tiers)]
+    }
+
+
+def _keeps_its_cost_map_long_context_write_rate(field: str, model_info: Mapping[str, object]) -> bool:
+    real_time: Final = field.removesuffix("_batches")
+    return (
+        field.startswith("cache_creation_")
+        and model_info.get(real_time) is None
+        and is_threshold_variant_of_set_cache_rate(real_time, model_info)
+    )
+
+
+def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backend_entry: Mapping[str, object]) -> bool:
+    if not (field.startswith("cache_") and field.endswith("_batches")):
+        return False
+    real_time: Final = field.removesuffix("_batches")
+    return rates.get(real_time) != backend_entry.get(real_time)
 
 
 def _inherited_unset_prices(
@@ -439,17 +501,19 @@ def _inherited_unset_prices(
     """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
     is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
     variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
-    never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
-    rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
+    never copied beside a token price and an entry that sets one inherits nothing. An uplift or discount multiplier
+    scales token rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
-    rate for its direction's other batch rates."""
+    rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
+    next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
+    from that price, except that a long-context batch cache write rate keeps its cost map rate."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
         if value is not None
         and is_server_derived_pricing_key(field)
         and field not in _TIME_WINDOW_PRICING_FIELDS
-        and _UPLIFT_MULTIPLIER_MARKER not in field
+        and not _is_price_multiplier(field)
     )
     if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
         return {}
@@ -475,6 +539,7 @@ def _inherited_unset_prices(
             for field, value in backend_entry.items()
             if (
                 _is_token_rate(field)
+                and not is_threshold_variant_of_set_cache_rate(field, model_info)
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
@@ -482,10 +547,23 @@ def _inherited_unset_prices(
         },
         model_info,
     )
+    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     return {
         field: copy.deepcopy(value)
         for field, value in resolved.items()
-        if value is not None and model_info.get(field) is None and field not in superseded
+        if value is not None
+        and model_info.get(field) is None
+        and field not in superseded
+        and not (
+            sets_flat_input
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and not _keeps_its_cost_map_long_context_write_rate(field, model_info)
+        )
+        and not (
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
+        )
     }
 
 
@@ -645,10 +723,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     }
     off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
     flat: Final = {**off_peak, **_inherited_unset_prices(host, off_peak, rates_model, provider)}
+    tier_cache: Final = {**flat, **_tiers_billing_set_cache_rates(flat, priced)}
     cached: Final = (
-        {**flat, **_inherited_cache_pricing(host, flat, rates_model, provider)}
-        if flat.get("input_cost_per_token") is not None
-        else flat
+        {**tier_cache, **_inherited_cache_pricing(host, tier_cache, rates_model, provider)}
+        if tier_cache.get("input_cost_per_token") is not None
+        else tier_cache
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
@@ -664,7 +743,12 @@ def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -
     )
     if isinstance(profile_info, ModelInfoLookupMiss):
         return {}
-    return bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
+    profile_pricing: Final = bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
+    return {
+        field: value
+        for field, value in profile_pricing.items()
+        if not is_threshold_variant_of_set_cache_rate(field, priced)
+    }
 
 
 def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
@@ -711,17 +795,7 @@ def _catalog_backend_keys(
     )
     if catalog_provider is None:
         return (*backend_keys, model)
-    potential_names: Final = get_potential_model_names(model, catalog_provider)
-    return (
-        *backend_keys,
-        model,
-        potential_names["split_model"],
-        potential_names["stripped_model_name"],
-        potential_names["combined_model_name"],
-        potential_names["combined_stripped_model_name"],
-        potential_names["provider_prefixed_model_name"],
-        potential_names["region_free_combined_model_name"],
-    )
+    return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
 
 
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
@@ -739,6 +813,18 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
     )
     if alone.get("litellm_provider") != row.get("litellm_provider"):
         model_cost_table.changed_in_place()
+
+
+_BEDROCK_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value})
+
+
+def _without_bedrock_native_output_flag(
+    shared_model_info: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    provider: Final = custom_llm_provider or inferred_provider(model)
+    if provider in _BEDROCK_PROVIDERS and "supports_native_structured_output" in shared_model_info:
+        return without(shared_model_info, "supports_native_structured_output")
+    return shared_model_info
 
 
 def register_deployment_in_model_cost(
@@ -778,7 +864,9 @@ def register_deployment_in_model_cost(
     shared_model_info: Final = _shared_backend_model_info_for_keys(
         catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=shared_backend_model_info(registered),
+        shared_model_info=_without_bedrock_native_output_flag(
+            shared_backend_model_info(registered), model, custom_llm_provider
+        ),
     )
     register_model(
         model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
@@ -1069,6 +1157,7 @@ class HostRegistry(HostModelInfo):
         self._zero_cost_cache: dict[str, bool] = {}  # mutable-ok: the auth checks write into it
         self._group_members_cache: dict[str, tuple[object, GroupMembers | None]] = {}  # mutable-ok: by model group
         self._group_counters_cache = {}
+        self._deployment_catalog_keys = {}
         # The routing cache usage reads come from; RustCore sets it to the one its Rust core writes.
         self._core_cache: DualCache = DualCache()
         # The tpm/rpm store usage reads come from; RustCore sets it to the one its Rust core writes.
@@ -1345,6 +1434,7 @@ class HostRegistry(HostModelInfo):
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
+        self._deployment_catalog_keys.clear()
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""

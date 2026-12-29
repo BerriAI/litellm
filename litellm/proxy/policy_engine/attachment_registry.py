@@ -18,6 +18,7 @@ from litellm.types.proxy.policy_engine import (
     PolicyAttachmentDBResponse,
     PolicyMatchContext,
 )
+from litellm.types.proxy.policy_engine.pipeline_types import VALID_PIPELINE_MODES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -54,6 +55,10 @@ def _attachment_sort_key(attachment: PolicyAttachment) -> tuple[int, int, int, i
     if attachment.priority is not None:
         return (0, attachment.priority, *specificity)
     return (1, 0, *specificity)
+
+
+def _every_hook(_policy_name: str) -> frozenset[str]:
+    return VALID_PIPELINE_MODES
 
 
 class AttachmentRegistry:
@@ -129,6 +134,7 @@ class AttachmentRegistry:
         self,
         context: PolicyMatchContext,
         policy_applies: Callable[[str], bool] | None = None,
+        policy_hooks: Callable[[str], frozenset[str]] | None = None,
     ) -> list[str]:
         """
         Get list of policy names attached to the given context.
@@ -136,16 +142,20 @@ class AttachmentRegistry:
         Args:
             context: The request context to match against
             policy_applies: Optional predicate; attachments whose policy does not apply are ignored
+            policy_hooks: Optional lookup of the hooks each policy runs on; without it every policy claims every hook
 
         Returns:
             List of policy names that are attached to matching scopes
         """
-        return [r["policy_name"] for r in self.get_attached_policies_with_reasons(context, policy_applies)]
+        return [
+            r["policy_name"] for r in self.get_attached_policies_with_reasons(context, policy_applies, policy_hooks)
+        ]
 
     def get_attached_policies_with_reasons(
         self,
         context: PolicyMatchContext,
         policy_applies: Callable[[str], bool] | None = None,
+        policy_hooks: Callable[[str], frozenset[str]] | None = None,
     ) -> list[PolicyAttachmentMatch]:
         """
         Get list of policy names and match reasons for the given context.
@@ -153,18 +163,26 @@ class AttachmentRegistry:
         Returns a list of dicts with 'policy_name' and 'matched_via' keys.
         The 'matched_via' describes which dimension caused the match.
         Attachments whose policy fails `policy_applies` are dropped before defaults are considered.
+        A default attachment is dropped only when a matching non-default attachment runs on one of its hooks.
         """
         from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 
+        hooks_of: Final = policy_hooks or _every_hook
         in_scope: Final = tuple(
             attachment
             for attachment in self._attachments
             if PolicyMatcher.scope_matches(scope=attachment.to_policy_scope(), context=context)
             and (policy_applies is None or policy_applies(attachment.policy))
         )
-        non_default: Final = tuple(attachment for attachment in in_scope if not attachment.default)
+        claimed_hooks: Final = frozenset[str]().union(
+            *(hooks_of(attachment.policy) for attachment in in_scope if not attachment.default)
+        )
         matching_attachments: Final = sorted(
-            non_default or tuple(attachment for attachment in in_scope if attachment.default),
+            (
+                attachment
+                for attachment in in_scope
+                if not attachment.default or hooks_of(attachment.policy).isdisjoint(claimed_hooks)
+            ),
             key=_attachment_sort_key,
         )
         broadest_attachment_by_policy: Final = MappingProxyType(
@@ -211,20 +229,6 @@ class AttachmentRegistry:
 
         return "+".join(reasons) if reasons else "scope:default"
 
-    def is_policy_attached(self, policy_name: str, context: PolicyMatchContext) -> bool:
-        """
-        Check if a specific policy is attached to the given context.
-
-        Args:
-            policy_name: Name of the policy to check
-            context: The request context to match against
-
-        Returns:
-            True if the policy is attached to a matching scope
-        """
-        attached: Final = self.get_attached_policies(context)
-        return policy_name in attached
-
     def get_all_attachments(self) -> list[PolicyAttachment]:
         """
         Get all loaded attachments.
@@ -242,18 +246,6 @@ class AttachmentRegistry:
             Tuple of config-defined PolicyAttachment objects
         """
         return self._config_attachments
-
-    def get_attachments_for_policy(self, policy_name: str) -> list[PolicyAttachment]:
-        """
-        Get all attachments for a specific policy.
-
-        Args:
-            policy_name: Name of the policy
-
-        Returns:
-            List of attachments for the policy
-        """
-        return [a for a in self._attachments if a.policy == policy_name]
 
     def is_initialized(self) -> bool:
         """
@@ -282,37 +274,6 @@ class AttachmentRegistry:
         self._attachments.append(attachment)
         self._initialized = True
         verbose_proxy_logger.debug("Added attachment for policy: %s", attachment.policy)
-
-    def remove_attachments_for_policy(self, policy_name: str) -> int:
-        """
-        Remove all attachments for a specific policy.
-
-        Args:
-            policy_name: Name of the policy
-
-        Returns:
-            Number of attachments removed
-        """
-        original_count: Final = len(self._attachments)
-        self._attachments = [a for a in self._attachments if a.policy != policy_name]
-        removed_count: Final = original_count - len(self._attachments)
-        if removed_count > 0:
-            verbose_proxy_logger.debug("Removed %s attachment(s) for policy: %s", removed_count, policy_name)
-        return removed_count
-
-    def remove_attachment_by_id(self, attachment_id: str) -> bool:
-        """
-        Remove an attachment by its ID (for DB-synced attachments).
-
-        Args:
-            attachment_id: The ID of the attachment to remove
-
-        Returns:
-            True if removed, False if not found
-        """
-        # Note: In-memory attachments don't have IDs, so this is primarily
-        # for consistency after DB operations
-        return False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Database CRUD Methods

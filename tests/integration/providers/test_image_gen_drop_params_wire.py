@@ -61,7 +61,7 @@ async def test_proxy_image_retry_attempts_are_owned_only_by_router(
                         "api_base": f"{wire.url}/v1",
                         "api_key": "synthetic-image-key",
                         "max_retries": sdk_retries,
-                        "timeout": 0.1,
+                        "timeout": 0.1 if outcome == "timeout" else 60,
                     },
                 }
             ],

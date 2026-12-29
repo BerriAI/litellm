@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     relayable_raised_headers,
 )
+from litellm.proxy.hooks.parallel_request_limiter_v3 import pass_parallel_slot_to_realtime_session
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -363,13 +364,20 @@ def _caller_auth_for_token(
 ) -> Mapping[str, object]:
     """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key."""
     if stored_key is None:
-        return user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN))
+        user_parallel: Final = user_api_key_dict.user_max_parallel_requests
+        return {
+            **user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN)),
+            **({} if user_parallel is None else {"user_max_parallel_requests": user_parallel}),
+        }
     stored: Final = _carried_fields(stored_key)
     return {name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value}
 
 
 def _carried_fields(key: UserAPIKeyAuth) -> Mapping[str, object]:
-    return key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN))
+    return {
+        **key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+        "user_max_parallel_requests": key.user_max_parallel_requests,
+    }
 
 
 def _is_usable(stored_key: UserAPIKeyAuth) -> bool:
@@ -393,7 +401,7 @@ async def _caller_auth_from_token(
         enforce_request_key_ip_allowlist(stored_key.allowed_ips, request)
         return UserAPIKeyAuth.model_validate(
             {
-                **stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+                **_carried_fields(stored_key),
                 **(caller_auth or {}),
                 "api_key": key,
             }
@@ -452,6 +460,7 @@ async def _start_realtime_billing_sideband(
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns realtime metering
     )
 
+    pass_parallel_slot_to_realtime_session()
     path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
     return await join_sideband(
         path,
@@ -924,13 +933,28 @@ async def create_realtime_transcription_session(
         with _invalid_request_body_answers_400():
             req: Final = RealtimeTranscriptionSessionRequest.model_validate(body)
 
-        model: Final[str] = req.resolved_model() or "gpt-realtime-whisper"
-        await can_key_call_resolved_model(
-            model=model,
-            valid_token=user_api_key_dict,
-            llm_model_list=llm_model_list,
-            llm_router=llm_router,
-        )
+        requested_model: Final = req.resolved_model()
+        model: Final[str] = requested_model or _DEFAULT_TRANSCRIPTION_MODEL
+        try:
+            await can_key_call_resolved_model(
+                model=model,
+                valid_token=user_api_key_dict,
+                llm_model_list=llm_model_list,
+                llm_router=llm_router,
+            )
+        except ProxyException as default_model_denied:
+            if requested_model:
+                raise
+            raise ProxyException(
+                message=(
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model "
+                    "at the top level of the request body. No model was read from this request, and the caller does not "
+                    f"have access to the default '{_DEFAULT_TRANSCRIPTION_MODEL}'."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            ) from default_model_denied
 
         transcription_session: Final = {k: v for k, v in body.items() if k != "model"}
         _set_transcription_model_on_session(session=transcription_session, model=model, create_if_missing=True)

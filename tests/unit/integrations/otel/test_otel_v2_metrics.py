@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
+from itertools import accumulate
 from typing import Final
 
 import pytest
@@ -33,6 +34,7 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
 from opentelemetry.sdk.metrics.export import DataPointT, InMemoryMetricReader  # noqa: E402
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 
 import litellm  # noqa: E402
 from litellm.constants import (  # noqa: E402
@@ -45,7 +47,9 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
 from litellm.integrations.otel.model.semconv import (  # noqa: E402
     PASSTHROUGH_OPERATION_KEY,
     GenAIOperation,
+    MetricBuckets,
 )
+from litellm.integrations.otel.plumbing.histograms import create_histogram  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 from litellm.integrations.otel.plumbing.metrics import (  # noqa: E402
     METRIC_METADATA_COMBINATION_LIMIT,
     METRIC_METADATA_VALUE_MAX_LENGTH,
@@ -190,6 +194,135 @@ def test_all_six_metrics_emitted_when_enabled():
     cost_points = metrics[TOKEN_COST]
     assert len(cost_points) == 1
     assert cost_points[0].sum == pytest.approx(RESPONSE_COST)
+
+
+@pytest.mark.parametrize(
+    ("metric", "boundaries"),
+    [
+        (OPERATION_DURATION, MetricBuckets.OPERATION_DURATION),
+        (TOKEN_USAGE, MetricBuckets.TOKEN_USAGE),
+        (TOKEN_COST, MetricBuckets.TOKEN_COST),
+        (TIME_TO_FIRST_TOKEN, MetricBuckets.TIME_TO_FIRST_TOKEN),
+        (TIME_PER_OUTPUT_TOKEN, MetricBuckets.TIME_PER_OUTPUT_TOKEN),
+        (RESPONSE_DURATION, MetricBuckets.RESPONSE_DURATION),
+    ],
+)
+def test_histogram_buckets_resolve_sub_second_values(metric: str, boundaries: tuple[float, ...]):
+    points: Final = _drive_success(InMemoryMetricReader())[metric]
+
+    assert {tuple(dp.explicit_bounds) for dp in points} == {boundaries}
+    assert min(boundaries) < 5, "the SDK default puts every value under 5 into one bucket"
+
+
+@pytest.mark.parametrize(
+    ("boundaries", "typical_values"),
+    [
+        (MetricBuckets.OPERATION_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
+        (MetricBuckets.TOKEN_USAGE, (12, 800, 20_000, 400_000)),
+        (MetricBuckets.TOKEN_COST, (0.00002, 0.003, 0.2, 4.0)),
+        (MetricBuckets.TIME_TO_FIRST_TOKEN, (0.03, 0.2, 0.9, 6.0, 12.0, 30.0, 60.0)),
+        (MetricBuckets.TIME_PER_OUTPUT_TOKEN, (0.02, 0.06, 0.25, 0.9)),
+        (MetricBuckets.RESPONSE_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
+    ],
+)
+def test_typical_values_each_land_in_their_own_bucket(boundaries: tuple[float, ...], typical_values: tuple[float, ...]):
+    reader: Final = InMemoryMetricReader()
+    histogram: Final = create_histogram(
+        MeterProvider(metric_readers=[reader]).get_meter("test"),
+        name="typical",
+        unit="1",
+        description="typical values",
+        boundaries=boundaries,
+    )
+    for value in typical_values:
+        histogram.record(value)
+
+    (point,) = _metrics_by_name(reader)["typical"]
+    assert [count for count in point.bucket_counts if count] == [1] * len(typical_values), (
+        "values an order of magnitude apart must not share a bucket"
+    )
+
+
+def _interpolated_quantile(quantile: float, bounds: tuple[float, ...], bucket_counts: tuple[int, ...]) -> float:
+    """The quantile a backend reads from bucket counts, assuming values spread evenly inside a bucket."""
+    rank: Final = quantile * sum(bucket_counts)
+    seen_before: Final = (0, *accumulate(bucket_counts))
+    for index, count in enumerate(bucket_counts):
+        if count and seen_before[index] + count >= rank:
+            lower: Final = bounds[index - 1] if index else 0.0
+            return lower + (bounds[index] - lower) * (rank - seen_before[index]) / count
+    return bounds[-1]
+
+
+@pytest.mark.parametrize(
+    ("prompt_sizes", "true_p95"),
+    [
+        ((*range(3000, 4020, 60), 4200, 4400, 4512), 4400),
+        ((*range(900, 1020, 7), 1100, 1150, 1200), 1150),
+        ((*range(50_000, 65_300, 900), 70_000, 75_000, 80_000), 75_000),
+        ((*range(200_000, 260_000, 3500), 280_000, 300_000, 320_000), 300_000),
+    ],
+)
+def test_token_p95_read_from_the_buckets_stays_within_twice_the_true_value(
+    prompt_sizes: tuple[int, ...], true_p95: int
+):
+    reader: Final = InMemoryMetricReader()
+    histogram: Final = create_histogram(
+        MeterProvider(metric_readers=[reader]).get_meter("test"),
+        name="tokens",
+        unit="{token}",
+        description="prompt sizes",
+        boundaries=MetricBuckets.TOKEN_USAGE,
+    )
+    for size in prompt_sizes:
+        histogram.record(size)
+
+    (point,) = _metrics_by_name(reader)["tokens"]
+    estimate: Final = _interpolated_quantile(0.95, tuple(point.explicit_bounds), tuple(point.bucket_counts))
+    assert true_p95 / 2 <= estimate <= true_p95 * 2, (
+        f"p95 read from the buckets is {estimate:.0f} for prompts whose p95 is {true_p95}"
+    )
+
+
+def test_operator_view_overrides_the_default_histogram_buckets():
+    operator_boundaries: Final = (1.0, 2.0)
+    reader: Final = InMemoryMetricReader()
+    logger: Final = OpenTelemetryV2(
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=True),
+        meter_provider=MeterProvider(
+            metric_readers=[reader],
+            views=[
+                View(
+                    instrument_name=OPERATION_DURATION,
+                    aggregation=ExplicitBucketHistogramAggregation(operator_boundaries),
+                )
+            ],
+        ),
+    )
+    kwargs, response_obj, start, end = _build_call()
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    (point,) = _metrics_by_name(reader)[OPERATION_DURATION]
+    assert tuple(point.explicit_bounds) == operator_boundaries
+
+
+class _MeterWithoutBucketAdvisory:
+    """``Meter.create_histogram`` as opentelemetry-api shipped it before 1.30.0."""
+
+    def create_histogram(self, name: str, unit: str = "", description: str = "") -> tuple[str, str, str]:
+        return (name, unit, description)
+
+
+def test_histogram_is_still_created_on_an_api_without_the_bucket_advisory():
+    histogram: Final = create_histogram(
+        _MeterWithoutBucketAdvisory(),  # pyright: ignore[reportArgumentType]  # stands in for a pre-1.30.0 Meter
+        name=OPERATION_DURATION,
+        unit="s",
+        description="GenAI operation duration",
+        boundaries=MetricBuckets.OPERATION_DURATION,
+    )
+
+    assert histogram == (OPERATION_DURATION, "s", "GenAI operation duration")
 
 
 @pytest.mark.parametrize("response_cost", [0, 0.0, 0.0123])
