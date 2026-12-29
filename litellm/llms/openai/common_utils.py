@@ -198,6 +198,11 @@ class CreatedOnSomeDeployments(Exception):
         self.__cause__ = _error_it_wraps(failure)
 
 
+class CreatedButNotRecorded(Exception):
+    def __init__(self) -> None:
+        super().__init__("The provider created it, but LiteLLM could not record or cancel it")
+
+
 def _request_it_sent(
     failure: httpx.TransportError | httpx.HTTPStatusError | openai.APIStatusError,
 ) -> httpx.Request | None:
@@ -247,7 +252,7 @@ def read_create_answer(read: Callable[[], _CreatedT]) -> _CreatedT:
 
 def create_may_already_exist(error: BaseException) -> bool:
     chain: Final = _cause_chain(error)
-    if any(isinstance(link, (CreatedOnSomeDeployments, CreatedButUnreadable)) for link in chain):
+    if any(isinstance(link, (CreatedOnSomeDeployments, CreatedButUnreadable, CreatedButNotRecorded)) for link in chain):
         return True
     wire_failures: Final = tuple(link for link in chain if isinstance(link, _WIRE_FAILURES))
     if wire_failures and _failed_on_a_read(wire_failures[-1]):

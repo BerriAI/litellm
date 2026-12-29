@@ -1,8 +1,7 @@
 import { test, expect, type Page as PlaywrightPage } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 import { Role, users } from "../../fixtures/users";
-import { Page } from "../../fixtures/pages";
-import { navigateToPage } from "../../helpers/navigation";
+import { openAddModel, openModelDetail } from "../../helpers/models";
 import { captureRequestBody, readBack } from "../../helpers/roundTrip";
 
 const FIVE_MINUTE_PER_MILLION = 3.75;
@@ -71,12 +70,7 @@ test.describe("Cache write cost tiers", () => {
     createdModelId = (await created.json()).model_info?.id;
     expect(createdModelId, "model id from /model/new").toBeTruthy();
 
-    await page.goto("/ui");
-    await page.getByText("Model Management").click();
-    const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
-    await expect(modelIdCell).toBeVisible({ timeout: 15_000 });
-    await modelIdCell.click();
-    await expect(page.getByText("Back to Models").first()).toBeVisible({ timeout: 10_000 });
+    await openModelDetail(page, { modelId: createdModelId!, modelName });
 
     await page.getByRole("button", { name: "Edit Settings" }).click();
     const oneHour = page.getByLabel(ONE_HOUR_LABEL);
@@ -110,8 +104,7 @@ test.describe("Cache write cost tiers", () => {
 
   test("Add Model sends both cache write tiers per token", async ({ page }) => {
     const publicName = `e2e-cache-tiers-add-${Date.now()}`;
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
     await selectProvider(page, "Anthropic");
 
     await page.getByRole("combobox", { name: "Select models" }).click();

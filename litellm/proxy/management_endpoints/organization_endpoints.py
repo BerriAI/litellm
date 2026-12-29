@@ -70,6 +70,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     reject_clearing_app_grants,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
+from litellm.proxy.management_helpers.team_secret_manager_settings import organization_without_team_secrets
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
@@ -77,6 +78,7 @@ from litellm.proxy.management_helpers.utils import (
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -894,7 +896,7 @@ async def update_organization(
 
         await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
 
-    return response
+    return organization_without_team_secrets(response)
 
 
 async def handle_update_object_permission(
@@ -1094,7 +1096,7 @@ async def update_organization_v2(
             include={"members": True, "teams": True, "litellm_budget_table": True},
         )
 
-    return response
+    return None if response is None else organization_without_team_secrets(response)
 
 
 @router.delete(
@@ -1169,7 +1171,7 @@ async def delete_organization(
             *(team_counter(team_id) for team_id in team_ids_in_deleted_orgs),
         ),
     )
-    return deleted_orgs
+    return [organization_without_team_secrets(organization) for organization in deleted_orgs]
 
 
 _LOCK_ORG_TEAMS_SQL: Final = (
@@ -1286,7 +1288,7 @@ async def list_organization(
                 # If org_id is provided, ensure user is a member of that org
                 if org_id not in membership_org_ids:
                     # User is not a member of the requested org, return empty list
-                    response = []
+                    response = ()
                 else:
                     where_conditions["organization_id"] = org_id
                     response = await _table(OrganizationRepository(prisma_client)).find_many(
@@ -1310,9 +1312,9 @@ async def list_organization(
                 )
         else:
             # User is not a member of any orgs
-            response = []
+            response = ()
 
-    return response
+    return [organization_without_team_secrets(organization) for organization in response]
 
 
 @router.get(
@@ -1359,7 +1361,7 @@ async def info_organization(
 
     response_pydantic_obj: Final = LiteLLM_OrganizationTableWithMembers.model_validate(response.model_dump())
 
-    return response_pydantic_obj
+    return organization_without_team_secrets(response_pydantic_obj)
 
 
 @router.post(
@@ -1502,17 +1504,23 @@ async def organization_member_add(
         )
 
         for member in members:
-            (
-                updated_user,
-                updated_organization_membership,
-            ) = await add_member_to_organization(
+            added = await add_member_to_organization(
                 member=member,
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
                 create_budget=create_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
+            if added is None:
+                user: str = f"User {member.user_id or member.user_email}" if isinstance(data.member, list) else "User"
+                raise ProxyException(
+                    message=f"{user} is already a member of this organization",
+                    type=ProxyErrorTypes.organization_member_already_in_organization,
+                    param="member",
+                    code=status.HTTP_400_BAD_REQUEST,
+                )
 
+            updated_user, updated_organization_membership = added
             updated_users.append(updated_user)
             updated_organization_memberships.append(updated_organization_membership)
 
@@ -1838,9 +1846,9 @@ async def add_member_to_organization(
     prisma_client: PrismaClient,
     create_budget: Callable[[], Awaitable[str]] | None = None,
     may_match_email: bool = False,
-) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
+) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
-    Add a member to an organization
+    Add a member to an organization, or return None when they are already in it
 
     - Checks if member.user_id or member.user_email is in LiteLLM_UserTable
     - If not found, create a new user in LiteLLM_UserTable
@@ -1893,7 +1901,7 @@ async def add_member_to_organization(
                 }
             )
             if existing_membership is not None:
-                raise ValueError("User is already a member of this organization")
+                return None
         budget_id: Final = await create_budget() if create_budget is not None else None
 
         ## If user does not exist, create a new user
@@ -1917,14 +1925,19 @@ async def add_member_to_organization(
             )
 
         # Add user to organization
-        _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
-            data={
-                "organization_id": organization_id,
-                "user_id": user_object.user_id,
-                "user_role": member.role,
-                **({"budget_id": budget_id} if budget_id is not None else {}),
-            }
-        )
+        try:
+            _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
+                data={
+                    "organization_id": organization_id,
+                    "user_id": user_object.user_id,
+                    "user_role": member.role,
+                    **({"budget_id": budget_id} if budget_id is not None else {}),
+                }
+            )
+        except Exception as e:
+            if is_unique_violation(e):
+                return None
+            raise
         organization_membership: Final = LiteLLM_OrganizationMembershipTable.model_validate(
             _organization_membership.model_dump()
         )

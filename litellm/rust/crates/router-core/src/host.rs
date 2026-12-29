@@ -16,7 +16,7 @@ use crate::{
     cache::RouterCache,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
-    fallback::Fallbacks,
+    fallback::{FallbackTarget, Fallbacks},
     mock::MockFailure,
     outcome::OutcomeCallbacks,
     precall::PreCallFacts,
@@ -139,6 +139,7 @@ pub struct RouterRequest {
     pub fallbacks: Option<Option<Fallbacks>>,
     pub context_window_fallbacks: Option<Option<Fallbacks>>,
     pub content_policy_fallbacks: Option<Option<Fallbacks>>,
+    pub provider_prefixed: BTreeMap<String, String>,
     /// A per-request `max_fallbacks`, which replaces the router's.
     pub max_fallbacks: Option<u32>,
     /// A per-request `cooldown_time`: the call's own params carry it, so it cools a failed
@@ -326,6 +327,10 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The deployments a weighted failover after this attempt never picks.
+    pub failover_excluded: Arc<[String]>,
+    /// The targets the fallback chain tried on the way here, this attempt's own included.
+    pub attempted_targets: Vec<FallbackTarget>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -501,6 +506,12 @@ pub enum RouterEvent {
         #[serde(serialize_with = "seconds")]
         cooldown: Duration,
     },
+    PodCooldownSet {
+        deployment_id: String,
+        pod: String,
+        #[serde(serialize_with = "seconds")]
+        cooldown: Duration,
+    },
     Retry {
         model_group: String,
         retry: u32,
@@ -623,7 +634,8 @@ pub enum RouterEvent {
     /// `async_function_with_fallbacks_common_utils`' order path, with no outcome message: what the
     /// chain's last hop raised when `last_hop`, else its own error (a context window error, a
     /// refusal with its own status raised while picking when no tier reached a deployment and the
-    /// last one had none to try, or a chain no hop of which ran). Weighted failover raising what it does not catch
+    /// last one had none to try, a deployment's own answer when the last tier had none to try and
+    /// none cooling down, or a chain no hop of which ran). Weighted failover raising what it does not catch
     /// (`_maybe_run_weighted_failover`) ends the level the same way.
     OrderChainFailed {
         level: u32,
@@ -926,6 +938,14 @@ mod tests {
     #[case::cooldown_set(
         RouterEvent::CooldownSet { deployment_id: "openai".to_owned(), cooldown: Duration::from_secs(30) },
         json!({"event": "CooldownSet", "deployment_id": "openai", "cooldown": 30.0})
+    )]
+    #[case::pod_cooldown_set(
+        RouterEvent::PodCooldownSet {
+            deployment_id: "vllm".to_owned(),
+            pod: "kubernetes_pod:vllm:8000:10.0.0.3".to_owned(),
+            cooldown: Duration::from_secs(5),
+        },
+        json!({"event": "PodCooldownSet", "deployment_id": "vllm", "pod": "kubernetes_pod:vllm:8000:10.0.0.3", "cooldown": 5.0})
     )]
     #[case::retry(
         RouterEvent::Retry { model_group: "gpt-4o".to_owned(), retry: 1, delay: Duration::ZERO },

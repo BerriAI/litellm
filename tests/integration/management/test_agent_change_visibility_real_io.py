@@ -24,6 +24,7 @@ from litellm.proxy.utils import PrismaClient
 from litellm.repositories.database import Database
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _STATES: Final = ("plain", "disabled", "managed", "managed_disabled", "managed_blocked", "absent")
 _GRANTS: Final = ("none", "agent", "other", "group")
@@ -46,7 +47,7 @@ def database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("DATABASE_URL", _migrated_database)
     monkeypatch.delenv("DIRECT_URL", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
+    switch_change_requests(monkeypatch, True)
     return _migrated_database
 
 
@@ -113,7 +114,9 @@ def _key(team: str, grant: str, agent: str) -> UserAPIKeyAuth:
 async def test_a_hidden_agent_answers_as_one_that_does_not_exist(
     database: str, monkeypatch: pytest.MonkeyPatch, default_deny: bool
 ) -> None:
-    monkeypatch.setattr(proxy_server, "general_settings", {"agent_access_default_deny": default_deny})
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"agent_access_default_deny": default_deny, "enable_change_requests": True}
+    )
     combos: Final = tuple(
         (state, team_grant, key_grant, f"agent-{uuid4().hex}", f"team-{uuid4().hex}")
         for state, team_grant, key_grant in product(_STATES, _GRANTS, _KEY_GRANTS)

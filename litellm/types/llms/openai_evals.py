@@ -236,28 +236,6 @@ class DataSourceInlineConfig(TypedDict, total=False):
 RunDataSourceConfig = DataSourceDatasetConfig | DataSourceSampleSetConfig | DataSourceInlineConfig
 
 
-class CompletionConfig(TypedDict, total=False):
-    """Configuration for model completions in a run"""
-
-    model: Required[str]
-    """Model to use for completions"""
-
-    temperature: float | None
-    """Sampling temperature (0-2)"""
-
-    max_tokens: int | None
-    """Maximum tokens to generate"""
-
-    top_p: float | None
-    """Nucleus sampling parameter"""
-
-    frequency_penalty: float | None
-    """Frequency penalty (-2.0 to 2.0)"""
-
-    presence_penalty: float | None
-    """Presence penalty (-2.0 to 2.0)"""
-
-
 class CreateRunRequest(TypedDict, total=False):
     """Request parameters for creating a run"""
 

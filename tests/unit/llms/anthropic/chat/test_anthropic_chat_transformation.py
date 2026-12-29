@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -29,6 +29,11 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
+)
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -1687,28 +1692,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-def test_tool_reference_expansion():
-    """Test that tool_reference blocks are expanded correctly"""
-    config = AnthropicConfig()
-
-    deferred_tools = [
-        {
-            "type": "function",
-            "function": {"name": "get_weather", "description": "Get weather"},
-        }
-    ]
-
-    content = [
-        {"type": "text", "text": "I'll search for tools"},
-        {"type": "tool_reference", "tool_name": "get_weather"},
-    ]
-
-    expanded = config._expand_tool_references(content, deferred_tools)
-
-    assert len(expanded) == 2
-    assert expanded[0]["type"] == "text"
-    assert expanded[1]["type"] == "function"
-    assert expanded[1]["function"]["name"] == "get_weather"
 
 
 def test_defer_loading_preserved_in_transformation():
@@ -2456,6 +2439,621 @@ def test_anthropic_chat_drops_only_a_non_object_output_format_and_only_under_dro
     )
 
     assert result.get("output_format") == (output_format if forwarded else None)
+
+
+@pytest.mark.parametrize(
+    ("output_config", "sent"),
+    [
+        pytest.param({"effort": "low"}, None, id="effort_dropped"),
+        pytest.param(
+            {"effort": "low", "format": _OBJECT_OUTPUT_FORMAT}, {"format": _OBJECT_OUTPUT_FORMAT}, id="format_kept"
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_drops_an_effort_the_model_lacks(
+    output_config: dict[str, object], sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("output_config", "sent"),
+    [
+        pytest.param({"effort": "xhigh"}, None, id="effort_dropped"),
+        pytest.param(
+            {"effort": "xhigh", "format": _OBJECT_OUTPUT_FORMAT}, {"format": _OBJECT_OUTPUT_FORMAT}, id="format_kept"
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_drops_an_effort_level_the_model_lacks(
+    output_config: dict[str, object], sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params", "effort", "sent"),
+    [
+        pytest.param(False, {"drop_params": True}, "high", {"effort": "high"}, id="call_drop_params_keeps_effort"),
+        pytest.param(True, {}, "high", None, id="global_drop_params_drops_effort"),
+        pytest.param(True, {}, "xhigh", None, id="global_drop_params_drops_level"),
+    ],
+)
+def test_anthropic_chat_request_drop_params_on_an_unmapped_model_name(
+    global_drop_params: bool,
+    litellm_params: dict[str, object],
+    effort: str,
+    sent: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-4-6-prod",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+def _claude_model_with_xhigh() -> str:
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+
+def test_anthropic_chat_request_call_drop_params_keeps_the_level_error_on_an_unmapped_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="effort='xhigh' is not supported"):
+        AnthropicConfig().transform_request(
+            model="claude-sonnet-4-6-prod",
+            messages=[{"role": "user", "content": "Hello"}],
+            optional_params={"output_config": {"effort": "xhigh"}},
+            litellm_params={"drop_params": True},
+            headers={},
+        )
+
+
+@pytest.mark.parametrize(
+    ("base_model", "output_config", "sent"),
+    [
+        pytest.param("claude-haiku-4-5", {"effort": "low"}, None, id="effort_dropped"),
+        pytest.param("claude-sonnet-4-6", {"effort": "low"}, {"effort": "low"}, id="effort_kept"),
+        pytest.param("claude-house-alias", {"effort": "low"}, {"effort": "low"}, id="unmapped_base_model_ignored"),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"effort": "xhigh", "format": _OBJECT_OUTPUT_FORMAT},
+            {"format": _OBJECT_OUTPUT_FORMAT},
+            id="level_dropped",
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_reads_the_deployment_base_model(
+    base_model: str,
+    output_config: dict[str, object],
+    sent: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True, "base_model": base_model},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+def test_anthropic_chat_request_drop_params_keeps_a_level_the_deployment_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params={"drop_params": True, "base_model": _claude_model_with_xhigh()},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("base_model", "effort", "sent"),
+    [
+        pytest.param("claude-sonnet-4-6", "high", {"effort": "high"}, id="effort_kept"),
+        pytest.param("claude-haiku-4-5", "low", None, id="effort_dropped"),
+    ],
+)
+def test_anthropic_chat_request_global_drop_params_reads_the_deployment_base_model(
+    base_model: str, effort: str, sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "sent"),
+    [
+        pytest.param(
+            {"drop_params": True, "base_model": "claude-sonnet-4-6"}, {"effort": "low"}, id="base_model_decides"
+        ),
+        pytest.param({"drop_params": True}, None, id="registered_entry_decides"),
+    ],
+)
+def test_anthropic_chat_request_drop_params_on_a_registered_model_name_prefers_the_deployment_base_model(
+    litellm_params: dict[str, object], sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "claude-house-opus",
+        {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "litellm_provider": "anthropic", "mode": "chat"},
+    )
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-opus",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+def test_anthropic_chat_request_without_drop_params_allows_a_level_the_deployment_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params={"base_model": _claude_model_with_xhigh()},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
+def test_anthropic_chat_request_without_drop_params_rejects_a_level_the_deployment_base_model_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="effort='xhigh' is not supported"):
+        AnthropicConfig().transform_request(
+            model="house-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            optional_params={"output_config": {"effort": "xhigh"}},
+            litellm_params={"base_model": "claude-sonnet-4-6"},
+            headers={},
+        )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "effort"),
+    [
+        pytest.param({"drop_params": True, "base_model": "claude-haiku-4-5"}, "low", id="drop_params"),
+        pytest.param({"base_model": "claude-sonnet-4-6"}, "xhigh", id="no_drop_params"),
+    ],
+)
+def test_anthropic_chat_request_on_a_mapped_model_name_ignores_the_deployment_base_model(
+    litellm_params: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=_claude_model_with_xhigh(),
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
+
+
+def _install_cost_map_with(rows: Mapping[str, object]) -> None:
+    document: Final = GetModelCostMap.load_local_model_cost_map()
+    xhigh_row: Final = next(
+        row
+        for name, row in document.items()
+        if name.startswith("claude-") and isinstance(row, dict) and row.get("supports_xhigh_reasoning_effort") is True
+    )
+    installed: Final = {**document, **{name: {**xhigh_row, **overrides} for name, overrides in rows.items()}}
+    assert isinstance(install_model_cost_map(json.dumps(installed).encode()), ModelCostMapReloaded)
+
+
+@pytest.mark.parametrize(
+    ("config", "catalog_key", "provider"),
+    [
+        pytest.param(AnthropicConfig(), "claude-remote-opus", "anthropic", id="anthropic"),
+        pytest.param(AzureAnthropicConfig(), "azure_ai/claude-remote-opus", "azure_ai", id="azure_ai_provider_key"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("litellm_params", "effort"),
+    [
+        pytest.param({"drop_params": True, "base_model": "claude-haiku-4-5"}, "low", id="drop_params"),
+        pytest.param({"base_model": "claude-sonnet-4-6"}, "xhigh", id="no_drop_params"),
+    ],
+)
+def test_anthropic_chat_request_on_a_model_the_loaded_cost_map_lists_ignores_the_deployment_base_model(
+    config: AnthropicConfig,
+    catalog_key: str,
+    provider: str,
+    litellm_params: dict[str, object],
+    effort: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    _install_cost_map_with({catalog_key: {"litellm_provider": provider}})
+
+    result: Final = config.transform_request(
+        model="claude-remote-opus",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
+
+
+_PRICES_ONLY_ROW: Final = {
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "litellm_provider": "anthropic",
+    "mode": "chat",
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "row"),
+    [
+        pytest.param(
+            "claude-house-flagged",
+            {**_PRICES_ONLY_ROW, "supports_output_config": True, "supports_xhigh_reasoning_effort": True},
+            id="own_row_flags",
+        ),
+        pytest.param("claude-qa-5", _PRICES_ONLY_ROW, id="built_in_name_rule"),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"base_model": "claude-sonnet-4-6"}, id="no_drop_params"),
+        pytest.param({"drop_params": True, "base_model": "claude-sonnet-4-6"}, id="drop_params"),
+    ],
+)
+def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_narrower_base_model(
+    model: str, row: dict[str, object], litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model({model: row})
+
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("registrations", "litellm_params"),
+    [
+        pytest.param(
+            {"claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6"},
+            id="registered_bare_name",
+        ),
+        pytest.param(
+            {"anthropic/claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6"},
+            id="registered_provider_name",
+        ),
+        pytest.param(
+            {},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": False}},
+            id="deployment_model_info",
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_drops_an_effort_the_name_disables_despite_a_capable_base_model(
+    registrations: dict[str, dict[str, object]], litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(registrations)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-noeffort",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") is None
+
+
+@pytest.mark.parametrize(
+    ("model", "registrations"),
+    [
+        pytest.param("claude-house-4-6", {"claude-house-4-6": _PRICES_ONLY_ROW}, id="adaptive_name_rule"),
+        pytest.param(
+            "claude-house-adaptive",
+            {"anthropic/claude-house-adaptive": {**_PRICES_ONLY_ROW, "supports_adaptive_thinking": True}},
+            id="deployment_model_info_row",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"base_model": "claude-opus-4-5"}, id="no_drop_params"),
+        pytest.param({"drop_params": True, "base_model": "claude-opus-4-5"}, id="drop_params"),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_on_an_adaptive_name_over_an_older_base_model(
+    model: str,
+    registrations: dict[str, dict[str, object]],
+    litellm_params: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(registrations)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
+@pytest.mark.parametrize(
+    ("model_info", "effort"),
+    [
+        pytest.param({"supports_output_config": True}, "low", id="output_config"),
+        pytest.param({"supports_output_config": True, "supports_xhigh_reasoning_effort": True}, "xhigh", id="xhigh"),
+    ],
+)
+def test_anthropic_chat_request_drop_params_keeps_an_effort_the_deployment_model_info_enables(
+    model_info: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-enabled",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params={"drop_params": True, "base_model": "claude-sonnet-4-6", "model_info": model_info},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"model_info": {"supports_xhigh_reasoning_effort": False}}, id="no_drop_params"),
+        pytest.param(
+            {"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"
+        ),
+    ],
+)
+def test_anthropic_chat_request_on_a_shipped_name_keeps_a_level_its_call_model_info_disables(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=_claude_model_with_xhigh(),
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AmazonAnthropicClaudeConfig(), "anthropic.claude-house-enabled", id="bedrock_invoke"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-house-enabled", id="vertex_ai"),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"model_info": {"supports_output_config": True}}, id="flag_only"),
+        pytest.param(
+            {"base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": True}},
+            id="flag_and_capable_base_model",
+        ),
+    ],
+)
+def test_provider_request_keeps_an_effort_the_deployment_model_info_enables(
+    config: AnthropicConfig, model: str, litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "low"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "low"}
+
+
+def test_anthropic_chat_request_global_drop_params_still_drops_effort_on_a_shipped_name_a_deployment_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"model_info": {"supports_output_config": True}},
+        headers={},
+    )
+
+    assert result.get("output_config") is None
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AmazonAnthropicClaudeConfig(), "anthropic.claude-haiku-4-5-20251001-v1:0", id="bedrock_invoke"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-haiku-4-5@20251001", id="vertex_ai"),
+    ],
+)
+def test_provider_request_still_strips_effort_on_a_shipped_name_a_deployment_claims(
+    config: AnthropicConfig, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "low"}},
+        litellm_params={"model_info": {"supports_output_config": True}},
+        headers={},
+    )
+
+    assert "output_config" not in result
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param(
+            {"model_info": {"supports_output_config": True, "supports_adaptive_thinking": True}}, id="no_drop_params"
+        ),
+        pytest.param(
+            {"drop_params": True, "model_info": {"supports_output_config": True, "supports_adaptive_thinking": True}},
+            id="drop_params",
+        ),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_a_custom_deployment_declares_adaptive(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-declared-adaptive",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param(
+            {"base_model": "claude-opus-4-5", "model_info": {"supports_adaptive_thinking": True}}, id="no_drop_params"
+        ),
+        pytest.param(
+            {"drop_params": True, "base_model": "claude-opus-4-5", "model_info": {"supports_adaptive_thinking": True}},
+            id="drop_params",
+        ),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_a_deployment_declares_adaptive_over_an_older_base_model(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-declared-adaptive-only",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
+def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = VertexAIAnthropicConfig().transform_request(
+        model="claude-house-noeffort",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": False}},
+        headers={},
+    )
+
+    assert "output_config" not in result
 
 
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():
@@ -7295,7 +7893,9 @@ _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
 )
 
 
-def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+def _system_sent_upstream(
+    module_path: str, class_name: str, billing_text: str, texts_ahead: Sequence[str] = ()
+) -> list[str]:
     """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
     import importlib
 
@@ -7303,21 +7903,22 @@ def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) 
 
     config: Final = getattr(importlib.import_module(module_path), class_name)()
     billing_block: Final = {"type": "text", "text": billing_text}
+    system_blocks: Final = [
+        *({"type": "text", "text": text} for text in texts_ahead),
+        billing_block,
+        {"type": "text", "text": "real system prompt"},
+    ]
     if hasattr(config, "translate_system_message"):
         return [
             block["text"]
-            for block in config.translate_system_message(
-                messages=[
-                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
-                ]
-            )
+            for block in config.translate_system_message(messages=[{"role": "system", "content": system_blocks}])
         ]
     request: Final = config.transform_anthropic_messages_request(
         model="claude-sonnet-4-5",
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 16,
-            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+            "system": system_blocks,
         },
         litellm_params=GenericLiteLLMParams(),
         headers={},
@@ -7345,6 +7946,45 @@ def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name
 def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
     """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "billing_text"),
+    (
+        *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
+        *(
+            (*host, billing_text)
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
+        ),
+    ),
+)
+def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
+    """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
+    assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
+        "be terse",
+        billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_keeps_claude_codes_billing_block_out_of_the_cached_prefix_after_other_system_text(
+    module_path, class_name
+):
+    """A hook or gateway can put its own text ahead of Claude Code's block, whose cch differs per conversation."""
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"], texts_ahead=("be terse",)) == [
+        "be terse",
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_drops_every_billing_block_ahead_of_the_real_system_prompt(module_path, class_name):
+    assert _system_sent_upstream(
+        module_path, class_name, "x-anthropic-billing-header: private", texts_ahead=(BILLING_HEADER_BLOCK["text"],)
+    ) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
@@ -14364,3 +15004,108 @@ def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thi
     assistant_blocks: Final = result["messages"][1]["content"]
     thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
     assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]
+
+
+_THINKING_BEFORE_TEXT: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-1"}
+_THINKING_AFTER_TEXT: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-2"}
+_REDACTED_AFTER_TEXT: Final = {"type": "redacted_thinking", "data": "redacted-after-the-plan"}
+_INVENTORY_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_linz",
+    "name": "get_inventory",
+    "input": {"warehouse": "Linz"},
+}
+
+
+@pytest.mark.parametrize(
+    "written, expected_offsets",
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "I will check Linz first. "},
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, 25],
+            id="thinking-text-thinking-text",
+        ),
+        pytest.param(
+            (
+                {"type": "text", "text": "Let me plan. "},
+                _REDACTED_AFTER_TEXT,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [13, 13],
+            id="text-then-two-blocks",
+        ),
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, None],
+            id="no-thinking-after-text",
+        ),
+    ],
+)
+def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...], expected_offsets: list[int | None]
+) -> None:
+    text, _, thinking_blocks, _, tool_calls, _, _, _ = AnthropicConfig().extract_response_content(
+        {"content": copy.deepcopy(list(written))}
+    )
+    assistant: Final = {
+        "role": "assistant",
+        "content": text,
+        "thinking_blocks": thinking_blocks,
+        "tool_calls": tool_calls,
+    }
+    history: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        json.loads(json.dumps(assistant)),
+        {"role": "tool", "tool_call_id": "toolu_linz", "content": "42 units"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
+    assert replayed[1]["content"] == list(written)
+
+
+def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [
+                {"type": "text", "text": "Here you go."},
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"},
+                {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": answer},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        raw_response=httpx.Response(200, headers={}),
+        model_response=ModelResponse(),
+        json_mode=True,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Which city?", responses_api_request={}, chat_completion_response=response
+    ).output
+
+    assert response.choices[0].message.thinking_blocks == [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"}
+    ]
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == answer

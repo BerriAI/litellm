@@ -21,6 +21,8 @@ from litellm.constants import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
+    TOOL_RESULT_MEDIA_BOUNDARY,
+    TOOL_RESULT_MEDIA_PLACEHOLDER,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -34,15 +36,11 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
-from litellm.llms.anthropic.messages.adapters.transformation import (
-    AnthropicAdapter,
-    LiteLLMAnthropicMessagesAdapter,
-    create_tool_name_mapping,
-    truncate_tool_name,
-)
+from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter, LiteLLMAnthropicMessagesAdapter, truncate_tool_name
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
+from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -1360,6 +1358,23 @@ def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(mo
     }
 
 
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+@pytest.mark.parametrize("blank_tail", ["\n", "\n\n", "\n   ", "\n\t\n "])
+def test_chat_translation_sends_no_blank_block_after_a_kept_billing_header_line(model: str, blank_tail: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}{blank_tail}",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {"role": "system", "content": f"{billing}{blank_tail}"}
+
+
 @pytest.mark.parametrize(
     "system",
     [
@@ -1551,7 +1566,9 @@ def _claude_code_user_id(session_id: str) -> str:
 CLAUDE_CODE_USER_ID: Final = _claude_code_user_id("session-abc")
 
 
-def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_provider: str | None) -> dict[str, Any]:
+def _translate_with_metadata(
+    model: str, metadata: dict[str, str], custom_llm_provider: str | None, api_base: str | None = None
+) -> dict[str, Any]:
     openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         anthropic_message_request={
             "model": model,
@@ -1560,6 +1577,7 @@ def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_pr
             "messages": [{"role": "user", "content": "hi"}],
         },
         custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
     )
     return cast(dict[str, Any], openai_request)
 
@@ -1634,6 +1652,8 @@ def test_translate_anthropic_to_openai_sets_prompt_cache_key_for_vertex_maas_mod
         ("vertex_ai/openai/mg-endpoint-lit8592", "vertex_ai"),
         ("anthropic/claude-sonnet-4-5", "anthropic"),
         ("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", "bedrock"),
+        ("groq/openai/gpt-oss-120b", "groq"),
+        ("groq/qwen/qwen3.8-27b", "groq"),
         ("no-such-model-lit5875", "no-such-provider-lit5875"),
     ],
 )
@@ -1645,11 +1665,85 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
     assert "prompt_cache_key" not in openai_request
 
 
+@pytest.mark.parametrize(
+    "thinking, deployment_model_info",
+    [({"type": "enabled", "budget_tokens": 1024}, None), (None, {"mode": "responses"})],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_when_groq_is_reached_through_responses(
+    thinking: dict[str, object] | None, deployment_model_info: dict[str, object] | None
+):
+    request: dict[str, object] = {
+        "model": "openai/gpt-oss-120b",
+        "max_tokens": 100,
+        "metadata": {"user_id": CLAUDE_CODE_USER_ID},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if thinking is not None:
+        request["thinking"] = thinking
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request=cast(Any, request),
+        custom_llm_provider="openai",
+        api_base="https://api.groq.com/openai/v1",
+        deployment_model_info=deployment_model_info,
+    )
+    assert openai_request.get("prompt_cache_key") == "session-abc"
+
+
+@pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_with_groq_set_in_env(
+    monkeypatch: pytest.MonkeyPatch, env_var: str
+):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv(env_var, "https://api.groq.com/openai/v1")
+    openai_request = _translate_with_metadata("openai/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, "openai")
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litellm_proxy():
     assert "prompt_cache_key" in litellm.get_supported_openai_params(model="xai", custom_llm_provider="litellm_proxy")
     openai_request = _translate_with_metadata("litellm_proxy/xai", {"user_id": CLAUDE_CODE_USER_ID}, "litellm_proxy")
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in openai_request
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai", "aiohttp_openai"])
+@pytest.mark.parametrize(
+    "api_base",
+    ["https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"],
+)
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_at_hosts_that_reject_it(
+    custom_llm_provider: str, api_base: str
+):
+    assert "prompt_cache_key" in litellm.get_supported_openai_params(
+        model="gpt-oss-120b", custom_llm_provider=custom_llm_provider
+    )
+    openai_request = _translate_with_metadata(
+        f"{custom_llm_provider}/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
+    )
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.openai.com/v1",
+        "https://eu.api.openai.com/v1",
+        "https://openrouter.ai/api/v1",
+        "https://my-resource.openai.azure.com/openai/v1",
+        "https://gateway.example.com/v1",
+    ],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_for_openai_shape_at_other_hosts(
+    custom_llm_provider: str, api_base: str
+):
+    openai_request = _translate_with_metadata(
+        f"{custom_llm_provider}/gpt-5.6-luna", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
+    )
+    assert openai_request["prompt_cache_key"] == "session-abc"
 
 
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_without_provider():
@@ -3170,7 +3264,8 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
     except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
 
     The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
-    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse. The Responses bridge is off, as
+    on the sync path, because an unprefixed id that lists ``/v1/responses`` would otherwise bridge there."""
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.utils import get_optional_params
@@ -3202,7 +3297,12 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
             for key in ("reasoning_effort", "thinking", "output_config", "tools")
             if key in openai_request
         }
-        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        optional_params: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="bedrock",
+            _litellm_responses_api_bridge_allowed=False,
+            **request_kwargs,
+        )
         _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
         return additional_request_params
 
@@ -3900,29 +4000,8 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-def test_create_tool_name_mapping_no_long_names():
-    """Mapping should be empty when no names need truncation."""
-    tools = [
-        {"name": "get_weather"},
-        {"name": "search_web"},
-    ]
-    mapping = create_tool_name_mapping(tools)
-    assert mapping == {}
 
 
-def test_create_tool_name_mapping_with_long_names():
-    """Mapping should contain entries for truncated names."""
-    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    tools = [
-        {"name": "short_name"},
-        {"name": long_name},
-    ]
-    mapping = create_tool_name_mapping(tools)
-
-    assert len(mapping) == 1
-    truncated = truncate_tool_name(long_name)
-    assert truncated in mapping
-    assert mapping[truncated] == long_name
 
 
 def test_translate_anthropic_tools_with_long_names():
@@ -5407,23 +5486,54 @@ def _base64_pdf_block():
     }
 
 
-def test_tool_result_single_document_kept_as_pdf_data_url():
-    adapter = LiteLLMAnthropicMessagesAdapter()
-    translated = adapter.translate_anthropic_messages_to_openai(
-        messages=[
+def test_tool_result_pdf_document_reaches_openai_compatible_providers_as_file_part():
+    request_messages: Final = _run_chat_completions_pipeline(
+        [
             _anthropic_tool_use_turn("toolu_01"),
             _anthropic_tool_result_turn({"toolu_01": [_base64_pdf_block()]}),
         ]
     )
 
-    tool_messages = [m for m in translated if m.get("role") == "tool"]
-    assert len(tool_messages) == 1
-    assert tool_messages[0]["content"] == [
+    assert request_messages[1:] == [
+        {"role": "tool", "tool_call_id": "toolu_01", "content": TOOL_RESULT_MEDIA_PLACEHOLDER},
         {
-            "type": "image_url",
-            "image_url": {"url": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}"},
-        }
+            "role": "user",
+            "content": [
+                {"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY},
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "document.pdf",
+                        "file_data": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}",
+                    },
+                },
+            ],
+        },
     ]
+
+
+def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
+    text_b64: Final = base64.b64encode(b"PELICAN-42 lives in notes.txt").decode()
+    translated: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            _anthropic_tool_use_turn("toolu_01"),
+            _anthropic_tool_result_turn(
+                {
+                    "toolu_01": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                    ]
+                }
+            ),
+        ]
+    )
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="gpt-5.4-mini", messages=translated, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["assistant", "tool"]
+    assert text_b64 in json.dumps(request["messages"][1]["content"])
 
 
 def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():
@@ -7743,3 +7853,71 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+_INTERLEAVED_ANTHROPIC_TURN: Final = (
+    {"type": "thinking", "thinking": "t0", "signature": "s0"},
+    {"type": "text", "text": "Plan"},
+    {"type": "thinking", "thinking": "t1", "signature": "s1"},
+    {"type": "text", "text": "Answer"},
+    {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+)
+
+
+def test_request_marks_thinking_written_after_text_so_converse_gets_the_written_order():
+    messages: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": list(_INTERLEAVED_ANTHROPIC_TURN)},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+        ]
+    )
+    assistant: Final = next(message for message in messages if message["role"] == "assistant")
+    assert [block.get("text_offset") for block in assistant["thinking_blocks"]] == [None, 4, 10]
+
+    converse: Final = _bedrock_converse_messages_pt(messages, "us.anthropic.claude-opus-5-6", "bedrock_converse")
+    assert [next(iter(block)) for block in converse[1]["content"]] == [
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "toolUse",
+    ]
+
+
+def test_response_puts_thinking_back_where_text_offset_says():
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "PlanAnswer",
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+                        {"type": "thinking", "thinking": "t1", "signature": "s1", "text_offset": 4},
+                        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ=", "text_offset": 10},
+                    ],
+                    "tool_calls": [
+                        {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                    ],
+                },
+            }
+        ],
+        usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+    assert [
+        {key: value for key, value in block.items() if key in ("type", "text", "thinking", "signature", "data")}
+        for block in result["content"]
+    ] == [
+        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+        {"type": "text", "text": "Plan"},
+        {"type": "thinking", "thinking": "t1", "signature": "s1"},
+        {"type": "text", "text": "Answer"},
+        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+        {"type": "tool_use"},
+    ]

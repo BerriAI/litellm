@@ -1166,7 +1166,9 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
     client_ws.close = AsyncMock()
     client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
     backend_ws: Final = MagicMock()
-    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.recv = AsyncMock(
+        side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own")
+    )
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -1176,7 +1178,10 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
 
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert sent == [
-        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"},
+        }
     ]
     assert client_ws.close.await_args.kwargs["code"] == 1008
 
@@ -1223,9 +1228,7 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_t
 
     verbose_logger.addHandler(caplog.handler)
     try:
-        await asyncio.wait_for(
-            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
-        )
+        await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
@@ -3308,14 +3311,23 @@ _AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
 
 def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+    return [
+        frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        [
+            _input_rate_update(16000),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+            _input_rate_update(8000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+        ],
         model="gemini-live-2.5-flash",
     )
 
@@ -5660,7 +5672,9 @@ async def test_an_elevenlabs_failure_after_a_spoken_turn_still_bills_every_turn_
     sent: Final = [json.loads(call.args[0]) for call in client.send_text.await_args_list]
     told: Final = [event["response"]["usage"]["input_characters"] for event in sent if event["type"] == "response.done"]
     (logged,) = session.logging.logged_sessions
-    billed: Final = [event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"]
+    billed: Final = [
+        event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"
+    ]
     assert told == [len("First a short turn. "), len("Next")]
     assert billed == told
     assert session.logging.logged_failures == ()
@@ -5713,7 +5727,9 @@ async def _relay_dialogue(
     logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
     async with backend:
-        streaming: Final = RealTimeStreaming(client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo")
+        streaming: Final = RealTimeStreaming(
+            client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo"
+        )
         await streaming.client_ack_messages()
     return [frame for frame in upstream.sent if isinstance(frame, str)], client
 
@@ -8079,6 +8095,34 @@ async def test_a_refused_response_the_provider_cannot_cancel_still_counts_the_to
     assert [charge[1] for charge in limiter.charges] == [30]
     assert close.code == 1013
     backend.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_refused_over_the_limit_tells_the_client_when_the_provider_rejects_the_cancel() -> None:
+    dialogue: Final = ElevenLabsDialogueConfig()
+    user_text: Final = {"role": "user", "content": [{"type": "input_text", "text": "Over the limit"}]}
+    dialogue.transform_realtime_request(json.dumps({"type": "conversation.item.create", "item": user_text}), "m")
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"audio": "AQI="}), ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=dialogue,
+        model="eleven_v4_turbo",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (_over_limit_turn_limiter(),),
+    )
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    assert not [event for event in sent if event["type"].endswith(".delta")]
+    assert client_ws.close.await_args.kwargs["code"] == 1013
+    assert close.code == 1013
 
 
 @pytest.mark.asyncio
