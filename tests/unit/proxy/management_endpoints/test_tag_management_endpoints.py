@@ -1134,12 +1134,13 @@ async def test_delete_tag_invalidates_tag_and_registry_caches():
 @pytest.mark.asyncio
 async def test_list_tags_with_dynamic_tags():
     """
-    Test that list_tags uses group_by to get distinct dynamic tags efficiently
+    Test that list_tags queries top distinct dynamic tags with a DB LIMIT
     and merges them with stored tags, excluding duplicates.
     """
     from datetime import datetime
     from unittest.mock import AsyncMock, Mock
 
+    from litellm import constants
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     mock_user_auth = UserAPIKeyAuth(
@@ -1167,23 +1168,23 @@ async def test_list_tags_with_dynamic_tags():
             stored_tag.litellm_budget_table = None
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[stored_tag])
 
-            # Setup dynamic tags via group_by — includes one that overlaps with stored
-            mock_db.litellm_dailytagspend.group_by = AsyncMock(
+            # Setup dynamic tags via bounded raw SQL — includes one that overlaps with stored
+            mock_db.query_raw = AsyncMock(
                 return_value=[
                     {
                         "tag": "dynamic-tag-1",
-                        "_min": {"created_at": "2025-02-01T00:00:00Z"},
-                        "_max": {"updated_at": "2025-03-01T00:00:00Z"},
+                        "min_created_at": "2025-02-01T00:00:00Z",
+                        "max_updated_at": "2025-03-01T00:00:00Z",
                     },
                     {
                         "tag": "dynamic-tag-2",
-                        "_min": {"created_at": "2025-02-02T00:00:00Z"},
-                        "_max": {"updated_at": "2025-03-02T00:00:00Z"},
+                        "min_created_at": "2025-02-02T00:00:00Z",
+                        "max_updated_at": "2025-03-02T00:00:00Z",
                     },
                     {
                         "tag": "stored-tag",
-                        "_min": {"created_at": "2025-01-01T00:00:00Z"},
-                        "_max": {"updated_at": "2025-01-01T00:00:00Z"},
+                        "min_created_at": "2025-01-01T00:00:00Z",
+                        "max_updated_at": "2025-01-01T00:00:00Z",
                     },  # duplicate, should be excluded
                 ]
             )
@@ -1204,8 +1205,13 @@ async def test_list_tags_with_dynamic_tags():
 
             # Verify dynamic tags include created_at/updated_at
             dynamic_tags = {t["name"]: t for t in result if t["name"].startswith("dynamic-")}
-            assert dynamic_tags["dynamic-tag-1"]["created_at"] is not None
-            assert dynamic_tags["dynamic-tag-1"]["updated_at"] is not None
+            assert dynamic_tags["dynamic-tag-1"]["created_at"] == "2025-02-01T00:00:00Z"
+            assert dynamic_tags["dynamic-tag-1"]["updated_at"] == "2025-03-01T00:00:00Z"
+
+            sql_query, *params = mock_db.query_raw.await_args.args
+            assert "ORDER BY SUM(spend::numeric) DESC, SUM(api_requests) DESC, tag ASC" in sql_query
+            assert "LIMIT $1" in sql_query
+            assert params == [constants.TAG_LIST_DYNAMIC_LIMIT_DEFAULT]
 
     finally:
         app.dependency_overrides.clear()
@@ -1245,7 +1251,7 @@ async def test_list_tags_no_dynamic_tags():
             stored_tag.litellm_budget_table = None
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[stored_tag])
 
-            mock_db.litellm_dailytagspend.group_by = AsyncMock(return_value=[])
+            mock_db.query_raw = AsyncMock(return_value=[])
 
             headers = {"Authorization": "Bearer sk-9876"}
             response = client.get("/tag/list", headers=headers)
@@ -1268,6 +1274,7 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
     from datetime import datetime
     from unittest.mock import AsyncMock, Mock
 
+    from litellm import constants
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     mock_user_auth = UserAPIKeyAuth(
@@ -1287,17 +1294,17 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
             fake_token_table = FakeVerificationTokenTable([owned_key_record])
             mock_db.litellm_verificationtoken = fake_token_table
 
-            mock_db.litellm_dailytagspend.group_by = AsyncMock(
+            mock_db.query_raw = AsyncMock(
                 return_value=[
                     {
                         "tag": "stored-owned-tag",
-                        "_min": {"created_at": "2025-02-01T00:00:00Z"},
-                        "_max": {"updated_at": "2025-03-01T00:00:00Z"},
+                        "min_created_at": "2025-02-01T00:00:00Z",
+                        "max_updated_at": "2025-03-01T00:00:00Z",
                     },
                     {
                         "tag": "dynamic-owned-tag",
-                        "_min": {"created_at": "2025-02-02T00:00:00Z"},
-                        "_max": {"updated_at": "2025-03-02T00:00:00Z"},
+                        "min_created_at": "2025-02-02T00:00:00Z",
+                        "max_updated_at": "2025-03-02T00:00:00Z",
                     },
                 ]
             )
@@ -1326,15 +1333,10 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 "dynamic-owned-tag",
             ]
             assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
-            mock_db.litellm_dailytagspend.group_by.assert_awaited_once_with(
-                by=["tag"],
-                where={
-                    "tag": {"not": None},
-                    "api_key": {"in": ["current-owned-key", "owned-key"]},
-                },
-                min={"created_at": True},
-                max={"updated_at": True},
-            )
+            sql_query, *params = mock_db.query_raw.await_args.args
+            assert "api_key = ANY($1::text[])" in sql_query
+            assert "LIMIT $2" in sql_query
+            assert params == [["current-owned-key", "owned-key"], constants.TAG_LIST_DYNAMIC_LIMIT_DEFAULT]
             mock_db.litellm_tagtable.find_many.assert_awaited_once_with(
                 where={"tag_name": {"in": ["stored-owned-tag", "dynamic-owned-tag"]}},
                 include={"litellm_budget_table": True},
@@ -1376,7 +1378,7 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
             fake_token_table = FakeVerificationTokenTable([key_record])
             mock_db.litellm_verificationtoken = fake_token_table
 
-            mock_db.litellm_dailytagspend.group_by = AsyncMock(return_value=[])
+            mock_db.query_raw = AsyncMock(return_value=[])
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
 
             response = client.get("/tag/list", headers={"Authorization": "Bearer new-user-key"})
@@ -1391,8 +1393,8 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
 @pytest.mark.asyncio
 async def test_list_tags_with_date_range_filters_dynamic_tags():
     """
-    /tag/list?start_date=...&end_date=... should push the date window into
-    the dailytagspend group_by WHERE clause so large tables don't get scanned.
+    /tag/list?start_date=...&end_date=...&limit=... should push the date window and
+    LIMIT into the dynamic tags SQL query so large tables stay bounded.
     """
     from unittest.mock import AsyncMock, Mock
 
@@ -1409,20 +1411,22 @@ async def test_list_tags_with_date_range_filters_dynamic_tags():
             mock_db = Mock()
             mock_prisma.db = mock_db
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
-            group_by_mock = AsyncMock(return_value=[])
-            mock_db.litellm_dailytagspend.group_by = group_by_mock
+            query_raw_mock = AsyncMock(return_value=[])
+            mock_db.query_raw = query_raw_mock
 
             headers = {"Authorization": "Bearer sk-9876"}
             response = client.get(
-                "/tag/list?start_date=2026-04-01&end_date=2026-04-29",
+                "/tag/list?start_date=2026-04-01&end_date=2026-04-29&limit=25",
                 headers=headers,
             )
 
             assert response.status_code == 200
-            group_by_mock.assert_awaited_once()
-            where = group_by_mock.await_args.kwargs["where"]
-            assert where["tag"] == {"not": None}
-            assert where["date"] == {"gte": "2026-04-01", "lte": "2026-04-29"}
+            query_raw_mock.assert_awaited_once()
+            sql_query, *params = query_raw_mock.await_args.args
+            assert "tag IS NOT NULL" in sql_query
+            assert "date >= $1 AND date <= $2" in sql_query
+            assert "LIMIT $3" in sql_query
+            assert params == ["2026-04-01", "2026-04-29", 25]
 
     finally:
         app.dependency_overrides.clear()
@@ -1634,9 +1638,10 @@ async def test_get_tag_daily_activity_requires_database_connection():
 
 @pytest.mark.asyncio
 async def test_list_tags_without_date_range_omits_date_filter():
-    """When no date range is passed, the WHERE clause must not carry a date key."""
+    """When no date range is passed, the WHERE clause must not filter by date."""
     from unittest.mock import AsyncMock, Mock
 
+    from litellm import constants
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     mock_user_auth = UserAPIKeyAuth(
@@ -1650,17 +1655,36 @@ async def test_list_tags_without_date_range_omits_date_filter():
             mock_db = Mock()
             mock_prisma.db = mock_db
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
-            group_by_mock = AsyncMock(return_value=[])
-            mock_db.litellm_dailytagspend.group_by = group_by_mock
+            query_raw_mock = AsyncMock(return_value=[])
+            mock_db.query_raw = query_raw_mock
 
             headers = {"Authorization": "Bearer sk-9876"}
             response = client.get("/tag/list", headers=headers)
 
             assert response.status_code == 200
-            group_by_mock.assert_awaited_once()
-            where = group_by_mock.await_args.kwargs["where"]
-            assert "date" not in where
+            query_raw_mock.assert_awaited_once()
+            sql_query, *params = query_raw_mock.await_args.args
+            assert "date >=" not in sql_query
+            assert "LIMIT $1" in sql_query
+            assert params == [constants.TAG_LIST_DYNAMIC_LIMIT_DEFAULT]
 
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("invalid_limit", [0, 5001])
+def test_list_tags_rejects_limit_outside_bounds(invalid_limit: int):
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    mock_user_auth = UserAPIKeyAuth(
+        user_id="test-user-123",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+    app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
+
+    try:
+        response = client.get(f"/tag/list?limit={invalid_limit}", headers={"Authorization": "Bearer sk-9876"})
+        assert response.status_code == 422
     finally:
         app.dependency_overrides.clear()
 
@@ -2017,7 +2041,7 @@ class _StoredTagTable:
 
 
 class _NoDynamicTagSpend:
-    async def group_by(self, by: object, where: object, min: object, max: object) -> list[object]:
+    async def query_raw(self, query: str, *args: object) -> list[object]:
         return []
 
 
@@ -2041,7 +2065,7 @@ def test_tag_info_and_tag_list_return_the_stored_model_info_decoded(
         SimpleNamespace(
             db=SimpleNamespace(
                 litellm_tagtable=_StoredTagTable(stored_model_info),
-                litellm_dailytagspend=_NoDynamicTagSpend(),
+                query_raw=_NoDynamicTagSpend().query_raw,
             )
         ),
     )

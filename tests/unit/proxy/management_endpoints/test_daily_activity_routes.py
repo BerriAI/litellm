@@ -300,6 +300,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        entity_limit: int = constants.USAGE_TOP_ENTITIES_DEFAULT,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)
@@ -311,6 +312,21 @@ class _FakeRepository:
         )
         distinct_keys: Final = len(key_spend)
         top_keys: Final = tuple(key for key, _ in key_spend[:api_key_limit])
+        entity_spend: Final = tuple(
+            sorted(
+                (
+                    (
+                        entity_id,
+                        sum(row.spend for row in rows if row.entity_id == entity_id),
+                        sum(row.api_requests for row in rows if row.entity_id == entity_id),
+                    )
+                    for entity_id in {row.entity_id for row in rows}
+                ),
+                key=lambda item: (-item[1], -item[2], item[0]),
+            )
+        )
+        top_entities: Final = frozenset(entity_id for entity_id, _, _ in entity_spend[:entity_limit])
+        entity_scoped_rows: Final = tuple(row for row in rows if row.entity_id in top_entities)
         dates: Final = tuple(
             sorted({row.date for row in rows if page_dates is None or page_dates[0] <= row.date <= page_dates[1]})
         )
@@ -322,7 +338,7 @@ class _FakeRepository:
             for grouping_row in _grouping_rows_for_day(date, rows, top_keys, distinct_keys)
         )
         entity_rows: Final = (
-            tuple(entity_row for date in dates for entity_row in _entity_rows_for_day(date, rows))
+            tuple(entity_row for date in dates for entity_row in _entity_rows_for_day(date, entity_scoped_rows))
             if include_entity_breakdown
             else ()
         )
@@ -1478,6 +1494,13 @@ def test_user_page_route_is_not_registered_for_other_entities(
             "api_key_limit",
             constants.USAGE_TOP_API_KEYS_MAX + 1,
         ),
+        ("/tag/daily/activity/aggregated", {}, "entity_limit", 0),
+        (
+            "/tag/daily/activity/aggregated",
+            {},
+            "entity_limit",
+            constants.USAGE_TOP_ENTITIES_MAX + 1,
+        ),
         ("/user/daily/activity/aggregated/search", {"search": "key"}, "limit", 0),
         (
             "/user/daily/activity/aggregated/search",
@@ -2134,3 +2157,22 @@ def test_unattributed_key_filter_does_not_become_an_unfiltered_request(
     assert response.status_code == 200, response.text
     assert response.json()["metadata"]["total_spend"] == 0
     assert repository.aggregated.call_args.args[0].api_keys == ("",)
+
+
+def test_tag_aggregated_route_forwards_entity_limit_and_keeps_full_totals(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, repository = daily_activity_client
+    unbounded: Final = client.get("/tag/daily/activity/aggregated", params=_DATE_PARAMS)
+    assert unbounded.status_code == 200, unbounded.text
+    bounded: Final = client.get(
+        "/tag/daily/activity/aggregated",
+        params={**_DATE_PARAMS, "entity_limit": 1},
+    )
+    assert bounded.status_code == 200, bounded.text
+    assert repository.aggregated.call_args.kwargs["entity_limit"] == 1
+    assert bounded.json()["metadata"]["total_spend"] == unbounded.json()["metadata"]["total_spend"]
+    bounded_entities: Final = frozenset(
+        chain.from_iterable(day["breakdown"]["entities"] for day in bounded.json()["results"])
+    )
+    assert len(bounded_entities) == 1

@@ -720,12 +720,12 @@ async def test_aggregated_passes_api_key_limit_to_entity_rollup_query() -> None:
     repository, _ = _repository(database)
     scope = _scope(table=DailyActivityTable.TEAM)
 
-    result = await repository.aggregated(scope, include_entity_breakdown=True, api_key_limit=3)
+    result = await repository.aggregated(scope, include_entity_breakdown=True, api_key_limit=3, entity_limit=12)
 
     assert result.entity_rows == ()
     assert database.query_calls[1] == (
-        build_entity_rollup_sql(scope, api_key_limit=3).sql,
-        build_entity_rollup_sql(scope, api_key_limit=3).params,
+        build_entity_rollup_sql(scope, api_key_limit=3, entity_limit=12).sql,
+        build_entity_rollup_sql(scope, api_key_limit=3, entity_limit=12).params,
     )
 
 

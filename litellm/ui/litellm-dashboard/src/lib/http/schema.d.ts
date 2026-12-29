@@ -61734,6 +61734,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -68310,6 +68312,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -82089,6 +82093,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89041,6 +89047,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89363,6 +89371,8 @@ export interface operations {
                 start_date?: string | null;
                 /** @description Optional end date (YYYY-MM-DD). Must be given with start_date. */
                 end_date?: string | null;
+                /** @description Maximum number of dynamic spend tags to return, ranked by total spend and request count. Stored tags are always returned. */
+                limit?: number;
             };
             header?: never;
             path?: never;
@@ -89376,7 +89386,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
                 };
             };
             /** @description Validation Error */
@@ -89468,6 +89480,8 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
+                /** @description Maximum number of tags to return, ordered by request volume (default 250). */
+                limit?: number;
             };
             header?: never;
             path?: never;
@@ -89739,6 +89753,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -91942,6 +91958,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Maximum number of top entities (by spend) included in breakdown.entities. */
+                entity_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */

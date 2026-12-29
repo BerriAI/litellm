@@ -15,11 +15,12 @@ from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, overload, runtime_checkable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import constants
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -45,9 +46,6 @@ from litellm.redis.stores.spend_counters import (
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
-from litellm.repositories.table_repositories import (
-    DailyTagSpendRepository,
-)
 from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
@@ -153,24 +151,19 @@ class _VerificationTokenTableClient(Protocol):
     ) -> "Sequence[PrismaVerificationToken]": ...
 
 
-class _DailyTagSpendGroupByRow(TypedDict):
-    tag: str | None
-    _min: Mapping[str, object]
-    _max: Mapping[str, object]
+class _DynamicTagRow(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tag: str
+    min_created_at: datetime | str | None = None
+    max_updated_at: datetime | str | None = None
 
 
-class _DailyTagSpendTableClient(Protocol):
-    async def group_by(
-        self,
-        by: Sequence[str],
-        where: Mapping[str, object] | None = None,
-        min: Mapping[str, object] | None = None,
-        max: Mapping[str, object] | None = None,
-    ) -> "Sequence[_DailyTagSpendGroupByRow]": ...
+_DYNAMIC_TAG_ROWS: Final = TypeAdapter(list[_DynamicTagRow])
 
 
-@overload
-def _table(repository: DailyTagSpendRepository) -> "_DailyTagSpendTableClient": ...
+def _isoformat_timestamp(value: datetime | str | None) -> str | None:
+    return value.isoformat() if isinstance(value, datetime) else value
 
 
 @overload
@@ -182,7 +175,7 @@ def _table(repository: VerificationTokenRepository) -> "_VerificationTokenTableC
 
 
 def _table(
-    repository: DailyTagSpendRepository | TagRepository | VerificationTokenRepository,
+    repository: TagRepository | VerificationTokenRepository,
 ) -> object:
     prisma_table: Final[object] = repository.table
     return prisma_table
@@ -683,11 +676,23 @@ async def list_tags(
         None,
         description="Optional end date (YYYY-MM-DD). Must be given with start_date.",
     ),
-):
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=constants.TAG_LIST_DYNAMIC_LIMIT_MAX,
+            description=(
+                "Maximum number of dynamic spend tags to return, ranked by total spend "
+                "and request count. Stored tags are always returned."
+            ),
+        ),
+    ] = constants.TAG_LIST_DYNAMIC_LIMIT_DEFAULT,
+) -> Sequence[Mapping[str, object]]:
     """
-    List all available tags with their budget information.
+    List available tags with their budget information.
     """
     from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.utils import query_raw_rows
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Database not connected")
@@ -701,27 +706,47 @@ async def list_tags(
         )
 
         ## QUERY DYNAMIC TAGS ##
-        # Use group_by instead of find_many(distinct=["tag"]).
-        # Prisma's distinct fetches all columns for all rows and deduplicates
-        # in application code, which is extremely slow on large tables.
-        # See: https://www.prisma.io/docs/orm/prisma-client/queries/aggregation-grouping-summarizing#distinct-under-the-hood
-        dynamic_tag_where: dict[str, object] = {"tag": {"not": None}}
-        if tag_scope:
-            dynamic_tag_where = {**dynamic_tag_where, **tag_scope}
-        if start_date is not None and end_date is not None:
-            dynamic_tag_where["date"] = {"gte": start_date, "lte": end_date}
-
-        dynamic_tag_rows: Final = await _table(DailyTagSpendRepository(prisma_client)).group_by(
-            by=["tag"],
-            where=dynamic_tag_where,
-            min={"created_at": True},
-            max={"updated_at": True},
+        # Rank distinct dynamic tags by spend/requests and cap in PostgreSQL so
+        # high-cardinality tag tables do not materialize millions of rows in memory.
+        scoped_api_keys: Final = tuple(tag_scope["api_key"]["in"]) if tag_scope is not None else None
+        if scoped_api_keys is not None and not scoped_api_keys:
+            return []
+        has_date_range: Final = start_date is not None and end_date is not None
+        params_before_limit: Final[tuple[object, ...]] = (
+            *((list(scoped_api_keys),) if scoped_api_keys is not None else ()),
+            *((start_date, end_date) if has_date_range else ()),
         )
+        conditions: Final[tuple[str, ...]] = (
+            "tag IS NOT NULL",
+            *(("api_key = ANY($1::text[])",) if scoped_api_keys is not None else ()),
+            *(
+                (f"date >= ${len(params_before_limit) - 1} AND date <= ${len(params_before_limit)}",)
+                if has_date_range
+                else ()
+            ),
+        )
+        params: Final[tuple[object, ...]] = (*params_before_limit, limit)
+        limit_param: Final = len(params)
 
-        used_tag_names: Final = [row["tag"] for row in dynamic_tag_rows if row["tag"]]
+        dynamic_tag_sql: Final = f"""
+            SELECT
+                tag,
+                MIN(created_at) AS min_created_at,
+                MAX(updated_at) AS max_updated_at
+            FROM "LiteLLM_DailyTagSpend"
+            WHERE {" AND ".join(conditions)}
+            GROUP BY tag
+            ORDER BY SUM(spend::numeric) DESC, SUM(api_requests) DESC, tag ASC
+            LIMIT ${limit_param}
+        """
+        raw_dynamic_tags: Final = await query_raw_rows(prisma_client.db, dynamic_tag_sql, *params)
+        dynamic_tag_rows: Final = _DYNAMIC_TAG_ROWS.validate_python(raw_dynamic_tags or [])
+
+        used_tag_names: Final = [row.tag for row in dynamic_tag_rows if row.tag]
         if tag_scope is not None and not used_tag_names:
             return []
 
+        # bounded-ok: used_tag_names is capped by dynamic tag LIMIT <= TAG_LIST_DYNAMIC_LIMIT_MAX
         stored_tag_where: Final = {"tag_name": {"in": used_tag_names}} if tag_scope is not None else None
 
         ## QUERY STORED TAGS ##
@@ -760,14 +785,14 @@ async def list_tags(
 
         dynamic_tag_config: Final = [
             {
-                "name": row["tag"],
+                "name": row.tag,
                 "description": "This is just a spend tag that was passed dynamically in a request. It does not control any LLM models.",
                 "models": None,
-                "created_at": row["_min"]["created_at"],
-                "updated_at": row["_max"]["updated_at"],
+                "created_at": _isoformat_timestamp(row.min_created_at),
+                "updated_at": _isoformat_timestamp(row.max_updated_at),
             }
             for row in dynamic_tag_rows
-            if row["tag"] not in stored_tag_names
+            if row.tag not in stored_tag_names
         ]
 
         return list_of_tags + dynamic_tag_config

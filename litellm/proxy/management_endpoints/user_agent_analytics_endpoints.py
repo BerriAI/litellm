@@ -12,11 +12,12 @@ user metrics from tag activity data and return time series for dashboard visuali
 """
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import constants
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -128,7 +129,8 @@ class _TagSummaryRow(LiteLLMBaseModel):
 class _PerUserRow(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
-    user_id: str
+    total_count: int | None = None
+    user_id: str | None = None
     user_email: str | None = None
     user_agent: str | None = None
     successful_requests: float | int | str | None = None
@@ -281,7 +283,7 @@ async def get_daily_active_users(
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
             tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
+            for tag in tag_filters:
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
                 params.append(tag)
@@ -378,7 +380,7 @@ async def get_weekly_active_users(
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
             tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
+            for tag in tag_filters:
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
                 params.append(tag)
@@ -499,7 +501,7 @@ async def get_monthly_active_users(
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
             tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
+            for tag in tag_filters:
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
                 params.append(tag)
@@ -576,6 +578,14 @@ async def get_tag_summary(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=constants.TAG_SUMMARY_LIMIT_MAX,
+            description=f"Maximum number of tags to return, ordered by request volume (default {MAX_TAGS}).",
+        ),
+    ] = constants.TAG_SUMMARY_LIMIT_DEFAULT,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -586,6 +596,7 @@ async def get_tag_summary(
         end_date: End date for the analytics period (YYYY-MM-DD)
         tag_filter: Optional filter to specific tag (legacy)
         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
+        limit: Maximum number of tags to return
 
     Returns:
         TagSummaryResponse: Summary analytics data by tag
@@ -604,20 +615,18 @@ async def get_tag_summary(
         datetime.strptime(end_date, "%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
-        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
-        params: Final = [start_date, end_date]
-
-        # Handle multiple tag filters (takes precedence over single tag filter)
-        if tag_filters and len(tag_filters) > 0:
-            tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
-                param_index = len(params) + 1
-                tag_conditions.append(f"dts.tag = ${param_index}")
-                params.append(tag)
-            where_clause += f" AND ({' OR '.join(tag_conditions)})"
-        elif tag_filter:
-            where_clause += " AND dts.tag ILIKE $3"
-            params.append(f"%{tag_filter}%")
+        tag_filter_params: Final[tuple[object, ...]] = (
+            tuple(tag_filters) if tag_filters else (f"%{tag_filter}%",) if tag_filter else ()
+        )
+        where_clause: Final = "WHERE dts.date >= $1 AND dts.date <= $2" + (
+            f" AND ({' OR '.join(f'dts.tag = ${index}' for index in range(3, 3 + len(tag_filters)))})"
+            if tag_filters
+            else " AND dts.tag ILIKE $3"
+            if tag_filter
+            else ""
+        )
+        params: Final[tuple[object, ...]] = (start_date, end_date, *tag_filter_params, limit)
+        limit_param: Final = len(params)
 
         sql_query: Final = f"""
         SELECT 
@@ -632,7 +641,8 @@ async def get_tag_summary(
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
         GROUP BY dts.tag
-        ORDER BY total_requests DESC
+        ORDER BY total_requests DESC, dts.tag ASC
+        LIMIT ${limit_param}
         """
 
         db_response: Final = _TAG_SUMMARY_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
@@ -720,20 +730,61 @@ async def get_per_user_analytics(
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
-        params: Final = [start_date, end_date, *tag_params]
+        offset: Final = (page - 1) * page_size
+        base_params: Final[tuple[object, ...]] = (start_date, end_date, *tag_params)
+        limit_param: Final = len(base_params) + 1
+        offset_param: Final = len(base_params) + 2
+        params: Final[tuple[object, ...]] = (*base_params, page_size, offset)
 
         user_totals: Final = (
             _USER_TOTALS.format(rollup='"LiteLLM_DailyUserSpend" rollup', tag_condition="")
             if tag_condition is None
             else _USER_TOTALS.format(rollup='"LiteLLM_DailyTagSpend" rollup', tag_condition=f" AND {tag_condition}")
         )
+        tagged_filter: Final = (
+            """
+            WHERE EXISTS (
+                SELECT 1
+                FROM "LiteLLM_DailyTagSpend" rollup
+                JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+                WHERE vt.user_id = ut.user_id
+                  AND rollup.date >= $1 AND rollup.date <= $2
+            )
+            """
+            if tag_condition is None
+            else ""
+        )
         sql_query: Final = f"""
         WITH user_totals AS ({user_totals}),
+        ranked_users AS (
+            SELECT
+                ut.user_id,
+                ut.successful_requests,
+                ut.failed_requests,
+                ut.total_requests,
+                ut.total_tokens,
+                ut.spend
+            FROM user_totals ut
+            {tagged_filter}
+        ),
+        paged_users AS (
+            SELECT
+                (SELECT COUNT(*) FROM ranked_users)::bigint AS total_count,
+                page.*
+            FROM (SELECT 1) AS one
+            LEFT JOIN LATERAL (
+                SELECT * FROM ranked_users
+                ORDER BY successful_requests DESC, user_id ASC
+                LIMIT ${limit_param} OFFSET ${offset_param}
+            ) AS page ON TRUE
+        ),
         top_tag AS (
             SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
             FROM "LiteLLM_DailyTagSpend" rollup
             JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "TRUE"}
+            WHERE rollup.date >= $1 AND rollup.date <= $2
+              AND vt.user_id IN (SELECT user_id FROM paged_users WHERE user_id IS NOT NULL)
+              AND {tag_condition or "TRUE"}
             GROUP BY vt.user_id, rollup.tag
             ORDER BY
                 vt.user_id,
@@ -742,22 +793,25 @@ async def get_per_user_analytics(
                 rollup.tag
         )
         SELECT
-            ut.user_id,
+            pu.total_count,
+            pu.user_id,
             u.user_email,
             tt.tag AS user_agent,
-            ut.successful_requests,
-            ut.failed_requests,
-            ut.total_requests,
-            ut.total_tokens,
-            ut.spend
-        FROM user_totals ut
-        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
-        JOIN top_tag tt ON tt.user_id = ut.user_id
+            pu.successful_requests,
+            pu.failed_requests,
+            pu.total_requests,
+            pu.total_tokens,
+            pu.spend
+        FROM paged_users pu
+        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = pu.user_id
+        LEFT JOIN top_tag tt ON tt.user_id = pu.user_id
+        ORDER BY pu.successful_requests DESC NULLS LAST, pu.user_id ASC NULLS LAST
         """
 
         db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        user_metrics: Final = [
+        total_count: Final = int(db_response[0].total_count or 0) if db_response else 0
+        paginated_results: Final = [
             PerUserMetrics(
                 user_id=row.user_id,
                 user_email=row.user_email,
@@ -769,16 +823,9 @@ async def get_per_user_analytics(
                 spend=float(row.spend or 0.0),
             )
             for row in db_response
+            if row.user_id is not None
         ]
-
-        results: Final = sorted(user_metrics, key=lambda x: (-x.successful_requests, x.user_id))
-
-        # Apply pagination
-        total_count: Final = len(results)
         total_pages: Final = (total_count + page_size - 1) // page_size
-        start_idx: Final = (page - 1) * page_size
-        end_idx: Final = start_idx + page_size
-        paginated_results: Final = results[start_idx:end_idx]
 
         return PerUserAnalyticsResponse(
             results=paginated_results,
