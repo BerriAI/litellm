@@ -1,6 +1,8 @@
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_llms::ErrorDetail;
+use litellm_llms::dashscope::messages::transformation::DASHSCOPE_MESSAGES_CONFIG;
 use litellm_llms::openai_like::messages::transformation::json_provider_messages_config;
+use litellm_llms::opencode::messages::transformation::OPENCODE_GO_MESSAGES_CONFIG;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
     anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
@@ -83,6 +85,8 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
             &VERTEX_AI_MESSAGES_CONFIG
         }
         LlmProviders::Openrouter => &OPENROUTER_MESSAGES_CONFIG,
+        LlmProviders::Dashscope => &DASHSCOPE_MESSAGES_CONFIG,
+        LlmProviders::OpencodeGo => &OPENCODE_GO_MESSAGES_CONFIG,
         _ => json_provider_messages_config(provider.into(), model)?,
     };
     Some(MessagesProvider { provider, config })
@@ -146,7 +150,9 @@ mod tests {
     #[case::azure_ai(LlmProviders::AzureAi, "azure_ai")]
     #[case::bedrock(LlmProviders::Bedrock, "bedrock")]
     #[case::bedrock_mantle(LlmProviders::BedrockMantle, "bedrock_mantle")]
+    #[case::dashscope(LlmProviders::Dashscope, "dashscope")]
     #[case::deepseek(LlmProviders::Deepseek, "deepseek")]
+    #[case::opencode_go(LlmProviders::OpencodeGo, "opencode_go")]
     #[case::edenai(LlmProviders::Edenai, "edenai")]
     #[case::minimax(LlmProviders::Minimax, "minimax")]
     #[case::vertex_ai(LlmProviders::VertexAi, "vertex_ai")]
