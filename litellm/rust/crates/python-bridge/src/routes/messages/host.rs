@@ -28,6 +28,7 @@ use litellm_llms::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
     bedrock_mantle::messages::transformation::{mantle_capability_lookup, mantle_logged_model},
+    databricks::messages::transformation::USER_AGENT_PARAM,
     openai_like::json_loader,
 };
 use litellm_llms_types::headers::ProviderSpecificHeaders;
@@ -290,6 +291,7 @@ const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
 const BEDROCK_REQUEST_METADATA_FIELDS: &str = "bedrock_request_metadata_fields";
 
 const VERTEX_AI_PROVIDER: &str = "vertex_ai";
+const DATABRICKS_PROVIDER: &str = "databricks";
 const ANTHROPIC_GOOGLE_CLOUD_PROVIDER: &str = "anthropic_google_cloud";
 const VERTEX_REQUEST_LABEL_FIELDS: &str = "vertex_request_label_fields";
 const VERTEX_LABELS_METADATA: &str = "litellm_metadata";
@@ -611,6 +613,16 @@ fn module_api_key<'py>(
         .map(SecretValue::new))
 }
 
+/// What Python's Databricks config resolves from the call, the `litellm` module and the
+/// environment before it validates the call.
+#[derive(serde::Deserialize)]
+struct DatabricksSettings {
+    api_key: Option<SecretValue>,
+    api_base: Option<String>,
+    user_agent: String,
+    supports_server_side_fallback: bool,
+}
+
 enum ResponseKind {
     Stream,
     Whole { verbatim: bool },
@@ -913,6 +925,14 @@ impl MessagesPythonHost {
             Some(AZURE_AI_PROVIDER) => Some(azure_module_settings(|name| module_global(py, name))?),
             _ => None,
         };
+        let databricks: Option<DatabricksSettings> = match custom_llm_provider.as_deref() {
+            Some(DATABRICKS_PROVIDER) => Some(from_py(
+                &py.import(ROUTE_HOST_MODULE)?
+                    .getattr("databricks_settings")?
+                    .call1((arguments, &model))?,
+            )?),
+            _ => None,
+        };
         let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
         let base_model: Option<String> =
             argument("base_model")?.and_then(|value| value.extract().ok());
@@ -972,6 +992,9 @@ impl MessagesPythonHost {
                 "model_info",
             )?)
             .unwrap_or(capabilities.supports_per_turn_effort),
+            supports_server_side_fallback: databricks
+                .as_ref()
+                .is_some_and(|databricks| databricks.supports_server_side_fallback),
             ..capabilities
         };
         let vertex = match custom_llm_provider.as_deref() {
@@ -996,11 +1019,14 @@ impl MessagesPythonHost {
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
-                module_api_key: match &azure {
-                    Some(azure) => azure.api_key.clone(),
-                    None => module_api_key(custom_llm_provider.as_deref(), &model, |name| {
-                        module_global(py, name)
-                    })?,
+                module_api_key: match (&databricks, &azure) {
+                    (Some(databricks), _) => databricks.api_key.clone(),
+                    (None, Some(azure)) => azure.api_key.clone(),
+                    (None, None) => {
+                        module_api_key(custom_llm_provider.as_deref(), &model, |name| {
+                            module_global(py, name)
+                        })?
+                    }
                 },
                 global_drop_params: global_drop_params(py)?,
                 base_model,
@@ -1027,7 +1053,15 @@ impl MessagesPythonHost {
             (None, false) if custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER) => {
                 vertex_litellm_params(py, argument)?
             }
-            (None, false) => Map::new(),
+            (None, false) => databricks
+                .iter()
+                .map(|databricks| {
+                    (
+                        USER_AGENT_PARAM.to_string(),
+                        Value::String(databricks.user_agent.clone()),
+                    )
+                })
+                .collect(),
         };
         let mut litellm_params =
             project_litellm_params(provider_fields, settled, argument, |name| {
@@ -1048,6 +1082,10 @@ impl MessagesPythonHost {
                 .and_then(|base| base.extract::<String>().ok())
                 .filter(|base| !base.is_empty()),
             (api_base, _) => api_base,
+        };
+        let api_base = match databricks {
+            Some(databricks) => databricks.api_base,
+            None => api_base,
         };
         Ok(messages_body(body).and_then(|body| {
             Ok(MessagesCall {
