@@ -2552,7 +2552,7 @@ def test_reset_budget_for_keys_invalidates_redis_counter(reset_budget_job, mock_
 def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refill_its_counter(
     reset_budget_job, mock_prisma_client, monkeypatch
 ):
-    """A second worker read the key's $100 before the scheduled reset and repairs or seeds the counter after it."""
+    """A second worker read the key's $100 before the scheduled reset and repairs the counter after it."""
     counter_cache = _make_counter_invalidation_job(monkeypatch)
     assert counter_cache.redis is not None
     counter_cache.redis["spend:key:sk-abc"] = 100.0
@@ -2568,7 +2568,6 @@ def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refil
     asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
     store = counter_cache.store()
     asyncio.run(store.set_max("spend:key:sk-abc", 100.0))
-    asyncio.run(store.seed("spend:key:sk-abc", 100.0, increment_if_lost=False))
 
     assert "spend:key:sk-abc" not in counter_cache.redis
 

@@ -158,8 +158,8 @@ class SpendCounterStore:
 
     @with_service_target(SPEND_COUNTERS_TARGET)
     async def delete_after_reset(self, counters: Sequence[str]) -> None:
-        """``delete`` for a spend reset, which first fences each counter in Redis, so a repair or seed that read
-        the spend from before the reset cannot write it back."""
+        """``delete`` for a spend reset, which first fences each counter in Redis, so a repair that read the spend
+        from before the reset cannot write it back."""
         await self._handle.delete_after_reset(counters)
 
     @with_service_target(SPEND_COUNTERS_TARGET)

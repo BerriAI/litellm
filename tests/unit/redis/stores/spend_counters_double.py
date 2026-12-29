@@ -71,7 +71,7 @@ class FakeSpendCounters:
     """``redis`` is None for a worker without Redis, and ``redis_default`` answers reads of a key it lacks. ``fail``
     makes every Redis call fail with ``failure``, ``fail_pipelines`` only the increment pipelines and ``failing`` only
     the named writes ("set", "set_max", "delete"). A reset (``set``, ``delete_after_reset``) fences its counters, which
-    holds off ``set_max`` and ``seed`` until ``lift_fences``, as the native store's fence does until it expires."""
+    holds off ``set_max`` until ``lift_fences``, as the native store's fence does until it expires."""
 
     redis: dict[str, object] | None = field(default_factory=dict)
     memory: dict[str, float] = field(default_factory=dict)
@@ -209,12 +209,6 @@ class FakeSpendCounters:
             return _done(seeded)
         if self.fail:
             return _failed(unavailable(self.failure))
-        if counter in self.fenced:
-            reset: Final = self.redis.get(counter)
-            if reset is None:
-                return _done(spend)
-            self.memory[counter] = float(reset)
-            return _done(float(reset))
         self.commands.append(f"SETNX {counter} {spend}")
         current: Final = self.redis.setdefault(counter, spend)
         self.memory[counter] = float(current)
