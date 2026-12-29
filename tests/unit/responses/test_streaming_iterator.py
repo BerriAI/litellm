@@ -4601,11 +4601,15 @@ class _ResponsesBillRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.billed: Final[dict[str, object]] = {}
+        self.saved: Final[dict[str, object]] = {}
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self.billed[str(kwargs["litellm_call_id"])] = kwargs.get("response_cost")
+        call_id: Final = str(kwargs["litellm_call_id"])
+        self.billed[call_id] = kwargs.get("response_cost")
+        payload: Final = kwargs.get("standard_logging_object")
+        self.saved[call_id] = payload.get("saved_cache_cost") if isinstance(payload, dict) else None
 
 
 @pytest.mark.asyncio
@@ -4644,3 +4648,4 @@ async def test_streamed_responses_cache_hit_reports_the_cost_it_bills(monkeypatc
     assert isinstance(miss_cost, float) and miss_cost > 0
     assert recorder.billed["responses-miss"] == pytest.approx(miss_cost)
     assert (hit_cost, recorder.billed["responses-hit"]) == (0.0, 0.0)
+    assert recorder.saved["responses-hit"] == pytest.approx(miss_cost)

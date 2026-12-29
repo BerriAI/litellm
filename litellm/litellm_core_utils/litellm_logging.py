@@ -164,6 +164,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -7554,7 +7555,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_response_cost_in_hidden_params(
                     result.response,
                     provider_reported_usage_cost(
-                        result.response.usage, self.model_call_details.get("custom_llm_provider")
+                        _usage_as_cached(
+                            result.response, result.response.usage, self.model_call_details.get("cache_hit") is True
+                        ),
+                        self.model_call_details.get("custom_llm_provider"),
                     ),
                 )
                 transformed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
@@ -10180,6 +10184,13 @@ def _get_status_fields(
     )
 
     return StandardLoggingPayloadStatusFields(llm_api_status=llm_api_status, guardrail_status=guardrail_status)
+
+
+def _usage_as_cached(response: object, usage: ResponseAPIUsage, cache_hit: bool) -> ResponseAPIUsage:
+    hidden_params: Final = get_hidden_params(response)
+    if not cache_hit or hidden_params is None or UPSTREAM_USAGE_COST not in hidden_params:
+        return usage
+    return usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})
 
 
 def _served_from_cache_at_no_charge(result: object) -> bool:
