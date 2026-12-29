@@ -1194,15 +1194,71 @@ async def test_fallback_repeating_the_first_models_prompt_id_gets_its_rendered_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
-async def test_fallback_repeating_the_prompt_id_with_its_own_variables_renders_them(
-    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.parametrize("manager_registered", [True, False], ids=["manager_registered", "no_manager"])
+@pytest.mark.parametrize(
+    ("own_selectors", "rendered_word"),
+    [({"prompt_variables": {"word": "sea"}}, "sea"), ({"prompt_label": "production"}, "sky")],
+    ids=["own_variables", "own_label"],
+)
+async def test_fallback_repeating_the_prompt_id_with_its_own_selectors_renders_them(
+    asynchronous: bool,
+    manager_registered: bool,
+    own_selectors: Mapping[str, object],
+    rendered_word: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
 ) -> None:
     _ = (tmp_path / "echo.prompt").write_text("---\n---\nSystem: Reply with exactly this word: {{ word }}\n")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
-    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
+    monkeypatch.setattr(
+        litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))] if manager_registered else []
+    )
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
     _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "echo",
+        "prompt_variables": {"word": "sky"},
+        "messages": [{"role": "user", "content": "Go."}],
+        "api_key": "openai-key",
+        "fallbacks": [
+            {"model": "anthropic/claude-haiku-4-5", "prompt_id": "echo", "api_key": "anthropic-key", **own_selectors}
+        ],
+    }
+
+    if asynchronous:
+        _ = await python_acompletion(**request)
+    else:
+        _ = python_completion(**request)
+
+    (fallback_call,) = anthropic_route.calls
+    fallback_body: Final = fallback_call.request.content.decode()
+    assert (fallback_body.count("Reply with exactly this word"), f"this word: {rendered_word}" in fallback_body) == (
+        1,
+        True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_fallback_rendering_its_own_variables_keeps_its_own_model_and_key_over_the_templates(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "echo.prompt").write_text(
+        "---\nmodel: openai/gpt-6.1-sol\napi_key: template-openai-key\n---\n"
+        "System: Reply with exactly this word: {{ word }}\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_invalid_key()
+    )
     anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
     )
@@ -1229,7 +1285,8 @@ async def test_fallback_repeating_the_prompt_id_with_its_own_variables_renders_t
 
     (fallback_call,) = anthropic_route.calls
     fallback_body: Final = fallback_call.request.content.decode()
-    assert ("this word: sea" in fallback_body, "this word: sky" in fallback_body) == (True, False)
+    assert ("this word: sea" in fallback_body, fallback_call.request.headers["x-api-key"]) == (True, "anthropic-key")
+    assert not any("this word: sea" in call.request.content.decode() for call in openai_route.calls)
 
 
 @pytest.mark.asyncio

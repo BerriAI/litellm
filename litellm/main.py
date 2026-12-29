@@ -946,7 +946,7 @@ async def acompletion(
         prompt_management_logger is not None and not each_fallback_writes_its_own_cache_dialect
     )
     messages_before_the_prompt_hook: Final = (
-        tuple(cast("list[object]", messages))  # cast-ok: acompletion takes an untyped messages list
+        tuple(cast("list[AllMessageValues]", messages))  # cast-ok: acompletion takes an untyped messages list
         if applies_prompt_management
         else ()
     )
@@ -5200,7 +5200,11 @@ def completion(
         )
         else None
     )
-    messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
+    messages_before_the_prompt_hook: Final = (
+        tuple(cast("Sequence[AllMessageValues]", messages))  # cast-ok: completion takes an untyped messages list
+        if prompt_hook_logging_obj is not None
+        else ()
+    )
     prompt_integration: Final = model.split("/", 1)[0] if model else ""
     prompt_hook_result: Final = (
         None
