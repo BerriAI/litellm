@@ -1,0 +1,44 @@
+# Retry counts and fallback lists written under litellm_settings, which Python's router takes
+# where router_settings leaves them out.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: claude-backup
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: claude-long
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        tag_regex: ["^paid"]
+    - model_name: claude-to-long
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+  litellm_settings:
+    num_retries: 3
+    max_fallbacks: 2
+    allowed_fails: 4
+    fallbacks:
+      - claude: [claude-backup]
+    context_window_fallbacks:
+      - claude-to-long: [claude-long]
+
+requests:
+  - name: a group and the fallback it names
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a fallback to a deployment Python serves
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-to-long, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: 'router_settings fallback to claude-long: model_list.litellm_params.tag_regex'
