@@ -53,6 +53,10 @@ impl BaseDecisionsConfig for OpenAiDecisionsConfig {
         true
     }
 
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        Some(128)
+    }
+
     fn supports_prompt_cache(&self) -> bool {
         true
     }

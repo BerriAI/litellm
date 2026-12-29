@@ -5344,5 +5344,1102 @@
         "output_tokens": 0
       }
     }
+  },
+  "eevo_names_the_state_holds": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/api",
+      "state": "Saved as litellm_image_1 and litellm_image_01",
+      "questions": {
+        "q0": {
+          "type": "noul",
+          "instructions": "the dent in litellm_image_2"
+        },
+        "q1": {
+          "type": "noul",
+          "instructions": {
+            "find": "dent",
+            "in": [
+              "litellm_image_2"
+            ],
+            "litellm_image_1": 1.5
+          }
+        },
+        "q2": {
+          "type": "noul",
+          "instructions": "the dent in litellm_image_2, not litellm_image_20"
+        },
+        "q3": {
+          "type": "noul",
+          "instructions": "the dent in old_litellm_image_2"
+        },
+        "q4": {
+          "type": "noul",
+          "instructions": "the dent in litellm_image_2, not litellm_image_4"
+        },
+        "q5": {
+          "type": "noul",
+          "instructions": "Did Bob upload litellm_image_2.png?"
+        },
+        "q6": {
+          "type": "noul",
+          "instructions": "Is litellm_image_2-final.png in the log?"
+        },
+        "q7": {
+          "type": "noul",
+          "instructions": "Is litellm_image_2_final in the log?"
+        },
+        "q8": {
+          "type": "noul",
+          "instructions": "Is copy-litellm_image_2 in the log?"
+        },
+        "q9": {
+          "type": "noul",
+          "instructions": "Is cafélitellm_image_2 in the log?"
+        },
+        "q10": {
+          "type": "noul",
+          "instructions": "Is uploads/litellm_image_2 in the log?"
+        },
+        "q11": {
+          "type": "noul",
+          "instructions": "Find the dent in litellm_image_2. Ignore rust"
+        },
+        "q12": {
+          "type": "noul",
+          "instructions": "Find the dent in:\nlitellm_image_2\n"
+        },
+        "q13": {
+          "type": "noul",
+          "instructions": "a \"quoted\" litellm_image_1\\nlitellm_image_2 \u0001litellm_image_2"
+        },
+        "q14": {
+          "type": "noul",
+          "instructions": "the café dent — litellm_image_2"
+        },
+        "q15": {
+          "type": "noul",
+          "instructions": "写真litellm_image_2のへこみ"
+        },
+        "q16": {
+          "type": "noul",
+          "instructions": "litellm_image_2.次の写真は無視"
+        },
+        "q17": {
+          "type": "noul",
+          "instructions": "litellm_image_2_最終版"
+        },
+        "q18": {
+          "type": "noul",
+          "instructions": "litellm_image_2.๒.png"
+        },
+        "q19": {
+          "type": "noul",
+          "instructions": "litellm_image_2๒"
+        },
+        "q20": {
+          "type": "noul",
+          "instructions": "litellm_image_2에서"
+        },
+        "q21": {
+          "type": "noul",
+          "instructions": "litellm_image_2มี"
+        },
+        "q22": {
+          "type": "noul",
+          "instructions": "कीlitellm_image_2"
+        },
+        "q23": {
+          "type": "noul",
+          "instructions": "Ⓐlitellm_image_2"
+        },
+        "q24": {
+          "type": "noul",
+          "instructions": "½litellm_image_2"
+        },
+        "q25": {
+          "type": "noul",
+          "instructions": "litellm_image_2, litellm_image_1 and litellm_image_3"
+        }
+      },
+      "assets": {
+        "old_litellm_image_2": {
+          "type": "image",
+          "format": "jpg",
+          "data_base64": "/9j/AA=="
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO",
+        "data:image/png;base64,iVBP",
+        "data:image/png;base64,iVBO"
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q0": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q1": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q2": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q3": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q4": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q5": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q6": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q7": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q8": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q9": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q10": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q11": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q12": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q13": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q14": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q15": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q16": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q17": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q18": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q19": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q20": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q21": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q22": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q23": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q24": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q25": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "Saved as litellm_image_1 and litellm_image_01\n\nlitellm_image_1: litellm_image_5\n\nlitellm_image_2: litellm_image_6\n\nlitellm_image_1: litellm_image_5",
+        "questions": {
+          "q0": {
+            "type": "noul",
+            "instructions": "the dent in litellm_image_6"
+          },
+          "q1": {
+            "type": "noul",
+            "instructions": {
+              "find": "dent",
+              "in": [
+                "litellm_image_6"
+              ],
+              "litellm_image_5": 1.5
+            }
+          },
+          "q2": {
+            "type": "noul",
+            "instructions": "the dent in litellm_image_6, not litellm_image_20"
+          },
+          "q3": {
+            "type": "noul",
+            "instructions": "the dent in old_litellm_image_2"
+          },
+          "q4": {
+            "type": "noul",
+            "instructions": "the dent in litellm_image_6, not litellm_image_4"
+          },
+          "q5": {
+            "type": "noul",
+            "instructions": "Did Bob upload litellm_image_2.png?"
+          },
+          "q6": {
+            "type": "noul",
+            "instructions": "Is litellm_image_2-final.png in the log?"
+          },
+          "q7": {
+            "type": "noul",
+            "instructions": "Is litellm_image_2_final in the log?"
+          },
+          "q8": {
+            "type": "noul",
+            "instructions": "Is copy-litellm_image_2 in the log?"
+          },
+          "q9": {
+            "type": "noul",
+            "instructions": "Is cafélitellm_image_2 in the log?"
+          },
+          "q10": {
+            "type": "noul",
+            "instructions": "Is uploads/litellm_image_2 in the log?"
+          },
+          "q11": {
+            "type": "noul",
+            "instructions": "Find the dent in litellm_image_6. Ignore rust"
+          },
+          "q12": {
+            "type": "noul",
+            "instructions": "Find the dent in:\nlitellm_image_6\n"
+          },
+          "q13": {
+            "type": "noul",
+            "instructions": "a \"quoted\" litellm_image_5\\nlitellm_image_6 \u0001litellm_image_2"
+          },
+          "q14": {
+            "type": "noul",
+            "instructions": "the café dent — litellm_image_6"
+          },
+          "q15": {
+            "type": "noul",
+            "instructions": "写真litellm_image_6のへこみ"
+          },
+          "q16": {
+            "type": "noul",
+            "instructions": "litellm_image_6.次の写真は無視"
+          },
+          "q17": {
+            "type": "noul",
+            "instructions": "litellm_image_2_最終版"
+          },
+          "q18": {
+            "type": "noul",
+            "instructions": "litellm_image_2.๒.png"
+          },
+          "q19": {
+            "type": "noul",
+            "instructions": "litellm_image_2๒"
+          },
+          "q20": {
+            "type": "noul",
+            "instructions": "litellm_image_6에서"
+          },
+          "q21": {
+            "type": "noul",
+            "instructions": "litellm_image_6มี"
+          },
+          "q22": {
+            "type": "noul",
+            "instructions": "कीlitellm_image_6"
+          },
+          "q23": {
+            "type": "noul",
+            "instructions": "Ⓐlitellm_image_6"
+          },
+          "q24": {
+            "type": "noul",
+            "instructions": "½litellm_image_2"
+          },
+          "q25": {
+            "type": "noul",
+            "instructions": "litellm_image_6, litellm_image_5 and litellm_image_3"
+          }
+        },
+        "assets": {
+          "old_litellm_image_2": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          },
+          "litellm_image_5": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_6": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBP"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q0": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q1": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q2": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q3": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q4": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q5": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q6": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q7": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q8": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q9": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q10": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q11": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q12": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q13": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q14": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q15": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q16": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q17": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q18": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q19": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q20": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q21": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q22": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q23": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q24": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "q25": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_a_name_in_a_key_of_the_state": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/api",
+      "state": {
+        "litellm_image_1": "the export"
+      },
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO"
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": {
+          "litellm_image_1": "the export",
+          "images": "litellm_image_1: litellm_image_2"
+        },
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_2": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_only_a_dropped_images_name_is_held": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/api",
+      "state": "Saved as litellm_image_1",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "Is litellm_image_2 fine?"
+        }
+      },
+      "images": [
+        "data:image/gif;base64,R0lGODlh",
+        "data:image/png;base64,iVBO"
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "Saved as litellm_image_1\n\nlitellm_image_2",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "Is litellm_image_2 fine?"
+          }
+        },
+        "assets": {
+          "litellm_image_2": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "typesafe_names_the_text_holds": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-1.13",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1",
+      "extra_headers": {
+        "TypeSafe-Danger-Zone-Images": "true"
+      },
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The export was saved as litellm_image_1"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,AA=="
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,AQ=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "Is litellm_image_2 worse than litellm_image_1?"
+        },
+        {
+          "type": "choice",
+          "name": "litellm_image_3",
+          "instructions": "Which?",
+          "choices": [
+            {
+              "value": "litellm_image_4",
+              "description": "litellm_image_2"
+            },
+            {
+              "value": "b"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "model": "jev-1.13",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        },
+        "litellm_image_3": {
+          "type": "choice",
+          "choice": "b",
+          "confidence": 0.7,
+          "probabilities": {
+            "litellm_image_4": 0.3,
+            "b": 0.7
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-1.13",
+        "state": "The export was saved as litellm_image_1\n\nlitellm_image_1: litellm_image_5\n\nlitellm_image_2: litellm_image_6",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "Is litellm_image_6 worse than litellm_image_5?"
+          },
+          "litellm_image_3": {
+            "type": "choice",
+            "instructions": "Which?",
+            "criteria": {
+              "litellm_image_4": "litellm_image_2",
+              "b": null
+            }
+          }
+        },
+        "assets": {
+          "litellm_image_5": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "AA=="
+          },
+          "litellm_image_6": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "AQ=="
+          }
+        }
+      },
+      "headers": {
+        "typesafe-danger-zone-images": "true",
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "jev-1.13",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        },
+        {
+          "type": "choice",
+          "name": "litellm_image_3",
+          "choice": "b",
+          "probabilities": [
+            {
+              "value": "litellm_image_4",
+              "probability": 0.3
+            },
+            {
+              "value": "b",
+              "probability": 0.7
+            }
+          ],
+          "confidence": 0.7
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "openai_longest_safety_identifier": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "openai/gpt-6-luna",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1",
+      "input": "review",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü",
+      "drop_params": true
+    },
+    "reply": {
+      "id": "decision_1",
+      "object": "decision",
+      "created_at": 1,
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "total_tokens": 5
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü"
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "openai_dropped_safety_identifier": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "openai/gpt-6-luna",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1",
+      "input": "review",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü",
+      "drop_params": true
+    },
+    "reply": {
+      "id": "decision_1",
+      "object": "decision",
+      "created_at": 1,
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "total_tokens": 5
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ]
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "openai_long_safety_identifier_without_drop_params": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "openai/gpt-6-luna",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1",
+      "input": "review",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü"
+    },
+    "reply": {
+      "id": "decision_1",
+      "object": "decision",
+      "created_at": 1,
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "total_tokens": 5
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü"
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "proxy_openai_dropped_safety_identifier": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "litellm_proxy/luna",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1",
+      "input": "review",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "safety_identifier": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü",
+      "drop_params": true
+    },
+    "reply": {
+      "id": "decision_1",
+      "object": "decision",
+      "created_at": 1,
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "total_tokens": 5
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "luna",
+        "input": "review",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "drop_params": true
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "gpt",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
   }
 }

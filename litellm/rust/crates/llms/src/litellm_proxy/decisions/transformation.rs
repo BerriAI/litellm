@@ -16,7 +16,7 @@ use crate::base_llm::decisions::transformation::{
 };
 use crate::bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG;
 use crate::openai::decisions::transformation::{
-    ir_to_openai_request, openai_request_json, openai_response_to_ir,
+    OPENAI_DECISIONS_CONFIG, ir_to_openai_request, openai_request_json, openai_response_to_ir,
 };
 
 const COST_HEADER: &str = "x-litellm-response-cost";
@@ -53,6 +53,10 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
 
     fn supports_safety_identifier(&self) -> bool {
         true
+    }
+
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        OPENAI_DECISIONS_CONFIG.safety_identifier_max_length()
     }
 
     fn supports_prompt_cache(&self) -> bool {
@@ -176,6 +180,10 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
 
     fn supports_safety_identifier(&self) -> bool {
         true
+    }
+
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        OPENAI_DECISIONS_CONFIG.safety_identifier_max_length()
     }
 
     fn supports_images(&self) -> bool {

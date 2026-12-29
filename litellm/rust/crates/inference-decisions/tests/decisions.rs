@@ -1162,6 +1162,16 @@ fn without_nulls(value: Value) -> Value {
 #[case::bivia_documents_of_its_own_shape("bivia_own_documents")]
 #[case::pdfs_through_an_openai_hop("proxy_openai_pdfs")]
 #[case::pdfs_through_a_system_one_hop("proxy_systemone_pdfs")]
+#[case::eevo_names_the_state_holds("eevo_names_the_state_holds")]
+#[case::eevo_a_name_in_a_key_of_the_state("eevo_a_name_in_a_key_of_the_state")]
+#[case::eevo_only_a_dropped_images_name_is_held("eevo_only_a_dropped_images_name_is_held")]
+#[case::typesafe_names_the_text_holds("typesafe_names_the_text_holds")]
+#[case::openai_longest_safety_identifier("openai_longest_safety_identifier")]
+#[case::openai_dropped_safety_identifier("openai_dropped_safety_identifier")]
+#[case::openai_long_safety_identifier_without_drop_params(
+    "openai_long_safety_identifier_without_drop_params"
+)]
+#[case::proxy_openai_dropped_safety_identifier("proxy_openai_dropped_safety_identifier")]
 #[tokio::test]
 async fn a_provider_call_is_sent_and_answered_as_python_does(#[case] name: &str) {
     let python = python_call(name);

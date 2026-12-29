@@ -40,6 +40,10 @@ impl BaseDecisionsConfig for AzureDecisionsConfig {
         OPENAI_DECISIONS_CONFIG.supports_safety_identifier()
     }
 
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        OPENAI_DECISIONS_CONFIG.safety_identifier_max_length()
+    }
+
     fn supports_prompt_cache(&self) -> bool {
         OPENAI_DECISIONS_CONFIG.supports_prompt_cache()
     }

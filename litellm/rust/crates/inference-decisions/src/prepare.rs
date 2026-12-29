@@ -628,6 +628,22 @@ pub(crate) fn supported_input(
     }
 }
 
+fn without_refused_safety_identifier(
+    request: DecisionsIRRequest,
+    config: &dyn BaseDecisionsConfig,
+) -> DecisionsIRRequest {
+    let takes = |identifier: &String| {
+        config.supports_safety_identifier()
+            && config
+                .safety_identifier_max_length()
+                .is_none_or(|most| identifier.chars().count() <= most)
+    };
+    DecisionsIRRequest {
+        safety_identifier: request.safety_identifier.filter(takes),
+        ..request
+    }
+}
+
 fn provider_ir(
     request: DecisionsIRRequest,
     config: &dyn BaseDecisionsConfig,
@@ -637,6 +653,11 @@ fn provider_ir(
     provider: &str,
     model: &str,
 ) -> Result<DecisionsIRRequest, DecisionsRefusal> {
+    let request = if drop_params {
+        without_refused_safety_identifier(request, config)
+    } else {
+        request
+    };
     let names = unsupported_params(&request, config, support, headers);
     if names.is_empty() {
         return Ok(request);
@@ -650,9 +671,6 @@ fn provider_ir(
     }
     let supported = DecisionsIRRequest {
         input: supported_input(&request.input, config, headers, support.pdf),
-        safety_identifier: request
-            .safety_identifier
-            .filter(|_| config.supports_safety_identifier()),
         prompt_cache_key: request
             .prompt_cache_key
             .filter(|_| config.supports_prompt_cache()),

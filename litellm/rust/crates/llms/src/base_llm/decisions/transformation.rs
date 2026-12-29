@@ -99,6 +99,11 @@ pub trait BaseDecisionsConfig: Send + Sync {
         false
     }
 
+    /// The most characters the provider takes in a `safety_identifier`
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        None
+    }
+
     fn supports_prompt_cache(&self) -> bool {
         false
     }
