@@ -1,4 +1,5 @@
 from copy import copy
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -2846,6 +2847,143 @@ async def test_a_negative_member_budget_is_refused_before_the_user_is_created(mo
 
     assert str(exc_info.value.code) == "400"
     assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "users_left"),
+    (("outage", []), ("user", []), ("membership outage", ["newcomer"])),
+    ids=("the budget", "the user", "the membership"),
+)
+async def test_a_new_user_stays_only_when_the_membership_is_what_failed(
+    monkeypatch: pytest.MonkeyPatch, failure: str, users_left: list[str]
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure=failure)
+
+    with pytest.raises(ProxyException):
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_id": "newcomer"},
+            max_budget_in_organization=7.0,
+        )
+
+    assert [user.user_id for user in tables.users] == users_left
+    assert (tables.budgets, tables.memberships) == ((), ())
+
+
+class _HeldOrgMemberTables(_OrgMemberTables):
+    """Every transaction waits for its event before it saves anything, like one stuck on another database lock"""
+
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
+        super().__init__(users)
+        self.open_transactions: tuple[asyncio.Event, ...] = ()
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
+        release: Final = asyncio.Event()
+        self.open_transactions = (*self.open_transactions, release)
+        await release.wait()
+        async with super().tx(timeout=timeout) as db:
+            yield db
+
+
+async def _run_until_blocked() -> None:
+    for _ in range(200):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_fifth_budgeted_add_starts_once_one_of_the_four_before_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(5))
+    tables: Final = _HeldOrgMemberTables(users=users)
+    adds: Final = [
+        asyncio.create_task(
+            _add_org_members(
+                monkeypatch,
+                tables,
+                member={"role": "internal_user", "user_id": user.user_id},
+                max_budget_in_organization=7.0,
+            )
+        )
+        for user in users
+    ]
+
+    await _run_until_blocked()
+    assert len(tables.open_transactions) == 4
+
+    tables.open_transactions[0].set()
+    await _run_until_blocked()
+    assert len(tables.open_transactions) == 5
+
+    for release in tables.open_transactions:
+        release.set()
+    await asyncio.gather(*adds)
+    assert {row.user_id for row in tables.memberships} == {user.user_id for user in users}
+
+
+@pytest.mark.asyncio
+async def test_budgeted_adds_that_create_a_user_run_one_at_a_time_beside_the_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _HeldOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),))
+    adds: Final = [
+        asyncio.create_task(
+            _add_org_members(
+                monkeypatch,
+                tables,
+                member={"role": "internal_user", "user_id": user_id},
+                max_budget_in_organization=7.0,
+            )
+        )
+        for user_id in ("newcomer-1", "newcomer-2", "u1")
+    ]
+
+    await _run_until_blocked()
+    assert len(tables.open_transactions) == 2
+    assert not adds[1].done()
+
+    for release in tables.open_transactions:
+        release.set()
+    await _run_until_blocked()
+    assert [add.done() for add in adds] == [True, False, True]
+    assert len(tables.open_transactions) == 3
+
+    tables.open_transactions[2].set()
+    await asyncio.gather(*adds)
+    assert {row.user_id for row in tables.memberships} == {"newcomer-1", "newcomer-2", "u1"}
+
+
+@pytest.mark.asyncio
+async def test_an_add_without_a_budget_finishes_while_four_budgeted_adds_are_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(5))
+    tables: Final = _HeldOrgMemberTables(users=users)
+    stuck: Final = [
+        asyncio.create_task(
+            _add_org_members(
+                monkeypatch,
+                tables,
+                member={"role": "internal_user", "user_id": user.user_id},
+                max_budget_in_organization=7.0,
+            )
+        )
+        for user in users[:4]
+    ]
+    await _run_until_blocked()
+    assert len(tables.open_transactions) == 4
+
+    without_a_budget: Final = asyncio.create_task(
+        _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u4"})
+    )
+    await _run_until_blocked()
+
+    assert without_a_budget.done()
+    assert [row.user_id for row in tables.memberships] == ["u4"]
+    for release in tables.open_transactions:
+        release.set()
+    await asyncio.gather(*stuck, without_a_budget)
 
 
 def _assert_already_in_organization(error: ProxyException) -> None:

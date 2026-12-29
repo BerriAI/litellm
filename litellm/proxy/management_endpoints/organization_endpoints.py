@@ -14,7 +14,8 @@ Endpoints for /organization operations
 
 #### ORGANIZATION MANAGEMENT ####
 
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from datetime import timedelta
 from types import MappingProxyType
 from typing import (
@@ -54,7 +55,6 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
-    validate_budget_amounts,
 )
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -352,7 +352,10 @@ _BUDGET_SETTABLE_FIELDS: Final = (
 )
 _MEMBER_ADD_MAX_WAIT: Final = timedelta(seconds=25)
 _MEMBER_ADD_TIMEOUT: Final = timedelta(seconds=60)  # over the 30s the database client waits for any reply
+# A waiting add holds a connection, and everything else needs the rest of the pool
 _MEMBER_ADD_SLOTS: Final = asyncio.Semaphore(4)
+# Creating the user takes a second connection, and adds that each hold one could wait on each other for it
+_NEW_USER_ADD_SLOT: Final = asyncio.Semaphore(1)
 _ORG_COLUMN_FIELDS: Final = frozenset({"organization_alias", "models"})
 _ORG_METADATA_FIELDS: Final = tuple(
     field for field in LiteLLM_ManagementEndpoint_MetadataFields if field not in _BUDGET_SETTABLE_FIELDS
@@ -1547,13 +1550,24 @@ class _MemberBudget(NamedTuple):
     created_by: UserAPIKeyAuth
 
 
-async def _create_membership(
-    data: Mapping[str, object], member_budget: _MemberBudget | None, prisma_client: PrismaClient
-) -> "PrismaOrganizationMembership":
-    if member_budget is None:
-        return await _table(OrganizationMembershipRepository(prisma_client)).create(data=data)
+class _AlreadyMember(Exception):
+    pass
 
-    async with _MEMBER_ADD_SLOTS, prisma_client.db.tx(max_wait=_MEMBER_ADD_MAX_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx:
+
+@asynccontextmanager
+async def _saved_member_budget(
+    member_budget: _MemberBudget | None, prisma_client: PrismaClient, *, creates_user: bool
+) -> AsyncIterator[tuple[OrganizationMembershipRepository, Mapping[str, str]]]:
+    """Save the budget, then yield where to save its membership. The budget is undone when the block raises"""
+    if member_budget is None:
+        yield OrganizationMembershipRepository(prisma_client), MappingProxyType({})
+        return
+
+    async with (
+        _NEW_USER_ADD_SLOT if creates_user else nullcontext(),
+        _MEMBER_ADD_SLOTS,
+        prisma_client.db.tx(max_wait=_MEMBER_ADD_MAX_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx,
+    ):
         transaction: Final = TransactionDatabase(tx)
         budget_id: Final = str(uuid.uuid4())
         await new_budget(
@@ -1561,7 +1575,7 @@ async def _create_membership(
             user_api_key_dict=member_budget.created_by,
             transaction=transaction,
         )
-        return await _table(OrganizationMembershipRepository(transaction)).create(data={**data, "budget_id": budget_id})
+        yield OrganizationMembershipRepository(transaction), MappingProxyType({"budget_id": budget_id})
 
 
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
@@ -1874,7 +1888,7 @@ async def add_member_to_organization(
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
 
-    member_budget is saved together with the membership, so a member who is not added leaves no budget behind
+    member_budget is saved before a new user is created, and undone when the member is not added
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
@@ -1921,45 +1935,51 @@ async def add_member_to_organization(
             )
             if existing_membership is not None:
                 return None
-        if member_budget is not None:
-            validate_budget_amounts(BudgetNewRequest(max_budget=member_budget.max_budget))
 
-        ## If user does not exist, create a new user
-        if existing_user is None:
-            # Create a new user - since user does not exist
-            user_id: Final[str] = member.user_id or str(uuid.uuid4())
-            new_user_defaults: Final = get_new_internal_user_defaults(
-                user_id=user_id,
-                user_email=(member.user_email or "").strip() or None,
-            )
+        async with _saved_member_budget(
+            member_budget, prisma_client, creates_user=existing_user is None
+        ) as (membership_repository, budget):
+            ## If user does not exist, create a new user
+            if existing_user is None:
+                # Create a new user - since user does not exist
+                user_id: Final[str] = member.user_id or str(uuid.uuid4())
+                new_user_defaults: Final = get_new_internal_user_defaults(
+                    user_id=user_id,
+                    user_email=(member.user_email or "").strip() or None,
+                )
 
-            _returned_user = await prisma_client.insert_data(data=new_user_defaults, table_name="user")
-            if _returned_user is not None:
-                user_object = LiteLLM_UserTable.model_validate(_returned_user.model_dump())
-        else:
-            user_object = LiteLLM_UserTable.model_validate(existing_user.model_dump())
+                _returned_user = await prisma_client.insert_data(data=new_user_defaults, table_name="user")
+                if _returned_user is not None:
+                    user_object = LiteLLM_UserTable.model_validate(_returned_user.model_dump())
+            else:
+                user_object = LiteLLM_UserTable.model_validate(existing_user.model_dump())
 
-        if user_object is None:
-            raise ValueError(
-                f"User does not exist in LiteLLM_UserTable. user_id={member.user_id} and user_email={member.user_email}"
-            )
+            if user_object is None:
+                raise ValueError(
+                    f"User does not exist in LiteLLM_UserTable. user_id={member.user_id} and user_email={member.user_email}"
+                )
 
-        # Add user to organization
-        try:
-            _organization_membership: Final = await _create_membership(
-                {"organization_id": organization_id, "user_id": user_object.user_id, "user_role": member.role},
-                member_budget,
-                prisma_client,
-            )
-        except Exception as e:
-            if is_unique_violation(e):
-                return None
-            raise
+            # Add user to organization
+            try:
+                _organization_membership: Final = await _table(membership_repository).create(
+                    data={
+                        "organization_id": organization_id,
+                        "user_id": user_object.user_id,
+                        "user_role": member.role,
+                        **budget,
+                    }
+                )
+            except Exception as e:
+                if is_unique_violation(e):
+                    raise _AlreadyMember from e
+                raise
         organization_membership: Final = LiteLLM_OrganizationMembershipTable.model_validate(
             _organization_membership.model_dump()
         )
         return user_object, organization_membership
 
+    except _AlreadyMember:
+        return None
     except HTTPException:
         raise
     except Exception as e:

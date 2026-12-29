@@ -1,6 +1,8 @@
 import os
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
 from typing import Final, LiteralString
 
@@ -9,6 +11,7 @@ import psycopg
 import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from psycopg import sql
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -271,6 +274,51 @@ def test_an_add_whose_membership_is_refused_midway_leaves_no_budget(gateway: Gat
 
         assert response.status_code >= 400, response.text
         assert leftover == []
+
+
+@contextmanager
+def _refusing(table: str, column: str, value: str | float) -> Iterator[None]:
+    """Postgres refuses to save the one row of this table that holds the value"""
+    constraint: Final = sql.Identifier(f"refuse_{uuid.uuid4().hex}")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({} <> {}) NOT VALID").format(
+                sql.Identifier(table), constraint, sql.Identifier(column), sql.Literal(value)
+            )
+        )
+        try:
+            yield
+        finally:
+            admin.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(sql.Identifier(table), constraint))
+
+
+@pytest.mark.parametrize("refused", ("budget", "user", "membership"))
+def test_a_new_member_who_cannot_be_saved_leaves_no_budget_and_a_user_only_if_the_membership_failed(
+    gateway: Gateway, refused: str
+) -> None:
+    max_budget: Final = _unique_budget()
+    user_id: Final = f"integration-{uuid.uuid4().hex}"
+    refusal: Final = {
+        "budget": ("LiteLLM_BudgetTable", "max_budget", max_budget),
+        "user": ("LiteLLM_UserTable", "user_id", user_id),
+        "membership": ("LiteLLM_OrganizationMembership", "user_id", user_id),
+    }[refused]
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        with _refusing(*refusal):
+            response: Final = _add_members(
+                gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+            )
+        leftover: Final = _budget_ids(max_budget)
+        for budget_id in leftover:
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+        for _ in users:
+            scenario.cleanups.callback(scenario.delete_user, user_id)
+
+        assert response.status_code >= 500, response.text
+        assert leftover == []
+        assert users == ([{"user_id": user_id}] if refused == "membership" else [])
 
 
 def _observed(upstream: httpx.Client) -> list[dict[str, JsonValue]]:
