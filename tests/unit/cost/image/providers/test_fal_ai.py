@@ -349,6 +349,34 @@ def test_passthrough_string_resolution_is_priced_like_the_integer(monkeypatch: p
     assert fal_ai_passthrough_cost("fal-ai/keyed-model", {"resolution": 512.0}) == 0.3
 
 
+@pytest.mark.parametrize(
+    ("resolution", "expected"),
+    (("768sq", 0.02), ("1k", 0.03), ("1.5k", 0.04), ("2k", 0.05), (None, 0.03)),
+)
+def test_square_and_fractional_resolutions_charge_their_own_tier_on_every_route(
+    monkeypatch: pytest.MonkeyPatch, resolution: str | None, expected: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fal_ai/acme/sized-model",
+        {
+            "litellm_provider": "fal_ai",
+            "mode": "image_generation",
+            "output_cost_per_image": 0.03,
+            "output_cost_per_image_768": 0.02,
+            "output_cost_per_image_1K": 0.03,
+            "output_cost_per_image_1.5K": 0.04,
+            "output_cost_per_image_2K": 0.05,
+        },
+    )
+    params: Final = {} if resolution is None else {"resolution": resolution}
+    images_generations_cost: Final = cost_calculator(
+        model="fal_ai/acme/sized-model", image_response=_image_response(), optional_params=params
+    )
+    assert images_generations_cost == expected
+    assert fal_ai_passthrough_cost("acme/sized-model", params) == expected
+
+
 def test_passthrough_cost_is_none_only_when_no_price_applies_to_the_request(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(
         litellm.model_cost,

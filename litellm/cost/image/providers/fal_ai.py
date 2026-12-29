@@ -34,6 +34,7 @@ _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str,
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
+_SQUARE_RESOLUTION_SUFFIX: Final[str] = "sq"
 _EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
 
 
@@ -183,7 +184,7 @@ def _entry(key: str) -> Mapping[str, object] | None:
 def _resolution_key(resolution: object) -> str | None:
     if isinstance(resolution, bool) or not isinstance(resolution, (int, str)):
         return None
-    return str(resolution)
+    return str(resolution).removesuffix(_SQUARE_RESOLUTION_SUFFIX)
 
 
 def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: object) -> float | None:
