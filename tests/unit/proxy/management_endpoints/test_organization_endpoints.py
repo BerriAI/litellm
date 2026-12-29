@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     OrganizationAddMemberResponse,
     OrganizationMemberAddRequest,
+    OrgMember,
     ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
@@ -32,6 +33,7 @@ from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_
 
 if TYPE_CHECKING:
     from litellm.proxy._types import LiteLLM_VerificationToken
+    from litellm.proxy.utils import PrismaClient
 
 
 @pytest.fixture
@@ -2889,6 +2891,26 @@ async def test_strict_org_admin_is_refused_another_organizations_user_only_when_
         assert exc_info.value.code == "403"
         assert "organization you do not administer" in exc_info.value.message
     assert (tables.memberships, tables.budgets) == (before, ())
+
+
+@pytest.mark.asyncio
+async def test_strict_add_refuses_a_user_who_joined_another_organization_after_the_request_was_checked() -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import add_member_to_organization
+
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),))
+    await tables.join("u1", organization_id="org-2")
+    before: Final = tables.memberships
+
+    with pytest.raises(HTTPException) as exc_info:
+        await add_member_to_organization(
+            member=OrgMember(user_id="u1", role=LitellmUserRoles.INTERNAL_USER),
+            organization_id="org-1",
+            prisma_client=cast("PrismaClient", tables),
+            caller_org_admin_scope=frozenset({"org-1"}),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert tables.memberships == before
 
 
 @pytest.mark.asyncio
