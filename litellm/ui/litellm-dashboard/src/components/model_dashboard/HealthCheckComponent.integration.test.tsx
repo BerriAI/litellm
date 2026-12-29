@@ -405,6 +405,32 @@ describe("HealthCheckComponent", () => {
       expect(screen.getAllByText("healthy")).toHaveLength(1);
     });
 
+    it.each([
+      ["a row check", "run-health-check-btn"],
+      ["a full run", "run-health-checks"],
+    ])("keeps a newly started check running when the refresh after %s arrives", async (_name, firstTrigger) => {
+      await renderHealthCheck({ modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] });
+      const user = userEvent.setup();
+      let finishRefresh = () => {};
+      mockLatestHealthChecksCall.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRefresh = () => resolve({ latest_health_checks: { "id-alpha": storedHealthy } });
+          }),
+      );
+      await user.click(screen.getByTestId(firstTrigger));
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+
+      mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+      await user.click(screen.getByTestId("run-health-check-btn"));
+      await act(async () => {
+        finishRefresh();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      expect(screen.getByTestId("run-health-check-btn")).toBeDisabled();
+    });
+
     it("keeps results across reloads until one is stored", async () => {
       const queryClient = new QueryClient();
       const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };

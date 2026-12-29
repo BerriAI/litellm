@@ -344,18 +344,21 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           if (checkData) {
             const fullError = checkData.error_message || undefined;
-            setModelHealthStatuses((prev) => ({
-              ...prev,
-              [modelId]: {
-                status: checkData.status || prev[modelId]?.status || "unknown",
-                lastCheck: checkedAtOr(checkData.checked_at, prev[modelId]?.lastCheck || "None"),
-                lastSuccess: lastSuccessAtOr(checkData, prev[modelId]?.lastSuccess || "None"),
-                loading: false,
-                error: fullError ? extractMeaningfulError(fullError) : prev[modelId]?.error,
-                fullError: fullError || prev[modelId]?.fullError,
-                successResponse: checkData.status === "healthy" ? checkData : prev[modelId]?.successResponse,
-              },
-            }));
+            setModelHealthStatuses((prev) => {
+              if (prev[modelId]?.loading) return prev;
+              return {
+                ...prev,
+                [modelId]: {
+                  status: checkData.status || prev[modelId]?.status || "unknown",
+                  lastCheck: checkedAtOr(checkData.checked_at, prev[modelId]?.lastCheck || "None"),
+                  lastSuccess: lastSuccessAtOr(checkData, prev[modelId]?.lastSuccess || "None"),
+                  loading: false,
+                  error: fullError ? extractMeaningfulError(fullError) : prev[modelId]?.error,
+                  fullError: fullError || prev[modelId]?.fullError,
+                  successResponse: checkData.status === "healthy" ? checkData : prev[modelId]?.successResponse,
+                },
+              };
+            });
           }
         } catch (dbError) {}
       } catch (error) {
@@ -469,6 +472,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           setModelHealthStatuses((prev) => {
             const currentStatus = prev[modelId];
+            if (currentStatus?.loading) return prev;
             return {
               ...prev,
               [modelId]: {
