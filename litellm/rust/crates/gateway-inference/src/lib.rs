@@ -96,6 +96,9 @@ pub struct Gateway<H> {
     /// `litellm.modify_params is True`, which lowers a call's `max_tokens` to what its model can
     /// answer with.
     modify_params: bool,
+    /// `general_settings.return_raw_model_name is True`, which leaves an answer the model name the
+    /// provider gave it.
+    return_raw_model_name: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -127,6 +130,13 @@ impl<H: Host> Gateway<H> {
     pub fn with_modify_params(self, modify_params: bool) -> Self {
         Self {
             modify_params,
+            ..self
+        }
+    }
+
+    pub fn with_return_raw_model_name(self, raw: bool) -> Self {
+        Self {
+            return_raw_model_name: raw,
             ..self
         }
     }
@@ -272,6 +282,7 @@ impl<H: Host> Gateway<H> {
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
             modify_params: false,
+            return_raw_model_name: false,
         })
     }
 }

@@ -244,6 +244,7 @@ pub(crate) async fn inference_over(
             .modify_params
             .is_some_and(IsTrueFlag::is_on),
     )
+    .with_return_raw_model_name(config.general_settings.return_raw_model_name == Some(true))
     .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
     .with_cost_config(CostConfig {
         discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
