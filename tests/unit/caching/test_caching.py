@@ -984,6 +984,10 @@ def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the
         ("project_id", "project-a", "project-b"),
         ("databricks_user_agent", "agent-a", "agent-b"),
         ("use_psc_endpoint_format", True, False),
+        ("additional_drop_params", ["user"], ["dimensions"]),
+        ("labels", {"team": "a"}, {"team": "b"}),
+        ("replace_ttl", True, False),
+        ("client_trace_id", "trace-a", "trace-b"),
         ("aws_region_name", "us-east-1", "us-west-2"),
         ("timeout", 30, 600),
         ("drop_params", True, False),
@@ -1015,6 +1019,36 @@ def test_default_cache_key_of_other_calls_ignores_provider_params(
     assert cache.get_cache_key(**_CHAT_REQUEST, **logging_kwargs, **{param: value}) == cache.get_cache_key(
         **_CHAT_REQUEST, **logging_kwargs
     )
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_serves_a_repeated_list_request_with_a_ttl_without_calling_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingEmbedder(CustomLLM):
+        embedded_inputs: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.embedded_inputs += len(input)
+            return EmbeddingResponse(
+                model=model,
+                data=[Embedding(embedding=[float(idx)], index=idx, object="embedding") for idx, _ in enumerate(input)],
+            )
+
+    embedder: Final = CountingEmbedder()
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-ttl", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-ttl"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-ttl"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    for _ in range(3):
+        await litellm.aembedding(
+            model="embed-ttl/m", input=["a", "b", "c"], task_type="RETRIEVAL_QUERY", cache={"ttl": 300}
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert embedder.embedded_inputs == 3
 
 
 @pytest.mark.asyncio

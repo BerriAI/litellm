@@ -53,7 +53,6 @@ from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
-from litellm.types.router import GenericLiteLLMParams
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import (
     CallTypes,
@@ -90,25 +89,51 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     }
 )
 _EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
-_UNKEYED_EMBEDDING_KWARGS: Final = frozenset(
+_EMBEDDING_VECTOR_PARAMS: Final = frozenset(
     {
-        *GenericLiteLLMParams.model_fields,
-        "litellm_params",
-        "extra_headers",
-        "extra_body",
-        "model_id",
-        "project_id",
-        "space_id",
-        "apikey",
-        "token",
-        "zen_api_key",
-        "url",
-        "base_url",
-        "user_agent",
-        "use_psc_endpoint_format",
+        "task_type",
+        "taskType",
+        "title",
+        "outputDimensionality",
+        "outputDimensions",
+        "output_dimension",
+        "embedding_dimension",
+        "embeddingDimension",
+        "embedContentConfig",
+        "embed_content_config",
+        "embeddingConfig",
+        "document_ocr",
+        "documentOcr",
+        "audio_track_extraction",
+        "audioTrackExtraction",
+        "auto_truncate",
+        "autoTruncate",
+        "truncate",
+        "truncation",
+        "textTruncate",
+        "truncate_input_tokens",
+        "input_type",
+        "inputType",
+        "embeddingPurpose",
+        "task",
+        "type",
+        "prompt_name",
+        "modality",
+        "masking",
+        "embedding_types",
+        "embeddingTypes",
+        "embedding_type",
+        "embeddingType",
+        "embeddingOption",
+        "embeddingScope",
+        "output_dtype",
+        "output_encoding",
+        "normalize",
+        "normalized",
+        "late_chunking",
+        "output_s3_uri",
     }
 )
-_DEPLOYMENT_SETTING_PREFIXES: Final = ("vertex_", "aws_", "azure_", "oci_", "watsonx_", "wx_", "databricks_")
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -132,9 +157,7 @@ def _keys_provider_param(param: str, value: object, embedding_call: bool) -> boo
         return False
     if litellm.enable_caching_on_provider_specific_optional_params is True:
         return True
-    return (
-        embedding_call and param not in _UNKEYED_EMBEDDING_KWARGS and not param.startswith(_DEPLOYMENT_SETTING_PREFIXES)
-    )
+    return embedding_call and param in _EMBEDDING_VECTOR_PARAMS
 
 
 class _SupportsAsyncPing(Protocol):
