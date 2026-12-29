@@ -424,7 +424,11 @@ class BedrockTokenCounter(BaseTokenCounter):
         if isinstance(sent, ChatCountTranslationError):
             return sent.response(request_model, model_to_use, primary_tokenizer)
         claude: Final = is_mantle_claude_model(resolved_model)
-        runtime_refusal: Final = None if use_mantle or claude else _runtime_count_refusal(sent.tools)
+        runtime_refusal: Final = (
+            _runtime_count_refusal(sent.tools)
+            if messages_format == "openai" and not use_mantle and not claude
+            else None
+        )
         if runtime_refusal is not None:
             return runtime_refusal.response(request_model, model_to_use, primary_tokenizer)
         deployment_config: Final = _deployment_chat_config(litellm_params) if claude else None

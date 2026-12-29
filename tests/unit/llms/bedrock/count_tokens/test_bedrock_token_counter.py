@@ -2623,3 +2623,26 @@ async def test_count_of_a_forced_mcp_tool_choice_without_an_mcp_tool_answers_the
     assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
     assert result.error_message == raised.value.message
     assert bedrock.posted_hosts() == () and inference.requests == ()
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_format_count_on_a_non_claude_model_is_never_refused_for_an_mcp_typed_tool() -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 147}), mantle=(200, {"input_tokens": 147}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="moonshotai.kimi-k2.5",
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": "bedrock/moonshotai.kimi-k2.5", "drop_params": True}},
+        request_model="moonshotai.kimi-k2.5",
+        tools=[
+            _HOSTED_MCP_TOOL,
+            {"name": "get_weather", "description": "Get the weather", "input_schema": {"type": "object"}},
+        ],
+        messages_format="anthropic",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 147)
+    assert bedrock.posted_hosts() == (RUNTIME_HOST,)
