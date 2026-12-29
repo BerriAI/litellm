@@ -124828,12 +124828,14 @@
     },
     "fal_ai/blackforestlabs/flux-3/edit-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; output_cost_per_image_768 is the 768sq rate"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
+        "output_cost_per_image_1.5K": 0.07,
         "output_cost_per_image_1K": 0.048,
         "output_cost_per_image_2K": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_768": 0.041,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -124864,12 +124866,14 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/edit-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by resolution; output_cost_per_image is the 1K rate (image_size defaults to the input size, 1K is the page example); 768 x 768 is $0.008 and 1.5K is $0.011 per image, no catalog field"},
+        "metadata": {"notes":"per output image by total pixel area, each rate covering up to and including that size squared: 768, 1024 (1K), 1536 (1.5K), 2048 (2K), 4096 (4K); output_cost_per_image is the 1K rate (image_size defaults to the input size)"},
         "mode": "image_generation",
         "output_cost_per_image": 0.009,
+        "output_cost_per_image_1.5K": 0.011,
         "output_cost_per_image_1K": 0.009,
         "output_cost_per_image_2K": 0.014,
         "output_cost_per_image_4K": 0.036,
+        "output_cost_per_image_768": 0.008,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -124879,12 +124883,14 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by resolution; output_cost_per_image is the 1K rate (default image_size square_hd); 768 x 768 is $0.008 and 1.5K is $0.011 per image, no catalog field"},
+        "metadata": {"notes":"per output image by total pixel area, each rate covering up to and including that size squared: 768, 1024 (1K), 1536 (1.5K), 2048 (2K), 4096 (4K); output_cost_per_image is the 1K rate (default image_size square_hd)"},
         "mode": "image_generation",
         "output_cost_per_image": 0.009,
+        "output_cost_per_image_1.5K": 0.011,
         "output_cost_per_image_1K": 0.009,
         "output_cost_per_image_2K": 0.014,
         "output_cost_per_image_4K": 0.036,
+        "output_cost_per_image_768": 0.008,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -124892,12 +124898,14 @@
     },
     "fal_ai/blackforestlabs/flux-3/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; 768 x 768 is $0.041 and 1.5K is $0.07 per image, no catalog field"},
+        "metadata": {"notes":"per output image by the resolution field; output_cost_per_image is the default 1K rate; output_cost_per_image_768 is the 768sq rate"},
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
+        "output_cost_per_image_1.5K": 0.07,
         "output_cost_per_image_1K": 0.048,
         "output_cost_per_image_2K": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_768": 0.041,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
