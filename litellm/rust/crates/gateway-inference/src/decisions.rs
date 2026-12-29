@@ -40,7 +40,7 @@ use crate::{
 
 /// The keys a request sets its own call settings by, which the route takes out of the body and
 /// never sends on
-pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "extra_headers"];
+pub const REQUEST_SETTINGS: [&str; 3] = ["drop_params", "extra_headers", "stream"];
 /// The keys of an OpenAI-format body the route reads
 pub const OPENAI_FIELDS: [&str; 8] = [
     "model",
@@ -138,7 +138,7 @@ struct DecisionsCall {
 
 impl DecisionsCall {
     fn read<F: Format>(mut body: Map<String, Value>) -> Result<Self, Error> {
-        let [drop_params, extra_headers] = REQUEST_SETTINGS.map(|key| body.remove(key));
+        let [drop_params, extra_headers, _] = REQUEST_SETTINGS.map(|key| body.remove(key));
         let decisions = F::body(Value::Object(body)).map_err(|error| {
             invalid(ErrorDetail::Decisions(DecisionsRefusal::Invalid(
                 RequestFault::Unreadable(litellm_error::Source::new(error)),
