@@ -605,7 +605,9 @@ def test_api_base_line_keeps_an_at_sign_in_the_path(api_base: str) -> None:
     ("provider_error", "mapped_class"),
     [
         (
-            httpx.ReadError("peer closed connection", request=httpx.Request("POST", "https://relay.example/v1/messages")),
+            httpx.ReadError(
+                "peer closed connection", request=httpx.Request("POST", "https://relay.example/v1/messages")
+            ),
             litellm.APIConnectionError,
         ),
         (RuntimeError("stream decoder failed"), litellm.APIConnectionError),
@@ -1970,7 +1972,11 @@ def _openai_like_403(message: str) -> Exception:
 @pytest.mark.parametrize("make_error", [_openai_sdk_403, _openai_like_403], ids=["openai_sdk", "openai_like_httpx"])
 @pytest.mark.parametrize(
     ("provider", "exception_provider"),
-    [("openai", "OpenAIException"), ("deepseek", "DeepseekException"), ("hostinger_router", "Hostinger_routerException")],
+    [
+        ("openai", "OpenAIException"),
+        ("deepseek", "DeepseekException"),
+        ("hostinger_router", "Hostinger_routerException"),
+    ],
 )
 def test_an_openai_style_403_maps_to_permission_denied(
     provider: str, exception_provider: str, make_error: Callable[[str], Exception], quiet_exception_mapping
@@ -2811,7 +2817,10 @@ def test_get_error_message_redacts_a_credential_beside_a_structured_message():
         ({"message": f"upstream rejected key {_SHAPED_KEY}", "code": 400}, "upstream rejected key"),
         ({"message": "Provider returned error", "metadata": {"raw": f"bad key {_SHAPED_KEY}"}}, "bad key"),
         (
-            {"message": "Provider returned error", "metadata": {"raw": {"api_key": _OPAQUE_CREDENTIAL, "why": "denied"}}},
+            {
+                "message": "Provider returned error",
+                "metadata": {"raw": {"api_key": _OPAQUE_CREDENTIAL, "why": "denied"}},
+            },
             "denied",
         ),
     ],
@@ -4124,9 +4133,7 @@ def test_bedrock_server_error_keeps_the_aws_body_without_the_signed_request() ->
         headers={"authorization": "AWS4-HMAC-SHA256 Credential=AKIDSIGNED/20261029/us-east-1/bedrock/aws4_request"},
         content=b'{"messages":[{"role":"user","content":[{"text":"hi"}]}]}',
     )
-    upstream: Final = httpx.Response(
-        500, content=body, headers={"x-amzn-requestid": "req-aws"}, request=signed_request
-    )
+    upstream: Final = httpx.Response(500, content=body, headers={"x-amzn-requestid": "req-aws"}, request=signed_request)
 
     with pytest.raises(litellm.ServiceUnavailableError) as raised:
         exception_type(
@@ -4344,8 +4351,7 @@ def _copilot_model_not_supported_message(request_kwargs: dict[str, object]) -> s
                     },
                 },
             },
-            "GitHub account 'alice-gh', which LiteLLM user 'dev-alice' connected for LiteLLM credential "
-            "'team-copilot'",
+            "GitHub account 'alice-gh', which LiteLLM user 'dev-alice' connected for LiteLLM credential 'team-copilot'",
             id="per-user-connected-login",
         ),
         pytest.param(
@@ -4843,7 +4849,9 @@ def test_openrouter_stream_failure_keeps_the_upstream_reason() -> None:
 
 def test_flat_responses_failure_logs_its_status_and_relays_the_provider_code() -> None:
     with pytest.raises(BaseLLMException) as upstream:
-        OpenAIResponsesAPIConfig().get_error_class(json.dumps({"code": "provider_code", "message": "rejected"}), 400, {})
+        OpenAIResponsesAPIConfig().get_error_class(
+            json.dumps({"code": "provider_code", "message": "rejected"}), 400, {}
+        )
     with pytest.raises(litellm.BadRequestError) as caught:
         exception_type(model="m", original_exception=upstream.value, custom_llm_provider="openai")
 
@@ -4964,3 +4972,59 @@ def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
 
     assert excinfo.value.status_code == 401
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
+
+
+def test_exception_type_openai_rate_limit_scans_oversized_message_once() -> None:
+    import litellm.litellm_core_utils.exception_mapping_utils as emu  # noqa: PLC0415
+    from litellm.litellm_core_utils.secret_redaction import redact_string  # noqa: PLC0415
+
+    req: Final = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp: Final = httpx.Response(429, request=req)
+    msg: Final = (
+        f"Rate limit exceeded for sk-openai1234567890abcdef data:application/pdf;base64,{'A' * 100_000} please retry"
+    )
+    orig: Final = openai.RateLimitError(msg, response=resp, body=None)
+
+    call_count: int = 0
+
+    def _counting_redact(value: str) -> str:
+        nonlocal call_count
+        call_count += 1
+        return redact_string(value)
+
+    with patch.object(emu, "redact_secret_string", side_effect=_counting_redact):
+        with pytest.raises(litellm.RateLimitError):
+            exception_type(model="gpt-4o", original_exception=orig, custom_llm_provider="openai")
+
+    assert call_count == 1
+
+
+def test_exception_type_redacts_oversized_timeout_message_once_and_bounds_error_str() -> None:
+    import litellm.litellm_core_utils.exception_mapping_utils as emu  # noqa: PLC0415
+    from litellm.litellm_core_utils.secret_redaction import redact_string  # noqa: PLC0415
+
+    class _TimeoutMessageError(Exception):
+        def __init__(self, message: str) -> None:
+            self.message: Final = message
+            super().__init__(message)
+
+    orig: Final = _TimeoutMessageError(
+        f"Request Timeout Error for sk-openai1234567890abcdef data:application/pdf;base64,{'A' * 100_000} please retry"
+    )
+
+    call_count: int = 0
+
+    def _counting_redact(value: str) -> str:
+        nonlocal call_count
+        call_count += 1
+        return redact_string(value)
+
+    with patch.object(emu, "redact_secret_string", side_effect=_counting_redact):
+        with pytest.raises(litellm.Timeout) as excinfo:
+            exception_type(model="gpt-4o", original_exception=orig, custom_llm_provider="openai")
+
+    assert call_count == 1
+    assert "sk-openai1234567890abcdef" not in str(excinfo.value)
+    assert "REDACTED" in str(excinfo.value)
+    assert "[base64_data truncated: 100000 chars]" in str(excinfo.value)
+    assert "please retry" in str(excinfo.value)
