@@ -1056,10 +1056,13 @@ impl<H: RouterHost> Call<'_, H> {
                     cause: RetryCause::Level,
                 });
                 chain.scopes += 1;
+                let first_pick_name = target
+                    .logged_as
+                    .clone()
+                    .or_else(|| target.served_as.clone())
+                    .unwrap_or_else(|| target.group.clone());
                 let served_as = match &next {
-                    Next::Failover(..) if uncounted => {
-                        target.served_as.clone().unwrap_or_else(|| group.clone())
-                    }
+                    Next::Failover(..) if uncounted => first_pick_name.clone(),
                     _ => group.clone(),
                 };
                 self.host.observe(&RouterEvent::Fallback {
@@ -1107,9 +1110,12 @@ impl<H: RouterHost> Call<'_, H> {
                     failover_excluded: target.failover_excluded.clone(),
                     routed: None,
                     served_as: None,
+                    logged_as: hook_pick
+                        .as_ref()
+                        .map(|_| first_pick_name)
+                        .filter(|name| *name != group),
                     hook_pick,
                     re_pick_tier,
-                    logged_as: (served_as != group).then(|| served_as.clone()),
                     last_resort: false,
                 };
                 let parent = at;

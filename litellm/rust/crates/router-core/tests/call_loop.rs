@@ -2673,6 +2673,15 @@ async fn a_pre_routed_request_over_one_deployments_itpm_asks_the_hook_once(
     assert_eq!(host.selected().len(), attempts);
     assert_eq!(response.deployment_id, host.selected()[attempts - 1]);
     assert_eq!(*host.pre_routed_names.lock(), ["context"]);
+    assert_eq!(
+        host.logged_groups
+            .lock()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("context")
+    );
 }
 
 #[rstest]

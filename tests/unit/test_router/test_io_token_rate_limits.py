@@ -3656,18 +3656,24 @@ async def test_a_tag_routed_image_too_big_for_its_tier_is_served_by_the_next_tie
 
 
 @pytest.mark.asyncio
-async def test_a_session_bound_subagent_re_picked_in_its_tier_is_logged_under_its_router(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("first_tier_peer", "session_bound", "served_by"),
+    [(True, True, "first-tier-roomy"), (False, True, "second-tier"), (False, False, "second-tier")],
+    ids=["re-picked-for-a-session-bound-subagent", "walked-for-a-session-bound-subagent", "walked"],
+)
+async def test_a_routed_request_re_picked_or_walked_past_a_deployments_itpm_is_logged_under_its_router(
+    first_tier_peer: bool, session_bound: bool, served_by: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     logged: Final = _LoggedModelGroups()
     monkeypatch.setattr(litellm, "callbacks", [logged])
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
     messages, image_bytes = _image_messages_and_mock(url)
+    peer: Final = [_weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1)]
     router: Final = Router(
         model_list=[
             _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
-            _weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1),
+            *(peer if first_tier_peer else []),
             _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
             _weighted_deployment("plain", "plain", weight=1),
         ],
@@ -3676,18 +3682,21 @@ async def test_a_session_bound_subagent_re_picked_in_its_tier_is_logged_under_it
     )
     router.complexity_routers = {"smart": (TaggedPreRoutingStrategy(tags=(), strategy=_RoutesEverythingTo("tiers")),)}
     session_id: Final = uuid4().hex
-    _ = await router.acompletion(
-        model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
-    )
+    if session_bound:
+        _ = await router.acompletion(
+            model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
+        )
     start: Final = len(await _logged_since(logged, 0))
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
         answer: Final = await router.acompletion(
-            model="plain", messages=messages, **_claude_code_request(session_id, agent_id="agent-1")
+            model="plain" if session_bound else "smart",
+            messages=messages,
+            **_claude_code_request(session_id, agent_id="agent-1" if session_bound else None),
         )
 
-    assert answer.choices[0].message.content == "first-tier-roomy"
+    assert answer.choices[0].message.content == served_by
     assert await _logged_since(logged, start) == ["smart"]
 
 
