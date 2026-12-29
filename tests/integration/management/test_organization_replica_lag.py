@@ -109,6 +109,22 @@ def test_the_budget_of_an_organization_the_replica_has_not_received_yet_still_ca
 
 
 @pytest.mark.timeout(240)
+@pytest.mark.parametrize("path", ("/key/generate", "/key/service-account/generate"))
+def test_a_key_joins_its_teams_organization_before_the_replica_receives_either(lagging: Gateway, path: str) -> None:
+    organization: Final = _new_organization(lagging)
+    team: Final = string_value(lagging.post("/team/new", {"organization_id": organization})["team_id"])
+
+    response: Final = lagging.request(
+        "POST", path, {"team_id": team, "metadata": {"service_account_id": f"integration-{uuid.uuid4().hex}"}}
+    )
+
+    assert response.status_code == 200, response.text
+    assert lagging.rows(
+        'SELECT team_id FROM "LiteLLM_VerificationToken" WHERE organization_id = %s', (organization,)
+    ) == [{"team_id": team}]
+
+
+@pytest.mark.timeout(240)
 def test_the_mcp_servers_of_an_organization_the_replica_has_not_received_yet_still_limit_its_keys(
     lagging: Gateway,
 ) -> None:
