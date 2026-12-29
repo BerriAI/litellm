@@ -13801,3 +13801,46 @@ class TestOpenSearchProxyRoute:
         policy: Final = json.loads(sts.assume_role_with_web_identity.call_args.kwargs["Policy"])
         granted: Final = frozenset(action for statement in policy["Statement"] for action in statement["Action"])
         assert (response.status_code, action in granted) == (200, True)
+
+
+def test_azure_ai_search_mapped_index_named_like_a_stream_is_relayed_as_a_plain_response(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.vector_stores import IndexCreateLiteLLMParams, LiteLLM_ManagedVectorStoreIndex
+    from litellm.vector_stores.vector_store_registry import VectorStoreIndexRegistry
+
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_index_registry",
+        VectorStoreIndexRegistry(
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex(
+                    id="idx-1",
+                    index_name="virtual-idx",
+                    litellm_params=IndexCreateLiteLLMParams(
+                        vector_store_index="downstream-docs", vector_store_name="search"
+                    ),
+                )
+            ]
+        ),
+    )
+    uploaded: Final = {"value": [{"key": "1", "status": True, "statusCode": 201}]}
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.route(host="svc.search.windows.net", path="/indexes/downstream-docs/docs/index").mock(
+            return_value=httpx.Response(200, json=uploaded)
+        )
+        response: Final = client.post(
+            "/azure_ai/indexes/virtual-idx/docs/index?api-version=2024-07-01",
+            json={"value": [{"@search.action": "upload", "id": "1"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == uploaded
+    assert response.headers["content-length"] == str(len(response.content))
+    assert (
+        response.headers["x-litellm-model-api-base"]
+        == "https://svc.search.windows.net/indexes/downstream-docs/docs/index"
+    )

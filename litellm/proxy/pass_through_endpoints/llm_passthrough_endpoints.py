@@ -3343,6 +3343,7 @@ async def azure_proxy_route(
                     base_target_url=base_target_url,
                     api_key=None,
                     custom_llm_provider=litellm.LlmProviders.AZURE_AI,
+                    is_streaming_request=False,
                     extra_headers=extra_headers,
                 )
 
@@ -4759,14 +4760,12 @@ class BaseOpenAIPassThroughHandler:
         api_key: str | None,
         custom_llm_provider: litellm.LlmProviders,
         extra_headers: Mapping[str, str] | None = None,
+        is_streaming_request: bool | None = None,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
         await _enforce_batch_input_file_ownership(request, urlsplit(updated_url).path, user_api_key_dict)
 
-        ## check for streaming
-        is_streaming_request = False
-        if "stream" in str(updated_url):
-            is_streaming_request = True
+        relay_as_stream: Final = "stream" in str(updated_url) if is_streaming_request is None else is_streaming_request
 
         ## CREATE PASS-THROUGH
         endpoint_func: Final = create_pass_through_route(
@@ -4779,7 +4778,7 @@ class BaseOpenAIPassThroughHandler:
                 custom_llm_provider=custom_llm_provider,
                 extra_headers=extra_headers,
             ),
-            is_streaming_request=is_streaming_request,
+            is_streaming_request=relay_as_stream,
             custom_llm_provider=(
                 custom_llm_provider.value
                 if hasattr(custom_llm_provider, "value")
