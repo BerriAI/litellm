@@ -1,10 +1,19 @@
+import os
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Final
+from typing import Final, Literal
+from uuid import uuid4
 
 import httpx
+import psycopg
 import pytest
+from pydantic import JsonValue
 
-from tests.integration._support.client import Gateway, Scenario, eventually
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
+from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value
 
 USER_AGENT: Final = "opencode/1.2.3"
 TAG_ROLLUP: Final = (
@@ -12,6 +21,12 @@ TAG_ROLLUP: Final = (
     'WHERE api_key = %s GROUP BY tag ORDER BY tag COLLATE "C"'
 )
 USER_ROLLUP: Final = 'SELECT SUM(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s'
+TAG_ROW_OF_AN_OLDER_RELEASE: Final = """
+    INSERT INTO "LiteLLM_DailyTagSpend"
+        (id, tag, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, prompt_tokens, spend,
+         api_requests, successful_requests, updated_at)
+    VALUES (gen_random_uuid()::text, $1, $2, $3, 'm', 'openai', '', '', $4, $5, $6, $6, now())
+"""
 
 
 def test_per_user_analytics_counts_a_request_with_two_user_agent_tags_once(
@@ -199,3 +214,136 @@ def test_per_user_analytics_shows_the_user_agent_tag_ahead_of_a_busier_custom_ta
     assert [
         (row["user_agent"], row["total_requests"]) for row in unfiltered.json()["results"] if row["user_id"] == user_id
     ] == [("User-Agent: opencode", 2)], unfiltered.text
+
+
+@dataclass(frozen=True, slots=True)
+class _Usage:
+    """Daily usage of one key, written the way the running release or an older one writes it."""
+
+    database: psycopg.Connection
+    api_key: str
+    tag: str
+    today: str
+
+    def tagged_by_an_older_release(self, requests: int) -> None:
+        self.database.execute(
+            TAG_ROW_OF_AN_OLDER_RELEASE,
+            (self.tag, self.today, self.api_key, 10 * requests, 0.25 * requests, requests),
+        )
+
+    def tagged(self, user: str, requests: int) -> None:
+        self._flush("tag", {"tag": self.tag, "user_id": user}, requests)
+
+    def of_user(self, user: str, requests: int) -> None:
+        self._flush("user", {"user_id": user}, requests)
+
+    def _flush(self, entity: Literal["tag", "user"], identity: Mapping[str, str], requests: int) -> None:
+        table: Final = DAILY_SPEND_TABLES[entity]
+        row: Final = {
+            **identity,
+            "date": self.today,
+            "api_key": self.api_key,
+            "model": "m",
+            "custom_llm_provider": "openai",
+            "prompt_tokens": 10 * requests,
+            "spend": 0.25 * requests,
+            "api_requests": requests,
+            "successful_requests": requests,
+        }
+        statement, params = build_bulk_upsert(table, merge_by_conflict_key(table, (row,)))
+        self.database.execute(statement, params)
+
+
+@contextmanager
+def _usage_of_key(api_key: str) -> Iterator[_Usage]:
+    today: Final = datetime.now(UTC).strftime("%Y-%m-%d")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, cursor_factory=psycopg.RawCursor) as database:
+        try:
+            yield _Usage(database, api_key, f"User-Agent: seeded-{uuid4().hex}", today)
+        finally:
+            database.execute('DELETE FROM "LiteLLM_DailyTagSpend" WHERE api_key = $1', (api_key,))
+            database.execute('DELETE FROM "LiteLLM_DailyUserSpend" WHERE api_key = $1', (api_key,))
+
+
+def _requests_per_user(gateway: Gateway, users: frozenset[str], **filters: str) -> dict[JsonValue, JsonValue]:
+    body: Final = gateway.get("/tag/user-agent/per-user-analytics", {"page_size": "1000", **filters})
+    rows: Final = tuple(object_value(row) for row in list_value(body["results"]))
+    return {row["user_id"]: row["total_requests"] for row in rows if filters or row["user_id"] in users}
+
+
+def _active_users(gateway: Gateway, tag: str) -> dict[str, list[JsonValue]]:
+    return {
+        path: [
+            object_value(row)["active_users"] for row in list_value(gateway.get(path, {"tag_filters": tag})["results"])
+        ]
+        for path in ("/tag/dau", "/tag/wau", "/tag/mau")
+    }
+
+
+def _tag_summary(gateway: Gateway, tag: str) -> Sequence[JsonValue]:
+    today: Final = datetime.now(UTC)
+    dates: Final = {
+        "start_date": (today - timedelta(days=1)).strftime("%Y-%m-%d"),
+        "end_date": (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+    }
+    return list_value(gateway.get("/tag/summary", {"tag_filters": tag, **dates})["results"])
+
+
+def _summary_row(tag: str, unique_users: int, requests: int) -> dict[str, JsonValue]:
+    return {
+        "tag": tag,
+        "unique_users": unique_users,
+        "total_requests": requests,
+        "successful_requests": requests,
+        "failed_requests": 0,
+        "total_tokens": 10 * requests,
+        "total_spend": 0.25 * requests,
+    }
+
+
+def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: Gateway, scenario: Scenario) -> None:
+    owner: Final = scenario.user()
+    users: Final = frozenset({owner})
+    with _usage_of_key(sha256(scenario.key(user_id=owner).encode()).hexdigest()) as usage:
+        usage.tagged_by_an_older_release(2)
+        usage.of_user(owner, 2)
+
+        assert _requests_per_user(gateway, users) == {owner: 2}
+        assert _requests_per_user(gateway, users, tag_filters=usage.tag) == {owner: 2}
+        assert _requests_per_user(gateway, users, tag_filter=usage.tag) == {owner: 2}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [1], "/tag/wau": [1], "/tag/mau": [1]}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
+
+
+def test_requests_on_somebody_elses_key_are_listed_under_the_user_who_sent_them(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    owner: Final = scenario.user()
+    sender: Final = scenario.user()
+    users: Final = frozenset({owner, sender})
+    with _usage_of_key(sha256(scenario.key(user_id=owner).encode()).hexdigest()) as usage:
+        usage.tagged(sender, 3)
+        usage.of_user(sender, 3)
+
+        assert _requests_per_user(gateway, users) == {sender: 3}
+        assert _requests_per_user(gateway, users, tag_filters=usage.tag) == {sender: 3}
+
+
+def test_the_next_user_of_a_shared_key_is_not_shown_the_usage_an_older_release_stored(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    alice: Final = scenario.user()
+    bob: Final = scenario.user()
+    users: Final = frozenset({alice, bob})
+    with _usage_of_key(f"partner-{uuid4().hex}") as usage:
+        usage.tagged_by_an_older_release(5)
+        usage.of_user(bob, 5)
+        assert _requests_per_user(gateway, users) == {bob: 5}
+
+        usage.tagged(alice, 1)
+        usage.of_user(alice, 1)
+
+        assert _requests_per_user(gateway, users) == {alice: 1, bob: 5}
+        assert _requests_per_user(gateway, users, tag_filters=usage.tag) == {}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [], "/tag/wau": [], "/tag/mau": []}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 0, 6)]
