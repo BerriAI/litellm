@@ -33,6 +33,7 @@ export interface NativeConfigTabProps {
   accessToken: string | null;
   policies: readonly StoredAgentPolicy[];
   teams: readonly ScopeTeamOption[];
+  initialTeamId?: string | null;
   canEdit: boolean;
   saving: boolean;
   onSaveScope: (
@@ -44,62 +45,192 @@ export interface NativeConfigTabProps {
   onDeleteScope: (scopeType: AgentPolicyScopeType, scopeId: string) => Promise<void>;
 }
 
-export default function NativeConfigTab({
-  accessToken,
-  policies,
-  teams,
-  canEdit,
-  saving,
-  onSaveScope,
-  onDeleteScope,
-}: NativeConfigTabProps) {
+function buildEffectiveParams(
+  scopeType: AgentPolicyScopeType,
+  normalizedScopeId: string,
+  harness: AgentPolicyHarness,
+  teams: readonly ScopeTeamOption[],
+) {
+  const teamOrg =
+    scopeType === "team" ? teams.find((item) => item.team_id === normalizedScopeId)?.organization_id : undefined;
+  return {
+    org_id: scopeType === "org" ? normalizedScopeId : teamOrg ?? undefined,
+    team_id: scopeType === "team" ? normalizedScopeId : undefined,
+    user_id: scopeType === "user" ? normalizedScopeId : undefined,
+    harness: harness === "claude_code" ? "claude_code" : undefined,
+  };
+}
+
+function getScopeInputLabel(scopeType: AgentPolicyScopeType, t: (key: string) => string): string {
+  if (scopeType === "org") return t("agentPolicies.scope.orgId");
+  if (scopeType === "user") return t("agentPolicies.scope.userId");
+  return t("agentPolicies.rules.teamIdLabel");
+}
+
+function EffectiveProvenanceCard({ effective }: { effective: EffectiveAgentPolicyResponse }) {
   const { t } = useTranslation();
-  const [scopeType, setScopeType] = useState<AgentPolicyScopeType>("global");
-  const [scopeId, setScopeId] = useState<string>("");
-  const [harness, setHarness] = useState<AgentPolicyHarness>("claude_code");
-
-  const normalizedScopeId = scopeType === "global" ? "" : scopeId.trim();
-  const storedPolicy = useMemo(
-    () => policies.find((p) => p.scope_type === scopeType && p.scope_id === normalizedScopeId) ?? null,
-    [policies, scopeType, normalizedScopeId],
+  const provenanceRows = useMemo(
+    () => buildProvenanceRows(effective.effective_config, effective.provenance),
+    [effective],
   );
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="text-sm">{t("agentPolicies.effective.title")}</CardTitle>
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span>
+              {t("agentPolicies.effective.layersApplied")}{" "}
+              {effective.layers_applied.join(" → ") || t("agentPolicies.rules.noLayers")}
+            </span>
+            <Badge variant="outline" className="font-mono text-[11px]">
+              {t("agentPolicies.lockedCount", { count: effective.locked_keys.length })}
+            </Badge>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {provenanceRows.length > 0 && (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="text-xs">{t("agentPolicies.effective.colPath")}</TableHead>
+                <TableHead className="text-xs">{t("agentPolicies.effective.colSetBy")}</TableHead>
+                <TableHead className="text-xs">{t("agentPolicies.effective.colLockedBy")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {provenanceRows.map((row) => (
+                <TableRow key={row.path}>
+                  <TableCell className="font-mono text-xs">{row.path}</TableCell>
+                  <TableCell className="text-xs">{row.setBy}</TableCell>
+                  <TableCell className="text-xs">{row.lockedBy ?? t("agentPolicies.rules.emptyDash")}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs">
+          {JSON.stringify(effective.effective_config, null, 2)}
+        </pre>
+      </CardContent>
+    </Card>
+  );
+}
 
-  const draftKey = `${scopeType}:${normalizedScopeId}:${harness}:${storedPolicy?.updated_at ?? ""}`;
-  const defaultRawJson = useMemo(() => {
-    const section = storedPolicy ? getHarnessSection(storedPolicy.config, harness) : {};
-    return JSON.stringify(section, null, 2);
-  }, [storedPolicy, harness]);
-  const defaultLockedText = useMemo(() => (storedPolicy?.locked_keys ?? []).join("\n"), [storedPolicy]);
+interface ScopeSelectorsRowProps {
+  scopeType: AgentPolicyScopeType;
+  scopeId: string;
+  harness: AgentPolicyHarness;
+  teams: readonly ScopeTeamOption[];
+  onScopeTypeChange: (value: AgentPolicyScopeType) => void;
+  onScopeIdChange: (value: string) => void;
+  onHarnessChange: (value: AgentPolicyHarness) => void;
+}
 
-  const [draftOverride, setDraftOverride] = useState<{
-    key: string;
-    rawJson: string;
-    lockedText: string;
-  } | null>(null);
-  const rawJson = draftOverride?.key === draftKey ? draftOverride.rawJson : defaultRawJson;
-  const lockedText = draftOverride?.key === draftKey ? draftOverride.lockedText : defaultLockedText;
+function ScopeSelectorsRow({
+  scopeType,
+  scopeId,
+  harness,
+  teams,
+  onScopeTypeChange,
+  onScopeIdChange,
+  onHarnessChange,
+}: ScopeSelectorsRowProps) {
+  const { t } = useTranslation();
+  const scopeInputLabel = getScopeInputLabel(scopeType, t);
+  const isManualTeam = scopeType === "team" && teams.length === 0;
+  const showManualScopeInput = scopeType === "org" || scopeType === "user" || isManualTeam;
 
-  const [jsonError, setJsonError] = useState<string | null>(null);
+  return (
+    <div className="flex flex-wrap items-end gap-3">
+      <div className="space-y-1">
+        <Label className="text-xs">{t("agentPolicies.rules.scopeLabel")}</Label>
+        <Select value={scopeType} onValueChange={(v) => onScopeTypeChange(v as AgentPolicyScopeType)}>
+          <SelectTrigger className="h-9 w-36">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="global">{t("agentPolicies.scope.global")}</SelectItem>
+            <SelectItem value="org">{t("agentPolicies.scope.org")}</SelectItem>
+            <SelectItem value="team">{t("agentPolicies.scope.team")}</SelectItem>
+            <SelectItem value="user">{t("agentPolicies.scope.user")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
+      {scopeType === "team" && teams.length > 0 && (
+        <div className="space-y-1">
+          <Label className="text-xs">{t("agentPolicies.scope.team")}</Label>
+          <Select value={scopeId} onValueChange={(v) => onScopeIdChange(v ?? "")}>
+            <SelectTrigger className="h-9 w-64">
+              <SelectValue placeholder={t("agentPolicies.scope.selectTeam")} />
+            </SelectTrigger>
+            <SelectContent>
+              {teams.map((team) => (
+                <SelectItem key={team.team_id} value={team.team_id}>
+                  {team.team_alias || team.team_id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+
+      {showManualScopeInput && (
+        <div className="space-y-1">
+          <Label className="text-xs">{scopeInputLabel}</Label>
+          <Input
+            value={scopeId}
+            onChange={(e) => onScopeIdChange(e.target.value)}
+            placeholder={t("agentPolicies.scope.enterScopePlaceholder", { scope: scopeType })}
+            className="h-9 w-64 font-mono text-xs"
+          />
+        </div>
+      )}
+
+      <div className="space-y-1">
+        <Label className="text-xs">{t("agentPolicies.rules.harnessLabel")}</Label>
+        <Select value={harness} onValueChange={(v) => onHarnessChange(v as AgentPolicyHarness)}>
+          <SelectTrigger className="h-9 w-40">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="claude_code">{t("agentPolicies.native.claudeCodeLabel")}</SelectItem>
+            <SelectItem value="codex">{t("agentPolicies.native.codexLabel")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+    </div>
+  );
+}
+
+interface EffectivePreviewOpts {
+  accessToken: string | null;
+  scopeType: AgentPolicyScopeType;
+  normalizedScopeId: string;
+  harness: AgentPolicyHarness;
+  updatedAt: string | undefined;
+  teams: readonly ScopeTeamOption[];
+}
+
+function useEffectivePreview({
+  accessToken,
+  scopeType,
+  normalizedScopeId,
+  harness,
+  updatedAt,
+  teams,
+}: EffectivePreviewOpts) {
   const [effective, setEffective] = useState<EffectiveAgentPolicyResponse | null>(null);
   const [loadingEffective, setLoadingEffective] = useState<boolean>(false);
 
-  const fetchEffective = async () => {
-    if (!accessToken) return null;
-    if (scopeType !== "global" && !normalizedScopeId) return null;
-    const teamOrg =
-      scopeType === "team" ? teams.find((item) => item.team_id === normalizedScopeId)?.organization_id : undefined;
-    return fetchEffectiveAgentPolicy(accessToken, {
-      org_id: scopeType === "org" ? normalizedScopeId : teamOrg ?? undefined,
-      team_id: scopeType === "team" ? normalizedScopeId : undefined,
-      user_id: scopeType === "user" ? normalizedScopeId : undefined,
-      harness: harness === "claude_code" ? "claude_code" : undefined,
-    });
-  };
-
   const loadEffective = async () => {
+    if (!accessToken || (scopeType !== "global" && !normalizedScopeId)) return;
     setLoadingEffective(true);
     try {
-      const res = await fetchEffective();
+      const params = buildEffectiveParams(scopeType, normalizedScopeId, harness, teams);
+      const res = await fetchEffectiveAgentPolicy(accessToken, params);
       setEffective(res);
     } catch {
       setEffective(null);
@@ -111,14 +242,8 @@ export default function NativeConfigTab({
   useEffect(() => {
     if (!accessToken || (scopeType !== "global" && !normalizedScopeId)) return;
     let cancelled = false;
-    const teamOrg =
-      scopeType === "team" ? teams.find((item) => item.team_id === normalizedScopeId)?.organization_id : undefined;
-    fetchEffectiveAgentPolicy(accessToken, {
-      org_id: scopeType === "org" ? normalizedScopeId : teamOrg ?? undefined,
-      team_id: scopeType === "team" ? normalizedScopeId : undefined,
-      user_id: scopeType === "user" ? normalizedScopeId : undefined,
-      harness: harness === "claude_code" ? "claude_code" : undefined,
-    })
+    const params = buildEffectiveParams(scopeType, normalizedScopeId, harness, teams);
+    fetchEffectiveAgentPolicy(accessToken, params)
       .then((res) => {
         if (!cancelled) setEffective(res);
       })
@@ -128,7 +253,70 @@ export default function NativeConfigTab({
     return () => {
       cancelled = true;
     };
-  }, [accessToken, scopeType, normalizedScopeId, harness, storedPolicy?.updated_at, teams]);
+  }, [accessToken, scopeType, normalizedScopeId, harness, updatedAt, teams]);
+
+  return { effective, loadingEffective, loadEffective };
+}
+
+interface ScopeDraft {
+  key: string;
+  rawJsonByHarness: Partial<Record<AgentPolicyHarness, string>>;
+  lockedText?: string;
+}
+
+function resolveScopeDraftValues(
+  storedPolicy: StoredAgentPolicy | null,
+  harness: AgentPolicyHarness,
+  activeDraft: ScopeDraft | null,
+): { rawJson: string; lockedText: string } {
+  const section = storedPolicy ? getHarnessSection(storedPolicy.config, harness) : {};
+  const defaultRawJson = JSON.stringify(section, null, 2);
+  const defaultLockedText = (storedPolicy?.locked_keys ?? []).join("\n");
+  return {
+    rawJson: activeDraft?.rawJsonByHarness[harness] ?? defaultRawJson,
+    lockedText: activeDraft?.lockedText ?? defaultLockedText,
+  };
+}
+
+export default function NativeConfigTab({
+  accessToken,
+  policies,
+  teams,
+  initialTeamId,
+  canEdit,
+  saving,
+  onSaveScope,
+  onDeleteScope,
+}: NativeConfigTabProps) {
+  const { t } = useTranslation();
+  const [scopeType, setScopeType] = useState<AgentPolicyScopeType>(initialTeamId ? "team" : "global");
+  const [scopeId, setScopeId] = useState<string>(initialTeamId ?? "");
+  const [harness, setHarness] = useState<AgentPolicyHarness>("claude_code");
+
+  const normalizedScopeId = scopeType === "global" ? "" : scopeId.trim();
+  const storedPolicy = useMemo(
+    () => policies.find((p) => p.scope_type === scopeType && p.scope_id === normalizedScopeId) ?? null,
+    [policies, scopeType, normalizedScopeId],
+  );
+
+  const scopeKey = `${scopeType}:${normalizedScopeId}:${storedPolicy?.updated_at ?? ""}`;
+  const [draftOverride, setDraftOverride] = useState<ScopeDraft | null>(null);
+  const activeDraft = draftOverride?.key === scopeKey ? draftOverride : null;
+  const { rawJson, lockedText } = useMemo(
+    () => resolveScopeDraftValues(storedPolicy, harness, activeDraft),
+    [storedPolicy, harness, activeDraft],
+  );
+
+  const [jsonError, setJsonError] = useState<string | null>(null);
+  const previewOpts: EffectivePreviewOpts = {
+    accessToken,
+    scopeType,
+    normalizedScopeId,
+    harness,
+    updatedAt: storedPolicy?.updated_at,
+    teams,
+  };
+  const { effective, loadingEffective, loadEffective } = useEffectivePreview(previewOpts);
 
   const handleSave = async () => {
     const parsed = parseHarnessJsonInput(rawJson);
@@ -143,15 +331,32 @@ export default function NativeConfigTab({
     await onSaveScope(scopeType, normalizedScopeId, nextConfig, lockedKeys);
   };
 
-  const provenanceRows = useMemo(
-    () => (effective ? buildProvenanceRows(effective.effective_config, effective.provenance) : []),
-    [effective],
-  );
-
   const scopeMissing = scopeType !== "global" && !normalizedScopeId;
-  let scopeInputLabel = t("agentPolicies.rules.teamIdLabel");
-  if (scopeType === "org") scopeInputLabel = t("agentPolicies.scope.orgId");
-  else if (scopeType === "user") scopeInputLabel = t("agentPolicies.scope.userId");
+  const inputsDisabled = !canEdit || scopeMissing;
+  const saveDisabled = inputsDisabled || saving;
+  const jsonFieldLabel =
+    harness === "claude_code" ? t("agentPolicies.native.claudeJsonLabel") : t("agentPolicies.native.codexJsonLabel");
+  const saveLabel = saving ? t("agentPolicies.saving") : t("agentPolicies.rules.saveNative");
+
+  const handleRawJsonChange = (nextText: string) => {
+    setDraftOverride({
+      key: scopeKey,
+      rawJsonByHarness: {
+        ...(activeDraft?.rawJsonByHarness ?? {}),
+        [harness]: nextText,
+      },
+      lockedText: activeDraft?.lockedText,
+    });
+    setJsonError(null);
+  };
+
+  const handleLockedTextChange = (nextText: string) => {
+    setDraftOverride({
+      key: scopeKey,
+      rawJsonByHarness: activeDraft?.rawJsonByHarness ?? {},
+      lockedText: nextText,
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -161,88 +366,28 @@ export default function NativeConfigTab({
           <CardDescription>{t("agentPolicies.native.description")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="space-y-1">
-              <Label className="text-xs">{t("agentPolicies.rules.scopeLabel")}</Label>
-              <Select
-                value={scopeType}
-                onValueChange={(v) => {
-                  setScopeType(v as AgentPolicyScopeType);
-                  setScopeId("");
-                }}
-              >
-                <SelectTrigger className="h-9 w-36">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="global">{t("agentPolicies.scope.global")}</SelectItem>
-                  <SelectItem value="org">{t("agentPolicies.scope.org")}</SelectItem>
-                  <SelectItem value="team">{t("agentPolicies.scope.team")}</SelectItem>
-                  <SelectItem value="user">{t("agentPolicies.scope.user")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            {scopeType === "team" && teams.length > 0 && (
-              <div className="space-y-1">
-                <Label className="text-xs">{t("agentPolicies.scope.team")}</Label>
-                <Select value={scopeId} onValueChange={(v) => setScopeId(v ?? "")}>
-                  <SelectTrigger className="h-9 w-64">
-                    <SelectValue placeholder={t("agentPolicies.scope.selectTeam")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {teams.map((team) => (
-                      <SelectItem key={team.team_id} value={team.team_id}>
-                        {team.team_alias || team.team_id}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-
-            {((scopeType === "team" && teams.length === 0) || scopeType === "org" || scopeType === "user") && (
-              <div className="space-y-1">
-                <Label className="text-xs">{scopeInputLabel}</Label>
-                <Input
-                  value={scopeId}
-                  onChange={(e) => setScopeId(e.target.value)}
-                  placeholder={t("agentPolicies.scope.enterScopePlaceholder", { scope: scopeType })}
-                  className="h-9 w-64 font-mono text-xs"
-                />
-              </div>
-            )}
-
-            <div className="space-y-1">
-              <Label className="text-xs">{t("agentPolicies.rules.harnessLabel")}</Label>
-              <Select value={harness} onValueChange={(v) => setHarness(v as AgentPolicyHarness)}>
-                <SelectTrigger className="h-9 w-40">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="claude_code">{t("agentPolicies.native.claudeCodeLabel")}</SelectItem>
-                  <SelectItem value="codex">{t("agentPolicies.native.codexLabel")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+          <ScopeSelectorsRow
+            scopeType={scopeType}
+            scopeId={scopeId}
+            harness={harness}
+            teams={teams}
+            onScopeTypeChange={(next) => {
+              setScopeType(next);
+              setScopeId("");
+            }}
+            onScopeIdChange={setScopeId}
+            onHarnessChange={setHarness}
+          />
 
           <div className="grid gap-4 lg:grid-cols-3">
             <div className="space-y-1.5 lg:col-span-2">
-              <Label className="text-xs">
-                {harness === "claude_code"
-                  ? t("agentPolicies.native.claudeJsonLabel")
-                  : t("agentPolicies.native.codexJsonLabel")}
-              </Label>
+              <Label className="text-xs">{jsonFieldLabel}</Label>
               <Textarea
                 rows={12}
                 value={rawJson}
-                onChange={(e) => {
-                  setDraftOverride({ key: draftKey, rawJson: e.target.value, lockedText });
-                  setJsonError(null);
-                }}
+                onChange={(e) => handleRawJsonChange(e.target.value)}
                 className="font-mono text-xs"
-                disabled={!canEdit || scopeMissing}
+                disabled={inputsDisabled}
               />
               {jsonError && <p className="text-xs text-destructive">{jsonError}</p>}
             </div>
@@ -255,19 +400,19 @@ export default function NativeConfigTab({
               <Textarea
                 rows={12}
                 value={lockedText}
-                onChange={(e) => setDraftOverride({ key: draftKey, rawJson, lockedText: e.target.value })}
+                onChange={(e) => handleLockedTextChange(e.target.value)}
                 placeholder={t("agentPolicies.native.lockedKeysPlaceholder")}
                 className="font-mono text-xs"
-                disabled={!canEdit || scopeMissing}
+                disabled={inputsDisabled}
               />
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Button type="button" size="sm" onClick={handleSave} disabled={!canEdit || saving || scopeMissing}>
+              <Button type="button" size="sm" onClick={handleSave} disabled={saveDisabled}>
                 <Save className="mr-1.5 h-3.5 w-3.5" />
-                {saving ? t("agentPolicies.saving") : t("agentPolicies.rules.saveNative")}
+                {saveLabel}
               </Button>
               {storedPolicy && (
                 <Button
@@ -290,49 +435,7 @@ export default function NativeConfigTab({
         </CardContent>
       </Card>
 
-      {effective && (
-        <Card>
-          <CardHeader className="pb-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-sm">{t("agentPolicies.effective.title")}</CardTitle>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span>
-                  {t("agentPolicies.effective.layersApplied")}{" "}
-                  {effective.layers_applied.join(" → ") || t("agentPolicies.rules.noLayers")}
-                </span>
-                <Badge variant="outline" className="font-mono text-[11px]">
-                  {t("agentPolicies.lockedCount", { count: effective.locked_keys.length })}
-                </Badge>
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {provenanceRows.length > 0 && (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="text-xs">{t("agentPolicies.effective.colPath")}</TableHead>
-                    <TableHead className="text-xs">{t("agentPolicies.effective.colSetBy")}</TableHead>
-                    <TableHead className="text-xs">{t("agentPolicies.effective.colLockedBy")}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {provenanceRows.map((row) => (
-                    <TableRow key={row.path}>
-                      <TableCell className="font-mono text-xs">{row.path}</TableCell>
-                      <TableCell className="text-xs">{row.setBy}</TableCell>
-                      <TableCell className="text-xs">{row.lockedBy ?? t("agentPolicies.rules.emptyDash")}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-            <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs">
-              {JSON.stringify(effective.effective_config, null, 2)}
-            </pre>
-          </CardContent>
-        </Card>
-      )}
+      {effective && <EffectiveProvenanceCard effective={effective} />}
     </div>
   );
 }

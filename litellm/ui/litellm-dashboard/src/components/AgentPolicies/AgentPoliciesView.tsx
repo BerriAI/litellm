@@ -6,6 +6,8 @@ import { useTranslation } from "react-i18next";
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useCan from "@/app/(dashboard)/hooks/useCan";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import { teamListCall } from "@/components/networking";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -32,8 +34,9 @@ export interface AgentPoliciesViewProps {
 
 export default function AgentPoliciesView({ embedded: _embedded = true }: AgentPoliciesViewProps) {
   const { t } = useTranslation();
-  const { accessToken } = useAuthorized();
-  const canEdit = useCan("viewAgentPolicies");
+  const { accessToken, userRole } = useAuthorized();
+  const canView = useCan("viewAgentPolicies");
+  const canEdit = canView && userRole !== "proxy_admin_viewer";
   const searchParams = useSearchParams();
   const initialTeamId = searchParams?.get("team_id") || searchParams?.get("scope_id") || null;
 
@@ -41,6 +44,7 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
   const [policies, setPolicies] = useState<StoredAgentPolicy[]>([]);
   const [teams, setTeams] = useState<ScopeTeamOption[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [dismissedEmptyState, setDismissedEmptyState] = useState<boolean>(false);
   const [legacyEffective, setLegacyEffective] = useState<EffectiveAgentPolicyResponse | null>(null);
@@ -52,6 +56,7 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
   const refreshPolicies = useCallback(async () => {
     if (!accessToken) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const [listRes, effectiveRes] = await Promise.all([
         listAgentPolicies(accessToken),
@@ -60,7 +65,9 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
       setPolicies(listRes);
       setLegacyEffective(effectiveRes);
     } catch {
-      toast.error(t("agentPolicies.loadErrorFallback"));
+      const message = t("agentPolicies.loadErrorFallback");
+      setLoadError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
@@ -77,9 +84,14 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
         if (cancelled) return;
         setPolicies(listRes);
         setLegacyEffective(effectiveRes);
+        setLoadError(null);
       })
       .catch(() => {
-        if (!cancelled) toast.error(t("agentPolicies.loadErrorFallback"));
+        if (!cancelled) {
+          const message = t("agentPolicies.loadErrorFallback");
+          setLoadError(message);
+          toast.error(message);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -149,7 +161,9 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
 
   const summaries = useMemo(() => projectRuleSummaries(policies, teams), [policies, teams]);
   const hasCustomJson = useMemo(() => policies.some((p) => hasCustomNativeKeys(p.config)), [policies]);
-  const hasLegacyGlobal = Boolean(legacyEffective?.layers_applied.includes("legacy_global"));
+  const hasLegacyGlobal = Boolean(
+    legacyEffective?.layers_applied.some((layer) => layer === "global:config" || layer === "legacy_global"),
+  );
 
   const handleSaveRule = async (payload: RuleEditorSavePayload) => {
     if (!accessToken) return;
@@ -157,39 +171,47 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
     try {
       const { rule, globalValue, globalLocked, exceptions, removedExceptions } = payload;
 
-      const existingGlobal = policies.find((p) => p.scope_type === "global");
-      const nextGlobalConfig = patchRuleValue(existingGlobal?.config ?? {}, rule.id, globalValue);
-      const existingGlobalLocks = existingGlobal?.locked_keys ?? [];
-      const nextGlobalLocks = toggleLockedPath(existingGlobalLocks, rule.lockPath, globalLocked);
+      const existingSummary = summaries.find((s) => s.rule.id === rule.id);
+      const globalValueChanged = JSON.stringify(existingSummary?.globalValue) !== JSON.stringify(globalValue);
+      const globalLockedChanged = Boolean(existingSummary?.globalLocked) !== globalLocked;
 
-      await upsertAgentPolicy(accessToken, {
-        scope_type: "global",
-        scope_id: "",
-        config: nextGlobalConfig,
-        locked_keys: nextGlobalLocks,
-      });
+      if (globalValueChanged || globalLockedChanged) {
+        const existingGlobal = policies.find((p) => p.scope_type === "global");
+        const nextGlobalConfig = patchRuleValue(existingGlobal?.config ?? {}, rule.id, globalValue);
+        const existingGlobalLocks = existingGlobal?.locked_keys ?? [];
+        const nextGlobalLocks = toggleLockedPath(existingGlobalLocks, rule.lockPath, globalLocked);
+        const globalReq = {
+          scope_type: "global" as const,
+          scope_id: "",
+          config: nextGlobalConfig,
+          locked_keys: nextGlobalLocks,
+        };
+        await upsertAgentPolicy(accessToken, globalReq);
+      }
 
       for (const exc of exceptions) {
         const existing = policies.find((p) => p.scope_type === exc.scopeType && p.scope_id === exc.scopeId);
         const nextConfig = patchRuleValue(existing?.config ?? {}, rule.id, exc.value);
-        await upsertAgentPolicy(accessToken, {
+        const excReq = {
           scope_type: exc.scopeType,
           scope_id: exc.scopeId,
           config: nextConfig,
           locked_keys: existing?.locked_keys ?? [],
-        });
+        };
+        await upsertAgentPolicy(accessToken, excReq);
       }
 
       for (const removed of removedExceptions) {
         const existing = policies.find((p) => p.scope_type === removed.scopeType && p.scope_id === removed.scopeId);
         if (!existing) continue;
         const nextConfig = patchRuleValue(existing.config, rule.id, undefined);
-        await upsertAgentPolicy(accessToken, {
+        const removedReq = {
           scope_type: removed.scopeType,
           scope_id: removed.scopeId,
           config: nextConfig,
           locked_keys: existing.locked_keys,
-        });
+        };
+        await upsertAgentPolicy(accessToken, removedReq);
       }
 
       toast.success(t("agentPolicies.savedToast", { scope: rule.title }));
@@ -205,12 +227,13 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
     if (!accessToken || !legacyEffective) return;
     setSaving(true);
     try {
-      await upsertAgentPolicy(accessToken, {
-        scope_type: "global",
+      const importReq = {
+        scope_type: "global" as const,
         scope_id: "",
         config: legacyEffective.effective_config,
         locked_keys: [],
-      });
+      };
+      await upsertAgentPolicy(accessToken, importReq);
       toast.success(t("agentPolicies.savedToast", { scope: "global" }));
       await refreshPolicies();
     } catch {
@@ -224,12 +247,13 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
     if (!accessToken) return;
     setSaving(true);
     try {
-      await upsertAgentPolicy(accessToken, {
-        scope_type: "global",
+      const importReq = {
+        scope_type: "global" as const,
         scope_id: "",
         config: { claude_code: claudeConfig },
         locked_keys: [],
-      });
+      };
+      await upsertAgentPolicy(accessToken, importReq);
       toast.success(t("agentPolicies.savedToast", { scope: "global" }));
       await refreshPolicies();
     } catch {
@@ -248,12 +272,13 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
     if (!accessToken) return;
     setSaving(true);
     try {
-      await upsertAgentPolicy(accessToken, {
+      const nativeReq = {
         scope_type: scopeType,
         scope_id: scopeId,
         config,
         locked_keys: lockedKeys,
-      });
+      };
+      await upsertAgentPolicy(accessToken, nativeReq);
       toast.success(t("agentPolicies.savedToast", { scope: scopeType }));
       await refreshPolicies();
     } catch {
@@ -277,7 +302,22 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
     }
   };
 
-  const showEmptyState = !loading && policies.length === 0 && !dismissedEmptyState && !viewAsTeamId;
+  const isReadyAndEmpty = !loading && !loadError && policies.length === 0;
+  const showEmptyState = isReadyAndEmpty && !dismissedEmptyState && !viewAsTeamId;
+
+  if (loadError) {
+    return (
+      <Alert variant="destructive">
+        <AlertTitle>{t("agentPolicies.loadErrorTitle")}</AlertTitle>
+        <AlertDescription className="mt-2 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void refreshPolicies()}>
+            {t("agentPolicies.refresh")}
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -319,6 +359,7 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
             accessToken={accessToken}
             policies={policies}
             teams={teams}
+            initialTeamId={viewAsTeamId}
             canEdit={canEdit}
             saving={saving}
             onSaveScope={handleSaveNativeScope}

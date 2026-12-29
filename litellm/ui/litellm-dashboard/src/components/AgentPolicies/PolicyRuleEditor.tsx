@@ -101,12 +101,12 @@ function ValueControl({
   }
 
   if (rule.kind === "list") {
-    const text = Array.isArray(value) ? value.join("\n") : "";
+    const text = listValueToText(value);
     return (
       <Textarea
         rows={3}
         value={text}
-        onChange={(e) => onChange(parseLineList(e.target.value))}
+        onChange={(e) => onChange(e.target.value)}
         placeholder={rule.placeholder}
         className="font-mono text-xs"
         disabled={disabled}
@@ -125,10 +125,28 @@ function ValueControl({
   );
 }
 
+function listValueToText(value: PolicyRuleValue): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.join("\n");
+  return "";
+}
+
+function normalizeValueForSave(rule: PolicyRuleDefinition, value: PolicyRuleValue): PolicyRuleValue {
+  if (rule.kind === "list") {
+    let parsed: string[] = [];
+    if (typeof value === "string") parsed = parseLineList(value);
+    else if (Array.isArray(value)) parsed = value;
+    return parsed.length > 0 ? parsed : undefined;
+  }
+  return value;
+}
+
 export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSave, onCancel }: PolicyRuleEditorProps) {
   const { t } = useTranslation();
   const { rule } = summary;
-  const [globalValue, setGlobalValue] = useState<PolicyRuleValue>(summary.globalValue);
+  const [globalValue, setGlobalValue] = useState<PolicyRuleValue>(() =>
+    rule.kind === "list" && Array.isArray(summary.globalValue) ? summary.globalValue.join("\n") : summary.globalValue,
+  );
   const [globalLocked, setGlobalLocked] = useState<boolean>(summary.globalLocked);
   const [exceptions, setExceptions] = useState<PolicyRuleException[]>(summary.exceptions);
   const [removedExceptions, setRemovedExceptions] = useState<PolicyRuleException[]>([]);
@@ -136,21 +154,26 @@ export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSa
   const [addingScopeType, setAddingScopeType] = useState<"team" | "org">("team");
   const [addingScopeId, setAddingScopeId] = useState<string>("");
   const [addingValue, setAddingValue] = useState<PolicyRuleValue>(() =>
-    defaultExceptionValue(rule, summary.globalValue),
+    rule.kind === "list" ? "" : defaultExceptionValue(rule, summary.globalValue),
   );
 
   const handleAddException = () => {
     const scopeId = addingScopeId.trim();
     if (!scopeId) return;
-    if (rule.kind === "list" && (!Array.isArray(addingValue) || addingValue.length === 0)) return;
-    if ((rule.kind === "string" || rule.kind === "enum") && (!addingValue || !String(addingValue).trim())) return;
+    const normalizedAdding = normalizeValueForSave(rule, addingValue);
+    if (rule.kind === "list" && (!Array.isArray(normalizedAdding) || normalizedAdding.length === 0)) return;
+    const isScalarKind = rule.kind === "string" || rule.kind === "enum";
+    const hasScalarText = Boolean(normalizedAdding && String(normalizedAdding).trim());
+    if (isScalarKind && !hasScalarText) {
+      return;
+    }
 
     const label = resolveScopeLabel(addingScopeType, scopeId, teams);
     const nextExc: PolicyRuleException = {
       scopeType: addingScopeType,
       scopeId,
       label,
-      value: addingValue,
+      value: normalizedAdding,
       locked: false,
     };
     setExceptions((prev) => [
@@ -161,7 +184,7 @@ export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSa
       prev.filter((item) => !(item.scopeType === addingScopeType && item.scopeId === scopeId)),
     );
     setAddingScopeId("");
-    setAddingValue(defaultExceptionValue(rule, globalValue));
+    setAddingValue(rule.kind === "list" ? "" : defaultExceptionValue(rule, globalValue));
   };
 
   const handleRemoveException = (target: PolicyRuleException) => {
@@ -313,15 +336,16 @@ export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSa
             type="button"
             size="sm"
             disabled={!canEdit || saving}
-            onClick={() =>
-              onSave({
+            onClick={() => {
+              const savePayload: RuleEditorSavePayload = {
                 rule,
-                globalValue,
+                globalValue: normalizeValueForSave(rule, globalValue),
                 globalLocked,
                 exceptions,
                 removedExceptions,
-              })
-            }
+              };
+              onSave(savePayload);
+            }}
           >
             {saving ? t("agentPolicies.saving") : t("agentPolicies.rules.saveRule")}
           </Button>

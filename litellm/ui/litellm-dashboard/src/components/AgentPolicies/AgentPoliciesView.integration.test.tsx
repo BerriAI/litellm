@@ -40,19 +40,21 @@ describe("AgentPoliciesView", () => {
 
   it("renders import-first empty state when no policies exist and legacy global is active", async () => {
     vi.spyOn(api, "listAgentPolicies").mockResolvedValue([]);
-    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+    const legacyRes = {
       effective_config: { claude_code: { allowManagedMcpServersOnly: true } },
-      provenance: { "claude_code.allowManagedMcpServersOnly": { set_by: "legacy_global", locked_by: null } },
-      layers_applied: ["legacy_global"],
+      provenance: { "claude_code.allowManagedMcpServersOnly": { set_by: "global:config", locked_by: null } },
+      layers_applied: ["global:config"],
       locked_keys: [],
-    });
-    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue({
+    };
+    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue(legacyRes);
+    const savedPolicy = {
       policy_id: "p1",
-      scope_type: "global",
+      scope_type: "global" as const,
       scope_id: "",
       config: { claude_code: { allowManagedMcpServersOnly: true } },
       locked_keys: [],
-    });
+    };
+    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue(savedPolicy);
 
     render(<AgentPoliciesView embedded />);
 
@@ -97,19 +99,21 @@ describe("AgentPoliciesView", () => {
         locked_keys: [],
       },
     ]);
-    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+    const effectiveRes = {
       effective_config: { claude_code: { allowManagedMcpServersOnly: true } },
       provenance: {},
       layers_applied: ["global"],
       locked_keys: [],
-    });
-    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue({
+    };
+    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue(effectiveRes);
+    const updatedPolicy = {
       policy_id: "p-global",
-      scope_type: "global",
+      scope_type: "global" as const,
       scope_id: "",
       config: { claude_code: { allowManagedMcpServersOnly: true, hooks: { PreToolUse: [] } } },
       locked_keys: ["claude_code.allowManagedMcpServersOnly"],
-    });
+    };
+    const upsertSpy = vi.spyOn(api, "upsertAgentPolicy").mockResolvedValue(updatedPolicy);
 
     render(<AgentPoliciesView embedded />);
 
@@ -119,6 +123,9 @@ describe("AgentPoliciesView", () => {
 
     const editButtons = screen.getAllByRole("button", { name: "Edit" });
     fireEvent.click(editButtons[0]);
+
+    const lockSwitch = await screen.findByRole("switch", { name: /Lock so teams cannot override/i });
+    fireEvent.click(lockSwitch);
 
     const saveButton = await screen.findByRole("button", { name: "Save rule" });
     fireEvent.click(saveButton);
@@ -150,12 +157,13 @@ describe("AgentPoliciesView", () => {
         locked_keys: [],
       },
     ]);
-    const effectiveSpy = vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue({
+    const teamEffective = {
       effective_config: { claude_code: { allowManagedMcpServersOnly: false } },
       provenance: { "claude_code.allowManagedMcpServersOnly": { set_by: "team", locked_by: null } },
       layers_applied: ["global", "team"],
       locked_keys: [],
-    });
+    };
+    const effectiveSpy = vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue(teamEffective);
 
     render(<AgentPoliciesView embedded />);
 
@@ -165,5 +173,21 @@ describe("AgentPoliciesView", () => {
       "test-token",
       expect.objectContaining({ team_id: "team-platform", harness: "claude_code" }),
     );
+  });
+
+  it("shows a blocking load error alert instead of empty state when policies fail to load", async () => {
+    vi.spyOn(api, "listAgentPolicies").mockRejectedValue(new Error("500 Internal Server Error"));
+    const emptyEffective = {
+      effective_config: {},
+      provenance: {},
+      layers_applied: [],
+      locked_keys: [],
+    };
+    vi.spyOn(api, "fetchEffectiveAgentPolicy").mockResolvedValue(emptyEffective);
+
+    render(<AgentPoliciesView embedded />);
+
+    expect(await screen.findByText(/Unable to load agent policies/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Import Claude Code JSON/i })).not.toBeInTheDocument();
   });
 });

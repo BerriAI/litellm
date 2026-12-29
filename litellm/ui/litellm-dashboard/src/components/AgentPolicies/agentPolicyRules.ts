@@ -154,51 +154,136 @@ function isServerUrlEntry(entry: unknown): entry is { serverUrl: string } {
   return isRecord(entry) && typeof entry.serverUrl === "string";
 }
 
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function readBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function readNonEmptyStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()));
+  return items.length > 0 ? items : undefined;
+}
+
+const RULE_EXTRACTORS: Record<
+  PolicyRuleId,
+  (claude: Record<string, unknown>, perms: Record<string, unknown>, env: Record<string, unknown>) => PolicyRuleValue
+> = {
+  mcpGatewayOnly: (claude) => readBoolean(claude.allowManagedMcpServersOnly),
+  disableBypassMode: (_claude, perms) => {
+    if (perms.disableBypassPermissionsMode === "disable") return true;
+    if (typeof perms.disableBypassPermissionsMode === "string") return false;
+    return undefined;
+  },
+  defaultMode: (_claude, perms) => readNonEmptyString(perms.defaultMode),
+  deniedTools: (_claude, perms) => readNonEmptyStringList(perms.deny),
+  enabledPlugins: (claude) => {
+    if (!isRecord(claude.enabledPlugins)) return undefined;
+    const items = Object.entries(claude.enabledPlugins)
+      .filter(([, enabled]) => enabled === true)
+      .map(([name]) => name);
+    return items.length > 0 ? items : undefined;
+  },
+  defaultSonnetModel: (_claude, _perms, env) => readNonEmptyString(env.ANTHROPIC_DEFAULT_SONNET_MODEL),
+  allowManagedHooksOnly: (claude) => readBoolean(claude.allowManagedHooksOnly),
+  allowedMcpGatewayServers: (claude) => {
+    if (!Array.isArray(claude.allowedMcpServers)) return undefined;
+    const items = claude.allowedMcpServers.filter(isServerUrlEntry).map((e) => e.serverUrl);
+    return items.length > 0 ? items : undefined;
+  },
+  defaultOpusModel: (_claude, _perms, env) => readNonEmptyString(env.ANTHROPIC_DEFAULT_OPUS_MODEL),
+};
+
 export function extractRuleValue(config: Record<string, unknown>, ruleId: PolicyRuleId): PolicyRuleValue {
   const claude = getHarnessSection(config, "claude_code");
   const permissions = isRecord(claude.permissions) ? claude.permissions : {};
   const env = isRecord(claude.env) ? claude.env : {};
-
-  switch (ruleId) {
-    case "mcpGatewayOnly":
-      return typeof claude.allowManagedMcpServersOnly === "boolean" ? claude.allowManagedMcpServersOnly : undefined;
-    case "disableBypassMode":
-      if (permissions.disableBypassPermissionsMode === "disable") return true;
-      if (typeof permissions.disableBypassPermissionsMode === "string") return false;
-      return undefined;
-    case "defaultMode":
-      return typeof permissions.defaultMode === "string" && permissions.defaultMode.trim()
-        ? permissions.defaultMode
-        : undefined;
-    case "deniedTools": {
-      if (!Array.isArray(permissions.deny)) return undefined;
-      const items = permissions.deny.filter((item): item is string => typeof item === "string" && Boolean(item.trim()));
-      return items.length > 0 ? items : undefined;
-    }
-    case "enabledPlugins": {
-      if (!isRecord(claude.enabledPlugins)) return undefined;
-      const items = Object.entries(claude.enabledPlugins)
-        .filter(([, enabled]) => enabled === true)
-        .map(([name]) => name);
-      return items.length > 0 ? items : undefined;
-    }
-    case "defaultSonnetModel":
-      return typeof env.ANTHROPIC_DEFAULT_SONNET_MODEL === "string" && env.ANTHROPIC_DEFAULT_SONNET_MODEL.trim()
-        ? env.ANTHROPIC_DEFAULT_SONNET_MODEL
-        : undefined;
-    case "allowManagedHooksOnly":
-      return typeof claude.allowManagedHooksOnly === "boolean" ? claude.allowManagedHooksOnly : undefined;
-    case "allowedMcpGatewayServers": {
-      if (!Array.isArray(claude.allowedMcpServers)) return undefined;
-      const items = claude.allowedMcpServers.filter(isServerUrlEntry).map((e) => e.serverUrl);
-      return items.length > 0 ? items : undefined;
-    }
-    case "defaultOpusModel":
-      return typeof env.ANTHROPIC_DEFAULT_OPUS_MODEL === "string" && env.ANTHROPIC_DEFAULT_OPUS_MODEL.trim()
-        ? env.ANTHROPIC_DEFAULT_OPUS_MODEL
-        : undefined;
-  }
+  return RULE_EXTRACTORS[ruleId](claude, permissions, env);
 }
+
+function mutateSubRecord(
+  parent: Record<string, unknown>,
+  key: string,
+  mutate: (child: Record<string, unknown>) => void,
+): void {
+  const child: Record<string, unknown> = isRecord(parent[key]) ? { ...(parent[key] as Record<string, unknown>) } : {};
+  mutate(child);
+  if (Object.keys(child).length > 0) parent[key] = child;
+  else delete parent[key];
+}
+
+function trimStringList(value: PolicyRuleValue): string[] {
+  return Array.isArray(value) ? value.map((s) => s.trim()).filter(Boolean) : [];
+}
+
+function writeOptionalString(target: Record<string, unknown>, key: string, value: PolicyRuleValue): void {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (trimmed) target[key] = trimmed;
+  else delete target[key];
+}
+
+const RULE_PATCHERS: Record<PolicyRuleId, (claude: Record<string, unknown>, value: PolicyRuleValue) => void> = {
+  mcpGatewayOnly: (claude, value) => {
+    if (typeof value === "boolean") {
+      claude.allowManagedMcpServersOnly = value;
+      if (value && claude.allowedMcpServers === undefined) {
+        claude.allowedMcpServers = [];
+      } else if (!value && Array.isArray(claude.allowedMcpServers) && claude.allowedMcpServers.length === 0) {
+        delete claude.allowedMcpServers;
+      }
+    } else {
+      delete claude.allowManagedMcpServersOnly;
+    }
+  },
+  disableBypassMode: (claude, value) => {
+    mutateSubRecord(claude, "permissions", (perms) => {
+      if (value === true) perms.disableBypassPermissionsMode = "disable";
+      else if (value === false) perms.disableBypassPermissionsMode = "allow";
+      else delete perms.disableBypassPermissionsMode;
+    });
+  },
+  defaultMode: (claude, value) => {
+    mutateSubRecord(claude, "permissions", (perms) => writeOptionalString(perms, "defaultMode", value));
+  },
+  deniedTools: (claude, value) => {
+    mutateSubRecord(claude, "permissions", (perms) => {
+      const list = trimStringList(value);
+      if (list.length > 0) perms.deny = list;
+      else delete perms.deny;
+    });
+  },
+  enabledPlugins: (claude, value) => {
+    const existing: Record<string, unknown> = isRecord(claude.enabledPlugins) ? { ...claude.enabledPlugins } : {};
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(existing)) {
+      if (v !== true) next[k] = v;
+    }
+    for (const name of trimStringList(value)) next[name] = true;
+    if (Object.keys(next).length > 0) claude.enabledPlugins = next;
+    else delete claude.enabledPlugins;
+  },
+  defaultSonnetModel: (claude, value) => {
+    mutateSubRecord(claude, "env", (env) => writeOptionalString(env, "ANTHROPIC_DEFAULT_SONNET_MODEL", value));
+  },
+  allowManagedHooksOnly: (claude, value) => {
+    if (typeof value === "boolean") claude.allowManagedHooksOnly = value;
+    else delete claude.allowManagedHooksOnly;
+  },
+  allowedMcpGatewayServers: (claude, value) => {
+    const existingRaw = Array.isArray(claude.allowedMcpServers) ? claude.allowedMcpServers : [];
+    const preserved = existingRaw.filter((entry) => !isServerUrlEntry(entry));
+    const merged = [...preserved, ...trimStringList(value).map((serverUrl) => ({ serverUrl }))];
+    if (merged.length > 0) claude.allowedMcpServers = merged;
+    else if (claude.allowManagedMcpServersOnly === true) claude.allowedMcpServers = [];
+    else delete claude.allowedMcpServers;
+  },
+  defaultOpusModel: (claude, value) => {
+    mutateSubRecord(claude, "env", (env) => writeOptionalString(env, "ANTHROPIC_DEFAULT_OPUS_MODEL", value));
+  },
+};
 
 export function patchRuleValue(
   config: Record<string, unknown>,
@@ -206,148 +291,72 @@ export function patchRuleValue(
   value: PolicyRuleValue,
 ): Record<string, unknown> {
   const claude = getHarnessSection(config, "claude_code");
-
-  const writePermissions = (mutate: (perms: Record<string, unknown>) => void) => {
-    const perms: Record<string, unknown> = isRecord(claude.permissions) ? { ...claude.permissions } : {};
-    mutate(perms);
-    if (Object.keys(perms).length > 0) claude.permissions = perms;
-    else delete claude.permissions;
-  };
-
-  const writeEnv = (mutate: (env: Record<string, unknown>) => void) => {
-    const env: Record<string, unknown> = isRecord(claude.env) ? { ...claude.env } : {};
-    mutate(env);
-    if (Object.keys(env).length > 0) claude.env = env;
-    else delete claude.env;
-  };
-
-  switch (ruleId) {
-    case "mcpGatewayOnly":
-      if (typeof value === "boolean") {
-        claude.allowManagedMcpServersOnly = value;
-        if (value && claude.allowedMcpServers === undefined) {
-          claude.allowedMcpServers = [];
-        } else if (!value && Array.isArray(claude.allowedMcpServers) && claude.allowedMcpServers.length === 0) {
-          delete claude.allowedMcpServers;
-        }
-      } else {
-        delete claude.allowManagedMcpServersOnly;
-        if (Array.isArray(claude.allowedMcpServers) && claude.allowedMcpServers.length === 0) {
-          delete claude.allowedMcpServers;
-        }
-      }
-      break;
-    case "disableBypassMode":
-      writePermissions((perms) => {
-        if (value === true) perms.disableBypassPermissionsMode = "disable";
-        else if (value === false) perms.disableBypassPermissionsMode = "allow";
-        else delete perms.disableBypassPermissionsMode;
-      });
-      break;
-    case "defaultMode":
-      writePermissions((perms) => {
-        const trimmed = typeof value === "string" ? value.trim() : "";
-        if (trimmed) perms.defaultMode = trimmed;
-        else delete perms.defaultMode;
-      });
-      break;
-    case "deniedTools":
-      writePermissions((perms) => {
-        const list = Array.isArray(value) ? value.map((s) => s.trim()).filter(Boolean) : [];
-        if (list.length > 0) perms.deny = list;
-        else delete perms.deny;
-      });
-      break;
-    case "enabledPlugins": {
-      const existing: Record<string, unknown> = isRecord(claude.enabledPlugins) ? { ...claude.enabledPlugins } : {};
-      const next: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(existing)) {
-        if (v !== true) next[k] = v;
-      }
-      const list = Array.isArray(value) ? value.map((s) => s.trim()).filter(Boolean) : [];
-      for (const name of list) next[name] = true;
-      if (Object.keys(next).length > 0) claude.enabledPlugins = next;
-      else delete claude.enabledPlugins;
-      break;
-    }
-    case "defaultSonnetModel":
-      writeEnv((env) => {
-        const trimmed = typeof value === "string" ? value.trim() : "";
-        if (trimmed) env.ANTHROPIC_DEFAULT_SONNET_MODEL = trimmed;
-        else delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
-      });
-      break;
-    case "allowManagedHooksOnly":
-      if (typeof value === "boolean") claude.allowManagedHooksOnly = value;
-      else delete claude.allowManagedHooksOnly;
-      break;
-    case "allowedMcpGatewayServers": {
-      const existingRaw = Array.isArray(claude.allowedMcpServers) ? claude.allowedMcpServers : [];
-      const preserved = existingRaw.filter((entry) => !isServerUrlEntry(entry));
-      const list = Array.isArray(value) ? value.map((s) => s.trim()).filter(Boolean) : [];
-      const merged = [...preserved, ...list.map((serverUrl) => ({ serverUrl }))];
-      if (merged.length > 0) claude.allowedMcpServers = merged;
-      else if (claude.allowManagedMcpServersOnly === true) claude.allowedMcpServers = [];
-      else delete claude.allowedMcpServers;
-      break;
-    }
-    case "defaultOpusModel":
-      writeEnv((env) => {
-        const trimmed = typeof value === "string" ? value.trim() : "";
-        if (trimmed) env.ANTHROPIC_DEFAULT_OPUS_MODEL = trimmed;
-        else delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
-      });
-      break;
-  }
-
+  RULE_PATCHERS[ruleId](claude, value);
   return setHarnessSection(config, "claude_code", claude);
 }
 
+function formatBooleanHeadline(value: PolicyRuleValue, onText: string, offText: string, unsetText: string): string {
+  if (value === true) return onText;
+  if (value === false) return offText;
+  return unsetText;
+}
+
+function formatListPreview(value: PolicyRuleValue, maxItems: number): { list: string[]; text: string } {
+  const list = Array.isArray(value) ? value : [];
+  const preview = list.slice(0, maxItems).join(", ");
+  const more = list.length > maxItems ? ` (+${list.length - maxItems} more)` : "";
+  return { list, text: `${preview}${more}` };
+}
+
+const RULE_HEADLINES: Record<PolicyRuleId, (value: PolicyRuleValue) => string> = {
+  mcpGatewayOnly: (v) =>
+    formatBooleanHeadline(
+      v,
+      "Only MCP servers on the LiteLLM gateway.",
+      "Developers can connect local or unmanaged MCP servers.",
+      "MCP server access is not restricted.",
+    ),
+  disableBypassMode: (v) =>
+    formatBooleanHeadline(
+      v,
+      "Bypass permissions (YOLO) mode is disabled for everyone.",
+      "Bypass permissions (YOLO) mode is allowed.",
+      "Bypass permissions (YOLO) mode is not restricted.",
+    ),
+  defaultMode: (v) =>
+    typeof v === "string" && v
+      ? `Default permission mode is ${v}.`
+      : "Default permission mode uses the agent's built-in default.",
+  deniedTools: (v) => {
+    const { list, text } = formatListPreview(v, 3);
+    return list.length === 0 ? "No tools or shell commands are blocked globally." : `Blocked everywhere: ${text}.`;
+  },
+  enabledPlugins: (v) => {
+    const { list, text } = formatListPreview(v, 2);
+    return list.length === 0 ? "No plugins or skills are required globally." : `Required plugins: ${text}.`;
+  },
+  defaultSonnetModel: (v) =>
+    typeof v === "string" && v ? `Default coding model is ${v}.` : "Default coding model is not pinned.",
+  allowManagedHooksOnly: (v) =>
+    formatBooleanHeadline(
+      v,
+      "Only admin-managed hooks can run.",
+      "Developers can register local hooks.",
+      "Hook execution is not restricted.",
+    ),
+  allowedMcpGatewayServers: (v) => {
+    const list = Array.isArray(v) ? v : [];
+    if (list.length === 0) return "No gateway MCP server URLs are listed.";
+    return `${list.length} approved gateway MCP server${list.length === 1 ? "" : "s"} configured.`;
+  },
+  defaultOpusModel: (v) =>
+    typeof v === "string" && v
+      ? `Default high-tier (Opus) model is ${v}.`
+      : "Default high-tier (Opus) model is not pinned.",
+};
+
 export function formatRuleHeadline(ruleId: PolicyRuleId, value: PolicyRuleValue): string {
-  switch (ruleId) {
-    case "mcpGatewayOnly":
-      if (value === true) return "Only MCP servers on the LiteLLM gateway.";
-      if (value === false) return "Developers can connect local or unmanaged MCP servers.";
-      return "MCP server access is not restricted.";
-    case "disableBypassMode":
-      if (value === true) return "Bypass permissions (YOLO) mode is disabled for everyone.";
-      if (value === false) return "Bypass permissions (YOLO) mode is allowed.";
-      return "Bypass permissions (YOLO) mode is not restricted.";
-    case "defaultMode":
-      if (typeof value === "string" && value) {
-        return `Default permission mode is ${value}.`;
-      }
-      return "Default permission mode uses the agent's built-in default.";
-    case "deniedTools": {
-      const list = Array.isArray(value) ? value : [];
-      if (list.length === 0) return "No tools or shell commands are blocked globally.";
-      const preview = list.slice(0, 3).join(", ");
-      const more = list.length > 3 ? ` (+${list.length - 3} more)` : "";
-      return `Blocked everywhere: ${preview}${more}.`;
-    }
-    case "enabledPlugins": {
-      const list = Array.isArray(value) ? value : [];
-      if (list.length === 0) return "No plugins or skills are required globally.";
-      const preview = list.slice(0, 2).join(", ");
-      const more = list.length > 2 ? ` (+${list.length - 2} more)` : "";
-      return `Required plugins: ${preview}${more}.`;
-    }
-    case "defaultSonnetModel":
-      if (typeof value === "string" && value) return `Default coding model is ${value}.`;
-      return "Default coding model is not pinned.";
-    case "allowManagedHooksOnly":
-      if (value === true) return "Only admin-managed hooks can run.";
-      if (value === false) return "Developers can register local hooks.";
-      return "Hook execution is not restricted.";
-    case "allowedMcpGatewayServers": {
-      const list = Array.isArray(value) ? value : [];
-      if (list.length === 0) return "No gateway MCP server URLs are listed.";
-      return `${list.length} approved gateway MCP server${list.length === 1 ? "" : "s"} configured.`;
-    }
-    case "defaultOpusModel":
-      if (typeof value === "string" && value) return `Default high-tier (Opus) model is ${value}.`;
-      return "Default high-tier (Opus) model is not pinned.";
-  }
+  return RULE_HEADLINES[ruleId](value);
 }
 
 export function formatExceptionLine(rule: PolicyRuleDefinition, exc: PolicyRuleException): string {
@@ -407,13 +416,14 @@ export function projectRuleSummaries(
       }
       const value = extractRuleValue(policy.config, rule.id);
       if (value === undefined) continue;
-      exceptions.push({
+      const excItem: PolicyRuleException = {
         scopeType: policy.scope_type,
         scopeId: policy.scope_id,
         label: resolveScopeLabel(policy.scope_type, policy.scope_id, teams),
         value,
         locked: policy.locked_keys.includes(rule.lockPath),
-      });
+      };
+      exceptions.push(excItem);
     }
 
     return {
