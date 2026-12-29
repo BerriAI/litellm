@@ -1273,6 +1273,31 @@ async def test_subclass_that_uploads_with_its_own_credential_is_never_signed_in_
     assert sign_in.call_count == 0
 
 
+class _LoggerWhoseOwnUploadRefusesOneLog(_LoggerWithItsOwnCredential):
+    async def async_upload_payload_to_azure_blob_storage(
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        if payload["id"] == "chatcmpl-2":
+            raise RuntimeError("the subclass's storage refused this log")
+        await super().async_upload_payload_to_azure_blob_storage(payload, file_name, cold_storage_path)
+
+
+@pytest.mark.asyncio
+async def test_subclass_with_its_own_upload_method_drops_a_failed_log_as_before_and_uploads_the_rest(
+    mock_env_vars, monkeypatch
+):
+    """Its upload cannot be told to write only if the file is unchanged, so a retry could replace a newer log"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    stored: Final[list[str]] = []
+    logger: Final = _LoggerWhoseOwnUploadRefusesOneLog(stored)
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert stored == ["chatcmpl-1", "chatcmpl-3"]
+    assert logger._held == []
+    assert logger._retries is None
+
+
 class _LoggerWithItsOwnBatchLoop(AzureBlobStorageLogger):
     async def async_send_batch(self) -> None:
         for item in tuple(self.log_queue):
@@ -1289,6 +1314,25 @@ async def test_account_key_upload_that_fails_does_not_raise_into_a_subclass_with
     await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
 
     assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+
+
+class _LoggerWithItsOwnAccountKeyUpload(AzureBlobStorageLogger):
+    async def upload_to_azure_data_lake_with_azure_account_key(
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        await super().upload_to_azure_data_lake_with_azure_account_key(payload, file_name, cold_storage_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_subclass_with_its_own_account_key_upload_drops_a_failed_log_as_before_and_uploads_the_rest(data_lake):
+    logger: Final = _LoggerWithItsOwnAccountKeyUpload()
+    data_lake.busy_once.append("chatcmpl-2.json")
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+    assert logger._held == []
 
 
 @pytest.mark.asyncio
@@ -1635,11 +1679,11 @@ async def test_retry_leaves_a_file_that_already_held_a_log_before_the_failed_try
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("file_held_a_log_before", [False, True])
-async def test_log_whose_create_reply_was_lost_is_written_once_its_file_has_stayed_empty_for_five_minutes(
+async def test_log_whose_create_reply_was_lost_is_written_once_its_file_has_stayed_empty_for_half_an_hour(
     data_lake, file_held_a_log_before: bool
 ):
     """Storage made the file empty but the worker never saw the reply. Each retry is refused because a file is
-    there and finds it empty. Once nothing has written it for five minutes, the retry replaces exactly that file"""
+    there and finds it empty. Once nothing has written it for half an hour, the retry replaces exactly that file"""
     now: Final = [1_000.0]
     data_lake.clock = lambda: now[0]
     logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
@@ -1652,14 +1696,14 @@ async def test_log_whose_create_reply_was_lost_is_written_once_its_file_has_stay
     logger.log_queue.append(newer)
     await _flush(logger)
 
-    now[0] += 299
+    now[0] += 1_799
     await _flush(logger)
-    before_five_minutes: Final = (list(data_lake.files.values()), [item.payload for item in _waiting(logger)])
+    before_half_an_hour: Final = (list(data_lake.files.values()), [item.payload for item in _waiting(logger)])
     now[0] += 300
     await _flush(logger)
     await _flush(logger)
 
-    assert before_five_minutes == ([b""], [newer.payload])
+    assert before_half_an_hour == ([b""], [newer.payload])
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert _waiting(logger) == []
 
@@ -1680,7 +1724,7 @@ async def test_retry_never_replaces_the_empty_file_of_another_workers_upload_tha
     other_worker.log_queue.append(newer)
 
     async def retries_while_the_other_upload_is_stalled() -> None:
-        for seconds_later in (5, 10, 20, 40, 80, 140):
+        for seconds_later in (5, 10, 20, 40, 80, 160, 300, 300, 300, 300, 280):
             now[0] += seconds_later
             await _flush(worker)
         assert list(data_lake.files.values()) == [b""]
@@ -1688,29 +1732,58 @@ async def test_retry_never_replaces_the_empty_file_of_another_workers_upload_tha
     data_lake.before_append_once.append(retries_while_the_other_upload_is_stalled)
 
     await _flush(other_worker)
-    now[0] += 600
+    now[0] += 300
     await _flush(worker)
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert _waiting(worker) == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("read", ["refused", "never answered"])
-async def test_retry_refused_over_a_file_it_cannot_read_leaves_the_file_alone_and_is_dropped(
-    data_lake, monkeypatch, read: str
-):
-    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.05)
-    logger: Final = _logger_holding_a_token()
+async def _logger_retrying_over_a_file_it_cannot_read(data_lake, now: list[float], read: str) -> AzureBlobStorageLogger:
+    data_lake.clock = lambda: now[0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
     data_lake.create_reply_lost_once.append("chatcmpl-1.json")
     data_lake.unreadable.extend(["chatcmpl-1.json"] * (read == "refused"))
     data_lake.answers = read == "refused"
     logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
-
     await _flush(logger)
+    now[0] += 10
     await asyncio.wait_for(_flush(logger), timeout=5)
+    return logger
 
-    assert len(data_lake.created) == 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["refused", "never answered"])
+async def test_retry_refused_over_a_file_it_cannot_read_keeps_its_log_until_the_file_reads_as_left_empty(
+    data_lake, monkeypatch, read: str
+):
+    """The unreadable file may be the empty one a lost create reply left, so dropping the log would leave it empty"""
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.05)
+    now: Final = [1_000.0]
+    logger: Final = await _logger_retrying_over_a_file_it_cannot_read(data_lake, now, read)
+    while_unreadable: Final = (list(data_lake.files.values()), [item.payload["id"] for item in _waiting(logger)])
+
+    data_lake.unreadable.clear()
+    data_lake.answers = True
+    now[0] += 1_800
+    await _flush(logger)
+    await _flush(logger)
+
+    assert while_unreadable == ([b""], ["chatcmpl-1"])
+    assert [json.loads(content)["id"] for content in data_lake.files.values()] == ["chatcmpl-1"]
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+async def test_log_whose_file_stays_unreadable_is_given_up_on_after_an_hour(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = await _logger_retrying_over_a_file_it_cannot_read(data_lake, now, "refused")
+
+    now[0] += 3_700
+    await _flush(logger)
+
+    assert list(data_lake.files.values()) == [b""]
     assert _waiting(logger) == []
 
 

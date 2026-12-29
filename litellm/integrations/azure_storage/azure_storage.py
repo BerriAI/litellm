@@ -71,7 +71,7 @@ _MAX_LOGS_HELD_FOR_RETRY: Final = 1_000
 _MAX_RETRY_AGE_SECONDS: Final = 3600.0
 _MAX_FAILED_UPLOADS_IN_A_ROW: Final = 3
 _MAX_RETRY_WAIT_SECONDS: Final = 300.0
-_EMPTY_FILE_IS_ABANDONED_AFTER_SECONDS: Final = 300.0
+_EMPTY_FILE_IS_ABANDONED_AFTER_SECONDS: Final = 1800.0  # longer than the clients keep one upload in flight
 _cold_storage_sign_in_wait_left: Final[ContextVar[float | None]] = ContextVar(
     "azure_storage_cold_storage_sign_in_wait_left"
 )
@@ -513,7 +513,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
         """A failed try may have reached storage, and an older log of the same file sent after it would write over
-        it, so the worker goes on trying only the newer one"""
+        it, so the worker goes on trying only the newer one. A retry is only safe as a conditional write, which a
+        subclass's own upload method may not make, so its failed log is dropped as before"""
+        if not self._uploads_with_the_stock_methods():
+            return
         if tried:
             self._forget_older_logs_of(log)
         self._held.append(log)
@@ -572,6 +575,15 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         finally:
             self._files_being_written.discard(file_path)
 
+    def _uploads_with_the_stock_methods(self) -> bool:
+        kind: Final = type(self)
+        return (
+            kind.async_upload_payload_to_azure_blob_storage
+            is AzureBlobStorageLogger.async_upload_payload_to_azure_blob_storage
+            and kind.upload_to_azure_data_lake_with_azure_account_key
+            is AzureBlobStorageLogger.upload_to_azure_data_lake_with_azure_account_key
+        )
+
     def _forget_older_logs_of(self, newer: AzureStorageLogQueueItem) -> None:
         file_path: Final = self._file_path_of(newer)
         self._held[:] = (
@@ -619,17 +631,18 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _etag_of_the_file_if_left_empty(self, attempt: AzureStorageLogQueueItem) -> str | None:
         """Storage refused a retry because the file is not what the failed try left. None when the file holds a
-        log or cannot be read, so the retry is dropped and the file is left alone. An empty file is what a create
-        leaves when its reply was lost, and also what another worker's upload looks like until it is flushed, so
-        the retry may replace it only once it has stayed empty for minutes, and is told to wait until then"""
+        log, so the retry is dropped and the file is left alone. An empty file is what a create leaves when its
+        reply was lost, and also what another worker's upload looks like until it is flushed, so the retry may
+        replace it only once it has stayed empty for minutes, and is told to wait until then. A file that cannot
+        be read may be such an empty one, so the retry waits and reads it again"""
         file_path: Final = self._file_path_of(attempt)
         try:
             size, etag, seconds_unchanged = await asyncio.wait_for(
                 self._read_file_state(file_path, attempt.cold_storage_path), _COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
-        except Exception as e:  # noqa: BLE001  # an unreadable file is treated as one that holds another log
+        except Exception as e:  # noqa: BLE001  # whatever failed the read, the retry waits for the next one
             verbose_logger.warning("AzureBlobStorageLogger: could not read %s before a retry: %r", file_path, e)
-            return None
+            return ""
         if size:
             return None
         return etag if seconds_unchanged >= _EMPTY_FILE_IS_ABANDONED_AFTER_SECONDS else ""
