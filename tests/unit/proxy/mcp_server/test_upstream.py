@@ -2,9 +2,9 @@ import asyncio
 import contextlib
 import json
 import queue
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+import selectors
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -37,7 +37,6 @@ from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache_key,
     cache_byok_credential,
 )
-from litellm.proxy.mcp_server import upstream as mcp_upstream
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager, resolve_openapi_tool_auth
@@ -1990,45 +1989,39 @@ def _jwks(key: rsa.RSAPrivateKey) -> Mapping[str, object]:
     return {"keys": [{**public, "kid": "k1"}]}
 
 
-async def _hang(request: httpx.Request) -> httpx.Response:
-    await asyncio.Event().wait()
-    return httpx.Response(200, request=request)
+async def _never_answers(request: httpx.Request) -> httpx.Response:
+    """A host that accepts the request and sends nothing, so the request's own read timeout ends it."""
+    await asyncio.sleep(request.extensions["timeout"]["read"])
+    raise httpx.ReadTimeout("no answer", request=request)
 
 
-@dataclass(frozen=True, slots=True)
-class _KeyHost:
-    """A key URL on a real socket. It accepts every connection and answers only while ``answering`` is set."""
+class _VirtualClockLoop(asyncio.SelectorEventLoop):
+    """Moves its clock to the next timer whenever nothing is ready, so timeouts and sleeps take no real time."""
 
-    url: str
-    answering: asyncio.Event
-    connections: list[asyncio.StreamWriter]
+    def __init__(self) -> None:
+        selector: Final = selectors.DefaultSelector()
+        super().__init__(selector)
+        self._now = 0.0
+        ready: Final = selector.select
+
+        def select(timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            events: Final = ready(0)
+            if not events and timeout:
+                self._now += timeout
+            return events
+
+        selector.select = select
+
+    def time(self) -> float:
+        return self._now
 
 
-@contextlib.asynccontextmanager
-async def _key_host() -> AsyncIterator[_KeyHost]:
-    answering: Final = asyncio.Event()
-    connections: Final[list[asyncio.StreamWriter]] = []
-
-    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        connections.append(writer)
-        if not answering.is_set():
-            return
-        request: Final = await reader.readuntil(b"\r\n\r\n")
-        keys_url: Final = f"http://127.0.0.1:{writer.get_extra_info('sockname')[1]}/keys"
-        discovery: Final = b"/.well-known/openid-configuration " in request
-        body: Final = json.dumps({"jwks_uri": keys_url} if discovery else _jwks(_OTHER_KEY)).encode()
-        head: Final = f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n"
-        writer.write(head.encode() + body)
-        writer.close()
-
-    server: Final = await asyncio.start_server(serve, "127.0.0.1", 0)
+def _without_waiting(scenario: Awaitable[None]) -> None:
+    loop: Final = _VirtualClockLoop()
     try:
-        yield _KeyHost(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/keys", answering, connections)
+        loop.run_until_complete(scenario)
     finally:
-        for writer in connections:
-            writer.close()
-        server.close()
-        await server.wait_closed()
+        loop.close()
 
 
 def _trust_globally(*issuers: Mapping[str, object]) -> None:
@@ -2095,8 +2088,7 @@ async def test_an_issuer_the_server_does_not_list_is_refused(
     assert await _refusal(_bearer(_token(claims, key)), _listing(listed)) == _INVALID
 
 
-@pytest.mark.asyncio
-async def test_one_issuers_outage_leaves_the_others_working(
+def test_one_issuers_outage_leaves_the_others_working(
     _idps: respx.MockRouter, caplog: pytest.LogCaptureFixture
 ) -> None:
     _idps.get("https://refused.example/keys").mock(side_effect=httpx.ConnectError)
@@ -2104,58 +2096,59 @@ async def test_one_issuers_outage_leaves_the_others_working(
     _idps.get("https://throttled.example/keys").respond(429, text="idp-private-body")
     _idps.get("https://missing.example/keys").respond(404, text="idp-private-body")
     _idps.get("https://page.example/keys").respond(200, text="<html>idp-private-body</html>")
+    _idps.get("https://hanging.example/keys").mock(side_effect=_never_answers)
     _idps.get("https://undiscoverable.example/.well-known/openid-configuration").respond(json={})
-    _idps.route(url__startswith="http://127.0.0.1").pass_through()
-    broken: Final = ("refused", "down", "throttled", "missing", "page")
+    broken: Final = ("refused", "down", "throttled", "missing", "page", "hanging")
     healthy: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+    issuers: Final = (
+        *((f"https://{name}.example", f"https://{name}.example/keys") for name in broken),
+        ("https://undiscoverable.example", None),
+    )
+    server: Final = _listing((_OWN, _OWN_KEYS_URL), *issuers)
 
-    async with _key_host() as hanging:
-        issuers: Final = (
-            *((f"https://{name}.example", f"https://{name}.example/keys") for name in broken),
-            ("https://undiscoverable.example", None),
-            ("https://hanging.example", hanging.url),
-        )
-        server: Final = _listing((_OWN, _OWN_KEYS_URL), *issuers)
+    async def asked(issuer: str) -> int:
+        """Sends ``issuer``'s token, then returns the requests made so far."""
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as unchecked:
+            await _forward(_bearer(_token({"iss": issuer}, _OTHER_KEY)), server)
+        assert (unchecked.value.status_code, unchecked.value.detail) == (503, _UNCHECKABLE)
+        return _idps.calls.call_count
 
-        async def asked(issuer: str) -> tuple[int, int]:
-            """Sends ``issuer``'s token, then returns the requests and socket connections made so far."""
-            with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as unchecked:
-                await _forward(_bearer(_token({"iss": issuer}, _OTHER_KEY)), server)
-            assert (unchecked.value.status_code, unchecked.value.detail) == (503, _UNCHECKABLE)
-            return _idps.calls.call_count, len(hanging.connections)
-
+    async def scenario() -> None:
         assert await _forward(healthy, server) == healthy
 
         # A host that answers with something else is asked again, once. The others are not asked while remembered.
         asked_again: Final = tuple(f"https://{name}.example" for name in ("missing", "page", "undiscoverable"))
         for issuer, _ in issuers:
-            before: tuple[int, int] = (_idps.calls.call_count, len(hanging.connections))
-            first: tuple[int, int] = await asked(issuer)
+            before: int = _idps.calls.call_count
+            first: int = await asked(issuer)
             assert first != before
-            assert await asked(issuer) == (first[0] + (issuer in asked_again), first[1]), issuer
+            assert await asked(issuer) == first + (issuer in asked_again), issuer
         assert "https://missing.example/keys" in caplog.text
         assert await _forward(healthy, server) == healthy
 
+    _without_waiting(scenario())
 
-@pytest.mark.asyncio
+
 @pytest.mark.parametrize("discovered", [False, True], ids=["jwks_url", "discovery"])
-async def test_a_hanging_issuer_falls_back_to_its_cached_keys(_idps: respx.MockRouter, discovered: bool) -> None:
-    _idps.route(url__startswith="http://127.0.0.1").pass_through()
+def test_a_hanging_issuer_falls_back_to_its_cached_keys(_idps: respx.MockRouter, discovered: bool) -> None:
+    discovery_url: Final = f"{_OWN}/.well-known/openid-configuration"
+    _idps.get(discovery_url).respond(json={"jwks_uri": _OWN_KEYS_URL})
+    server: Final = _listing((_OWN, None if discovered else _OWN_KEYS_URL))
+    credential: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
 
-    async with _key_host() as keys:
-        issuer: Final = keys.url.removesuffix("/keys") if discovered else _OWN
-        server: Final = _listing((issuer, None if discovered else keys.url))
-        credential: Final = _bearer(_token({"iss": issuer}, _OTHER_KEY))
+    async def scenario() -> None:
         with time_machine.travel(datetime(2030, 1, 1, tzinfo=timezone.utc), tick=True) as clock:
-            keys.answering.set()
             assert await _forward(credential, server) == credential
-            keys.answering.clear()
+            for url in (discovery_url, _OWN_KEYS_URL):
+                _idps.get(url).mock(side_effect=_never_answers)
             clock.shift(timedelta(seconds=700))  # past the 600 s the keys are fresh for
 
             assert await _forward(credential, server) == credential
-            opened: Final = len(keys.connections)
+            asked: Final = _idps.calls.call_count
             assert await _forward(credential, server) == credential
-            assert len(keys.connections) == opened
+            assert _idps.calls.call_count == asked
+
+    _without_waiting(scenario())
 
 
 @pytest.mark.asyncio
@@ -2227,12 +2220,8 @@ async def test_a_servers_issuer_is_not_a_login() -> None:
         await proxy_jwt.verify(proxy_settings(), token)
 
 
-@pytest.mark.asyncio
-async def test_a_hanging_issuer_does_not_hold_the_list(
-    _idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(mcp_upstream, "_OWN_ISSUERS_DEADLINE_SECONDS", 2.0)
-    _idps.get("https://hanging.example/keys").mock(side_effect=_hang)  # only the deadline ends this
+def test_a_hanging_issuer_does_not_hold_the_list(_idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    _idps.get("https://hanging.example/keys").mock(side_effect=_never_answers)
     upstream: Final = count_tool_upstream({"n": 1}, queue.SimpleQueue())
     manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
     for name, keys_url in (("billing", "https://hanging.example/keys"), ("crm", _OWN_KEYS_URL)):
@@ -2240,12 +2229,14 @@ async def test_a_hanging_issuer_does_not_hold_the_list(
         monkeypatch.setitem(manager.registry, name, MCPServer.model_validate(fields))
     sent: Final = {"Authorization": _bearer(_token({"iss": _OWN}, _OTHER_KEY))}
 
-    tools: Final = await manager.list_tools(
-        user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
-        mcp_server_auth_headers={"billing": dict(sent), "crm": dict(sent)},
-    )
+    async def scenario() -> None:
+        tools: Final = await manager.list_tools(
+            user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+            mcp_server_auth_headers={"billing": dict(sent), "crm": dict(sent)},
+        )
+        assert [tool.name for tool in tools] == ["crm-count"]
 
-    assert [tool.name for tool in tools] == ["crm-count"]
+    _without_waiting(scenario())
 
 
 @pytest.mark.asyncio
