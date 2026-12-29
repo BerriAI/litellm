@@ -6,7 +6,7 @@
 //! they are left out or set. It builds no logging payload yet, so the row reads the call from the
 //! request's metadata and kwargs the way Python's builder does for a call that logged none.
 
-use std::time::SystemTime;
+use std::{borrow::Cow, time::SystemTime};
 
 use jiff::{Timestamp, tz::TimeZone};
 use litellm_gateway_inference::{
@@ -15,6 +15,7 @@ use litellm_gateway_inference::{
 };
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_python_compat::{json::from_json, pydantic::validate_float};
 use serde::Serialize;
 
 /// `cache_key` of a call no cached answer served.
@@ -166,7 +167,7 @@ struct Row<'a> {
     start_time: Moment,
     end_time: Moment,
     completion_start_time: Moment,
-    usage: Option<&'a ChatCompletionsUsage>,
+    usage: Option<Cow<'a, ChatCompletionsUsage>>,
     snapshotless_usage_object: Option<&'a ChatCompletionsUsage>,
     metadata: Metadata<'a>,
     litellm_params: LitellmParams<'a>,
@@ -195,6 +196,35 @@ pub(super) struct Served<'a> {
     pub(super) injected_cache: Option<&'a str>,
 }
 
+/// `usage` with a reported `cost` as Python's `ResponseAPIUsage` reads it: a number, held in a
+/// `total_cost` or on its own, or left out
+fn with_read_cost(usage: &ChatCompletionsUsage) -> Cow<'_, ChatCompletionsUsage> {
+    if !usage.extra.contains_key("cost") {
+        return Cow::Borrowed(usage);
+    }
+    let extra = usage
+        .extra
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = match name.as_str() {
+                "cost" => {
+                    let cost = match value.as_object() {
+                        Some(costs) => costs.get("total_cost")?,
+                        None => value,
+                    };
+                    validate_float(&from_json(cost.clone())).map(Into::into)?
+                }
+                _ => value.clone(),
+            };
+            Some((name.clone(), value))
+        })
+        .collect();
+    Cow::Owned(ChatCompletionsUsage {
+        extra,
+        ..usage.clone()
+    })
+}
+
 /// The `spend_log_input` document of `served`.
 pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
     let deployment = &served.call.deployment;
@@ -209,7 +239,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         start_time: Moment::of(served.start)?,
         end_time: Moment::of(served.end)?,
         completion_start_time: Moment::of(served.call.first_event.unwrap_or(served.end))?,
-        usage: served.call.charge.usage.as_ref(),
+        usage: served.call.charge.usage.as_ref().map(with_read_cost),
         snapshotless_usage_object: match served.call_type {
             CallType::Adecisions | CallType::Asystemone => served.call.charge.usage.as_ref(),
             _ => None,
@@ -494,6 +524,50 @@ mod tests {
         let metadata: Value = serde_json::from_str(&row(&input.unwrap()).metadata).unwrap();
 
         assert_eq!(metadata["usage_object"], usage_object);
+    }
+
+    #[rstest]
+    #[case::whole(json!(0), Some(json!(0.0)))]
+    #[case::text(json!("0.1"), Some(json!(0.1)))]
+    #[case::fraction(json!(0.5), Some(json!(0.5)))]
+    #[case::a_total(json!({"total_cost": 0.1}), Some(json!(0.1)))]
+    #[case::null(json!(null), None)]
+    #[case::an_object_with_no_total(json!({"x": 1}), None)]
+    fn a_reported_cost_is_read_as_a_number_beside_the_usage_as_sent(
+        #[case] cost: Value,
+        #[case] read: Option<Value>,
+    ) {
+        let mut call = call(None);
+        let usage = call.charge.usage.as_mut().unwrap();
+        usage.extra = json!({"cost": cost, "queries": 0})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let input = success(&Served {
+            call_type: CallType::Asystemone,
+            route: "/v1/systemone",
+            charged: &key(),
+            call_id: Some("call-1"),
+            trace_id: "trace-1",
+            stream: false,
+            start: at(1_795_000_000, 250_000),
+            end: at(1_795_000_002, 0),
+            provider: Some("openrouter"),
+            user_agent: None,
+            deployment_tags: &[],
+            call: &call,
+            cache_key: None,
+            injected_cache: None,
+        });
+
+        let metadata: Value = serde_json::from_str(&row(&input.unwrap()).metadata).unwrap();
+
+        assert_eq!(metadata["usage_object"]["cost"], cost);
+        assert_eq!(
+            metadata["additional_usage_values"].get("cost"),
+            read.as_ref()
+        );
+        assert_eq!(metadata["additional_usage_values"]["queries"], 0);
     }
 
     #[rstest]

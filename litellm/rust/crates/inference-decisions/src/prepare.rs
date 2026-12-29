@@ -396,21 +396,20 @@ fn checked_systemone(
 }
 
 /// An OpenAI-format body after its own checks. With `drop_params`, media the deployment does not
-/// take and a prompt cache key that is too long are left out instead of refused
+/// take is left out instead of refused, and so are the prompt cache settings the API does not list
 fn checked_openai(
     body: OpenAIDecisionRequest,
     support: &Support,
     drop_params: bool,
 ) -> Result<OpenAIDecisionRequest, RequestFault> {
-    let prompt_cache_key = body
-        .prompt_cache_key
-        .map(|key| unless_dropped(validate::prompt_cache_key(key), drop_params))
-        .transpose()?
-        .flatten();
+    let body = if drop_params {
+        validate::with_known_prompt_cache_settings(body)
+    } else {
+        body
+    };
     let body = OpenAIDecisionRequest {
         audio: supported_media(body.audio, support.audio, drop_params),
         videos: supported_media(body.videos, support.videos, drop_params),
-        prompt_cache_key,
         ..body
     };
     validate::openai_request(&body)?;
@@ -733,32 +732,56 @@ mod tests {
     }
 
     #[rstest]
-    #[case::dropped(true, None)]
-    #[case::refused(false, Some(RequestFault::PromptCacheKey { max: 64 }))]
-    fn a_prompt_cache_key_too_long_is_dropped_only_under_drop_params(
+    #[case::the_longest_key(true, json!({"prompt_cache_key": "é".repeat(64)}), json!({"prompt_cache_key": "é".repeat(64)}))]
+    #[case::a_longer_key(true, json!({"prompt_cache_key": "é".repeat(65)}), json!({}))]
+    #[case::a_longer_key_sent_as_written(false, json!({"prompt_cache_key": "é".repeat(65)}), json!({"prompt_cache_key": "é".repeat(65)}))]
+    #[case::an_unlisted_ttl(true, json!({"prompt_cache_options": {"mode": "explicit", "ttl": "7d"}}), json!({"prompt_cache_options": {"mode": "explicit"}}))]
+    #[case::an_unlisted_mode(true, json!({"prompt_cache_options": {"mode": "odd", "ttl": "30m"}}), json!({"prompt_cache_options": {"ttl": "30m"}}))]
+    #[case::nothing_listed(true, json!({"prompt_cache_options": {"mode": "odd", "ttl": "7d", "other": 1}}), json!({}))]
+    #[case::options_sent_as_written(
+        false,
+        json!({"prompt_cache_options": {"mode": "odd", "ttl": "7d", "other": 1}}),
+        json!({"prompt_cache_options": {"mode": "odd", "ttl": "7d", "other": 1}})
+    )]
+    #[case::a_breakpoint(
+        true,
+        json!({"input": [{"role": "user", "content": [{"type": "input_text", "text": "a", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "7d", "other": 1}}]}]}),
+        json!({"input": [{"role": "user", "type": "message", "content": [{"type": "input_text", "text": "a", "prompt_cache_breakpoint": {"mode": "explicit"}}]}]})
+    )]
+    fn prompt_cache_settings_the_api_does_not_list_are_dropped_only_under_drop_params(
         #[case] drop_params: bool,
-        #[case] fault: Option<RequestFault>,
+        #[case] sent: Value,
+        #[case] expected: Value,
     ) {
-        let result = prepared(DecisionsRequest {
-            drop_params,
-            ..request(
-                "openai/gpt-decide",
-                openai(json!({
-                    "model": "decider",
-                    "input": "the ticket",
-                    "prompt_cache_key": "k".repeat(65),
-                    "questions": [{"type": "predicate", "instructions": "Is it urgent?"}],
-                })),
-            )
+        let mut body = json!({
+            "model": "decider",
+            "input": "the ticket",
+            "questions": [{"type": "predicate", "instructions": "Is it urgent?"}],
         });
+        body.as_object_mut()
+            .unwrap()
+            .extend(sent.as_object().unwrap().clone());
 
-        match fault {
-            None => assert_eq!(result.unwrap().request.prompt_cache_key, None),
-            Some(fault) => assert_eq!(
-                refusal(result.err().unwrap()),
-                DecisionsRefusal::Invalid(fault)
-            ),
-        }
+        let call = prepared(DecisionsRequest {
+            drop_params,
+            ..request("openai/gpt-decide", openai(body))
+        })
+        .unwrap();
+        let sent = call
+            .config
+            .transform_decisions_request(&call.model, &call.request)
+            .unwrap();
+
+        let cache_settings: serde_json::Map<String, Value> = sent
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, value)| {
+                name.starts_with("prompt_cache") || value.is_array() && *name == "input"
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        assert_eq!(Value::Object(cache_settings), expected);
     }
 
     #[rstest]

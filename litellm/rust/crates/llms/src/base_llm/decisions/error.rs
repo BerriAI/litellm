@@ -134,8 +134,6 @@ pub enum RequestFault {
         field: &'static str,
         kind: &'static str,
     },
-    #[error("prompt_cache_key can hold at most {max} characters")]
-    PromptCacheKey { max: usize },
     #[error("extra_headers: {name} is not a valid header")]
     Header { name: String },
 }
