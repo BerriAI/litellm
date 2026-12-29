@@ -519,12 +519,12 @@ async fn other_azure_query_options_reach_the_analyze_query(#[case] options: Valu
     json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
     [None, None]
 )]
-#[case::query_fields_counted_only_on_layout(
+#[case::query_fields_counted_once_per_call_off_layout(
     INVOICE_MODEL,
     "",
     2,
     json!({"features": ["ocrHighResolution", "queryFields"], "queryFields": ["Total"]}),
-    [Some(2), None]
+    [Some(2), Some(1)]
 )]
 #[case::read_add_ons(MODEL, "", 2, json!({"features": ["formulas", "styleFont"]}), [Some(4), None])]
 #[tokio::test]

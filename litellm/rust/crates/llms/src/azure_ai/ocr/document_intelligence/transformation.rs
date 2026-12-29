@@ -737,10 +737,14 @@ fn usage_info(
     Ok(OcrUsageInfo {
         pages_processed: Some(pages_processed),
         pages_processed_add_on: (add_on_pages > 0).then_some(add_on_pages),
-        pages_processed_query_fields: (pages_processed > 0
-            && requested(QUERY_FIELDS_FEATURE)
-            && model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID))
-        .then_some(pages_processed),
+        pages_processed_query_fields: (pages_processed > 0 && requested(QUERY_FIELDS_FEATURE))
+            .then(|| {
+                if model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID) {
+                    pages_processed
+                } else {
+                    1
+                }
+            }),
         ..Default::default()
     })
 }

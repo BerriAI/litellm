@@ -10056,7 +10056,34 @@ def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
         model_info=pricing,
     )
     assert cost == pytest.approx(expected)
-    assert any("no ocr_cost_per_page is configured" in record.getMessage() for record in caplog.records)
+    assert any(
+        "no ocr_cost_per_page is configured" in record.getMessage()
+        and "for add-on pages only" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_ocr_cost_unpriced_call_without_add_ons_warns_without_mentioning_add_on_pages(
+    caplog: pytest.LogCaptureFixture,
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    caplog.set_level(logging.WARNING, logger=verbose_logger.name)
+    cost, _ = ocr_cost(
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=None, query_fields_pages=None),
+        model_info={},
+    )
+    warnings: Final = tuple(
+        record.getMessage()
+        for record in caplog.records
+        if "no ocr_cost_per_page is configured" in record.getMessage()
+    )
+    assert cost == 0.0
+    assert warnings
+    assert not any("add-on" in warning for warning in warnings)
 
 
 def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():
