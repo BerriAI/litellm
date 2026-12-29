@@ -32,7 +32,7 @@ _UNRECORDED: Final = {
 
 
 def _toolset_values(toolset: MCPToolset) -> Mapping[str, object]:
-    return toolset.model_dump(mode="json", exclude_none=True)
+    return toolset.model_dump(mode="json", exclude_none=True, exclude={"is_config"})
 
 
 def _changed_fields(before: Mapping[str, object], after: Mapping[str, object]) -> tuple[str, ...]:
