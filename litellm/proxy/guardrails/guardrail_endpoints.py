@@ -1460,7 +1460,7 @@ async def approve_guardrail_submission(
     """Approve a pending guardrail submission: set status to active and initialize in memory.
 
     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
-    ``enable_roles``).
+    ``enable_custom_roles``).
     """
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
@@ -1567,7 +1567,7 @@ async def reject_guardrail_submission(
     """Reject a guardrail submission.
 
     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
-    ``enable_roles``).
+    ``enable_custom_roles``).
     """
     from litellm.proxy.proxy_server import prisma_client
 

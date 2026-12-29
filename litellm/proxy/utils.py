@@ -90,7 +90,7 @@ from litellm.cost.shared.model_resolution import (
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
-from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
+from litellm.integrations.otel.runtime import background_job_span, seed_request_identity, stamp_server_span_metadata
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     should_report_bug,
@@ -198,7 +198,12 @@ from litellm.integrations.custom_guardrail import (
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
-from litellm.integrations.custom_logger import NO_OP_STREAM_CHUNK_HOOK, CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import (
+    LITELLM_PACKAGES,
+    NO_OP_STREAM_CHUNK_HOOK,
+    CustomLogger,
+    subclass_overrides_hook,
+)
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -259,6 +264,7 @@ from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
     drop_token_ids,
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
 )
@@ -1592,7 +1598,7 @@ def _estimated_prompt_usage(
     (e.g. /v1/messages on a chat-completions provider) without filling optional_params."""
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
-    dispatched_input: Final = model_call_details.get("messages")
+    dispatched_input: Final = _unredacted_request_input(model_call_details, request_body)
     optional_params: Final = model_call_details.get("optional_params")
     dispatched_params: Final = object_mapping(optional_params) or {}
     dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
@@ -1613,6 +1619,15 @@ def _estimated_prompt_usage(
         tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
         tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
+
+
+def _unredacted_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
+    """The prompt to estimate. A ``no-log`` request that ``no_log_mode: redact`` logs has its logged messages
+    replaced by the failure handler, so its prompt is read from the logging object, which keeps the one it sent."""
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if is_redacted_no_log_call(request_body) and isinstance(logging_obj, Logging) and logging_obj.messages is not None:
+        return logging_obj.messages
+    return model_call_details.get("messages")
 
 
 def _dispatched_tool_param(
@@ -2633,6 +2648,20 @@ class _CallbackCapabilities:
     hook_callbacks: tuple[object, ...] = field(default_factory=tuple)
     has_v2: bool = False
     listed_models_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
+
+
+def _may_read_mcp_tool_definitions(callback: object) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        decides_itself: Final = subclass_overrides_hook(type(callback), "should_run_guardrail", CustomGuardrail)
+        return decides_itself or callback.runs_on_mcp_events((GuardrailEventHooks.pre_mcp_call,))
+    hook_owner: Final = next(
+        (cls for cls in type(callback).__mro__ if "async_pre_call_hook" in vars(cls)), CustomLogger
+    )
+    return not _ships_with_litellm(hook_owner)
+
+
+def _ships_with_litellm(cls: type) -> bool:
+    return cls.__module__.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _overrides_hook(callback: object, hook_name: str) -> bool:
@@ -4238,6 +4267,27 @@ class ProxyLogging:
         """
         return self.request_has_pre_call_guardrails(
             {"metadata": dict(request_metadata), MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}, event_type
+        )
+
+    def may_read_mcp_tool_definitions(self) -> bool:
+        """Whether some tools/call could reach a hook that reads the tool's description and input schema.
+
+        Asked when tools are listed, before the call that would pick its guardrails exists, so any loaded guardrail
+        that can run on MCP calls counts, whoever it applies to. The hooks LiteLLM ships that are not guardrails
+        never read definitions, so they do not count.
+        """
+        capabilities: Final = ProxyLogging.callback_capabilities()
+        return (
+            capabilities.has_content_enforcer
+            or any(
+                not _ships_with_litellm(type(callback)) and hook_subscribers(Hook.pre_call, (callback,)).has_v2
+                for callback in capabilities.hook_callbacks
+            )
+            or any(_may_read_mcp_tool_definitions(callback) for callback in capabilities.resolved_callbacks)
+            or (
+                capabilities.has_guardrail
+                and any(policy.pipeline for policy in get_policy_registry().get_all_policies().values())
+            )
         )
 
     def request_has_pre_call_guardrails(
@@ -5893,9 +5943,11 @@ class ProxyLogging:
         3. /image/generation
         4. /files
         """
-        return await without_hidden_token_data(
+        guarded: Final = await without_hidden_token_data(
             response, self._post_call_success_response(data, response, user_api_key_dict)
         )
+        stamp_server_span_metadata(data)
+        return guarded
 
     async def _post_call_success_response(
         self,
@@ -6426,6 +6478,7 @@ class ProxyLogging:
                 if not ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, e):
                     ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
             return
 
@@ -6544,6 +6597,7 @@ class ProxyLogging:
             )
             raise
 
+        stamp_server_span_metadata(request_data)
         await ProxyLogging._log_finished_stream(
             request_data,
             partial(
@@ -6628,6 +6682,7 @@ class ProxyLogging:
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)
             raise
+        stamp_server_span_metadata(merged_request_data)
 
     async def _pipeline_gated_stream(
         self,
@@ -6841,7 +6896,7 @@ class ProxyLogging:
     @staticmethod
     async def _record_served_stream_output(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging):
+        if not isinstance(logging_obj, Logging) or is_redacted_no_log_call(request_data):
             return
         texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
         record_served_output_texts(logging_obj.model_call_details, texts)

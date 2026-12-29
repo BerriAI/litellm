@@ -1080,6 +1080,7 @@ async def get_filtered_server_tools(
             listed_generation,
             record_listing=record_listing,
             continuation=params is not None and params.cursor is not None,
+            proxy_logging_obj=proxy_logging_obj,
         )
         if listing_updates is None:
             record()

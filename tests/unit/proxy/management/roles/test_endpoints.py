@@ -97,5 +97,5 @@ def test_the_route_does_not_exist_while_roles_are_off(
 
 
 def test_the_control_plane_allows_the_route_only_behind_the_dataplanes_switch() -> None:
-    assert decide("GET", MINE) == Allowed(MINE, frozenset({"enable_roles"}))
+    assert decide("GET", MINE) == Allowed(MINE, frozenset({"enable_custom_roles"}))
     assert decide("HEAD", MINE) == Denied(MINE, NOT_SERVED)

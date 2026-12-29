@@ -185,6 +185,22 @@ def test_arize_set_attributes():
     span.set_attribute.assert_any_call(SpanAttributes.LLM_TOKEN_COUNT_PROMPT, 40)
 
 
+def test_arize_labels_a_request_with_no_resolved_provider_unknown() -> None:
+    from unittest.mock import MagicMock
+
+    span: Final = MagicMock()
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "pass_through_endpoint"},
+        "optional_params": {},
+        "litellm_params": {"custom_llm_provider": None},
+    }
+
+    ArizeLogger.set_arize_attributes(span, kwargs, {})
+
+    span.set_attribute.assert_any_call(SpanAttributes.LLM_PROVIDER, "Unknown")
+
+
 def test_arize_set_attributes_responses_api():
     """
     Test setting attributes for Responses API with mixed output (reasoning + message).

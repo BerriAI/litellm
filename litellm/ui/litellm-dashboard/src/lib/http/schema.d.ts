@@ -7533,7 +7533,7 @@ export interface paths {
          * @description Approve a pending guardrail submission: set status to active and initialize in memory.
          *
          *     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
-         *     ``enable_roles``).
+         *     ``enable_custom_roles``).
          */
         post: operations["approve_guardrail_submission_guardrails_submissions__guardrail_id__approve_post"];
         delete?: never;
@@ -7556,7 +7556,7 @@ export interface paths {
          * @description Reject a guardrail submission.
          *
          *     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
-         *     ``enable_roles``).
+         *     ``enable_custom_roles``).
          */
         post: operations["reject_guardrail_submission_guardrails_submissions__guardrail_id__reject_post"];
         delete?: never;
@@ -11060,7 +11060,7 @@ export interface paths {
          * List Roles
          * @description List the roles, the templates to start one from and every permission a role can contain. Proxy admins only.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         get: operations["list_roles_management_v1_roles_get"];
         put?: never;
@@ -11068,7 +11068,7 @@ export interface paths {
          * Create Role
          * @description Create a role from a list of permissions. Proxy admins only, and it needs an enterprise license.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         post: operations["create_role_management_v1_roles_post"];
         delete?: never;
@@ -11089,7 +11089,7 @@ export interface paths {
          * Update Role
          * @description Replace a role's name, description and permissions. Refused if it changed since `version`.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         put: operations["update_role_management_v1_roles__role_id__put"];
         post?: never;
@@ -11097,7 +11097,7 @@ export interface paths {
          * Delete Role
          * @description Delete a role that nobody holds. Proxy admins only.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         delete: operations["delete_role_management_v1_roles__role_id__delete"];
         options?: never;
@@ -11379,7 +11379,7 @@ export interface paths {
          * Get My Permissions
          * @description What the dashboard offers the signed-in user. A proxy admin holds everything.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         get: operations["get_my_permissions_management_v1_users_me_permissions_get"];
         put?: never;
@@ -11401,7 +11401,7 @@ export interface paths {
          * List User Roles
          * @description List the roles a user holds and who gave them. Proxy admins only.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         get: operations["list_user_roles_management_v1_users__user_id__roles_get"];
         put?: never;
@@ -11424,7 +11424,7 @@ export interface paths {
          * Assign Role
          * @description Give a user a role. Proxy admins only, and it needs an enterprise license.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         put: operations["assign_role_management_v1_users__user_id__roles__role_id__put"];
         post?: never;
@@ -11432,7 +11432,7 @@ export interface paths {
          * Unassign Role
          * @description Take a role from a user. Proxy admins only. Needs no license, so power can always be taken away.
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         delete: operations["unassign_role_management_v1_users__user_id__roles__role_id__delete"];
         options?: never;
@@ -16576,7 +16576,11 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Update Router Settings
+         * @description Update saved router settings as a proxy admin. Omitted settings stay unchanged.
+         */
+        patch: operations["update_router_settings_router_settings_patch"];
         trace?: never;
     };
     "/routes": {
@@ -23700,7 +23704,7 @@ export interface paths {
          * Fetch Mcp Tool Calls
          * @description Everyone's MCP tool calls, newest first, without arguments or results
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         get: operations["fetch_mcp_tool_calls_v1_mcp_logs_get"];
         put?: never;
@@ -23973,7 +23977,7 @@ export interface paths {
         get?: never;
         /**
          * Approve Mcp Server Submission
-         * @description Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/approve.
+         * @description Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/approve.
          */
         put: operations["approve_mcp_server_submission_v1_mcp_server__server_id__approve_put"];
         post?: never;
@@ -24061,7 +24065,7 @@ export interface paths {
         get?: never;
         /**
          * Reject Mcp Server Submission
-         * @description Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/reject.
+         * @description Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/reject.
          */
         put: operations["reject_mcp_server_submission_v1_mcp_server__server_id__reject_put"];
         post?: never;
@@ -24082,7 +24086,7 @@ export interface paths {
          * Fetch Mcp Server Tools
          * @description The tools a registered server serves, for callers who manage MCP rather than call it
          *
-         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         *     Beta: answers 404 unless `general_settings.enable_custom_roles` is true.
          */
         get: operations["fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get"];
         put?: never;
@@ -35022,6 +35026,12 @@ export interface components {
              */
             enable_claude_code_gateway?: boolean | null;
             /**
+             * Enable Custom Roles
+             * @description Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.
+             * @default false
+             */
+            enable_custom_roles: boolean;
+            /**
              * Enable Openai Websocket Passthrough
              * @description Serve the OpenAI pass-through WebSocket route, which relays frames to OpenAI under the proxy's own provider credential without reading them. Off by default.
              */
@@ -35032,12 +35042,6 @@ export interface components {
              * @default false
              */
             enable_public_model_hub: boolean;
-            /**
-             * Enable Roles
-             * @description Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.
-             * @default false
-             */
-            enable_roles: boolean;
             /**
              * Enforce Fallback Model Access
              * @description If True, router fallbacks configured in router_settings are only attempted when the calling key (and its team and project) is allowed to call the fallback model; unauthorized fallback targets are skipped and the primary model's error is returned. Default is True. Set False to disable fallback model access enforcement.
@@ -48444,7 +48448,7 @@ export interface components {
         PolicyAttachmentCreateRequest: {
             /**
              * Default
-             * @description Apply this attachment only when no non-default attachment matches the request.
+             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy counts as running on every hook, so defaults on every hook are skipped when it matches.
              * @default false
              */
             default: boolean;
@@ -48506,7 +48510,7 @@ export interface components {
             created_by?: string | null;
             /**
              * Default
-             * @description Apply this attachment only when no non-default attachment matches the request.
+             * @description Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy counts as running on every hook, so defaults on every hook are skipped when it matches.
              * @default false
              */
             default: boolean;
@@ -52339,6 +52343,11 @@ export interface components {
             source: {
                 [key: string]: "config" | "db" | "env" | "default" | "unset";
             };
+        };
+        /** RouterSettingsUpdateRequest */
+        RouterSettingsUpdateRequest: {
+            /** @description Router settings to merge into the saved configuration */
+            router_settings: components["schemas"]["UpdateRouterConfig"];
         };
         /**
          * RoutingGroup
@@ -57294,11 +57303,11 @@ export interface components {
              */
             enable_change_requests: boolean;
             /**
-             * Enable Roles
-             * @description Beta. Whether `general_settings.enable_roles` is on
+             * Enable Custom Roles
+             * @description Beta. Whether `general_settings.enable_custom_roles` is on
              * @default false
              */
-            enable_roles: boolean;
+            enable_custom_roles: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -85394,6 +85403,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RouterSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_router_settings_router_settings_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouterSettingsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

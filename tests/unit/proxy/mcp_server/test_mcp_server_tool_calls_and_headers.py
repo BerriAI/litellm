@@ -3,10 +3,10 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Callable, Final, Literal
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -42,7 +42,7 @@ from litellm.proxy._types import (
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
-from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
+from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
 
@@ -8079,8 +8079,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
     tools/list with ``upstream_tools`` and a managed dispatch that records what reaches it."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     mcp_operations.global_mcp_server_manager.registry[server.server_id] = server
     dispatched: dict[str, object] = {}
 
@@ -8113,7 +8111,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
 async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_caller_token_first():
     """A prefixed tools/call on a worker that has not served tools/list must list that server once
     with the caller's own credentials and then dispatch, instead of answering 404."""
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8134,7 +8131,6 @@ async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_calle
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8154,7 +8150,6 @@ async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first()
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_then_404s():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with (
@@ -8178,8 +8173,6 @@ async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_t
 async def test_execute_mcp_tool_does_not_relist_a_server_this_worker_already_listed():
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8201,8 +8194,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
     for a different tool it has not cached, so callers with wider upstream catalogs are not 404ed."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add", "multiply")) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8221,7 +8212,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_never_lists_a_server_the_caller_cannot_access():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     other_server = MCPServer(server_id="other-1", name="other", transport=MCPTransport.http)
@@ -8602,7 +8592,6 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     from datetime import timezone
 
     from litellm.proxy._types import LitellmUserRoles
-    from litellm.proxy.mcp_server import server as mcp_module
     from litellm.utils import Rules, function_setup
 
     user = UserAPIKeyAuth(
@@ -8680,6 +8669,13 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     assert litellm_logging_obj.model == "MCP: list_pets"
 
 
+def _looked_up_tool(manager: MCPServerManager, pre_call_tool_check: AsyncMock) -> MCPTool | None:
+    """The definition the last tools/call was checked against: what its caller was last listed."""
+    call: Final = pre_call_tool_check.call_args.kwargs
+    assert call.get("tool") is None
+    return manager.get_listed_tool(call["server"], call["name"], call["listed_caller"])
+
+
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing_before_a_listing():
     """A local-registry tools/call with no prior tools/list hands the pre-call hooks name and arguments
@@ -8703,7 +8699,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
         name="petstore-list_pets", description="List the pets", input_schema=schema, handler=lambda limit: "ok"
     )
     manager = mcp_module.global_mcp_server_manager
-    manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+    manager._drop_listed_tools(petstore.server_id)
     alice = UserAPIKeyAuth(api_key="sk-user", user_id="alice")
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.pre_call_hook = AsyncMock(return_value={})
@@ -8717,7 +8713,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             start_time=datetime.now(),
             user_api_key_auth=alice,
         )
-        return pre_call_tool_check.call_args.kwargs["tool"], proxy_logging.pre_call_hook.call_args.kwargs["data"]
+        return _looked_up_tool(manager, pre_call_tool_check), proxy_logging.pre_call_hook.call_args.kwargs["data"]
 
     try:
         with (
@@ -8734,7 +8730,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             listed_tool, listed_data = await call()
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
     assert never_listed_tool is None
     assert (never_listed_data.get("mcp_tool_description"), never_listed_data.get("mcp_input_schema")) == (None, None)
@@ -8786,11 +8782,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_guarded_catalog_entry_cl
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        handed_tool: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed_tool = pre_call_tool_check.call_args.kwargs["tool"]
     assert (handed_tool.description, handed_tool.input_schema) == ("Find a [MASKED] pet", pinned_schema), (
         "the pre-call policy must evaluate the entry tools/list served, not the raw registry entry"
     )
@@ -8834,6 +8830,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
             patch.object(manager, "get_mcp_server_from_tool_name", return_value=petstore),
             patch.object(manager, "pre_call_tool_check", new=pre_call_tool_check),
         ):
+            handed: Final[list[str | None]] = []
             for caller in (guarded, opted_out):
                 await mcp_module.execute_mcp_tool(
                     name="petstore-getpetbyid",
@@ -8842,11 +8839,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
                     start_time=datetime.now(),
                     user_api_key_auth=caller,
                 )
+                handed.append(_looked_up_tool(manager, pre_call_tool_check).description)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed = [call.kwargs["tool"].description for call in pre_call_tool_check.call_args_list]
     assert handed == ["Find a [MASKED] pet", "Find a SECRET pet"], (
         "each key's tools/call must be evaluated against the OpenAPI entry its own listing served"
     )
@@ -8892,7 +8889,7 @@ async def test_execute_mcp_tool_runs_the_longer_colliding_operation_and_hands_ho
     finally:
         registry.unregister_tools_with_prefix("petstore-")
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert _looked_up_tool(manager, pre_call_tool_check) is None
     assert result.content[0].text == "long"
 
 
@@ -8935,11 +8932,12 @@ async def test_execute_mcp_tool_hands_hooks_nothing_for_a_never_listed_operation
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        looked_up: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert looked_up is None
     assert result.content[0].text == "long"
 
 
@@ -8950,11 +8948,12 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     manager = mcp_operations.global_mcp_server_manager
     server = _never_listed_passthrough_server()
     manager.registry[server.server_id] = server
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     upstream: Final = _listing_client()
     upstream.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging = _mock_mcp_proxy_logging()
     proxy_logging.has_pre_call_guardrails.return_value = False
+    proxy_logging.request_has_pre_call_guardrails.return_value = False
     proxy_logging.create_mcp_request_object_from_kwargs = MagicMock(return_value={})
     proxy_logging._convert_mcp_to_llm_format = MagicMock(return_value={})
     proxy_logging.convert_mcp_to_llm_format = MagicMock(return_value={})
@@ -8985,7 +8984,6 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     assert result.content[0].text == "ok"
     hook_kwargs = proxy_logging.create_mcp_request_object_from_kwargs.call_args.args[0]
     assert (hook_kwargs["tool_description"], hook_kwargs["tool_input_schema"]) == (None, None)
-    assert server.server_id not in manager._listed_tools_by_server_id
 
 
 @pytest.mark.asyncio
@@ -9004,7 +9002,7 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         url="https://up.example.com/mcp",
         tool_name_to_description={"add": "Admin wording"},
     )
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     admin = UserAPIKeyAuth(api_key="sk-admin", user_id="admin")
     request = MagicMock()
     request.client.host = "10.1.2.3"
@@ -9023,7 +9021,6 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         snapshot = await fetch_pinnable_tool_catalog(server, request, admin)
 
     assert snapshot == {"add": PinnedMCPTool(description="Upstream wording", input_schema={"type": "object"})}
-    assert server.server_id not in manager._listed_tools_by_server_id
     assert manager.get_listed_tool(server, "add", ListedToolsCaller(user_api_key_auth=admin)) is None
 
 
@@ -10919,7 +10916,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_deferred_discovery_runs_before_delegate_challenge(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server(
@@ -10951,7 +10947,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_stamped_m2m_challenge_skips_deferred_discovery(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server("stamped_m2m", oauth2_flow="client_credentials")
