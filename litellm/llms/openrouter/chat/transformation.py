@@ -65,7 +65,8 @@ def _replayed_reasoning_details(message: object) -> object:
     if fields is None or fields.get("role") != "assistant" or fields.get("reasoning_details") is not None:
         return None
     nested: Final = as_str_mapping(fields.get("provider_specific_fields"))
-    return None if nested is None else nested.get("reasoning_details")
+    details: Final = None if nested is None else nested.get("reasoning_details")
+    return details if isinstance(details, list) else None
 
 
 def _with_reasoning_details_on_the_wire(message: AllMessageValues) -> AllMessageValues:

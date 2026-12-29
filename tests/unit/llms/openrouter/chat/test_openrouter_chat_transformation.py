@@ -1400,6 +1400,22 @@ def test_openrouter_request_sends_replayed_reasoning_details_on_assistant_messag
     assert messages == sent_history, "the caller's history must not change"
 
 
+@pytest.mark.parametrize("nested", ["", False, {"type": "reasoning.text"}], ids=["empty-string", "false", "dict"])
+def test_openrouter_request_never_sends_a_nested_reasoning_details_that_is_not_a_list(nested: object) -> None:
+    transformed: Final = OpenrouterConfig().transform_request(
+        model="google/gemini-helium",
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": "18C.", "provider_specific_fields": {"reasoning_details": nested}},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert transformed["messages"][1] == {"role": "assistant", "content": "18C."}
+
+
 def test_openrouter_request_accepts_a_message_object_from_a_direct_caller() -> None:
     assistant: Final = Message(
         role="assistant",
