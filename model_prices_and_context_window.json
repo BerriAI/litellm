@@ -98646,6 +98646,20 @@
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
         "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
+    "perplexity/anthropic/claude-sonnet-5-6": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "perplexity",
+        "mode": "responses",
+        "output_cost_per_token": 1e-05,
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "thinking_always_on": true
+    },
     "perplexity/anthropic/claude-sonnet-5-5": {
         "cache_creation_input_token_cost": 2.5e-06,
         "litellm_provider": "perplexity",
