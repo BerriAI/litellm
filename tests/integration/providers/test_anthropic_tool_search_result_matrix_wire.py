@@ -812,7 +812,11 @@ def test_search_call_mark_is_not_counted_when_its_client_answer_is_dropped(gatew
     assert len(received) == 1, received
     assert anthropic_labels(received[0]) == [SYSTEM_LABEL, ASK_LABEL, *(tool_use_label(city) for city in _CITY_CALLS)]
     assert answered_ids(received[0]) == [call_id(city) for city in _CITY_CALLS]
-    assert wire_assistant(received[0])[-2:] == [SEARCH_USE, SEARCH_RESULT], received[0].body
+    assistant: Final = wire_assistant(received[0])
+    assert assistant[:2] == [SEARCH_USE, SEARCH_RESULT], received[0].body
+    assert [JSON_OBJECT.validate_python(block)["id"] for block in assistant[2:]] == [
+        call_id(city) for city in _CITY_CALLS
+    ], received[0].body
 
 
 def test_response_cache_hit_serves_the_client_answered_search_request_once(gateway: Gateway) -> None:

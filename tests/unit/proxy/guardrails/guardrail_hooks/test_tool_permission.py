@@ -2500,6 +2500,81 @@ class TestToolPermissionGuardrailContainerUploads:
 
         assert await self._deployment_call(guardrail, request) == request
 
+    def _code_interpreter_request(self, model: str, *other_tools: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": model,
+            "input": "Add up 1 through 100 with python.",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}, *other_tools],
+        }
+
+    def _code_guardrail(self, tool_name: str, on_disallowed_action: Literal["block", "rewrite"]) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_name", [r"^code_execution$", r"^bash_code_execution$", r"^text_editor_code_execution$"]
+    )
+    @pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "vertex_ai/claude-opus-5-6"])
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_block_mode_rejects_a_code_interpreter_tool_that_runs_as_denied_claude_code_execution(
+        self, tool_name: str, model: str, call_type: CallTypes
+    ) -> None:
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(
+                self._code_guardrail(tool_name, "block"), self._code_interpreter_request(model), call_type
+            )
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_name", [r"^code_execution$", r"^bash_code_execution$", r"^text_editor_code_execution$"]
+    )
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_rewrite_mode_sends_claude_the_request_without_a_code_interpreter_tool_it_denies(
+        self, tool_name: str, call_type: CallTypes
+    ) -> None:
+        weather: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+        request: Final = {
+            **self._code_interpreter_request("anthropic/claude-opus-5-6", weather),
+            "tool_choice": {"type": "code_interpreter"},
+        }
+
+        sent: Final = await self._deployment_call(self._code_guardrail(tool_name, "rewrite"), request, call_type)
+
+        assert sent is not None
+        assert sent["tools"] == [weather]
+        assert sent["tool_choice"] != {"type": "code_interpreter"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rules", "model"),
+        [
+            ([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "openai/gpt-6.3-astra"),
+            ([{"id": "deny_weather", "tool_name": r"^get_weather$", "decision": "deny"}], "anthropic/claude-opus-5-6"),
+            (
+                [{"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"}],
+                "anthropic/claude-opus-5-6",
+            ),
+        ],
+        ids=["code_interpreter_stays_openais_own_tool", "rule_on_another_tool", "code_execution_allowed"],
+    )
+    async def test_lets_a_code_interpreter_tool_through_when_claude_code_execution_is_not_denied_or_not_reached(
+        self, rules: list[dict[str, str]], model: str
+    ) -> None:
+        guardrail: Final = self._guardrail(rules, default_action="allow")
+        request: Final = self._code_interpreter_request(model)
+
+        assert await self._deployment_call(guardrail, request, CallTypes.aresponses) == request
+
 
 class TestToolPermissionGuardrailAnthropicMessages:
     """LIT-5250: /v1/messages responses arrive as Anthropic content blocks, not a

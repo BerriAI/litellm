@@ -57,6 +57,10 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+    requests_openai_code_interpreter,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.anthropic import (
@@ -111,6 +115,7 @@ _SYSTEM_ROLES: Final = frozenset({"system", "developer"})
 _DEPLOYMENT_PARAM_NAMES: Final = frozenset(GenericLiteLLMParams.model_fields)
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
+_OPENAI_CODE_INTERPRETER_TYPE: Final = "code_interpreter"
 _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
 _CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
@@ -357,6 +362,35 @@ def _files_turn_on_code_execution(data: Mapping[str, object]) -> bool:
     )
 
 
+def _code_interpreter_runs_claude_code(data: Mapping[str, object]) -> bool:
+    return requests_openai_code_interpreter(_sent_tools(data)) and _builds_anthropic_request(data)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImplicitCodeExecution:
+    tool_type: str
+    reason: str
+    removable_tool: _ToolTarget | None
+
+
+def _implicit_code_execution_source(
+    data: Mapping[str, object], call_type: CallTypes | None
+) -> _ImplicitCodeExecution | None:
+    match call_type:
+        case CallTypes.completion | CallTypes.acompletion if _files_turn_on_code_execution(data):
+            return _ImplicitCodeExecution(
+                CONTAINER_UPLOAD_CODE_EXECUTION_TYPE, "an attached file needs code execution", None
+            )
+        case CallTypes.responses | CallTypes.aresponses if _code_interpreter_runs_claude_code(data):
+            return _ImplicitCodeExecution(
+                CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+                "`code_interpreter` runs as Claude's code execution",
+                (None, _OPENAI_CODE_INTERPRETER_TYPE),
+            )
+        case _:
+            return None
+
+
 @dataclass(frozen=True, slots=True)
 class _PolicyPipeline:
     policy_name: str
@@ -385,7 +419,13 @@ class _LetFileThrough:
     detection_message: str
 
 
-_FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | None
+@dataclass(frozen=True, slots=True)
+class _RemoveTool:
+    detection_message: str
+    target: _ToolTarget
+
+
+_FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | _RemoveTool | None
 
 
 def _policy_pipeline(entry: object) -> _PolicyPipeline | None:
@@ -2042,29 +2082,28 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return bool(self._own_pipeline_steps(data)) and self._event_hook_is_event_type(GuardrailEventHooks.pre_call)
 
     def _file_decision(self, data: Mapping[str, object], call_type: CallTypes | None) -> _FileDecision:
-        denial: Final = self._container_upload_denial(data, call_type)
-        if denial is None:
+        source: Final = (
+            _implicit_code_execution_source(data, call_type) if self._applies_before_the_call(data) else None
+        )
+        denial: Final = self._implicit_code_execution_denial(source.tool_type) if source is not None else None
+        if source is None or denial is None:
             return None
-        detection_message: Final = f"{denial} (an attached file needs code execution)"
+        detection_message: Final = f"{denial} ({source.reason})"
         step_decisions: Final = tuple(
             _file_decision_for_step(found, detection_message) for found in self._own_pipeline_steps(data)
+        )
+        default: Final[_FileDecision] = (
+            _RemoveTool(detection_message, source.removable_tool)
+            if source.removable_tool is not None and self.on_disallowed_action == "rewrite"
+            else _RejectFile(detection_message)
         )
         return next(
             (decision for decision in step_decisions if isinstance(decision, _RejectFile)),
             next(
                 (decision for decision in step_decisions if isinstance(decision, _ReplaceResponse)),
-                next(iter(step_decisions), _RejectFile(detection_message)),
+                next(iter(step_decisions), default),
             ),
         )
-
-    def _container_upload_denial(self, data: Mapping[str, object], call_type: CallTypes | None) -> str | None:
-        if (
-            call_type not in (CallTypes.completion, CallTypes.acompletion)
-            or not self._applies_before_the_call(data)
-            or not _files_turn_on_code_execution(data)
-        ):
-            return None
-        return self._implicit_code_execution_denial(CONTAINER_UPLOAD_CODE_EXECUTION_TYPE)
 
     async def async_pre_call_deployment_hook(
         self,
@@ -2085,6 +2124,17 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     event_type=GuardrailEventHooks.pre_call,
                 )
                 return checked
+            case _RemoveTool(detection_message=detection_message, target=target):
+                verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
+                rewritten: Final = dict(request)
+                self._modify_request_with_permission_errors(rewritten, frozenset({target}))
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response=detection_message,
+                    request_data=rewritten,
+                    guardrail_status="guardrail_intervened",
+                    event_type=GuardrailEventHooks.pre_call,
+                )
+                return rewritten
             case _ReplaceResponse(message=message, policy_name=policy_name):
                 _mark_rejected_before_the_call(request)
                 requested_model: Final = _requested_model(request)
