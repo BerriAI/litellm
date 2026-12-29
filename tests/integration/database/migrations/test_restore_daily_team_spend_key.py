@@ -15,8 +15,8 @@ _NAME: Final = "20261210013000_restore_daily_team_spend_key"
 _MIGRATION: Final = Path(__file__).parents[4] / (
     f"litellm/proxy-extras/litellm_proxy_extras/destructive_migrations/{_NAME}.sql"
 )
-_ADD_USER_ID: Final = Path(__file__).parents[4] / (
-    "litellm/proxy-extras/litellm_proxy_extras/migrations/20261228230000_add_daily_team_spend_user_id/migration.sql"
+_ADD_SOLE_USER_ID: Final = Path(__file__).parents[4] / (
+    "litellm/proxy-extras/litellm_proxy_extras/migrations/20261228230000_add_daily_team_spend_sole_user_id/migration.sql"
 )
 _SUMMED: Final = (
     "prompt_tokens",
@@ -145,51 +145,17 @@ def test_a_database_that_never_had_the_nine_column_key_keeps_its_rows(
     assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
 
 
-@pytest.mark.parametrize(
-    ("users", "kept"),
-    [
-        (("alice", "bob"), ""),
-        (("alice", ""), ""),
-        (("alice", "alice"), "alice"),
-        (("", ""), ""),
-    ],
-)
-def test_a_merged_row_names_a_user_only_when_every_row_was_theirs(
-    connection: psycopg.Connection[tuple[object, ...]], users: tuple[str, ...], kept: str
-):
-    connection.execute(_NINE_COLUMN_KEY)
-    for index, user in enumerate(users):
-        connection.execute(_INSERT, (f"row-{index}", "team", user, f"tool-{index}", *(1 for _ in _SUMMED)))
-
-    _run_migration(connection)
-
-    assert connection.execute('SELECT "user_id", "api_requests" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [
-        (kept, len(users))
-    ]
-
-
-def test_a_merged_row_keeps_its_user_when_the_other_row_holds_no_usage(
+def test_rows_the_dev_release_split_by_user_name_nobody_once_they_are_merged(
     connection: psycopg.Connection[tuple[object, ...]],
 ):
     connection.execute(_NINE_COLUMN_KEY)
-    connection.execute(_INSERT, ("used", "team", "alice", "", *(1 for _ in _SUMMED)))
-    connection.execute(_INSERT, ("savings-only", "team", "", "", *(0 for _ in _SUMMED)))
+    for user_id in ("alice", "bob"):
+        connection.execute(_INSERT, (user_id, "team", user_id, "", *(1 for _ in _SUMMED)))
+    with connection.transaction():
+        connection.execute(_ADD_SOLE_USER_ID.read_text().encode())
 
     _run_migration(connection)
 
-    assert connection.execute('SELECT "user_id" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [("alice",)]
-
-
-@pytest.mark.parametrize(("key_already_restored", "stored"), [(True, None), (False, "alice")])
-def test_names_left_by_the_dev_release_are_kept_only_while_its_key_still_separates_users(
-    connection: psycopg.Connection[tuple[object, ...]], key_already_restored: bool, stored: str | None
-):
-    if not key_already_restored:
-        connection.execute(_NINE_COLUMN_KEY)
-    connection.execute(_INSERT, ("left-over", "team", "alice", "", *(1 for _ in _SUMMED)))
-
-    with connection.transaction():
-        connection.execute(_ADD_USER_ID.read_text().encode())
-
-    assert connection.execute('SELECT "user_id" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [(stored,)]
-    connection.execute('UPDATE "LiteLLM_DailyTeamSpend" SET "user_id" = NULL')
+    assert connection.execute(
+        'SELECT "user_id", "sole_user_id", "api_requests" FROM "LiteLLM_DailyTeamSpend"'
+    ).fetchall() == [("alice", None, 2)]

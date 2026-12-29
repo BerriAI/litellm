@@ -112,7 +112,7 @@ def test_conflict_target_is_the_full_unique_constraint():
     )
 
 
-def test_defaulted_key_columns_widen_the_conflict_target_and_never_bind_a_null_user():
+def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
     team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
     sql, _ = build_bulk_upsert(
         TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
@@ -124,9 +124,9 @@ def test_defaulted_key_columns_widen_the_conflict_target_and_never_bind_a_null_u
         '"team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint", '
         '"user_id", "ai_tool"'
     )
-    insert_columns, values = sql.split("VALUES", 1)
+    insert_columns = sql.split("VALUES", 1)[0]
+    assert '"user_id"' not in insert_columns
     assert '"ai_tool"' not in insert_columns
-    assert re.search(r"COALESCE\(\$\d+::text, ''\)", values.split("ON CONFLICT", 1)[0]) is not None
 
 
 @pytest.mark.parametrize(

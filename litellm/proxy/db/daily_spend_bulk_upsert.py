@@ -37,6 +37,7 @@ class DailySpendTable:
     # The user is not part of the unique key, because pods of an older release name that key
     # in their upserts. A row that several users share therefore records no user at all.
     carries_user_id: bool = False
+    user_id_column: str = "user_id"
     # Usage recorded without a user keeps the row nameless, since a user who comes later
     # would otherwise be shown everything another user of the key spent before them.
     unnamed_usage_stays_unnamed: bool = False
@@ -62,6 +63,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             name="LiteLLM_DailyTeamSpend",
             entity_id_column="team_id",
             carries_user_id=True,
+            user_id_column="sole_user_id",
             unnamed_usage_stays_unnamed=True,
         ),
         "org": DailySpendTable(
@@ -282,13 +284,8 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
         *_SPEND_COLUMNS,
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),
         *(("request_id",) if table.carries_request_id else ()),
-        *(("user_id",) if table.carries_user_id else ()),
+        *((table.user_id_column,) if table.carries_user_id else ()),
     )
-
-
-def _bound(position: int, column: str, defaulted_key_columns: tuple[str, ...]) -> str:
-    value: Final = f"${position}::{_CASTS.get(column, 'text')}"
-    return f"COALESCE({value}, '')" if column in defaulted_key_columns else value
 
 
 def build_bulk_upsert(
@@ -299,15 +296,14 @@ def build_bulk_upsert(
     """The single statement writing one merged batch, plus its positional arguments.
 
     ``defaulted_key_columns`` are columns of a wider unique key an older release still
-    writes against. They are named in the conflict target, so the statement arbitrates on that
-    key until its destructive migration runs. One the table does not carry is left to its column
-    default, and one it does is never bound as NULL, which could not match its own row again."""
+    writes against. They are left to their column default on insert and only named in the
+    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(
         "("
         + ", ".join(
-            _bound(row_index * len(columns) + offset + 1, column, defaulted_key_columns)
+            f"${row_index * len(columns) + offset + 1}::{_CASTS.get(column, 'text')}"
             for offset, column in enumerate(columns)
         )
         + ", (NOW() AT TIME ZONE 'UTC'))"
@@ -323,16 +319,16 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    stored_user: Final = f'{quoted_table}."{table.user_id_column}"'
+    new_user: Final = f'EXCLUDED."{table.user_id_column}"'
     unnamed_usage: Final = (
-        f'WHEN {quoted_table}."user_id" IS NULL '
-        f'AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
+        f'WHEN {stored_user} IS NULL AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
         if table.unnamed_usage_stays_unnamed
         else ""
     )
     user_id_update: Final = (
-        f', "user_id" = CASE WHEN EXCLUDED."user_id" IS NULL THEN {quoted_table}."user_id" {unnamed_usage}'
-        f'WHEN COALESCE({quoted_table}."user_id", EXCLUDED."user_id") = EXCLUDED."user_id" '
-        "THEN EXCLUDED.\"user_id\" ELSE '' END"
+        f', "{table.user_id_column}" = CASE WHEN {new_user} IS NULL THEN {stored_user} {unnamed_usage}'
+        f"WHEN COALESCE({stored_user}, {new_user}) = {new_user} THEN {new_user} ELSE '' END"
         if table.carries_user_id
         else ""
     )

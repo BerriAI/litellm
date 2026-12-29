@@ -2042,7 +2042,7 @@ async def test_a_daily_team_row_stores_the_user_unless_its_key_served_several(
     )
 
     (upsert,) = _daily_upserts(prisma.db, "LiteLLM_DailyTeamSpend")
-    assert _row_values(upsert, "user_id") == [stored]
+    assert _row_values(upsert, "sole_user_id") == [stored]
     assert _row_values(upsert, "api_requests") == [len(users)]
 
 

@@ -8084,8 +8084,8 @@ def aggregated_date_range_error(start_date: str | None, end_date: str | None) ->
 _TEAM_USER_SPEND_SQL: Final = f"""
     SELECT
         team_id,
-        COALESCE(user_id, '') AS user_id,
-        CASE WHEN COALESCE(user_id, '') = '' THEN api_key ELSE '' END AS api_key,
+        COALESCE(sole_user_id, '') AS user_id,
+        CASE WHEN COALESCE(sole_user_id, '') = '' THEN api_key ELSE '' END AS api_key,
         SUM(spend)::float AS spend,
         SUM(prompt_tokens)::bigint AS prompt_tokens,
         SUM(completion_tokens)::bigint AS completion_tokens,

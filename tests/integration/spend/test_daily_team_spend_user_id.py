@@ -14,7 +14,7 @@ SAVINGS_ADJUSTMENT: Final[Mapping[str, object]] = {"api_requests": 0, "autoroute
 ALICE: Final[Mapping[str, object]] = {"user_id": "alice", "api_requests": 1}
 BOB: Final[Mapping[str, object]] = {"user_id": "bob", "api_requests": 1}
 NO_USER: Final[Mapping[str, object]] = {"user_id": "", "api_requests": 1}
-STORED: Final = 'SELECT user_id, api_requests FROM "LiteLLM_DailyTeamSpend" WHERE team_id = $1'
+STORED: Final = 'SELECT sole_user_id, api_requests FROM "LiteLLM_DailyTeamSpend" WHERE team_id = $1'
 WRITTEN_BY_AN_OLDER_RELEASE: Final = """
     INSERT INTO "LiteLLM_DailyTeamSpend"
         (id, team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, spend,
