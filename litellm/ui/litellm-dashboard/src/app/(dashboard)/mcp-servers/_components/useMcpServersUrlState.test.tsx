@@ -18,7 +18,7 @@ const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
 vi.mock("./mcp_server_edit", () => ({ EDIT_OAUTH_UI_STATE_KEY: "litellm-mcp-oauth-edit-state" }));
 
-const ADMIN: McpPageAccess = { isAdmin: true, canViewLiveConnections: true };
+const ADMIN: McpPageAccess = { isAdmin: true, canViewLiveConnections: true, canReadSubmissions: true };
 const ROLE_LOADING: McpPageAccess = { isAdmin: false, canViewLiveConnections: false };
 
 const server = (server_id: string): MCPServer => ({
@@ -85,7 +85,7 @@ describe("visiblePageTabs", () => {
       ],
     ],
     [
-      { isAdmin: true, canViewLiveConnections: false },
+      { isAdmin: true, canViewLiveConnections: false, canReadSubmissions: true },
       ["servers", "toolsets", "connect", "semantic-filter", "tool-search", "network-settings", "submitted"],
     ],
     [ROLE_LOADING, ["servers", "toolsets", "connect"]],
@@ -96,9 +96,9 @@ describe("visiblePageTabs", () => {
 
 describe("visibleServerTabs", () => {
   it.each([
-    [{ isProxyAdmin: true, canViewUserCredentials: true }, ["overview", "tools", "settings", "user-credentials"]],
-    [{ isProxyAdmin: true, canViewUserCredentials: false }, ["overview", "tools", "settings"]],
-    [{ isProxyAdmin: false, canViewUserCredentials: false }, ["overview", "tools"]],
+    [{ canViewSettings: true, canViewUserCredentials: true }, ["overview", "tools", "settings", "user-credentials"]],
+    [{ canViewSettings: true, canViewUserCredentials: false }, ["overview", "tools", "settings"]],
+    [{ canViewSettings: false, canViewUserCredentials: false }, ["overview", "tools"]],
   ])("gives %o the server tabs %o", (access, tabs) => {
     expect(visibleServerTabs(access)).toEqual(tabs);
   });
@@ -244,7 +244,7 @@ describe("useMcpServersUrlState OAuth restore", () => {
 });
 
 describe("useMcpServerTab", () => {
-  const renderServerTab = (searchParams: string, access = { isProxyAdmin: true, canViewUserCredentials: true }) => {
+  const renderServerTab = (searchParams: string, access = { canViewSettings: true, canViewUserCredentials: true }) => {
     const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
     const hook = renderHook((props) => useMcpServerTab(props), {
       wrapper: wrapperFor(searchParams, onUrlUpdate),
@@ -255,7 +255,7 @@ describe("useMcpServerTab", () => {
 
   it("keeps a settings link for a role that cannot see it and opens it once the role can", async () => {
     const { result, rerender, onUrlUpdate } = renderServerTab("?server=alpha&server_tab=settings", {
-      isProxyAdmin: false,
+      canViewSettings: false,
       canViewUserCredentials: false,
     });
 
@@ -263,7 +263,7 @@ describe("useMcpServerTab", () => {
     await flushUrl();
     expect(everyWriteKeeps(onUrlUpdate, "server_tab")).toBe(true);
 
-    rerender({ isProxyAdmin: true, canViewUserCredentials: false });
+    rerender({ canViewSettings: true, canViewUserCredentials: false });
 
     expect(result.current[0]).toBe("settings");
   });
@@ -271,7 +271,7 @@ describe("useMcpServerTab", () => {
   it("opens user credentials only for a role that can view them", () => {
     expect(renderServerTab("?server_tab=user-credentials").result.current[0]).toBe("user-credentials");
     expect(
-      renderServerTab("?server_tab=user-credentials", { isProxyAdmin: true, canViewUserCredentials: false }).result
+      renderServerTab("?server_tab=user-credentials", { canViewSettings: true, canViewUserCredentials: false }).result
         .current[0],
     ).toBe("overview");
   });

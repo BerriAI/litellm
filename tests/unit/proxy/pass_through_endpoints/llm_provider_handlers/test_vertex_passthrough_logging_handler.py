@@ -12,7 +12,11 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.litellm_logging import (
+    Logging,
+    get_standard_logging_object_payload,
+    resolve_vertex_location_for_cost,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
@@ -111,6 +115,123 @@ _UPLIFT_MODEL: Final = "gemini-regional-uplift-probe"
 _UPLIFT_INPUT_RATE: Final = 1e-06
 _UPLIFT_OUTPUT_RATE: Final = 4e-06
 _UPLIFT_MULTIPLIER: Final = 1.1
+
+
+_DECISIONS_MODEL: Final = "gemini-decisions-probe"
+_DECISIONS_INPUT_RATE: Final = 2e-06
+_DECISIONS_OUTPUT_RATE: Final = 5e-06
+
+
+def _logged_decisions_call(
+    monkeypatch: pytest.MonkeyPatch, route: str, usage: dict[str, object] | None, model: str = _DECISIONS_MODEL
+) -> tuple[object, dict[str, object]]:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{_DECISIONS_MODEL}",
+        {
+            "input_cost_per_token": _DECISIONS_INPUT_RATE,
+            "output_cost_per_token": _DECISIONS_OUTPUT_RATE,
+            "regional_endpoint_uplift_multiplier": _UPLIFT_MULTIPLIER,
+            "litellm_provider": "vertex_ai",
+            "mode": "decisions",
+        },
+    )
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.optional_params = {}
+    reply: Final = {"answers": {"q": {"type": "noul", "noul": 0.9, "confidence": 0.9}}}
+    response: Final = httpx.Response(200, json=reply if usage is None else {**reply, "usage": usage})
+    logged: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=response,
+        response_body=response.json(),
+        request_body={"model": model, "input": "hi", "questions": {"q": {"type": "noul"}}},
+        logging_obj=logging_obj,
+        url_route=f"https://aiplatform.googleapis.com{route}",
+        result=response.text,
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        cache_hit=False,
+        custom_llm_provider="vertex_ai",
+    )
+    logged_response: Final = logged["standard_logging_response_object"]
+    logging_obj.model_call_details["litellm_params"] = {"api_base": f"https://aiplatform.googleapis.com{route}"}
+    return (
+        logged_response,
+        {
+            **logged["kwargs"],
+            "standard_logging_object": logged_response
+            and (
+                logged["kwargs"].get("standard_logging_object")
+                or get_standard_logging_object_payload(
+                    kwargs=logging_obj.model_call_details,
+                    init_response_obj=logged_response,
+                    start_time=datetime(2026, 1, 1),
+                    end_time=datetime(2026, 1, 1),
+                    logging_obj=logging_obj,
+                    status="success",
+                )
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "route, multiplier",
+    [
+        ("/v1/projects/p/locations/global/decisions", 1.0),
+        ("/v1beta1/projects/p/locations/global/decisions/", 1.0),
+        ("/v1/projects/p/locations/us-central1/decisions?alt=json", _UPLIFT_MULTIPLIER),
+    ],
+)
+def test_vertex_decisions_passthrough_logs_the_tokens_google_reported_and_their_cost(
+    monkeypatch: pytest.MonkeyPatch, route: str, multiplier: float
+) -> None:
+    response, kwargs = _logged_decisions_call(
+        monkeypatch, route, {"total_tokens": 88, "total_input_tokens": 85, "total_output_tokens": 3}
+    )
+
+    assert "answers" in json.loads(response["response"]), route
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (85, 3, 88)
+    assert "answers" in json.loads(logged["response"]["response"]), route
+    assert logged["api_base"].startswith("https://aiplatform.googleapis.com/"), route
+    assert logged["response_cost"] == pytest.approx(kwargs["response_cost"])
+    assert kwargs["model"] == _DECISIONS_MODEL
+    assert kwargs["custom_llm_provider"] == "vertex_ai"
+    assert kwargs["response_cost"] == pytest.approx(
+        (85 * _DECISIONS_INPUT_RATE + 3 * _DECISIONS_OUTPUT_RATE) * multiplier
+    ), route
+
+
+def test_vertex_decisions_passthrough_without_usage_logs_no_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, kwargs = _logged_decisions_call(monkeypatch, "/v1/projects/p/locations/global/decisions", None)
+
+    assert response is None
+    assert "response_cost" not in kwargs
+
+
+def test_vertex_decisions_passthrough_for_a_model_with_no_price_still_logs_its_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, kwargs = _logged_decisions_call(
+        monkeypatch,
+        "/v1/projects/p/locations/global/decisions",
+        {"total_input_tokens": 85, "total_output_tokens": 3},
+        model="gemini-decisions-unpriced-probe",
+    )
+
+    assert "answers" in json.loads(response["response"])
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == (85, 3)
+    assert kwargs["model"] == "gemini-decisions-unpriced-probe"
+    assert "response_cost" not in kwargs
 
 
 @pytest.fixture

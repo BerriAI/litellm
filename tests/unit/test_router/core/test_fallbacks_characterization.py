@@ -130,9 +130,15 @@ async def test_a_dict_target_with_params_overrides_the_request_for_that_attempt(
     host.answer("openai/a", rate_limit())
     override = [{"role": "user", "content": "shorter"}]
 
-    await complete(core, fallbacks=[{"model": "b", "temperature": 0.3, "messages": override}])
+    await complete(
+        core,
+        drop_params=False,
+        fallbacks=[{"model": "b", "temperature": 0.3, "messages": override, "best_effort": True}],
+    )
 
     primary, fallback = host.calls_to("acompletion")
+    assert primary.kwargs["drop_params"] is False
+    assert fallback.kwargs["drop_params"] is True
     assert (primary.deployment_id, primary.kwargs.get("temperature")) == ("a", None)
     assert primary.kwargs["messages"] == [{"role": "user", "content": "hi"}]
     assert (fallback.deployment_id, fallback.kwargs["temperature"], fallback.kwargs["messages"]) == ("b", 0.3, override)

@@ -9,7 +9,7 @@
 from typing import Final
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -21,29 +21,26 @@ from litellm.proxy.guardrails._content_utils import (
 )
 from litellm.types.utils import CallTypesLiteral
 
-_THRESHOLD_VALUE: Final = TypeAdapter(object)
+_THRESHOLD_VALUE: Final = TypeAdapter[float | None](float | None)
+
+
+def _configured_threshold(setting: str) -> float | None:
+    try:
+        return _THRESHOLD_VALUE.validate_python(getattr(litellm, setting, None))
+    except ValidationError:
+        verbose_proxy_logger.warning("Google Text Moderation: ignoring %s, it is not a number", setting)
+        return None
+
+
+def _confidence_threshold(category_setting: str) -> float:
+    category_threshold: Final = _configured_threshold(category_setting)
+    if category_threshold is not None:
+        return category_threshold
+    return _configured_threshold("google_moderation_confidence_threshold") or 0.8
 
 
 class ENTERPRISE_GoogleTextModeration(CustomLogger):
     user_api_key_cache = None
-    confidence_categories = [
-        "toxic",
-        "insult",
-        "profanity",
-        "derogatory",
-        "sexual",
-        "death_harm_and_tragedy",
-        "violent",
-        "firearms_and_weapons",
-        "public_safety",
-        "health",
-        "religion_and_belief",
-        "illicit_drugs",
-        "war_and_conflict",
-        "politics",
-        "finance",
-        "legal",
-    ]  # https://cloud.google.com/natural-language/docs/moderating-text#safety_attribute_confidence_scores
 
     # Class variables or attributes
     def __init__(self):
@@ -59,33 +56,6 @@ class ENTERPRISE_GoogleTextModeration(CustomLogger):
         self.moderate_text_request = language_v1.ModerateTextRequest
         self.language_document = language_v1.types.Document  # type: ignore
         self.document_type = language_v1.types.Document.Type.PLAIN_TEXT  # type: ignore
-
-        default_confidence_threshold = (
-            litellm.google_moderation_confidence_threshold or 0.8
-        )  # by default require a high confidence (80%) to fail
-
-        for category in self.confidence_categories:
-            if hasattr(litellm, f"{category}_confidence_threshold"):
-                setattr(
-                    self,
-                    f"{category}_confidence_threshold",
-                    getattr(litellm, f"{category}_confidence_threshold"),
-                )
-            else:
-                setattr(
-                    self,
-                    f"{category}_confidence_threshold",
-                    default_confidence_threshold,
-                )
-            set_confidence_value = _THRESHOLD_VALUE.validate_python(
-                getattr(
-                    self,
-                    f"{category}_confidence_threshold",
-                )
-            )
-            verbose_proxy_logger.info(
-                f"Google Text Moderation: {category}_confidence_threshold: {set_confidence_value}"
-            )
 
     def print_verbose(self, print_statement: object):
         try:
@@ -127,9 +97,7 @@ class ENTERPRISE_GoogleTextModeration(CustomLogger):
                 category_name = category_name.replace(
                     " ", "_"
                 )  # e.g. go from 'Firearms & Weapons' to 'firearms_and_weapons'
-                if category.confidence > getattr(
-                    self, f"{category_name}_confidence_threshold"
-                ):
+                if category.confidence > _confidence_threshold(f"{category_name}_confidence_threshold"):
                     raise HTTPException(
                         status_code=400,
                         detail={

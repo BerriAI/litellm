@@ -319,6 +319,50 @@ async fn reading_an_active_cooldown_corrects_a_memory_entry(
 }
 
 #[rstest]
+#[case::longer(1.0, 60.0)]
+#[case::equal(2.0, 2.0)]
+#[case::shorter(60.0, 5.0)]
+#[tokio::test]
+async fn cooling_a_deployment_again_restarts_its_cooldown(
+    #[values("json", "str_dict")] format: &str,
+    #[case] first: f64,
+    #[case] second: f64,
+) {
+    let clock = StepClock::at(1_730_000_000.0);
+    let store = std::sync::Arc::new(RouterCooldowns::with_clock(None, POLICY, clock.clock()));
+    let [case, _] = cooldowns();
+    let model_ids = [case.model_id.to_owned()];
+    let cooling = |timestamp: f64, seconds: f64| Cooldown {
+        timestamp: Number::Float(timestamp),
+        cooldown_time: Number::Float(seconds),
+        ..case.cooldown.clone()
+    };
+    let cool = async |cooldown: &Cooldown, seconds: f64| {
+        let ttl = Duration::from_secs_f64(seconds);
+        match format {
+            "json" => store.put(case.model_id, cooldown, ttl).await,
+            _ => store.put_str(case.model_id, cooldown, ttl).await,
+        }
+        .unwrap();
+    };
+    let recooled = cooling(1_730_000_000.5, second);
+
+    cool(&cooling(1_730_000_000.0, first), first).await;
+    clock.advance(Duration::from_secs_f64(0.5));
+    cool(&recooled, second).await;
+    clock.advance(Duration::from_secs_f64(second - 0.1));
+    let just_before_the_new_end = read_active(&store, &model_ids).await;
+    clock.advance(Duration::from_secs_f64(0.2));
+    let just_after_the_new_end = read_active(&store, &model_ids).await;
+
+    assert_eq!(
+        just_before_the_new_end,
+        vec![(case.model_id.to_owned(), recooled)]
+    );
+    assert_eq!(just_after_the_new_end, vec![]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn reading_an_ended_cooldown_drops_it_from_memory() {
     let clock = StepClock::at(1_730_000_000.75);

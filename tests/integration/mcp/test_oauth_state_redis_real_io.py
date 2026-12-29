@@ -31,6 +31,12 @@ _CLIENT_REDIRECT: Final = "http://127.0.0.1:6274/oauth/callback"
 _OVERSIZED_CLIENT_STATE: Final = "client-state-" + "x" * 4096
 _NEAR_LIMIT_CLIENT_STATE: Final = "x" * 2510
 _INCOMPLETE_PAGE: Final = b"<html><body>Authentication incomplete. You can close this window.</body></html>"
+_INVALID_STATE_PAGE: Final = (
+    b"<html><body><h2>Authentication failed</h2><p><strong>Error:</strong> invalid_state</p>"
+    b"<p>The OAuth sign-in session cookie was not found or has already expired. "
+    b"Please close this window and start the sign-in flow again.</p>"
+    b"<p>You can close this window and try again.</p></body></html>"
+)
 _SERVER: Final = MCPServer(
     server_id="tickets_server",
     name="tickets",
@@ -131,7 +137,7 @@ def _client_query(response: Response) -> Mapping[str, Sequence[str]]:
 @pytest.mark.parametrize(
     "upstream_reply, repeated_status, repeated_page",
     [
-        ({"code": "upstream-auth-code"}, 200, _INCOMPLETE_PAGE),
+        ({"code": "upstream-auth-code"}, 400, _INVALID_STATE_PAGE),
         ({"error": "access_denied"}, 400, b"<p><strong>Error:</strong> access_denied</p>"),
     ],
     ids=["authorization-code", "authorization-error"],
@@ -185,8 +191,8 @@ async def test_two_callbacks_that_both_read_the_redis_state_complete_sign_in_onc
                     callback(request=browser, code="upstream-auth-code", state=relay_state),
                 )
 
-    assert sorted([first.status_code, second.status_code]) == [200, 302]
-    assert _INCOMPLETE_PAGE in (first.body + second.body)
+    assert sorted([first.status_code, second.status_code]) == [302, 400]
+    assert _INVALID_STATE_PAGE in (first.body + second.body)
 
 
 @pytest.mark.asyncio
@@ -208,8 +214,8 @@ async def test_callback_with_a_mismatched_nonce_leaves_the_redis_state_for_the_r
                 state=relay_state,
             )
 
-    assert mismatched.status_code == 200
-    assert mismatched.body == _INCOMPLETE_PAGE
+    assert mismatched.status_code == 400
+    assert mismatched.body == _INVALID_STATE_PAGE
     assert _client_query(matching) == {"code": ["upstream-auth-code"], "state": [_OVERSIZED_CLIENT_STATE]}
 
 
@@ -295,15 +301,15 @@ async def test_callback_with_an_unreadable_redis_cookie_does_not_complete_sign_i
             )
 
     assert cookie_value.startswith("redis:")
-    assert response.status_code == 200
-    assert response.body == _INCOMPLETE_PAGE
+    assert response.status_code == 400
+    assert response.body == _INVALID_STATE_PAGE
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "upstream_reply, fault_status, fault_page",
     [
-        ({"code": "upstream-auth-code"}, 200, _INCOMPLETE_PAGE),
+        ({"code": "upstream-auth-code"}, 400, _INVALID_STATE_PAGE),
         ({"error": "access_denied"}, 400, b"<p><strong>Error:</strong> access_denied</p>"),
     ],
     ids=["authorization-code", "authorization-error"],
@@ -338,7 +344,7 @@ async def test_callback_retried_after_a_redis_fault_completes_sign_in(
 @pytest.mark.parametrize(
     "upstream_reply, status, page",
     [
-        ({"code": "upstream-auth-code"}, 200, _INCOMPLETE_PAGE),
+        ({"code": "upstream-auth-code"}, 400, _INVALID_STATE_PAGE),
         ({"error": "access_denied"}, 400, b"<p><strong>Error:</strong> access_denied</p>"),
     ],
     ids=["authorization-code", "authorization-error"],
@@ -403,7 +409,7 @@ async def test_forged_redis_cookie_is_rejected_before_touching_redis(
             ]
             misses_after: Final = int(client.info("stats")["keyspace_misses"])
 
-    assert all(r.status_code == 200 and r.body == _INCOMPLETE_PAGE for r in responses)
+    assert all(r.status_code == 400 and r.body == _INVALID_STATE_PAGE for r in responses)
     assert misses_after == misses_before
 
 

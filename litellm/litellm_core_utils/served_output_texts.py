@@ -9,8 +9,9 @@ from typing import Final, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
@@ -87,7 +88,7 @@ def _carries_text(served: ServedChoiceText) -> bool:
 
 def _payload_texts(payload: object) -> ServedChoiceText:
     return ServedChoiceText(
-        _text_or_none(getattr(payload, "content", None)), _text_or_none(getattr(payload, "refusal", None))
+        _text_or_none(attribute_or_none(payload, "content")), _text_or_none(attribute_or_none(payload, "refusal"))
     )
 
 
@@ -131,6 +132,8 @@ def _chat_dict_texts(response: dict[str, object]) -> ServedTexts | None:
 def served_output_texts(response: object) -> ServedTexts | None:
     if isinstance(response, ModelResponse):
         return _chat_texts(response)
+    if isinstance(response, EmbeddingResponse):
+        return None
     mapping: Final = _as_json_object(response)
     if mapping is None:
         return None
@@ -213,6 +216,18 @@ def overlay_served_output_texts(
             for index, choice in enumerate(choices)
         ],
     }
+
+
+def with_served_output_texts(response: object, served_texts: object) -> object:
+    if served_texts is None or not isinstance(response, ModelResponse):
+        return response
+    logged: Final = _as_json_object(response)
+    served: Final = overlay_served_output_texts(logged, served_texts)
+    if not isinstance(served, dict) or served == logged:
+        return response
+    return response.model_copy(
+        update={"choices": ModelResponse(choices=_JSON_LIST.validate_python(served["choices"])).choices}
+    )
 
 
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:

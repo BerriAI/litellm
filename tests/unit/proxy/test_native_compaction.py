@@ -135,7 +135,7 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
         if allowed:
             assert (await call)["id"] == "private-summary"
         else:
-            status: Final = 401 if policy == "forged" else 403
+            status: Final = 401 if policy == "forged" else {"chat": 403, "messages": 404}[protocol]
             with pytest.raises(BadRequestError, match=rf"child request failed \(HTTP {status}\)"):
                 await call
     assert dispatched.is_set() is allowed

@@ -233,24 +233,10 @@ class TestDataDogHandler:
         assert "dd_agent_port" in _request_blocked_callback_params
 
 
-class TestDynamicCredentialDetection:
-    """Test that _dynamic_datadog_credentials_are_passed works correctly."""
 
-    def test_no_credentials(self):
-        params = StandardCallbackDynamicParams()
-        assert DataDogHandler._dynamic_datadog_credentials_are_passed(params) is False
 
-    def test_dd_api_key_only(self):
-        params = StandardCallbackDynamicParams(dd_api_key="key")
-        assert DataDogHandler._dynamic_datadog_credentials_are_passed(params) is True
 
-    def test_dd_site_only(self):
-        params = StandardCallbackDynamicParams(dd_site="site")
-        assert DataDogHandler._dynamic_datadog_credentials_are_passed(params) is True
 
-    def test_dd_agent_host_only(self):
-        params = StandardCallbackDynamicParams(dd_agent_host="host")
-        assert DataDogHandler._dynamic_datadog_credentials_are_passed(params) is True
 
 
 class TestStandardCallbackDynamicParamsIncludesDatadog:

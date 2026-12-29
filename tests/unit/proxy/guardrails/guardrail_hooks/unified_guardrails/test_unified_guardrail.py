@@ -7,8 +7,8 @@ import io
 import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from types import SimpleNamespace
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
@@ -1155,7 +1155,8 @@ class TestStreamingTransform:
         frame = out[-1]
         assert isinstance(frame, bytes)
         payload = _json.loads(frame.decode()[len("data: ") :])
-        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["provider_specific_fields"]["error"] == "stream_transform_underflow"
+        assert payload["error"]["message"] == payload["error"]["provider_specific_fields"]["message"]
         assert payload["error"]["code"] == "400"
 
     @pytest.mark.asyncio
@@ -1272,7 +1273,119 @@ class TestStreamingTransform:
         payload = emitted[0]
         assert isinstance(payload, dict)
         assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["data"] == {}
         assert payload["id"] == "req-1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("detail", "message", "data"),
+        [
+            pytest.param(
+                {"error": {"message": "Prompt blocked by policy", "category": "policy"}, "guardrail_name": "g"},
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-with-message",
+            ),
+            pytest.param(
+                {
+                    "error": {
+                        "error": False,
+                        "errors": [],
+                        "message": "Prompt blocked by policy",
+                        "category": "policy",
+                    },
+                    "guardrail_name": "g",
+                },
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"error": False, "errors": [], "category": "policy"}},
+                id="nested-object-with-its-own-error-flag",
+            ),
+            pytest.param(
+                {"error": {"error": "profile not found", "message": "Blocked"}},
+                "Blocked",
+                {"error": {"error": "profile not found"}},
+                id="nested-object-with-its-own-error-text",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g", "error": {"guardrail_name": "inner"}},
+                id="both-values-kept-on-a-key-clash",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="nested-object-with-only-a-message",
+            ),
+            pytest.param(
+                {"error": {"category": "policy"}, "guardrail_name": "g"},
+                '{"error": {"category": "policy"}, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-without-message",
+            ),
+            pytest.param(
+                {"error": 7, "guardrail_name": "g"},
+                '{"error": 7, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": 7},
+                id="non-string-error",
+            ),
+            pytest.param(
+                {"error": 429, "message": "Too many requests", "guardrail_name": "g"},
+                "Too many requests",
+                {"guardrail_name": "g", "error": 429},
+                id="non-string-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": ["pii", "toxicity"], "message": "Blocked"},
+                "Blocked",
+                {"error": ["pii", "toxicity"]},
+                id="list-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": "content_policy_violation", "message": "Blocked by policy", "guardrail_name": "g"},
+                "content_policy_violation",
+                {"guardrail_name": "g"},
+                id="string-error-kind-stays-the-message",
+            ),
+            pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
+            pytest.param(
+                MappingProxyType({"error": "Blocked", "guardrail_name": "g"}),
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="read-only-mapping",
+            ),
+            pytest.param(
+                MappingProxyType({"error": MappingProxyType({"message": "Blocked", "category": "policy"})}),
+                "Blocked",
+                {"error": {"category": "policy"}},
+                id="read-only-nested-object",
+            ),
+        ],
+    )
+    async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
+        self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
+    ):
+        """JSON-RPC requires a string `message`. A string `error` stays the message as before. A nested error
+        object gives its own message, and its other fields, its own `error` included, stay together under
+        `data.error` beside the top-level ones, so a shared field name loses neither value. Any other `error`
+        value stays in `data.error`, and a shape without a string message falls back to the detail as JSON
+        text."""
+        exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
+
+        emitted: Final = [
+            item
+            async for item in UnifiedLLMGuardrails().emit_streaming_http_error(
+                exc,
+                call_type=CallTypes.asend_message.value,
+                responses_so_far=[{"id": "req-1"}],
+                request_data={},
+            )
+        ]
+
+        assert emitted == [
+            {"jsonrpc": "2.0", "id": "req-1", "error": {"code": -32000, "message": message, "data": data}}
+        ]
 
     def test_final_chunk_preserves_per_choice_finish_reason(self):
         """The final flush must carry each choice's own finish_reason, not

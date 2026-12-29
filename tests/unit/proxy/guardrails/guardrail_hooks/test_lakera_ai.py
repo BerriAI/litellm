@@ -266,3 +266,31 @@ def test_check_response_flagged_applies_flag_for_categories_without_a_threshold(
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == {"error": expected_error, "lakera_ai_response": response}
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_adds_extra_body_to_a_chat_check_without_replacing_the_messages(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(
+        api_key="<API_KEY>", moderation_check="pre_call", guardrail_name="lakera-guard"
+    )
+
+    await moderation._check(
+        data={
+            "messages": [{"role": "user", "content": "hello"}],
+            "guardrails": [{"lakera-guard": {"extra_body": {"project_id": "support", "input": "something else"}}}],
+        },
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="completion",
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "input": [{"role": "user", "content": "hello"}],
+        "project_id": "support",
+    }

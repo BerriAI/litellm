@@ -34,6 +34,7 @@ const renderForm = ({
   onSubmit = vi.fn().mockResolvedValue(undefined),
   isEditing = true,
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
+  modelInfo = {} as Record<string, unknown>,
   teams = [] as Team[],
   premiumUser = true,
 } = {}) => {
@@ -43,9 +44,9 @@ const renderForm = ({
       localModelData={{
         model_name: "gpt-4o",
         litellm_params: litellmParams,
-        model_info: {},
+        model_info: modelInfo,
       }}
-      modelData={{ model_info: {} }}
+      modelData={{ model_info: modelInfo }}
       teamAlias={null}
       accessToken="test-token"
       isEditing={isEditing}
@@ -153,6 +154,70 @@ describe("ModelInfoEditForm pricing fields", () => {
     expect(await screen.findByText("Enter a price of 0 or more")).toBeInTheDocument();
     expect(screen.getByPlaceholderText("Enter output cost")).toHaveAttribute("aria-invalid", "true");
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe("ModelInfoEditForm custom pricing toggle", () => {
+  const costMapPrices = {
+    input_cost_per_token: 0.0000025,
+    output_cost_per_token: 0.000015,
+    input_cost_per_token_above_272k_tokens: 0.000005,
+    output_cost_per_token_above_272k_tokens: 0.0000225,
+    pricing_overrides: [],
+  };
+
+  it("hides the price boxes and the warning for a model that follows the cost map", () => {
+    renderForm({ modelInfo: costMapPrices });
+
+    expect(screen.getByRole("switch", { name: "Custom pricing" })).not.toBeChecked();
+    expect(screen.queryByPlaceholderText("Enter input cost")).not.toBeInTheDocument();
+    expect(screen.queryByText("Custom pricing is not recommended")).not.toBeInTheDocument();
+  });
+
+  it("shows the warning and the price boxes, long context ones included, once turned on", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ modelInfo: costMapPrices });
+
+    await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
+
+    expect(screen.getByText("Custom pricing is not recommended")).toBeInTheDocument();
+    expect(screen.getByText(/Setting custom pricing is dangerous, do it at your own peril/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /air-gapped-and-egress-restricted-deployments/ })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/custom_model_cost_map#air-gapped-and-egress-restricted-deployments",
+    );
+    expect(screen.getByPlaceholderText("Enter input cost")).toHaveValue(2.5);
+    expect(screen.getByLabelText("Input Cost above 272k tokens (per 1M tokens)")).toHaveValue(5);
+    expect(screen.getByLabelText("Output Cost above 272k tokens (per 1M tokens)")).toHaveValue(22.5);
+  });
+
+  it("starts turned on for a model with a custom price and submits the toggle turned off", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, litellmParams: { model: "gpt-4o", input_cost_per_token: 0.000003 } });
+
+    const toggle = screen.getByRole("switch", { name: "Custom pricing" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ custom_pricing: false });
+  });
+
+  it("submits what the operator typed into the Model Info box", async () => {
+    const onSubmit = vi.fn();
+    renderForm({ onSubmit, modelInfo: { mode: "chat" } });
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+      target: { value: '{"mode": "chat", "output_cost_per_token": 0.000026}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      model_info: '{"mode": "chat", "output_cost_per_token": 0.000026}',
+    });
   });
 });
 
