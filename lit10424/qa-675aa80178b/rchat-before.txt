@@ -1,0 +1,154 @@
+########## REDIS-GUARDRAIL-ON-EVERY-REQUEST: prod-chat (qa-r-prodchat|) cooldown, recovery, metrics after each success ##########
+[gate] deployment r-prodchat -> pass  (06:35:08.530)
+--- step 1: provider healthy
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-1"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5ZtP1MmZGUlcqY013vgeHksa0V","created":1798526109,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_9d71719a25","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:09.780 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.87s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   
+
+[gate] deployment r-prodchat -> badkey  (06:35:10.024)
+--- step 2: provider rejects the key
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-2"}],"max_tokens":5}'
+{"error":{"message":"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: <redacted>. You can find your API key at https://platform.openai.com/account/api-keys.\n\nLiteLLM: model group 'prod-chat' failed with the error above. No fallback was attempted.","type":"authentication_error","param":null,"code":"401","provider_specific_fields":{"code":"invalid_api_key"}}}
+HTTP 401  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:10.326 r-prodchat@127.0.0.1 badkey POST /v1/chat/completions -> 401 from worker 1424932 upstream 0.20s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+[gate] deployment r-prodchat -> pass  (06:35:10.989)
+--- step 2b: two requests during the cooldown (t+1.0s); the gate passes again, so a worker without the cooldown answers 200
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-3"}],"max_tokens":5}'
+{"error":{"message":"No deployments available for selected model, Try again in 10 seconds. All deployments for selected model are in cooldown. Passed model=prod-chat. pre-call-checks=False, cooldown_list=['qa-r-prodchat']","type":"all_deployments_in_cooldown","param":null,"code":"429"}}
+HTTP 429  x-litellm-model-id=
+
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-4"}],"max_tokens":5}'
+{"error":{"message":"No deployments available for selected model, Try again in 10 seconds. All deployments for selected model are in cooldown. Passed model=prod-chat. pre-call-checks=False, cooldown_list=['qa-r-prodchat']","type":"all_deployments_in_cooldown","param":null,"code":"429"}}
+HTTP 429  x-litellm-model-id=
+
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.1: provider recovered, success 1 (t+11.5s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s1"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5lwbyiukviO8boEWXmHaJlojyK","created":1798526121,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_7e1267f4b7","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:22.316 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.63s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.2: provider recovered, success 2 (t+12.4s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s2"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5mAnmxzDKKjH21vLDc4QHdIcLG","created":1798526122,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_4fde7b0e2b","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:23.330 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424933 upstream 0.77s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.3: provider recovered, success 3 (t+13.5s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s3"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5n9b0KChYZMm9uZJ3sFVVL3s0j","created":1798526123,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_9d71719a25","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:24.651 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 1.02s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.4: provider recovered, success 4 (t+14.7s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s4"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5pG6PemdWLqMCrr0g3PsxcALHC","created":1798526125,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_7675f7167b","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:25.542 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.68s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.5: provider recovered, success 5 (t+15.6s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s5"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5p4qWYp7ODoCyI4IcWVGQLS8Fd","created":1798526125,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_b313bb00a6","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:26.564 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.86s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.6: provider recovered, success 6 (t+16.6s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s6"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5ryMuAoISGXeCTxGA4KRVWMiOf","created":1798526127,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_09c673bee8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:27.421 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.66s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.7: provider recovered, success 7 (t+17.5s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s7"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5rjeu7EUJlGwt80qNuNlhJT01p","created":1798526127,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_f115bb4b54","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:28.373 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424933 upstream 0.73s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
+--- step 3.8: provider recovered, success 8 (t+18.4s)
+$ curl -sS --max-time 90 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}\n' http://127.0.0.1:27313/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. base-REDIS-GUARDRAIL-ON-EVERY-REQUEST-s8"}],"max_tokens":5}'
+{"id":"chatcmpl-F0L5t542M4k8xJeNkyBl63popRnu1","created":1798526129,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_63ed1f208e","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":31,"total_tokens":32,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-r-prodchat
+
+    [gate log] 06:35:29.400 r-prodchat@127.0.0.1 pass POST /v1/chat/completions -> 200 from worker 1424932 upstream 0.83s
+$ curl -sS --max-time 30 http://127.0.0.1:27313/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep -E 'model_id="(qa-r-prodchat|)"' | sort | tee ~/rigs/v-qa3-10424-675aa/base/out/.x1429192.m | grep . || echo '(no litellm_deployment_state line for qa-r-prodchat|)'
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424932"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="",pid="1424933"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-r-prodchat",pid="1424932"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:27311/d/r-prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-r-prodchat",pid="1424932"} 2.0
+
+  => gpt-4.1-mini||pid 1424932 = 0.0   gpt-4.1-mini||pid 1424933 = 0.0   gpt-4.1-mini|qa-r-prodchat|pid 1424932 = 1.0   prod-chat|qa-r-prodchat|pid 1424932 = 2.0   
+
