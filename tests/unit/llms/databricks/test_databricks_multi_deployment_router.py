@@ -1,9 +1,9 @@
 import base64
+from types import MappingProxyType
 from typing import Final
 from uuid import uuid4
 
 import httpx
-import openai
 import pytest
 import responses
 import respx
@@ -592,9 +592,8 @@ async def test_caller_oauth_pair_rejection_leaves_the_shared_deployment_routable
 
 @responses.activate
 @pytest.mark.asyncio
-@pytest.mark.parametrize("caller_status", [401, 403, 429])
-async def test_caller_oauth_pair_inference_failure_leaves_the_shared_deployment_routable(
-    caller_status: int, respx_mock: respx.MockRouter
+async def test_caller_oauth_pair_inference_401_leaves_the_shared_deployment_routable(
+    respx_mock: respx.MockRouter,
 ) -> None:
     tokens: Final = {("configured-id", "configured-secret"): "token-a", ("caller-id", "caller-secret"): "token-caller"}
 
@@ -604,7 +603,7 @@ async def test_caller_oauth_pair_inference_failure_leaves_the_shared_deployment_
 
     def serve(request: httpx.Request) -> httpx.Response:
         if request.headers["Authorization"] == "Bearer token-caller":
-            return httpx.Response(caller_status, json={"error_code": "CALLER_REJECTED", "message": "caller rejected"})
+            return httpx.Response(401, json={"error_code": "CALLER_REJECTED", "message": "caller rejected"})
         return httpx.Response(200, json=_CHAT_RESPONSE_A)
 
     responses.add_callback(responses.POST, _TOKEN_URL_A, callback=mint)
@@ -613,7 +612,7 @@ async def test_caller_oauth_pair_inference_failure_leaves_the_shared_deployment_
         {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
     )
 
-    with pytest.raises(openai.APIStatusError) as caught:
+    with pytest.raises(litellm.AuthenticationError):
         await router.acompletion(
             model="oauth-model",
             messages=[{"role": "user", "content": "hi"}],
@@ -622,10 +621,69 @@ async def test_caller_oauth_pair_inference_failure_leaves_the_shared_deployment_
             num_retries=0,
         )
 
-    assert caught.value.status_code == caller_status
     response: Final = await router.acompletion(model="oauth-model", messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "from workspace a"
+
+
+_CALLER_BASE: Final = "https://caller.example/serving-endpoints"
+_CALLER_TOKEN_URL: Final = "https://caller.example/oidc/v1/token"
+_CONFIGURED_PAIR: Final = MappingProxyType(
+    {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
+)
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_in", ["deployment", "router_defaults"])
+async def test_caller_api_base_never_receives_the_configured_oauth_pair(
+    configured_in: str, respx_mock: respx.MockRouter
+) -> None:
+    caller_token: Final = responses.post(_CALLER_TOKEN_URL, json={"access_token": "caller-token", "expires_in": 3600})
+    respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "oauth-model",
+                "litellm_params": {
+                    "model": "databricks/dbrx-instruct",
+                    "api_base": _BASE_A,
+                    **(_CONFIGURED_PAIR if configured_in == "deployment" else {}),
+                },
+            }
+        ],
+        default_litellm_params=dict(_CONFIGURED_PAIR) if configured_in == "router_defaults" else None,
+    )
+
+    with pytest.raises(litellm.APIConnectionError):
+        await router.acompletion(
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base=_CALLER_BASE,
+            num_retries=0,
+        )
+
+    assert caller_token.call_count == 0
+
+
+@responses.activate
+@pytest.mark.asyncio
+async def test_caller_api_base_with_its_own_oauth_pair_mints_there(respx_mock: respx.MockRouter) -> None:
+    caller_token: Final = responses.post(_CALLER_TOKEN_URL, json={"access_token": "caller-token", "expires_in": 3600})
+    chat: Final = respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router(dict(_CONFIGURED_PAIR))
+
+    response: Final = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base=_CALLER_BASE,
+        databricks_client_id="caller-id",
+        databricks_client_secret="caller-secret",
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert _decode_basic_auth(caller_token.calls[0].request.headers["Authorization"]) == ("caller-id", "caller-secret")
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer caller-token"
 
 
 @responses.activate

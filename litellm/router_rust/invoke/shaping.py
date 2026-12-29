@@ -34,7 +34,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
-from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
+from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS, SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
@@ -543,6 +543,26 @@ def _clientside_deployment(
     return built.model_info.model_dump(), built.litellm_params.model, built.litellm_params.api_base
 
 
+def _deployment_oauth_pair_a_caller_base_leaves_behind(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> tuple[str, ...]:
+    if all(kwargs.get(key) in (None, "") for key in ("api_base", "base_url")):
+        return ()
+    return tuple(
+        key
+        for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
+        if _configured_not_sent(key, deployment_params, defaults, kwargs)
+    )
+
+
+def _configured_not_sent(
+    key: str, deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> bool:
+    if key not in kwargs:
+        return bool(deployment_params.get(key) or defaults.get(key))
+    return bool(defaults.get(key)) and kwargs.get(key) == defaults.get(key)
+
+
 # --- the deployment --------------------------------------------------------------------------
 
 
@@ -798,6 +818,8 @@ def update_kwargs_with_deployment(
     deployment_model_name: Final = deployment.get("model_name")
     for key in _malformed_request_params_the_deployment_sets(deployment_params, defaults, kwargs):
         kwargs.pop(key)
+    for key in _deployment_oauth_pair_a_caller_base_leaves_behind(deployment_params, defaults, kwargs):
+        kwargs[key] = ""  # rebind-ok: the request kwargs are shaped in place, so the deployment's pair stays home
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

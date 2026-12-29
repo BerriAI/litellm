@@ -13,6 +13,15 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 
 SENSITIVE_DATA_MASKER: Final = SensitiveDataMasker()
+_REMOVED_CREDENTIAL_PARAMS: Final = (
+    "api_key",
+    "client_secret",
+    "databricks_client_secret",
+    "vertex_credentials",
+    "vertex_ai_credentials",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+)
 
 
 def remove_sensitive_info_from_deployment(
@@ -29,12 +38,8 @@ def remove_sensitive_info_from_deployment(
     Returns:
         dict: The modified deployment dictionary with sensitive information removed.
     """
-    deployment_dict["litellm_params"].pop("api_key", None)
-    deployment_dict["litellm_params"].pop("client_secret", None)
-    deployment_dict["litellm_params"].pop("vertex_credentials", None)
-    deployment_dict["litellm_params"].pop("vertex_ai_credentials", None)
-    deployment_dict["litellm_params"].pop("aws_access_key_id", None)
-    deployment_dict["litellm_params"].pop("aws_secret_access_key", None)
+    for key in _REMOVED_CREDENTIAL_PARAMS:
+        deployment_dict["litellm_params"].pop(key, None)
 
     # Rate-limit config fields must never be masked — they are integers, not credentials.
     # The field names contain "key" which matches the masker's sensitive pattern, so we

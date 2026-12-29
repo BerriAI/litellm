@@ -600,6 +600,8 @@ _CALLER_CREDENTIAL_FIELDS: Final = frozenset(
         "azure_username",
         "client_id",
         "client_secret",
+        "databricks_client_id",
+        "databricks_client_secret",
         "gigachat_access_token",
         "litellm_credential_name",
         "oci_fingerprint",

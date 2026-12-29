@@ -38,6 +38,8 @@ PROVIDER_CREDENTIAL_FIELDS = [
     "azure_username",
     "client_id",
     "client_secret",
+    "databricks_client_id",
+    "databricks_client_secret",
     "gigachat_access_token",
     "oci_fingerprint",
     "oci_key",
