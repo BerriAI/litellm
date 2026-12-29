@@ -120,7 +120,7 @@ class DatabricksAnthropicMessagesConfig(DatabricksBase, AnthropicMessagesConfig)
     def handles_web_search_natively(self) -> bool:
         return False
 
-    def drops_safeguards(self, safeguards: object, drop_params: bool) -> bool:
+    def drops_safeguards(self, safeguards: object, drop_params: bool, litellm_metadata: object = None) -> bool:
         return not self.supports_safeguards()
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:

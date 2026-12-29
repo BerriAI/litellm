@@ -3375,7 +3375,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     safeguards_classifier_model: str | None = Field(
         None,
-        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
+        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means the model the request was routed to reviews its own tool calls.",
     )
     safeguards_classifier_threshold: float | None = Field(
         None,

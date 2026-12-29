@@ -384,7 +384,7 @@ class _Router:
         return _classifier_response('{"verdicts": {"call_ls": {"flagged": false}}}')
 
 
-def test_build_evaluator_is_a_no_op_without_safeguards_or_without_the_setting():
+def test_build_evaluator_is_a_no_op_without_safeguards_or_without_a_setting_or_routed_model_group():
     with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
         assert (
             build_safeguards_evaluator(
@@ -620,6 +620,33 @@ async def test_the_classifier_call_charges_the_team_members_classifier_budget_so
     )
     assert member_spend is not None and member_spend > 0
     assert await evaluator.evaluate((LS,)) == UNSUPPORTED
+
+
+@pytest.mark.parametrize(
+    ("settings", "litellm_metadata", "classifier"),
+    (
+        pytest.param({"safeguards_classifier_model": "classifier"}, {"model_group": "kimi"}, "classifier", id="setting"),
+        pytest.param({}, {"model_group": "kimi"}, "kimi", id="unset"),
+        pytest.param({"safeguards_classifier_model": ""}, {"model_group": "kimi"}, "kimi", id="blank_setting"),
+        pytest.param({"safeguards_classifier_model": 7}, {"model_group": "kimi"}, "kimi", id="non_string_setting"),
+        pytest.param({}, {"model_group": ""}, None, id="blank_model_group"),
+        pytest.param({}, {"user_api_key": "hashed-key"}, None, id="no_model_group"),
+        pytest.param({}, None, None, id="no_metadata"),
+    ),
+)
+def test_build_evaluator_reviews_with_the_setting_else_the_routed_model_group(
+    settings: Mapping[str, object], litellm_metadata: Mapping[str, object] | None, classifier: str | None
+) -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", dict(settings)):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[],
+            litellm_metadata=litellm_metadata,
+            user_api_key_auth=None,
+            llm_router=None,
+            logging_kwargs={},
+        )
+    assert (evaluator.classifier_model if evaluator is not None else None) == classifier
 
 
 def test_build_evaluator_without_a_router_calls_litellm_directly():

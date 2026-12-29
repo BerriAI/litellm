@@ -489,12 +489,20 @@ def _positive_int(configured: object, default: int) -> int:
     return configured
 
 
-def proxy_serves_safeguards(safeguards: object) -> bool:
-    return requested_dangerous_tool_use(safeguards) is not None and read_classifier_model_setting() is not None
+def classifier_model(litellm_metadata: object) -> str | None:
+    """The configured classifier, else the model group the router sent this request to."""
+    metadata: Final = _mapping(litellm_metadata) or {}
+    model_group: Final = metadata.get("model_group")
+    routed: Final = model_group if isinstance(model_group, str) and model_group else None
+    return read_classifier_model_setting() or routed
 
 
-def native_route_classifies(model: str, safeguards: object) -> bool:
-    return "claude" not in model.lower() and proxy_serves_safeguards(safeguards)
+def proxy_serves_safeguards(safeguards: object, litellm_metadata: object) -> bool:
+    return requested_dangerous_tool_use(safeguards) is not None and classifier_model(litellm_metadata) is not None
+
+
+def native_route_classifies(model: str, safeguards: object, litellm_metadata: object) -> bool:
+    return "claude" not in model.lower() and proxy_serves_safeguards(safeguards, litellm_metadata)
 
 
 def build_safeguards_evaluator(
@@ -510,13 +518,13 @@ def build_safeguards_evaluator(
     request: Final = requested_dangerous_tool_use(safeguards)
     if request is None:
         return None
-    classifier_model: Final = read_classifier_model_setting()
-    if classifier_model is None:
+    classifier: Final = classifier_model(litellm_metadata)
+    if classifier is None:
         return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
     router_adecisions: Final[ClassifierAdecisions | None] = getattr(llm_router, "adecisions", None)
     is_decisions_model: Final = classifier_is_decisions_model(
-        classifier_model, llm_router, getattr(user_api_key_auth, "team_id", None)
+        classifier, llm_router, getattr(user_api_key_auth, "team_id", None)
     )
 
     async def caller_verdict(model: str) -> CallerModelVerdict:
@@ -529,7 +537,7 @@ def build_safeguards_evaluator(
         )
 
     return SafeguardsEvaluator(
-        classifier_model=classifier_model,
+        classifier_model=classifier,
         classifier_context=render_classifier_context(request.get("classifier_context")),
         transcript=render_transcript(messages, read_transcript_limits_setting()),
         litellm_metadata=proxy_sub_call_metadata(litellm_metadata),

@@ -137,7 +137,12 @@ class _ClassifierRouter:
 
 
 async def _call(
-    backend: _Backend, router: _ClassifierRouter, stream: bool, settings: Mapping[str, object], **extra: object
+    backend: _Backend,
+    router: _ClassifierRouter,
+    stream: bool,
+    settings: Mapping[str, object],
+    litellm_metadata: Mapping[str, object] = LITELLM_METADATA,
+    **extra: object,
 ) -> object:
     with (
         patch("litellm.acompletion", new=backend),
@@ -150,7 +155,7 @@ async def _call(
             tools=[dict(BASH_TOOL)],
             stream=stream,
             litellm_router=router,
-            litellm_metadata=dict(LITELLM_METADATA),
+            litellm_metadata=dict(litellm_metadata),
             **extra,
         )
 
@@ -240,7 +245,7 @@ async def test_classifier_reads_the_turns_before_a_compaction_block_the_agent_mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_no_classifier_setting_means_no_results_and_no_classifier_call(stream: bool):
+async def test_no_classifier_setting_and_no_routed_model_group_means_no_results_and_no_classifier_call(stream: bool):
     backend: Final = _Backend(stream=stream)
     router: Final = _ClassifierRouter("{}")
     response: Final = await _call(backend, router, stream, {}, safeguards=SAFEGUARDS)
@@ -250,6 +255,58 @@ async def test_no_classifier_setting_means_no_results_and_no_classifier_call(str
     else:
         assert isinstance(response, dict) and "safeguard_results" not in response
     assert router.calls == []
+
+
+async def _verdicts_and_classifier_models(
+    stream: bool, settings: Mapping[str, object], model_group: str
+) -> tuple[Mapping[str, object], Sequence[object]]:
+    backend: Final = _Backend(stream=stream)
+    router: Final = _ClassifierRouter(
+        '{"verdicts": {"call_main": {"flagged": false}, "call_stream": {"flagged": true, "explanation": "unasked"}}}'
+    )
+    response: Final = await _call(
+        backend,
+        router,
+        stream,
+        settings,
+        litellm_metadata={**LITELLM_METADATA, "model_group": model_group},
+        safeguards=SAFEGUARDS,
+    )
+    if stream:
+        events: Final = _events(b"".join([chunk async for chunk in response]))
+        deltas: Final = [event["delta"] for event in events if event["type"] == "message_delta"]
+        return _available_tool_uses(deltas[0]["safeguard_results"]), [call["model"] for call in router.calls]
+    assert isinstance(response, dict)
+    return _available_tool_uses(response["safeguard_results"]), [call["model"] for call in router.calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"safeguards_classifier_model": ""}, {"safeguards_classifier_model": 7}],
+    ids=["unset", "blank", "not_a_string"],
+)
+async def test_without_a_usable_classifier_setting_the_routed_model_group_reviews_its_own_tool_use(
+    stream: bool, settings: Mapping[str, object]
+):
+    verdicts, classifier_models = await _verdicts_and_classifier_models(stream, settings, "kimi-coder")
+    expected: Final = (
+        {"call_stream": {"type": "evaluated", "outcome": "flagged", "explanation": "unasked"}}
+        if stream
+        else {"call_main": {"type": "evaluated", "outcome": "not_flagged"}}
+    )
+    assert verdicts == expected
+    assert classifier_models == ["kimi-coder"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_the_configured_classifier_reviews_in_place_of_the_routed_model_group(stream: bool):
+    _, classifier_models = await _verdicts_and_classifier_models(
+        stream, {"safeguards_classifier_model": "classifier"}, "kimi-coder"
+    )
+    assert classifier_models == ["classifier"]
 
 
 @pytest.mark.asyncio

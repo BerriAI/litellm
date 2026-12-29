@@ -249,14 +249,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             not in get_unsupported_headers(self._beta_headers_provider)
         )
 
-    def drops_safeguards(self, safeguards: object, drop_params: bool) -> bool:
+    def drops_safeguards(self, safeguards: object, drop_params: bool, litellm_metadata: object = None) -> bool:
         """
         ``safeguards`` and the dangerous-tool-use beta leave together for a platform that does not
         answer them, when the proxy classifies in its place or drop_params is set. Otherwise both
         are forwarded as sent and the platform answers its own 400, like any unsupported param.
         """
         return not self.supports_safeguards() and (
-            drop_params or litellm.drop_params is True or proxy_serves_safeguards(safeguards)
+            drop_params or litellm.drop_params is True or proxy_serves_safeguards(safeguards, litellm_metadata)
         )
 
     def _remove_scope_from_cache_control(self, anthropic_messages_request: dict) -> None:
@@ -873,6 +873,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if "safeguards" in anthropic_messages_optional_request_params and self.drops_safeguards(
             anthropic_messages_optional_request_params["safeguards"],  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             litellm_params.drop_params is True,
+            (litellm_params.model_extra or {}).get("litellm_metadata"),
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
@@ -1092,6 +1093,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         messages: Sequence[object] = (),
         beta_map_provider: str | None = None,
         drop_params: bool = False,
+        litellm_metadata: object = None,
     ) -> dict:
         """
         Auto-inject anthropic-beta headers based on features used.
@@ -1111,6 +1113,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             messages: Request messages, scanned for per-message output_config
             beta_map_provider: Provider whose beta map column gates safeguards, defaults to custom_llm_provider
             drop_params: Whether the deployment or request set drop_params
+            litellm_metadata: The request's litellm_metadata, whose model group can serve as the classifier
         """
         beta_values: Final[set[str]] = set()
         threaded: Final = optional_params.get("thread") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
@@ -1188,6 +1191,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             and self.drops_safeguards(
                 optional_params.get("safeguards"),  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
                 drop_params,
+                litellm_metadata,
             )
             else all_beta_values
         )
