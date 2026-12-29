@@ -9,7 +9,7 @@ asyncio task and cannot be injected via HTTP request bodies.
 import inspect
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
 from typing import TYPE_CHECKING, Final, Literal, ParamSpec, TypeVar, cast
@@ -50,6 +50,8 @@ _nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spare
 )
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
+
+_service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
 
 
 @contextmanager
@@ -227,6 +229,12 @@ def nested_failure_spares_request_span() -> bool:
     return _nested_tool_call_failure.get() == "spares_request_span"
 
 
+def is_tool_error_answered_to_model(error: object) -> bool:
+    """A model's tool answered isError: no LLM alert, no incident, still counted as a tool call."""
+    answered: Final[object] = getattr(error, "answered_to_model", False)
+    return answered is True
+
+
 def set_request_parent_otel_span(span: Span) -> None:
     """Anchor the proxy request's OTEL span for datastore service spans that no call site passes a parent to.
     Never reset: it dies with the request task and rides the tasks it spawns, like ``request.state``."""
@@ -235,6 +243,24 @@ def set_request_parent_otel_span(span: Span) -> None:
 
 def current_request_parent_otel_span() -> Span | None:
     return _request_parent_otel_span.get()
+
+
+def request_parent_otel_span_in(request: Context) -> Span | None:
+    return request.get(_request_parent_otel_span)
+
+
+@contextmanager
+def service_call_for(requests: tuple[Context, ...]) -> Generator[None]:
+    """One datastore call that does the work of these requests, so it is traced in each of their contexts."""
+    token: Final = _service_call_requests.set(requests)
+    try:
+        yield
+    finally:
+        _restore(_service_call_requests, token)
+
+
+def current_service_call_requests() -> tuple[Context, ...]:
+    return _service_call_requests.get()
 
 
 @contextmanager

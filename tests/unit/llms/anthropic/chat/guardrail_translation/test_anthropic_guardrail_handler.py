@@ -53,6 +53,30 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
     "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
+# Claude Code 2.1.357 adds the previous prompt's counters on a continued prompt and a token count on the /compact
+# sidecar request, each a plain integer (captured from its requests 2026-12-23)
+CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; "
+    "cc_prompt_id=ade09f80-5aa6-4bb5-a3be-a5b6ad057520; cc_turn_origin=human; cc_prompt_index=9999999; "
+    "cc_turn_index=10000000; cc_prev_msg=msg_011CiJx9snR7QsJNuqVUA1xn; cc_prev_prompt_index=9999998; "
+    "cc_prev_turn_index=9999999; cc_exact_input=true;"
+)
+CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; cc_exact_input=true; "
+    "cc_sidecar=reactive-compact; cc_expect_cached=26479;"
+)
+CLAUDE_CODE_COUNTER_FIELDS: Final = (
+    "cc_prompt_index",
+    "cc_turn_index",
+    "cc_prev_prompt_index",
+    "cc_prev_turn_index",
+    "cc_expect_cached",
+)
+MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE: Final = (
+    "msg_1CiJx9snR7QsJNuqVUA1xnAB",
+    "msg_011CiJx9snR7QsJNuqVUA",
+    "msg_011CiJx9snR7QsJNuqVUA1xnABC",
+)
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
 CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
@@ -3326,6 +3350,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER,
             CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
             CLAUDE_CODE_PROJECT_BILLING_HEADER,
+            CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER,
+            CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER,
         ],
         ids=[
             "subagent",
@@ -3338,6 +3364,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             "unknown-cc-field",
             "prev-req",
             "project",
+            "continued-prompt",
+            "compact-sidecar",
         ],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
@@ -3368,12 +3396,17 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg=msg_01 the falcon project;", "falcon"),
             (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
             *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg={msg_id};", msg_id)
+                for msg_id in MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE
+            ),
+            *(
                 (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
                 for field, word in itertools.product(
-                    ("cc_team", "cc_workload", "cc_prev_req", "cc_project"), CREDENTIAL_SHAPED_WORDS
+                    ("cc_team", "cc_workload", "cc_prev_req", "cc_prev_msg", "cc_project"), CREDENTIAL_SHAPED_WORDS
                 )
             ),
             *(
@@ -3458,7 +3491,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str):
         card_number: Final = "4111111111111111"
         handler: Final = AnthropicMessagesHandler()
@@ -3479,7 +3512,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     @pytest.mark.parametrize("as_blocks", [True, False])
     @pytest.mark.parametrize("counter", ["1234567", "12345678"])
     async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
@@ -3512,20 +3545,26 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
-    async def test_billing_header_counter_of_nine_digits_is_scanned(self, counter_field: str):
-        nine_digits: Final = "123456789"
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
+    @pytest.mark.parametrize(
+        "counter",
+        ["123456789", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0662", "falcon"],
+        ids=["nine-digits", "arabic-indic-digits", "ascii-then-arabic-indic-digit", "word"],
+    )
+    async def test_billing_header_counter_that_is_no_short_ascii_number_is_scanned(
+        self, counter_field: str, counter: str
+    ):
         data: Final = {
             "model": "claude-sonnet-4-5",
             "system": [
-                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={nine_digits};"},
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"},
                 {"type": "text", "text": "Be concise."},
             ],
             "messages": [{"role": "user", "content": "hello"}],
         }
 
         await AnthropicMessagesHandler().process_input_messages(
-            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=nine_digits)
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=counter)
         )
 
         assert data["system"] == [

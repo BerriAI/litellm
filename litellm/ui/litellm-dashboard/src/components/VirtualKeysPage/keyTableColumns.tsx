@@ -6,6 +6,7 @@ import { Info } from "lucide-react";
 import { ColumnDef } from "@tanstack/react-table";
 import type { ParseKeys, TFunction } from "i18next";
 
+import { keyBudgetWindows, nextBudgetWindowReset } from "@/components/shared/appliedBudgets";
 import { DataTableMultiSortHeader, DataTableSortHeader } from "@/components/shared/DataTable";
 import {
   inheritedBudgetGates,
@@ -109,6 +110,9 @@ interface KeyTableColumnsDeps {
   teamMemberBudgets: Readonly<Record<string, TeamMemberBudgetSource>>;
   applyUserBudgetToTeamKeys: boolean;
 }
+
+const budgetResetAt = (key: KeyResponse): string | null =>
+  key.budget_reset_at ?? (key.max_budget == null ? nextBudgetWindowReset(key) : null);
 
 export const getKeyTableColumns = (
   { allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
@@ -339,21 +343,23 @@ export const getKeyTableColumns = (
       const team = allTeams.find((t) => t.team_id === row.original.team_id);
       const orgId = row.original.organization_id || row.original.org_id || team?.organization_id;
       const organization = organizations.find((o) => o.organization_id === orgId);
-      const memberGate =
-        row.original.max_budget == null
-          ? teamMemberBudgetGate(
-              teamMemberBudgets[row.original.team_id ?? ""],
-              row.original.user_id,
-              row.original.user?.user_email,
-            )
-          : null;
+      const budgetWindows = keyBudgetWindows(row.original, row.original.key_alias);
+      const hasNoKeyBudget = row.original.max_budget == null;
+      const memberGate = hasNoKeyBudget
+        ? teamMemberBudgetGate(
+            teamMemberBudgets[row.original.team_id ?? ""],
+            row.original.user_id,
+            row.original.user?.user_email,
+          )
+        : null;
       return (
         <SpendBudgetCell
           spend={row.original.spend}
           maxBudget={row.original.max_budget}
-          teamMemberGate={memberGate}
+          budgetWindows={budgetWindows}
+          teamMemberGate={budgetWindows.length === 0 ? memberGate : null}
           inheritedGates={
-            row.original.max_budget == null
+            hasNoKeyBudget
               ? inheritedBudgetGates(
                   team,
                   organization,
@@ -393,7 +399,7 @@ export const getKeyTableColumns = (
     sortDescFirst: false,
     cell: (info) => (
       <DateCell
-        value={info.getValue() as string | null}
+        value={budgetResetAt(info.row.original)}
         fallback={t("apiKeys.keyTableColumns.cells.never")}
         timeZone="UTC"
       />

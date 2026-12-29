@@ -286,6 +286,14 @@ def _identity_scope(scope: Scope, body_length: int) -> Scope:
     return {**scope, "headers": [*kept_headers, (b"content-length", str(body_length).encode("latin-1"))]}
 
 
+async def _call_with_copied_scope(app: ASGIApp, scope: Scope, copied: Scope, receive: Receive, send: Send) -> None:
+    try:
+        await app(copied, receive, send)
+    finally:
+        if "route" in copied:
+            scope["route"] = copied["route"]  # rebind-ok: ASGI middleware contract; outer middleware reads the route
+
+
 def _replay_body(body: bytes, receive: Receive, more_body: bool = False) -> Receive:
     body_message: Final[Message] = {"type": "http.request", "body": body, "more_body": more_body}
     pending: Final = iter((body_message,))
@@ -367,7 +375,9 @@ class RequestBodyDecompressionMiddleware:
     ) -> None:
         if not CODING_SIGNATURES[coding](prefix.data):
             sent_as_is: Final = {**scope, "headers": [*_headers_without(scope, _CONTENT_ENCODING_HEADER)]}
-            await self.app(sent_as_is, _replay_body(prefix.data, receive, more_body=prefix.more_body), send)
+            await _call_with_copied_scope(
+                self.app, scope, sent_as_is, _replay_body(prefix.data, receive, more_body=prefix.more_body), send
+            )
             return
         codec: Final = self.codecs.get(coding)
         if codec is None:
@@ -427,7 +437,9 @@ class RequestBodyDecompressionMiddleware:
     ) -> None:
         match decoded:
             case _Body(data=body):
-                await self.app(_identity_scope(scope, len(body)), _replay_body(body, receive), send)
+                await _call_with_copied_scope(
+                    self.app, scope, _identity_scope(scope, len(body)), _replay_body(body, receive), send
+                )
             case _DecodedTooLarge():
                 await _error_response(scope, f"Request body is larger than {limits.max_mb:g} MB when decoded", 413)(
                     scope, receive, send

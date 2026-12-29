@@ -24,6 +24,7 @@ from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal, un
 from litellm.proxy.agent_endpoints.agent_versions import save_version
 from litellm.proxy.utils import PrismaClient
 from litellm.types.agents import AgentResponse
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 Config = frozenset  # of (field, value) pairs, so that two saves of different fields can both be seen
 Version = tuple[int, Config]
@@ -418,7 +419,7 @@ def _snapshot(name: str, config: Config) -> AgentSnapshot:
 @pytest.mark.parametrize("save", ["patch", "delete"])
 @pytest.mark.parametrize("start", tuple(STARTS))
 async def test_save_version_takes_the_models_steps(start: str, save: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
+    switch_change_requests(monkeypatch, True)
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
     row, history = STARTS[start]
     tx: Final = _RecordingTransaction(row, history, "a")
