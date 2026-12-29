@@ -55,9 +55,13 @@ def _serialize(cost_map: dict[str, object]) -> str:
 NO_PINS: Final = "{}\n"
 
 
-def _snapshot(cost_map: dict[str, object], backup: str | None = None, pins: str = NO_PINS) -> object:
+def _snapshot(
+    cost_map: dict[str, object], backup: str | None = None, pins: str = NO_PINS, launch_models: str = ""
+) -> object:
     text = _serialize(cost_map)
-    return guard.Snapshot(cost_map=text, backup=text if backup is None else backup, pins=pins)
+    return guard.Snapshot(
+        cost_map=text, backup=text if backup is None else backup, pins=pins, launch_models=launch_models
+    )
 
 
 BASE: Final = _snapshot(BASE_MAP)
@@ -113,9 +117,7 @@ def test_decisions_rows_with_zero_or_missing_output_price_pass() -> None:
 
 
 def test_chat_rows_with_output_price_pass() -> None:
-    head: Final = _snapshot(
-        {**BASE_MAP, "openrouter/chat-with-output": _entry(output_cost_per_token=4.2e-08)}
-    )
+    head: Final = _snapshot({**BASE_MAP, "openrouter/chat-with-output": _entry(output_cost_per_token=4.2e-08)})
     assert _failures(head) == ()
 
 
@@ -370,6 +372,89 @@ def test_only_human_opened_non_price_sync_prs_may_touch_the_pins_file(
     assert guard.pin_author_failures(head_ref, author_type, changed) == expected
 
 
+def _launch_list(models: tuple[str, ...] = (), not_launched_here: tuple[str, ...] = ()) -> str:
+    return json.dumps(
+        {
+            "models": {name: ["anthropic"] for name in models},
+            "not_launched_here": dict.fromkeys(not_launched_here, "why"),
+        }
+    )
+
+
+LAUNCH_BASE: Final = _snapshot(BASE_MAP, launch_models=_launch_list())
+
+
+def _adding(key: str, launch_models: str, **fields: object) -> object:
+    return _snapshot({**BASE_MAP, key: _entry(**fields)}, launch_models=launch_models)
+
+
+@pytest.mark.parametrize("bot", [False, True])
+@pytest.mark.parametrize(
+    ("key", "provider", "mode", "name"),
+    [
+        ("claude-new", "anthropic", "chat", "claude-new"),
+        ("gpt-new", "openai", "responses", "gpt-new"),
+        ("gemini/gemini-new", "gemini", "chat", "gemini-new"),
+    ],
+)
+def test_a_new_model_missing_from_the_launch_list_fails(
+    key: str, provider: str, mode: str, name: str, bot: bool
+) -> None:
+    unlisted: Final = _adding(key, _launch_list(), litellm_provider=provider, mode=mode)
+    expected: Final = (
+        f"{key} is a new model that no launch test covers; add {name} to models in {guard.LAUNCH_MODELS_PATH} with "
+        "every provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave "
+        "neither empty"
+    )
+    assert _failures(unlisted, base=LAUNCH_BASE, bot=bot) == (expected,)
+    for empty in (json.dumps({"models": {name: []}}), json.dumps({"not_launched_here": {name: ""}})):
+        assert _failures(_adding(key, empty, litellm_provider=provider, mode=mode), base=LAUNCH_BASE, bot=bot) == (
+            expected,
+        )
+    for listed in (_launch_list(models=(name,)), _launch_list(not_launched_here=(name,))):
+        assert _failures(_adding(key, listed, litellm_provider=provider, mode=mode), base=LAUNCH_BASE, bot=bot) == ()
+
+
+@pytest.mark.parametrize(("provider", "mode"), [("openrouter", "chat"), ("openai", "embedding")])
+def test_a_new_row_that_is_not_a_first_party_chat_model_needs_no_launch(provider: str, mode: str) -> None:
+    assert _failures(_adding("new", _launch_list(), litellm_provider=provider, mode=mode), base=LAUNCH_BASE) == ()
+
+
+def test_repricing_a_model_that_predates_the_launch_list_needs_no_launch() -> None:
+    old: Final = {**BASE_MAP, "claude-old": _entry(litellm_provider="anthropic")}
+    repriced: Final = {**BASE_MAP, "claude-old": _entry(2e-06, litellm_provider="anthropic")}
+    base: Final = _snapshot(old, launch_models=_launch_list())
+    assert _failures(_snapshot(repriced, launch_models=_launch_list()), base=base) == ()
+
+
+def test_a_new_model_the_base_branch_already_lists_passes() -> None:
+    head: Final = _adding("claude-new", _launch_list(), litellm_provider="anthropic")
+    merged: Final = _adding("claude-new", _launch_list(models=("claude-new",)), litellm_provider="anthropic")
+    assert _failures(head, base=LAUNCH_BASE, merged=merged) == ()
+
+
+def test_a_release_line_without_the_launch_list_accepts_new_models_but_deleting_the_list_fails() -> None:
+    without_list: Final = _adding("claude-new", "", litellm_provider="anthropic")
+    assert _failures(without_list, base=BASE) == ()
+    assert _failures(without_list, base=LAUNCH_BASE) == (
+        f"{guard.LAUNCH_MODELS_PATH} is missing; restore it, new models are launch tested from it",
+    )
+
+
+def test_main_reads_the_launch_list_from_git(tmp_path: Path) -> None:
+    subprocess.run(("git", "init", "-q", str(tmp_path)), check=True)
+    launch_file: Final = tmp_path / guard.LAUNCH_MODELS_PATH
+    launch_file.parent.mkdir(parents=True)
+    launch_file.write_text(_launch_list())
+    base: Final = _commit(tmp_path, BASE_MAP, "base")
+    added: Final = {**BASE_MAP, "claude-new": _entry(litellm_provider="anthropic")}
+    unlisted: Final = _commit(tmp_path, added, "add the model")
+    launch_file.write_text(_launch_list(models=("claude-new",)))
+    listed: Final = _git_commit(tmp_path, "list the model")
+    assert _run_guard(tmp_path, base, unlisted, "litellm_new_model").returncode == 1
+    assert _run_guard(tmp_path, base, listed, "litellm_new_model").returncode == 0
+
+
 def test_checked_in_pins_hold_in_the_checked_in_cost_map() -> None:
     cost_map = json.loads((ROOT / guard.COST_MAP_PATH).read_text())
     pins = (ROOT / guard.PINS_PATH).read_text()
@@ -408,9 +493,7 @@ def test_relocated_pins_cannot_be_changed_by_bots(pins_path: str) -> None:
 
 @pytest.mark.parametrize("cost_map_path", guard.COST_MAP_PATHS)
 @pytest.mark.parametrize("content", (_serialize(BASE_MAP) + "\n", "", "not json"))
-def test_main_reads_cost_maps_in_both_repository_layouts(
-    tmp_path: Path, cost_map_path: str, content: str
-) -> None:
+def test_main_reads_cost_maps_in_both_repository_layouts(tmp_path: Path, cost_map_path: str, content: str) -> None:
     subprocess.run(("git", "init", "-q", str(tmp_path)), check=True)
     base: Final = _commit(tmp_path, BASE_MAP, "base")
     destination: Final = tmp_path / cost_map_path
@@ -591,7 +674,9 @@ def test_main_tells_a_conflicting_pr_to_merge_the_base_branch_in(tmp_path: Path)
     head: Final = _commit(tmp_path, {**BASE_MAP, "openrouter/b": _entry(4e-06)}, "pr reprices b differently")
     result: Final = _run_guard(tmp_path, merge_base, head, "litellm_fix_pricing", target=target)
     assert result.returncode == 1, result.stdout + result.stderr
-    conflict_line: Final = "- the pull request does not merge cleanly into its base branch; merge the base branch in first"
+    conflict_line: Final = (
+        "- the pull request does not merge cleanly into its base branch; merge the base branch in first"
+    )
     assert conflict_line in result.stdout.splitlines()
 
 
@@ -609,8 +694,6 @@ def test_main_lets_only_a_human_opened_pr_change_the_pins(tmp_path: Path, author
     subprocess.run(("git", "init", "-q", str(tmp_path)), check=True)
     base: Final = _commit(tmp_path, BASE_MAP, "base", pins=PINS)
     head: Final = _commit(tmp_path, NO_VISION_MAP, "lower the flag and drop its pin", pins=NO_PINS)
-    result: Final = _run_guard(
-        tmp_path, base, head, "litellm_azure_ai_mai_image_2_5_pro", author_type=author_type
-    )
+    result: Final = _run_guard(tmp_path, base, head, "litellm_azure_ai_mai_image_2_5_pro", author_type=author_type)
     assert result.returncode == expected_code, result.stdout + result.stderr
     assert (f"- {BOT_AUTHOR_PIN_FAILURE}" in result.stdout.splitlines()) == (author_type == "Bot")
