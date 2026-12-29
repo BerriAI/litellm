@@ -190,7 +190,12 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
-from .code_execution_containers import IssuedContainer, container_for_deployment, containers_of_code_runs
+from .code_execution_containers import (
+    IssuedContainer,
+    container_for_deployment,
+    containers_of_code_runs,
+    offers_code_execution,
+)
 from .code_execution_steps import WrittenPiece, code_execution_blocks, turn_in_written_order
 from .compaction_items import (
     carries_only_compaction,
@@ -1674,6 +1679,25 @@ def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bo
     return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
+def _lets_code_call_a_tool(tool: object) -> bool:
+    callers: Final = as_object_list((as_str_mapping(tool) or {}).get("allowed_callers")) or ()
+    return any(isinstance(caller, str) and caller.startswith("code_execution_") for caller in callers)
+
+
+def replays_code_execution(builds_anthropic_request: bool, tools: object) -> bool:
+    """
+    Claude's code runs go back only to a target that runs them for this request:
+    one that builds an Anthropic request, offered a code execution tool, and with
+    no function tool its code may call, since Claude's programmatic tool calls
+    are not rebuilt yet. Any other request gets its thinking blocks alone.
+    """
+    return (
+        builds_anthropic_request
+        and offers_code_execution(tools)
+        and not any(map(_lets_code_call_a_tool, as_object_list(tools) or ()))
+    )
+
+
 def _replays_compaction_block(input: str | ResponseInputParam, context_management: object) -> bool:
     return requests_compaction(context_management) and holds_compaction_summary(input)
 
@@ -2215,7 +2239,7 @@ class LiteLLMCompletionResponsesConfig:
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
             keep_tool_references=builds_anthropic_request,
-            replay_code_execution=builds_anthropic_request,
+            replay_code_execution=replays_code_execution(builds_anthropic_request, request_tools),
             target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
@@ -2542,7 +2566,7 @@ class LiteLLMCompletionResponsesConfig:
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
             keep_tool_references=builds_anthropic_request,
-            replay_code_execution=builds_anthropic_request,
+            replay_code_execution=replays_code_execution(builds_anthropic_request, request_fields.get("tools")),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)

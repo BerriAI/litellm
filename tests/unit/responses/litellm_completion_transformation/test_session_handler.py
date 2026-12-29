@@ -4594,6 +4594,46 @@ def test_a_sync_resend_of_a_code_call_beside_a_client_call_shows_the_code_its_la
     ] == ["echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"]
 
 
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_offering_no_code_tool_sends_no_code_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_BEFORE_THINKING)
+    transport: Final = _scripted_transport(server, False)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}, first
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**_CODE_EXECUTION_REQUEST, "tools": [_CODE_EXECUTION_REQUEST["tools"][1]]},
+                **transport,
+            )
+        )
+
+    sent_blocks: Final = [
+        block.get("type")
+        for block in chain.from_iterable(
+            message["content"] if isinstance(message["content"], list) else ()
+            for message in server.request_bodies[1]["messages"]
+        )
+    ]
+    assert "server_tool_use" not in sent_blocks
+    assert "bash_code_execution_tool_result" not in sent_blocks
+
+
 def test_a_stored_claude_reply_that_ran_code_beside_a_remote_mcp_tool_goes_back_as_claude_wrote_it() -> None:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 

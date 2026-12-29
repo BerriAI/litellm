@@ -2322,7 +2322,9 @@ def test_a_code_step_litellm_cannot_rebuild_stays_out_and_the_rest_of_the_turn_g
     ]
 
 
-def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]]) -> Sequence[object]:
+def _bridged_reasoning_item(
+    model: str, written: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, object]] = ()
+) -> Sequence[object]:
     reasoning_item: Final = {
         "type": "reasoning",
         "id": "rs_code_execution",
@@ -2330,7 +2332,9 @@ def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]])
         "encrypted_content": json.dumps(list(written)),
     }
     return LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-        model=model, input=[_CALCULATION, reasoning_item, _FOLLOW_UP], responses_api_request={}
+        model=model,
+        input=[_CALCULATION, reasoning_item, _FOLLOW_UP],
+        responses_api_request={"tools": list(tools)} if tools else {},
     )["messages"]
 
 
@@ -2344,6 +2348,37 @@ def test_a_reasoning_item_with_code_execution_steps_replays_like_its_thinking_al
     )
 
     assert with_code_steps == _bridged_reasoning_item(model, (plan, check))
+
+
+_CODE_CALLED_TOOLS: Final = [
+    _CODE_EXECUTION_TOOLS[0],
+    {**_CODE_EXECUTION_TOOLS[1], "allowed_callers": ["code_execution_20250825"]},
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "tools"),
+    [
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-6",
+            (_CODE_EXECUTION_TOOLS[1],),
+            id="bedrock-invoke-no-code-tool",
+        ),
+        pytest.param("anthropic/claude-opus-5-6", (_CODE_EXECUTION_TOOLS[1],), id="anthropic-no-code-tool"),
+        pytest.param("anthropic/claude-opus-5-6", _CODE_CALLED_TOOLS, id="anthropic-programmatic-tool-calling"),
+    ],
+)
+def test_code_steps_go_back_only_to_a_request_whose_code_tool_runs_them(
+    model: str, tools: Sequence[Mapping[str, object]]
+) -> None:
+    plan: Final = _thinking("sig-plan", "Run it first.")
+    check: Final = _thinking("sig-check", "3379 looks right.")
+    ran: Final = (plan, _bash("calc", "echo 3379"), _bash_result("calc", "3379\n"), check)
+
+    assert _bridged_reasoning_item(model, ran, tools) == _bridged_reasoning_item(model, (plan, check), tools)
+    assert _bridged_reasoning_item("anthropic/claude-opus-5-6", ran, _CODE_EXECUTION_TOOLS) != (
+        _bridged_reasoning_item("anthropic/claude-opus-5-6", (plan, check), _CODE_EXECUTION_TOOLS)
+    )
 
 
 def test_blank_text_between_thinking_blocks_goes_back_without_a_placeholder() -> None:
