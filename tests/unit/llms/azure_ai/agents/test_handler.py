@@ -9,7 +9,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.exceptions import DeploymentCredentialAuthenticationError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -298,32 +297,3 @@ async def test_acompletion_stream_keeps_unicode_line_separators_inside_a_delta(r
     chunks: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) async for chunk in response]
 
     assert chunks == [(separated_text, None), (None, "stop")]
-
-
-
-@pytest.fixture
-def _no_ambient_azure_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    for env_var in ("AZURE_AI_API_KEY", "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_AD_TOKEN"):
-        monkeypatch.delenv(env_var, raising=False)
-    monkeypatch.setattr(litellm, "api_key", None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_ambient_azure_credentials")
-async def test_an_agent_with_no_credentials_fails_as_an_auth_error_before_calling_foundry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("AZURE_AI_API_KEY", "")
-    router: Final = _assistants_api("thread_new", "42")
-
-    with router, pytest.raises(DeploymentCredentialAuthenticationError) as raised:
-        await litellm.acompletion(
-            model=f"azure_ai/agents/{AGENT_ID}",
-            messages=[{"role": "user", "content": "What is 6 times 7?"}],
-            api_base=API_BASE,
-            stream=False,
-        )
-
-    assert raised.value.status_code == 401
-    assert "client_secret" in str(raised.value)
-    assert router.calls.call_count == 0

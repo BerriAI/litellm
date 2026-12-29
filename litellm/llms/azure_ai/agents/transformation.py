@@ -317,10 +317,9 @@ class AzureAIAgentsConfig(BaseConfig):
 
         See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
         """
-        from litellm.exceptions import DeploymentCredentialAuthenticationError
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
-        from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_CREDENTIAL_HELP, agent_own_azure_ad_token
+        from litellm.llms.azure_ai.common_utils import agent_own_azure_ad_token
         from litellm.types.router import GenericLiteLLMParams
 
         def entra_token() -> str | None:
@@ -330,14 +329,12 @@ class AzureAIAgentsConfig(BaseConfig):
 
         # A blank api_key is no key
         bearer: Final = api_key or entra_token()
-        if not bearer:
-            raise DeploymentCredentialAuthenticationError(
-                message=(
-                    "Azure Foundry Agents need an Entra ID token or `api_key`. "
-                    f"{AZURE_ENTRA_CREDENTIAL_HELP}, or the matching `AZURE_*` env vars"
-                ),
-                llm_provider="azure_ai",
-                model=model,
+        if bearer is None:
+            raise ValueError(
+                "api_key (Azure AD token) is required for Azure Foundry Agents. "
+                "Either pass api_key directly, or set AZURE_TENANT_ID, AZURE_CLIENT_ID, "
+                "and AZURE_CLIENT_SECRET environment variables for Service Principal auth. "
+                "Manual token: az account get-access-token --resource 'https://ai.azure.com'"
             )
         if acompletion:
             if stream:
