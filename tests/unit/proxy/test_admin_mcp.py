@@ -904,3 +904,57 @@ def test_direct_generated_write_respects_tool_policy(
     assert response.status_code == 200, response.text
     assert response.json()["result"]["isError"] is blocked
     assert management_app.state.created_aliases == ([] if blocked else ["primary"])
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_admin_mcp_dispatched_requests_ignore_rbac_roles(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator, Mapping, Sequence
+    from contextlib import asynccontextmanager
+
+    from litellm.proxy.management.roles.authorize import permissions_from_roles
+    from litellm.proxy.management.roles.permissions import Permission
+    from tests.unit.proxy.management.roles.role_switch import switch_roles
+
+    class _RoleDatabase:
+        @property
+        def writer_db(self) -> "_RoleDatabase":
+            return self
+
+        @asynccontextmanager
+        async def tx(self, **limits: object) -> AsyncIterator["_RoleDatabase"]:
+            yield self
+
+        async def execute_raw(self, _query: str) -> int:
+            return 0
+
+        async def query_raw(self, _query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+            return [{"role_id": "viewer", "permissions": [Permission.MCP_SERVER_READ.value], "user_id": user_ids[0]}]
+
+    switch_roles(monkeypatch, True)
+    monkeypatch.setattr(proxy_server, "prisma_client", _RoleDatabase())
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "check_roles")
+
+    caller: Final = UserAPIKeyAuth(user_id="admin-a", is_session_token=True)
+
+    @management_app.get("/check-roles", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def check_roles(request: Request) -> dict[str, list[str]]:
+        granted: Final = await permissions_from_roles(request, caller)
+        return {"permissions": sorted(permission.value for permission in granted)}
+
+    headers: Final = {"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"}
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        direct: Final = client.get("/check-roles", headers=headers)
+        assert direct.status_code == 200, direct.text
+        assert direct.json() == {"permissions": [Permission.MCP_SERVER_READ.value]}
+
+        via_mcp: Final = client.post(
+            "/admin/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check_roles"}},
+        )
+        assert via_mcp.status_code == 200, via_mcp.text
+        result: Final = via_mcp.json()["result"]
+        assert not result["isError"], result
+        assert json.loads(result["content"][0]["text"]) == {"permissions": []}

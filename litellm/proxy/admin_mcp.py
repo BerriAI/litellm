@@ -34,6 +34,7 @@ from litellm.proxy._types import (
     hash_token,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
 from litellm.proxy.route_metadata import RouteCategory, category_of
 
@@ -626,6 +627,7 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "scheme": request.url.scheme,
             "headers": headers,
             ADMISSION_LEASE_SCOPE_KEY: request.scope.get(ADMISSION_LEASE_SCOPE_KEY),
+            WITHOUT_ROLES_SCOPE_KEY: True,
             "state": dict(request.scope.get("state", {})),
         }
         await app(gateway_scope, receive, send)
