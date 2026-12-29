@@ -3131,21 +3131,34 @@ async def test_native_tool_call_drops_callback_response_headers_whose_name_is_no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returned", "sent"),
+    [
+        pytest.param(
+            ({"Retry-After": "20", "x-custom-header": "custom-value"}, {"retry-after": "60"}),
+            {"x-custom-header": "custom-value", "retry-after": "60"},
+            id="the later value is sent",
+        ),
+        pytest.param(
+            ({"Retry-After": "20", "x-custom-header": "custom-value"}, {"retry-after": "a\r\nb"}),
+            {"x-custom-header": "custom-value"},
+            id="a later value a client cannot receive drops the header",
+        ),
+        pytest.param(
+            ({"X-Key": "1", "X-\u212aey": "2"},),
+            {"X-Key": "1"},
+            id="a non-ASCII name does not replace the ASCII name it lowercases to",
+        ),
+    ],
+)
 async def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_name_two_callbacks_spell_in_different_case(
-    monkeypatch: pytest.MonkeyPatch,
+    returned: tuple[Mapping[object, object], ...], sent: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from mcp.types import CallToolRequestParams
 
     from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
 
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [
-            _ReturnsHeaders({"Retry-After": "20", "x-custom-header": "custom-value"}),
-            _ReturnsHeaders({"retry-after": "60"}),
-        ],
-    )
+    monkeypatch.setattr(litellm, "callbacks", [_ReturnsHeaders(headers) for headers in returned])
     holder: Final = MCPCallbackResponseHeaders()
 
     await operations._record_callback_response_headers(
@@ -3155,7 +3168,7 @@ async def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_nam
         ProxyLogging(user_api_key_cache=UserApiKeyCache()),
     )
 
-    assert dict(holder.headers()) == {"x-custom-header": "custom-value", "retry-after": "60"}
+    assert dict(holder.headers()) == sent
 
 
 def _scope_holding(holder: object) -> ServerRequestContext:

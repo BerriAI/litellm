@@ -4116,7 +4116,7 @@ def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Ma
     latest_per_name: Final = {
         name.lower(): (name, value)
         for name, value in returned
-        if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+        if isinstance(name, str) and name.isascii() and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
     }
     return sendable_headers(dict(latest_per_name.values()))
 
