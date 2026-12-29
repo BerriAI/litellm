@@ -278,7 +278,14 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
-from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
+from litellm.responses.mcp.parked_stream_dispatch import (
+    DISPATCH_RELEASE,
+    PARKED_DISPATCH,
+    DeferredStreamRelease,
+    ParkedSuccess,
+    in_flight_round_biller,
+    parked_success,
+)
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
@@ -722,6 +729,29 @@ async def _release_parked_dispatch(
                 "Deferred stream logging dropped: unexpected stored args shape %s",
                 tuple(type(arg).__name__ for arg in parked),
             )
+
+
+async def _dispatch_parked_success(logging_obj: LiteLLMLoggingObj, success: ParkedSuccess) -> None:
+    await success.dispatch(logging_obj)
+
+
+def _hold_stream_success_until_armed(logging_obj: LiteLLMLoggingObj) -> DeferredStreamRelease:
+    async def release_held(*parked: object) -> None:
+        await _release_parked_dispatch(parked, partial(_dispatch_parked_success, logging_obj))
+
+    setattr(logging_obj, DISPATCH_RELEASE, release_held)
+    return release_held
+
+
+def _release_stream_success_held_by(logging_obj: LiteLLMLoggingObj, hold: DeferredStreamRelease | None) -> None:
+    current_release: Final[object] = getattr(logging_obj, DISPATCH_RELEASE, None)
+    if hold is None or current_release is not hold:
+        return
+    parked: Final[tuple[object, ...] | None] = getattr(logging_obj, PARKED_DISPATCH, None)
+    setattr(logging_obj, DISPATCH_RELEASE, None)
+    setattr(logging_obj, PARKED_DISPATCH, None)
+    if parked is not None:
+        _ = spawn_logging_task(asyncio.get_running_loop(), hold(*parked), task_name="Held stream success logging")
 
 
 def _assembled_model_came_from_a_later_chunk(chunks: Sequence[object], assembled_model: object) -> bool:
@@ -4836,6 +4866,9 @@ class ProxyBaseLLMRequestProcessing:
         streams: Final = self._is_streaming_request(data=self.data, is_streaming_request=is_streaming_request)
         if not streams:
             logging_obj.defer_async_logging = True
+        held_stream_success: Final = (
+            _hold_stream_success_until_armed(logging_obj) if streams and _post_call_guardrails_active else None
+        )
 
         tasks: Final = []
         # Start the moderation check (during_call_hook) as early as possible
@@ -4892,6 +4925,9 @@ class ProxyBaseLLMRequestProcessing:
                     del llm_responses
             finally:
                 del llm_call_task
+        except BaseException:
+            _release_stream_success_held_by(logging_obj, held_stream_success)
+            raise
         finally:
             await _cancel_pending_gather_tasks(tasks)
             del tasks
@@ -4977,6 +5013,7 @@ class ProxyBaseLLMRequestProcessing:
                         user_api_key_dict=user_api_key_dict,
                         logging_obj=logging_obj,
                     )
+                _release_stream_success_held_by(logging_obj, held_stream_success)
 
                 if route_type == "allm_passthrough_route":
                     upstream_response_headers: Final = _response_headers_of(response)
@@ -5197,6 +5234,7 @@ class ProxyBaseLLMRequestProcessing:
             # it at stream end.  _exception_raised is function-scoped and
             # immune to outer exception context, avoiding false positives.
             if _exception_raised:
+                _release_stream_success_held_by(logging_obj, held_stream_success)
                 _deferred_fn: Final = getattr(logging_obj, "_on_deferred_stream_complete", None)
                 if _deferred_fn is not None:
                     logging_obj._on_deferred_stream_complete = None

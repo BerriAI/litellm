@@ -16,7 +16,7 @@ from integration._support import codex_vendor as cv
 from integration._support.client import JSON_OBJECT, Gateway, eventually, list_value, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import OwnedProxy, WorkerHealthcheck, graceful_stop_seconds, owned_proxy_process
-from integration._support.responses_stream import healthy_stream
+from integration._support.responses_stream import completed, created, frame, healthy_stream
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
@@ -53,6 +53,7 @@ _TEXTS: Final[Mapping[str, tuple[str, ...]]] = {
     "span-late": ("Hello there, ", f"{_SPAN} follows"),
     "buffered": ("The lamp is lit by", " the keeper."),
     "drop": ("Hello", " there"),
+    "no-deltas": ("Hello", " there"),
 }
 _BUFFERED_PAUSE_SECONDS: Final = 1.5
 _DROP_PAUSE_SECONDS: Final = 0.5
@@ -151,6 +152,12 @@ def _respond(request: Request) -> Reply:
     assert found is not None, request.body
     name: Final = found.group(1).decode()
     marker: Final = found.group(2).decode()
+    if request.target.endswith("/responses") and name == "no-deltas":
+        identity: Final = f"resp_{marker}"
+        return Reply(
+            content_type="text/event-stream",
+            chunks=(frame(created(identity)), frame(completed(identity, "".join(_TEXTS[name])))),
+        )
     if request.target.endswith("/responses"):
         return Reply(content_type="text/event-stream", chunks=healthy_stream(f"resp_{marker}", "".join(_TEXTS[name])))
     chunks: Final = _stream(f"chatcmpl-{marker}", _TEXTS[name])
@@ -452,15 +459,18 @@ def _spend(row: Mapping[str, object]) -> float:
     return float(str(row["spend"] or 0))
 
 
-def test_chatgpt_stream_blocked_at_its_finish_frame_charges_the_key_once(rig: Rig) -> None:
+@pytest.mark.parametrize(("reply", "status", "streamed"), [("clean", 200, "Hello there"), ("no-deltas", 400, "")])
+def test_chatgpt_stream_blocked_at_its_finish_frame_charges_the_key_once(
+    rig: Rig, reply: str, status: int, streamed: str
+) -> None:
     marker: Final = _marker()
     with rig.proxy.gateway.scenario() as scenario:
         key: Final = scenario.key()
         hashed_key: Final = sha256(key.encode()).hexdigest()
-        body: Final = {**_body("clean", marker, (_FINISH_FRAME,)), "model": _CHATGPT_MODEL}
+        body: Final = {**_body(reply, marker, (_FINISH_FRAME,)), "model": _CHATGPT_MODEL}
         response: Final = rig.proxy.gateway.request("POST", "/v1/chat/completions", body, key=key)
-        ended: Final = _ended_in_band(response, 200)
-        assert ended.content == "".join(_TEXTS["clean"]), response.text
+        ended: Final = _ended_in_band(response, status)
+        assert ended.content == streamed, response.text
         assert ended.error["message"] == _FINISH_BLOCK, ended.error
         rows, balance = eventually(
             lambda: (
