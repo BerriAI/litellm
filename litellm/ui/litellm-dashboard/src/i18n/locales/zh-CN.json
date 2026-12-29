@@ -21202,7 +21202,7 @@
       "pathRequired": "路径为必填项",
       "pathMustStartWithSlash": "路径必须以 '/' 开头，例如 /bria。",
       "targetRequired": "目标 URL 为必填项",
-      "invalidUrl": "请输入包含协议的有效 URL，例如 https://api.example.com。",
+      "invalidUrl": "请输入包含协议的有效 URL，例如 https://api.example.com",
       "timeoutInvalid": "请输入大于 0 的秒数，例如 60。",
       "costInvalid": "请输入非负数字，例如 0.002。"
     },

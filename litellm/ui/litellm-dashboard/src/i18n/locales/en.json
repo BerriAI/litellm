@@ -21620,7 +21620,7 @@
       "pathRequired": "Path is required",
       "pathMustStartWithSlash": "Path must start with '/', for example /bria.",
       "targetRequired": "Target URL is required",
-      "invalidUrl": "Enter a valid URL including the scheme, for example https://api.example.com.",
+      "invalidUrl": "Enter a valid URL including the scheme, for example https://api.example.com",
       "timeoutInvalid": "Enter a positive number of seconds, for example 60.",
       "costInvalid": "Enter a non-negative number, for example 0.002."
     },
