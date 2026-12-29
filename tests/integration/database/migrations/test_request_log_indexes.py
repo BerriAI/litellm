@@ -1903,6 +1903,41 @@ def test_a_partitioned_build_interrupted_between_partitions_over_its_cap_is_fini
 
 
 @requires_db
+def test_a_partition_added_before_the_operator_ran_the_logged_statements_is_built_by_the_next_index_build(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The spend log cleanup job can add a partition between the over-cap warning and the operator's run, so the
+    logged statements miss it and leave the parent invalid. The next index build reads only that partition."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            'CREATE TABLE "LiteLLM_SpendLogs_p2026_11" PARTITION OF "LiteLLM_SpendLogs" '
+            "FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')"
+        )
+        size_row: Final = conn.execute("SELECT pg_table_size('\"LiteLLM_SpendLogs_p2026_11\"')").fetchone()
+    assert size_row is not None and isinstance(size_row[0], int)
+    added_partition_bytes: Final = size_row[0]
+    _run_the_logged_statements(scratch_database, caplog.messages)
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is False
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert (
+            ensure_request_log_indexes(
+                scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=added_partition_bytes),)
+            )
+            is True
+        )
+
+    assert "Not building index" not in caplog.text
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is True
+    assert "LiteLLM_SpendLogs_p2026_11" in {table for table, _ in _attached_children(scratch_database, ERROR_INDEX)}
+
+
+@requires_db
 def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scratch_database: str) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(API_KEY_INDEX)))

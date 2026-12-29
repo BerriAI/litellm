@@ -342,13 +342,13 @@ def _too_large_to_build(
     existing: Final = _index_state(connection, schema, index.name)
     if existing is not None and existing.valid:
         return False
-    size: Final = _table_bytes(connection, schema, index.table)
+    size: Final = _bytes_left_to_read(connection, schema, index, parent_exists=partitioned and existing is not None)
     if size <= index.max_bytes:
         return False
     logger.warning(
-        "Not building index %s on %s: the table takes %s on disk, more than the %s it builds by itself. Build it "
-        "off-peak by running each of these statements on its own, for example with psql -f, and the next index build "
-        "finds it in place:\n%s",
+        "Not building index %s on %s: what it still has to read takes %s on disk, more than the %s it builds by "
+        "itself. Build it off-peak by running each of these statements on its own, for example with psql -f, and the "
+        "next index build finds it in place:\n%s",
         index.name,
         index.table,
         _gib(size),
@@ -359,6 +359,19 @@ def _too_large_to_build(
         ),
     )
     return True
+
+
+def _bytes_left_to_read(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex, parent_exists: bool
+) -> int:
+    """Once a partitioned table's parent index exists, only the partitions still missing their copy are left to
+    read, so a partition added after an operator's build is finished by the next run instead of logged again."""
+    if not parent_exists:
+        return _table_bytes(connection, schema, index.table)
+    return sum(
+        _table_bytes(connection, child.schema, child.name)
+        for child in _children_without_the_index(connection, schema, index.table, index.name)
+    )
 
 
 def _gib(size: int) -> str:
