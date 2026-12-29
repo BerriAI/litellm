@@ -5343,6 +5343,26 @@ async def test_an_admin_save_still_rewrites_config_yaml_that_no_longer_parses(
 
 
 @pytest.mark.asyncio
+async def test_an_admin_save_keeps_config_yaml_pass_throughs_when_another_worker_just_emptied_the_file(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    own_pass_throughs = [{"path": "/config-route/decide", "target": "https://config-route.example/decide"}]
+    Path(config_file).write_text(yaml.safe_dump({"general_settings": {"pass_through_endpoints": own_pass_throughs}}))
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    Path(config_file).write_text("")
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    written = yaml.safe_load(Path(config_file).read_text())
+    assert written["general_settings"]["pass_through_endpoints"] == own_pass_throughs
+
+
+@pytest.mark.asyncio
 async def test_a_worker_reading_config_yaml_during_an_admin_save_reads_the_whole_previous_file(
     worker_serving_a_saved_open_pass_through, monkeypatch
 ):

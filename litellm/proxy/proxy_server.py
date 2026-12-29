@@ -6368,18 +6368,11 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
-def _general_settings_of(config: object) -> Mapping[str, object]:
-    return as_str_mapping((as_str_mapping(config) or {}).get("general_settings")) or {}
-
-
-def _root_general_settings(config_file_path: str) -> Mapping[str, object] | None:
-    try:
-        with open(config_file_path) as config_file:
-            root: Final = as_str_mapping(yaml.safe_load(config_file))
-    except (OSError, yaml.YAMLError) as root_read_error:
-        verbose_proxy_logger.warning("Rewriting %s without reading it first: %s", config_file_path, root_read_error)
-        return None
-    return _general_settings_of(root)
+def _only_pass_through_endpoints(config: Mapping[str, object]) -> Mapping[str, object]:
+    general_settings: Final = as_str_mapping(config.get("general_settings")) or {}
+    return MappingProxyType(
+        {key: copy.deepcopy(value) for key, value in general_settings.items() if key == "pass_through_endpoints"}
+    )
 
 
 def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> None:
@@ -6393,6 +6386,8 @@ def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> N
 
 def _replaced_with(target: str, contents: str) -> bool:
     current: Final = os.stat(target) if os.path.exists(target) else None
+    if not hasattr(os, "listxattr"):
+        return False
     if current is not None and (current.st_nlink > 1 or not os.access(target, os.W_OK)):
         return False
     try:
@@ -6417,11 +6412,9 @@ def _replaced_with(target: str, contents: str) -> bool:
 
 
 def _match_file_metadata(path: str, original_path: str, original: os.stat_result) -> None:
-    if hasattr(os, "listxattr"):
-        for name in os.listxattr(original_path):
-            os.setxattr(path, name, os.getxattr(original_path, name))
-    if hasattr(os, "chown"):
-        os.chown(path, original.st_uid, original.st_gid)
+    for name in os.listxattr(original_path):
+        os.setxattr(path, name, os.getxattr(original_path, name))
+    os.chown(path, original.st_uid, original.st_gid)
     os.chmod(path, stat.S_IMODE(original.st_mode))
 
 
@@ -6678,6 +6671,7 @@ class ProxyConfig:
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_models_file_path: str | None = None
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
+        self._file_pass_through_endpoints: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
@@ -6749,6 +6743,7 @@ class ProxyConfig:
         )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
+        self._file_pass_through_endpoints = _only_pass_through_endpoints(config)
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
@@ -6911,28 +6906,10 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        file_general_settings: Final[Mapping[str, object] | None] = (
-            await self._config_file_general_settings(user_config_file_path)
-            if user_config_file_path is not None and os.path.isfile(user_config_file_path)
-            else {}
+        _write_config_file(
+            f"{user_config_file_path}",
+            _with_only_file_pass_through_endpoints(new_config, self._file_pass_through_endpoints),
         )
-        written_config: Final = (
-            new_config
-            if file_general_settings is None
-            else _with_only_file_pass_through_endpoints(new_config, file_general_settings)
-        )
-        _write_config_file(f"{user_config_file_path}", written_config)
-
-    async def _config_file_general_settings(self, config_file_path: str) -> Mapping[str, object] | None:
-        try:
-            return _general_settings_of(await self.read_config_file(config_file_path))
-        except Exception as merged_read_error:  # noqa: BLE001  # _load_yaml_file raises a bare Exception for any unreadable file
-            verbose_proxy_logger.warning(
-                "Rewriting %s with only its own pass_through_endpoints, since its includes cannot be read: %s",
-                config_file_path,
-                merged_read_error,
-            )
-        return _root_general_settings(config_file_path)
 
     async def _save_changed_config_section(
         self,
