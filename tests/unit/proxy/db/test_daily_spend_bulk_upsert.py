@@ -158,7 +158,8 @@ def test_request_id_is_preserved_when_a_later_batch_carries_none():
     assert None in params
 
 
-SAVINGS_ADJUSTMENT = {"api_requests": 0, "spend": 0.0, "autorouter_savings_spend": 0.5}
+NO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "api_requests": 0, "spend": 0.0}
+SAVINGS_ADJUSTMENT = {**NO_USAGE, "autorouter_savings_spend": 0.5}
 
 
 @pytest.mark.parametrize(
@@ -169,8 +170,10 @@ SAVINGS_ADJUSTMENT = {"api_requests": 0, "spend": 0.0, "autorouter_savings_spend
         (({"user_id": "alice"}, {"user_id": ""}), ""),
         (({"user_id": ""}, {"user_id": ""}), ""),
         (({"user_id": "alice"}, {}), ""),
-        (({"user_id": "alice"}, {"api_requests": 0}), ""),
-        (({"user_id": "alice"}, {"spend": 0.0}), ""),
+        (({"user_id": "alice"}, {**NO_USAGE, "prompt_tokens": 5}), ""),
+        (({"user_id": "alice"}, {**NO_USAGE, "completion_tokens": 5}), ""),
+        (({"user_id": "alice"}, {**NO_USAGE, "api_requests": 5}), ""),
+        (({"user_id": "alice"}, {**NO_USAGE, "spend": 0.25}), ""),
         (({"user_id": "alice"}, SAVINGS_ADJUSTMENT), "alice"),
         ((SAVINGS_ADJUSTMENT, SAVINGS_ADJUSTMENT), None),
     ],
