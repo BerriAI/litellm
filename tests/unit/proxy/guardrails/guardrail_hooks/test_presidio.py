@@ -8202,7 +8202,7 @@ class _DroppingPresidioTransport(asyncio.Transport):
             return
         self._received = b""
         path: Final = request_line.split(" ")[1]
-        if self._answered and path not in self._dropped:
+        if self._drops(path):
             self._dropped.append(path)
             self._closing = True
             lost: Final = ConnectionResetError("Connection reset by peer") if self._resets else None
@@ -8219,6 +8219,9 @@ class _DroppingPresidioTransport(asyncio.Transport):
             + f"Content-Length: {len(reply)}\r\n\r\n".encode()
             + reply,
         )
+
+    def _drops(self, path: str) -> bool:
+        return self._answered and path not in self._dropped
 
     def is_closing(self) -> bool:
         return self._closing
@@ -8247,6 +8250,32 @@ class _DroppingPresidioTransport(asyncio.Transport):
         return None
 
 
+class _IdleExpiredPresidioTransport(_DroppingPresidioTransport):
+    """Once ``expired`` is set, every connection that already answered drops each request that reaches it, like a
+    Presidio that closed all its idle keep-alive connections at once."""
+
+    def __init__(self, protocol: ResponseHandler, dropped: list[str], expired: asyncio.Event) -> None:
+        super().__init__(protocol, dropped, resets=False)
+        self._expired: Final = expired
+
+    def _drops(self, path: str) -> bool:  # pyright: ignore[reportImplicitOverride]  # test double hook
+        return self._answered and self._expired.is_set()
+
+
+class _IdleExpiredPresidioConnector(aiohttp.BaseConnector):
+    def __init__(self, dropped: list[str], expired: asyncio.Event) -> None:
+        super().__init__()
+        self._dropped: Final = dropped
+        self._expired: Final = expired
+
+    async def _create_connection(  # pyright: ignore[reportImplicitOverride]  # aiohttp's connector extension point
+        self, req: aiohttp.ClientRequest, traces: Sequence[object], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        protocol: Final = ResponseHandler(asyncio.get_running_loop())
+        protocol.connection_made(_IdleExpiredPresidioTransport(protocol, self._dropped, self._expired))
+        return protocol
+
+
 class _DroppingPresidioConnector(aiohttp.BaseConnector):
     def __init__(self, dropped: list[str], resets: bool) -> None:
         super().__init__()
@@ -8271,6 +8300,7 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
         presidio_analyzer_api_base="http://presidio.test/",
         presidio_anonymizer_api_base="http://presidio.test/",
         pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        new_connection_session=lambda: aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets)),
     )
     guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets))
 
@@ -8289,4 +8319,39 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
         await guardrail._close_http_session()
 
     assert scanned == ("first <PHONE_NUMBER>", "second <PHONE_NUMBER>")
-    assert sorted(dropped) == ["/analyze", "/anonymize"], "both calls should have gone out on a dropped connection"
+    assert dropped == ["/anonymize"], "the first scan's anonymize call should have gone out on a dropped connection"
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_scan_is_sent_again_on_a_new_connection_when_every_pooled_one_has_expired(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    dropped: Final[list[str]] = []
+    expired: Final = asyncio.Event()
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://presidio.test/",
+        presidio_anonymizer_api_base="http://presidio.test/",
+        pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        new_connection_session=lambda: aiohttp.ClientSession(connector=_DroppingPresidioConnector([], resets=False)),
+    )
+    guardrail._http_session = aiohttp.ClientSession(connector=_IdleExpiredPresidioConnector(dropped, expired))
+
+    async def masked(text: str) -> str:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data={"messages": [{"role": "user", "content": text}]},
+            call_type="completion",
+        )
+        return result["messages"][0]["content"]
+
+    try:
+        burst: Final = await asyncio.gather(*(masked(f"burst {index} {_PHONE}") for index in range(4)))
+        expired.set()
+        after_idle: Final = await masked(f"after idle {_PHONE}")
+    finally:
+        await guardrail._close_http_session()
+
+    assert burst == [f"burst {index} <PHONE_NUMBER>" for index in range(4)]
+    assert after_idle == "after idle <PHONE_NUMBER>"
+    assert dropped == ["/analyze", "/anonymize"], "both calls should have reached Presidio first on an expired connection"

@@ -12,6 +12,7 @@ import asyncio
 import copy
 import json
 import re
+import ssl
 import sys
 import threading
 from bisect import bisect_left, bisect_right
@@ -21,7 +22,6 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -32,7 +32,7 @@ from datetime import datetime
 from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
 import aiohttp
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -46,6 +46,7 @@ from litellm.constants import (
     PRESIDIO_ANALYZE_CHUNK_CONCURRENCY,
     PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
 )
+from litellm.litellm_core_utils.asyncify import gathered_in_order
 from litellm.litellm_core_utils.core_helpers import (
     attribute_items,
     attribute_or_none,
@@ -80,6 +81,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     with_speech_style,
 )
+from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
 from litellm.proxy.guardrails.anthropic_sse import (
@@ -151,7 +153,6 @@ def _write_attribute(target: object, name: str, value: object) -> None:
 
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
 _NumberedScanTails: TypeAlias = dict[tuple[asyncio.AbstractEventLoop, int], asyncio.Future[None]]
-_ScanT = TypeVar("_ScanT")
 
 
 def _json_escaped_len(text: str) -> int:
@@ -558,28 +559,6 @@ def _detections_in_parts(
 _Detections: TypeAlias = Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
 
 
-def _error_retrieved(scan: asyncio.Future[_ScanT]) -> None:
-    if not scan.cancelled():
-        scan.exception()
-
-
-async def _scanned_together(scans: Iterable[Awaitable[_ScanT]]) -> tuple[_ScanT, ...]:
-    """Every scan's result in the order given, all running at once.
-
-    Raises the error of the earliest failed scan as soon as the scans before it have finished.
-    """
-    running: Final = tuple(map(asyncio.ensure_future, scans))
-    try:
-        return tuple([await scan for scan in running])
-    except asyncio.CancelledError:
-        for scan in running:
-            scan.cancel()
-        raise
-    finally:
-        for scan in running:
-            scan.add_done_callback(_error_retrieved)
-
-
 _ACCEPT_JSON: Final = MappingProxyType({"Accept": "application/json"})
 
 
@@ -595,18 +574,39 @@ async def _pooled_response(
         return None
 
 
+def _new_connection_session() -> aiohttp.ClientSession:
+    """A session that opens a new connection for every request and closes it afterwards."""
+    ssl_config: Final = get_ssl_configuration()
+    return aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(
+            force_close=True, ssl=ssl_config if isinstance(ssl_config, (bool, ssl.SSLContext)) else True
+        )
+    )
+
+
 @asynccontextmanager
 async def _posted_to_presidio(
-    session: aiohttp.ClientSession, url: str, payload: Mapping[str, object], timeout: aiohttp.ClientTimeout
+    session: aiohttp.ClientSession,
+    url: str,
+    payload: Mapping[str, object],
+    timeout: aiohttp.ClientTimeout,
+    new_connection_session: Callable[[], aiohttp.ClientSession],
 ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
-    """The response to the POST, sent once more when Presidio drops the pooled connection it went out on."""
+    """The response to the POST, sent once more on a new connection when Presidio drops the pooled one it went out on.
 
-    def post() -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
-        return session.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
+    Every connection pooled after a burst has idled as long as the dropped one, so the retry never reuses one.
+    """
+
+    def post(through: aiohttp.ClientSession) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+        return through.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
 
     async with AsyncExitStack() as stack:
-        pooled: Final = await _pooled_response(stack, post())
-        yield pooled if pooled is not None else await stack.enter_async_context(post())
+        pooled: Final = await _pooled_response(stack, post(session))
+        if pooled is not None:
+            yield pooled
+            return
+        fresh: Final = await stack.enter_async_context(new_connection_session())
+        yield await stack.enter_async_context(post(fresh))
 
 
 async def _with_cut_keys_detected(
@@ -621,7 +621,7 @@ async def _with_cut_keys_detected(
     keys: Final = _cut_keys(parts, analyze_results)
     if not keys:
         return analyze_results
-    found: Final = zip(keys, await _scanned_together(map(detect, keys)), strict=True)
+    found: Final = zip(keys, await gathered_in_order(map(detect, keys)), strict=True)
     in_keys: Final = MappingProxyType({key: results for key, results in found if not isinstance(results, dict)})
     return [*analyze_results, *_detections_in_keys(parts, in_keys)]
 
@@ -793,6 +793,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
         _callback_role: Literal["scan", "restore"] | None = None,
+        new_connection_session: Callable[[], aiohttp.ClientSession] = _new_connection_session,
         **kwargs,
     ):
         if logging_only is True:
@@ -809,6 +810,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self._callback_role = _callback_role
+        self._new_connection_session: Final = new_connection_session
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
@@ -1090,6 +1092,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         if isinstance(self.timeout, (int, float))
                         else aiohttp.client.DEFAULT_TIMEOUT
                     ),
+                    self._new_connection_session,
                 ) as response:
                     # Validate HTTP status
                     if response.status >= 400:
@@ -1378,6 +1381,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     if isinstance(self.timeout, (int, float))
                     else aiohttp.client.DEFAULT_TIMEOUT
                 ),
+                self._new_connection_session,
             ) as response:
                 if response.status >= 400:
                     error_body = await response.text()
@@ -1688,7 +1692,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         yield (msg_idx, content_idx, "style"), style
 
         slots_and_texts: Final = tuple(indexed_texts())
-        responses: Final = await _scanned_together(
+        responses: Final = await gathered_in_order(
             self.check_pii(
                 text=text,
                 output_parse_pii=output_parse_pii,
