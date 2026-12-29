@@ -137,6 +137,7 @@ def _tag_budget_check(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
             valid_token=user_api_key_dict,
+            alert_soft_budget=False,
         )
 
     return check

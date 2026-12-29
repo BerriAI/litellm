@@ -63,6 +63,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -4257,3 +4258,49 @@ async def test_the_executed_batch_runners_tag_budget_check_refuses_a_tag_over_it
     with pytest.raises(litellm.BudgetExceededError) as refusal:
         await check(tags, UserAPIKeyAuth(token="test-token"), "batch-model", "/v1/chat/completions")
     assert refusal.value.entity_id == "paid-tag"
+
+
+@pytest.mark.asyncio
+async def test_a_tag_past_its_soft_budget_alerts_on_a_direct_call_but_not_once_per_batch_row(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rust_auth_stores.tag.seed(
+        "soft-tag",
+        LiteLLM_TagTable(
+            tag_name="soft-tag", spend=1.5, models=[], litellm_budget_table=LiteLLM_BudgetTable(soft_budget=1.0)
+        ),
+    )
+
+    async def current_spend(counter_key: str, fallback_spend: float, max_budget: float | None = None, **_: object) -> float:
+        return fallback_spend
+
+    monkeypatch.setattr(proxy_server, "get_current_spend", current_spend)
+    alerts: Final = MagicMock(spec=ProxyLogging)
+    alerts.budget_alerts = AsyncMock()
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-model",
+                "litellm_params": {
+                    "model": "hosted_vllm/batch-model",
+                    "api_base": "http://vllm.invalid/v1",
+                    "input_cost_per_token": 1e-05,
+                    "output_cost_per_token": 1e-05,
+                },
+            }
+        ]
+    )
+    caller: Final = UserAPIKeyAuth(token="test-token")
+
+    await tag_max_budget_check_for_tags(
+        tags=("soft-tag",),
+        prisma_client=MagicMock(),
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=alerts,
+        valid_token=caller,
+    )
+    row_check: Final = endpoints._tag_budget_check(MagicMock(), UserApiKeyCache(), alerts, router)
+    for _ in range(3):
+        await row_check(("soft-tag",), caller, "batch-model", "/v1/chat/completions")
+
+    assert [call.kwargs["user_info"].tag for call in alerts.budget_alerts.call_args_list] == ["soft-tag"]

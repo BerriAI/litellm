@@ -1597,6 +1597,15 @@ async def test_rows_that_set_their_own_tags_still_pick_deployments_by_those_tags
     assert {response["body"]["choices"][0]["message"]["content"] for response in responses.values()} == {"cpu"}
 
 
+async def test_a_row_whose_own_tags_match_no_deployment_fails_with_the_401_a_direct_call_gets() -> None:
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "gpu", ["gpu"])], enable_tag_filtering=True)
+
+    responses: Final = await run_rows_through(router, {"tags": ["tpu"]}, [], rows=1)
+
+    assert [response["status_code"] for response in responses.values()] == [401]
+    assert "tags configuration" in str(responses)
+
+
 TEAM_A: Final = UserAPIKeyAuth(api_key="team-a-token", user_id="user-a", team_id="team-a")
 TEAM_A_SECOND_KEY: Final = UserAPIKeyAuth(api_key="team-a-token-2", user_id="user-a2", team_id="team-a")
 TEAM_B: Final = UserAPIKeyAuth(api_key="team-b-token", user_id="user-b", team_id="team-b")
