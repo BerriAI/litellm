@@ -43,8 +43,12 @@ from tests.unit.test_router.core.streaming_helpers import request_logging
 
 
 @pytest.fixture(autouse=True)
-def _callback_registry_is_imported_before_any_first_output_deadline_starts() -> None:
-    _ = importlib.import_module("litellm.litellm_core_utils.custom_logger_registry")
+def _logging_modules_are_imported_before_any_first_output_deadline_starts() -> None:
+    for module in (
+        "litellm.litellm_core_utils.custom_logger_registry",
+        "litellm.integrations.shadow_eval_logger",
+    ):
+        _ = importlib.import_module(module)
 
 
 class _AttemptLog(CustomLogger):
