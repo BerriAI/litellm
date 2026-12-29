@@ -141,9 +141,7 @@ impl TierBand {
         }
         match side {
             TextSide::Input => false,
-            TextSide::Output => {
-                flat.tier.is_none() || flat.meter == Meter::Output(OutputUnit::ReasoningToken)
-            }
+            TextSide::Output => flat.tier.is_none() || flat.meter == REASONING,
         }
     }
 }
@@ -250,14 +248,15 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
         }
         Tiers::WholeCall => {
             let (rates, registered_text_output_from) = tier_prices(wire, &mut problems);
-            let lenders: Vec<Sourced> = rates
-                .iter()
-                .cloned()
-                .chain(flat_prices(flat).filter(is_standard_band_price))
+            let tiered = with_tier_fallbacks(rates);
+            let copies: Vec<Sourced> = flat_prices(flat)
+                .filter(|copy| {
+                    copy.price.channel == Channel::Online && copy.price.when.band != Band::Base
+                })
                 .collect();
-            let fills = tier_fallbacks(&lenders);
+            let fills = flat_band_fallbacks(&tiered, &copies);
             (
-                rates.into_iter().chain(fills).collect(),
+                tiered.into_iter().chain(fills).collect(),
                 registered_text_output_from,
             )
         }
@@ -282,23 +281,12 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
 /// missing reasoning rate with that tier's output rate, before any off-peak swap
-fn with_tier_fallbacks(tiered: Vec<Sourced>) -> Vec<Sourced> {
-    let filled = tier_fallbacks(&tiered);
-    tiered.into_iter().chain(filled).collect()
-}
+const TEXT_OUTPUT: Meter = Meter::Output(OutputUnit::Token(TokenKind::Text));
+const REASONING: Meter = Meter::Output(OutputUnit::ReasoningToken);
 
-/// A flat price `billed_prices` copied into a tier's band lends its rate like a tier price, so
-/// that band's cache and reasoning never borrow a lower band's rate
-fn is_standard_band_price(sourced: &Sourced) -> bool {
-    sourced.price.channel == Channel::Online
-        && sourced.price.when.tier == ServiceTier::Standard
-        && sourced.price.when.band != Band::Base
-}
-
-/// The cache and reasoning rates a band leaves unpriced, borrowed from its input and output rates
-fn tier_fallbacks(priced: &[Sourced]) -> Vec<Sourced> {
-    const TEXT_OUTPUT: Meter = Meter::Output(OutputUnit::Token(TokenKind::Text));
-    const FROM_INPUT: [Meter; 2] = [
+/// The cache and reasoning meters a band bills at its input and output rate when it prices none
+fn lent_by(meter: &Meter) -> &'static [Meter] {
+    const BY_INPUT: [Meter; 2] = [
         Meter::CacheRead {
             kind: TokenKind::Text,
             mode: CacheReadMode::Implicit,
@@ -308,32 +296,69 @@ fn tier_fallbacks(priced: &[Sourced]) -> Vec<Sourced> {
             ttl: CacheTtl::Default,
         },
     ];
-    const FROM_OUTPUT: [Meter; 1] = [Meter::Output(OutputUnit::ReasoningToken)];
-    priced
+    const BY_OUTPUT: [Meter; 1] = [REASONING];
+    if *meter == TEXT_INPUT {
+        &BY_INPUT
+    } else if *meter == TEXT_OUTPUT {
+        &BY_OUTPUT
+    } else {
+        &[]
+    }
+}
+
+fn with_tier_fallbacks(tiered: Vec<Sourced>) -> Vec<Sourced> {
+    let filled: Vec<Sourced> = tiered
         .iter()
         .flat_map(|lender| {
-            let borrowers: &[Meter] = if lender.price.meter == TEXT_INPUT {
-                &FROM_INPUT
-            } else if lender.price.meter == TEXT_OUTPUT {
-                &FROM_OUTPUT
-            } else {
-                &[]
-            };
-            borrowers
+            lent_by(&lender.price.meter)
                 .iter()
-                .filter(|meter| {
-                    !priced.iter().any(|other| {
-                        other.price.meter == **meter && other.price.when == lender.price.when
-                    })
-                })
-                .map(|meter| Sourced {
-                    price: Price::online(meter.clone(), lender.price.when),
-                    rate: lender.rate,
-                    source: lender.source.clone(),
-                    path: lender.path.clone(),
-                })
+                .map(move |meter| (lender, meter))
         })
+        .filter(|(lender, meter)| !is_priced(&tiered, meter, lender.price.when))
+        .map(|(lender, meter)| lend(lender, meter))
+        .collect();
+    tiered.into_iter().chain(filled).collect()
+}
+
+/// A flat price `billed_prices` copied into a tier's band lends that band its cache and reasoning
+/// rates in its own service tier, as the flat row's quote falls back, so the band never borrows
+/// them from the tier below. A standard cache price in the band serves every service tier, while
+/// a service tier's own output rate wins over the standard reasoning rate
+fn flat_band_fallbacks(tiered: &[Sourced], copies: &[Sourced]) -> Vec<Sourced> {
+    copies
+        .iter()
+        .flat_map(|lender| {
+            lent_by(&lender.price.meter)
+                .iter()
+                .map(move |meter| (lender, meter))
+        })
+        .filter(|(lender, meter)| {
+            let when = lender.price.when;
+            let standard = When {
+                tier: ServiceTier::Standard,
+                ..when
+            };
+            !is_priced(tiered.iter().chain(copies), meter, when)
+                && (**meter == REASONING
+                    || !is_priced(tiered.iter().chain(copies), meter, standard))
+        })
+        .map(|(lender, meter)| lend(lender, meter))
         .collect()
+}
+
+fn is_priced<'a>(priced: impl IntoIterator<Item = &'a Sourced>, meter: &Meter, when: When) -> bool {
+    priced
+        .into_iter()
+        .any(|other| other.price.meter == *meter && other.price.when == when)
+}
+
+fn lend(lender: &Sourced, meter: &Meter) -> Sourced {
+    Sourced {
+        price: Price::online(meter.clone(), lender.price.when),
+        rate: lender.rate,
+        source: lender.source.clone(),
+        path: lender.path.clone(),
+    }
 }
 
 fn billing(wire: &EntryWire, rates: &BTreeMap<Price, UnitPrice>) -> Billing {
@@ -468,7 +493,6 @@ impl TryFrom<EntryWire> for Model {
     }
 }
 
-#[derive(Clone)]
 struct Sourced {
     price: Price,
     rate: UnitPrice,
@@ -1266,6 +1290,42 @@ mod tests {
                 (CACHE_READ, Standard, Band::Base, 2e-7),
                 (CACHE_READ, Standard, second, 1e-7),
                 (CACHE_WRITE, Standard, second, 8e-7),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_band_reading_flat_prices_lends_each_service_tier_its_own_cache_and_reasoning_rate() {
+        use ServiceTier::{Priority, Standard};
+        let second = Band::over_prompt_tokens(200_000);
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "input_cost_per_token_priority": 1.6e-6,
+                "output_cost_per_token": 3.2e-6,
+                "output_cost_per_token_priority": 6.4e-6,
+                "tiered_pricing": [
+                    {"range": [0, 200000], "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                    {"range": [200000, 1000000], "input_cost_per_token_priority": 3e-6}
+                ]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 1e-6),
+                (TEXT_INPUT, Standard, second, 8e-7),
+                (TEXT_INPUT, Priority, second, 1.6e-6),
+                (TEXT_OUTPUT, Standard, Band::Base, 2e-6),
+                (TEXT_OUTPUT, Standard, second, 3.2e-6),
+                (TEXT_OUTPUT, Priority, second, 6.4e-6),
+                (REASONING, Standard, Band::Base, 2e-6),
+                (REASONING, Standard, second, 3.2e-6),
+                (REASONING, Priority, second, 6.4e-6),
+                (CACHE_READ, Standard, Band::Base, 1e-6),
+                (CACHE_READ, Standard, second, 8e-7),
+                (CACHE_READ, Priority, second, 1.6e-6),
+                (CACHE_WRITE, Standard, Band::Base, 1e-6),
+                (CACHE_WRITE, Standard, second, 8e-7),
+                (CACHE_WRITE, Priority, second, 1.6e-6),
             ]
         );
     }
