@@ -1141,6 +1141,30 @@ class TestStreamingTransform:
         assert "".join(_delta_text(item) for item in out).endswith("WORLD")
 
     @pytest.mark.asyncio
+    async def test_incremental_diff_chunks_name_the_deployment_of_the_provider_chunk_they_replace(self) -> None:
+        chunks: Final = [
+            _stream_chunk("hello "),
+            _tool_call_chunk(0, call_id="call_1", name="get_weather", arguments="{}"),
+            _stream_chunk("world"),
+            _stream_chunk("", finish_reason="stop"),
+        ]
+        for number, chunk in enumerate(chunks):
+            set_hidden_params(chunk, {"model_id": f"deployment-{number}"})
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        served: Final = [
+            (_delta_text(item), _streamed_tool_call_arguments([item]), (get_hidden_params(item) or {}).get("model_id"))
+            for item in out
+        ]
+        assert served == [
+            ("HELLO ", "", "deployment-0"),
+            ("", "{}", "deployment-1"),
+            ("WORLD", "", "deployment-2"),
+            ("", "", "deployment-3"),
+        ]
+
+    @pytest.mark.asyncio
     async def test_incremental_diff_holdback_boundary(self):
         """Holdback=5 on the first sample withholds the trailing chars until the
         next round; the final concatenation matches with no loss or duplication."""
