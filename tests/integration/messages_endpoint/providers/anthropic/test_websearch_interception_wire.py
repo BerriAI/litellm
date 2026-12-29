@@ -11,6 +11,10 @@ from integration._support.wire import Reply, Request, wire_server
 BEDROCK_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 INVOKE_TARGET: Final = f"/model/{BEDROCK_MODEL}/invoke"
 SEARCH_TARGET: Final = "/tavily/search"
+CAPPED_SEARCH_RESULT: Final = (
+    "Search failed: this turn has used its maximum number of web searches (max_uses_exceeded). "
+    "Web search is no longer available in this turn, so answer now using only the search results above."
+)
 SEARCH_RESULT: Final = {
     "title": "Synthetic result",
     "url": "https://example.test/result",
@@ -60,7 +64,6 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
             return Reply(body=json.dumps({"query": "query-0", "results": [SEARCH_RESULT]}).encode())
         assert request.target == INVOKE_TARGET
         assert request.headers["authorization"] == "Bearer synthetic-bedrock-token"
-        assert [tool["name"] for tool in body["tools"]] == ["litellm_web_search"], body["tools"]
         assert "stream" not in body, body
         depth: Final = sum(
             1
@@ -69,7 +72,7 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
             for block in message["content"]
             if block["type"] == "tool_result"
         )
-        if depth == 1:
+        if depth >= 1:
             assert body["messages"][2]["content"] == [
                 {
                     "type": "tool_result",
@@ -77,6 +80,46 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                     "content": "Title: Synthetic result\nURL: https://example.test/result\nSnippet: the snippet text",
                 }
             ], body["messages"]
+        if depth == 2:
+            assert sorted(body) == ["anthropic_version", "max_tokens", "messages"], body
+            assert body["messages"][3:] == [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "litellm_web_search",
+                            "input": {"query": "query-1"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": CAPPED_SEARCH_RESULT,
+                        }
+                    ],
+                },
+            ], body["messages"]
+            return Reply(
+                body=json.dumps(
+                    {
+                        "id": "msg_2",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": BEDROCK_MODEL,
+                        "content": [{"type": "text", "text": "answer from the first search"}],
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 4},
+                    }
+                ).encode()
+            )
+        assert [tool["name"] for tool in body["tools"]] == ["litellm_web_search"], body["tools"]
         return Reply(
             body=json.dumps(
                 {
@@ -185,13 +228,13 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
                     for name, event in events
                     if name == "content_block_delta" and event["delta"]["type"] == "text_delta"
                 )
-                == "turn-1"
+                == "answer from the first search"
             ), response.text
             assert [event["delta"]["stop_reason"] for name, event in events if name == "message_delta"] == [
                 "end_turn"
             ], response.text
             assert "litellm_web_search" not in response.text, response.text
-            assert [request.target for request in wire.drain()] == [INVOKE_TARGET, SEARCH_TARGET, INVOKE_TARGET]
+            assert [request.target for request in wire.drain()] == [INVOKE_TARGET, SEARCH_TARGET, INVOKE_TARGET, INVOKE_TARGET]
 
 
 import threading
