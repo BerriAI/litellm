@@ -771,6 +771,35 @@ def _left_out_exchange_costs(
     return dropped, 0
 
 
+def _whole_search_result_tokens(
+    model: str,
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    kept_indices: AbstractSet[int],
+    stubbed_tool_results: Mapping[int, _SentMessage],
+) -> int:
+    """Tokens of the left-out search results that are sent whole to keep their source links. Ranking cannot save
+    them, so the caller adds them to the target and the user's own messages keep their room."""
+    left_out_results: Final = (
+        stubbed_tool_results[max(span)][0]
+        for span in tool_exchange_spans
+        if not span & kept_indices and max(span) in stubbed_tool_results
+    )
+    texts: Final = chain.from_iterable(_whole_search_result_texts(result.get("content")) for result in left_out_results)
+    return sum(token_counter(model=model, text=text) for text in texts)
+
+
+def _whole_search_result_texts(content: object) -> tuple[str, ...]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return ()
+    return tuple(
+        _readable_text(block.get("content")) or _content_to_text(block.get("content"))
+        for block in blocks
+        if block.get("type") == "tool_result" and _has_search_result(block.get("content"))
+    )
+
+
 def _message_as_sent(
     message: Mapping[str, object],
     index: int,
@@ -1022,6 +1051,9 @@ def compress(
         else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
+    ranking_target: Final = compression_target + _whole_search_result_tokens(
+        model, tool_exchange_spans, kept_indices, stubbed_tool_results
+    )
     crowded_out_opening: Final = (
         None
         if drops_left_out_tool_exchanges or any(0 in span for span in tool_exchange_spans)
@@ -1029,7 +1061,7 @@ def compress(
             original_messages,
             normalized_messages,
             model,
-            compression_target,
+            ranking_target,
             kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
             kept_indices=kept_indices,
         )
@@ -1041,7 +1073,7 @@ def compress(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
         combined_scores=combined_scores,
-        compression_target=compression_target + opening_tokens,
+        compression_target=ranking_target + opening_tokens,
         model=model,
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,

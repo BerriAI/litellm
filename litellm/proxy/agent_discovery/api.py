@@ -9,20 +9,22 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
-from starlette.routing import Match
 from starlette.types import Scope
+from typing_extensions import override
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
 from .contracts import DiscoverySource
 from .database import Store
+from .flag import resource_discovery_enabled
 from .health import DiscoverySourceHealth, DiscoveryStatus, health
 from .inventory import DiscoveryInventory, inventory
 from .records import Conflict, DiscoverySwitch, Unavailable, Unconfigured
 from .sources import DiscoverySourceEdit, create, edit, stop, sync
+from .targets import model_deployments
 
 _REFUSALS: Final[Mapping[str, tuple[int, str]]] = MappingProxyType(
     {
@@ -53,14 +55,13 @@ def _running_store(scope: Scope) -> Store | None:
     return store if isinstance(store, Store) else None
 
 
-class DiscoveryRoute(APIRoute):
+class DiscoveryRoute(SwitchedRoute):
     """A route that does not exist while discovery is off, and that answers every refusal with a code."""
 
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        match, child = super().matches(scope)
-        if match is not Match.NONE and _running_store(scope) is None:
-            return Match.NONE, {}
-        return match, child
+    @property
+    @override
+    def switched_off(self) -> bool:
+        return not resource_discovery_enabled()
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
         handler: Final = super().get_route_handler()
@@ -173,5 +174,9 @@ async def read_inventory(
     cursor: str | None = Query(default=None, min_length=1, max_length=8192),
 ) -> DiscoveryInventory:
     """Read up to 100 agents and their registration matches from a consistent inventory snapshot."""
+    from litellm.proxy.proxy_server import llm_router
+
+    # Before the transaction, which holds one of the few database slots.
+    models: Final = model_deployments(llm_router)
     async with store.transaction(read=True) as tx:
-        return await inventory(tx, source_id, state == "missing", cursor)
+        return await inventory(tx, source_id, state == "missing", cursor, models)

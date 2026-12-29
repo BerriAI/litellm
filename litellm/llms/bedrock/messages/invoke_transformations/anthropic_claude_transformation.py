@@ -51,6 +51,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
+    task_budget_betas,
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
@@ -137,6 +138,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             )
             if model_supports_beta(model, model_info)
         )
+
+    def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
+        return task_budget_betas(optional_params.get("output_config"))
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
@@ -611,7 +615,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         if "tool-search-tool-2025-10-19" in beta_set:
             beta_set.add("tool-examples-2025-10-29")
 
-        model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
+        model_supported_betas: Final = (
+            self.model_specific_anthropic_betas(model, litellm_params)
+            | self.request_specific_anthropic_betas(anthropic_messages_request)  # pyright: ignore[reportUnknownArgumentType]  # built from the base signature's bare dict
+        ) & user_beta_set
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
             {

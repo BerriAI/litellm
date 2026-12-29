@@ -21,6 +21,7 @@ const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 const RESUMPTION: &str = "resumption-2026-10-08";
 const RESUMPTION_FIELDS: [&str; 2] = ["resumption", "server_timeout_minutes"];
+const TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const TOOL_EXAMPLES: &str = "tool-examples-2025-10-29";
@@ -347,6 +348,14 @@ fn get_tool_search_beta_header_for_bedrock(
     }
 }
 
+/// Bedrock answers 400 "invalid beta flag" to the task budgets beta on a Claude that has no task
+/// budgets, so the beta is kept only next to the `output_config.task_budget` it unlocks.
+fn carries_task_budget(body: &Body) -> bool {
+    body.get("output_config")
+        .and_then(|output_config| output_config.get("task_budget"))
+        .is_some_and(|task_budget| !task_budget.is_null())
+}
+
 /// Port of Python's `_get_bedrock_invoke_anthropic_beta_headers`.
 pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     body: &mut Body,
@@ -358,7 +367,10 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     settings: &InvokeRequestSettings,
 ) -> Result<(Vec<String>, Headers), Error> {
     let capabilities = &context.thinking.capabilities;
-    let keep = model_specific_anthropic_betas(capabilities);
+    let mut keep = model_specific_anthropic_betas(capabilities);
+    if settings.keeps_task_budgets_beta_with_a_task_budget && carries_task_budget(body) {
+        keep.insert(TASK_BUDGETS);
+    }
     let headers = if settings.filters_caller_betas {
         update_headers_with_filtered_beta(headers, &keep)
     } else {
@@ -542,6 +554,33 @@ mod tests {
                 json!({}),
                 MessagesModelCapabilities::default(),
                 Some(header)
+            ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::sent_with_the_budget(
+        json!({"output_config": {"task_budget": {"type": "tokens", "total": 20000}}}),
+        json!(["task-budgets-2026-03-13"])
+    )]
+    #[case::dropped_without_the_budget(
+        json!({"output_config": {"effort": "low"}}),
+        Value::Null
+    )]
+    #[case::dropped_without_output_config(json!({}), Value::Null)]
+    fn task_budgets_beta_goes_out_only_with_a_task_budget(
+        #[case] params: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            betas(
+                params,
+                bedrock(BedrockCapabilities {
+                    supports_output_config: true,
+                    ..BedrockCapabilities::default()
+                }),
+                Some("task-budgets-2026-03-13")
             ),
             expected
         );
