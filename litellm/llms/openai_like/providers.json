@@ -392,6 +392,16 @@
       "rejects_native_responses_websocket": true
     }
   },
+  "doanything": {
+    "base_url": "https://api.doanything.dev/v1",
+    "api_key_env": "DOANYTHING_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    }
+  },
   "oathbreaker": {
     "base_url": "https://oathbreaker.ai/v1",
     "api_key_env": "OATHBREAKER_API_KEY",
