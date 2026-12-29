@@ -6,12 +6,14 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type UseMutationOptions,
   type UseQueryOptions,
 } from "@tanstack/react-query";
 import { OnChangeFn, PaginationState, RowSelectionState } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "@/lib/toast";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -40,7 +42,6 @@ type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
 const NO_STATUSES: HealthStatusMap = {};
-const STORED_CHECK_UNKNOWN = "";
 const HEALTH_STATUSES_KEY = ["modelHealthStatuses"];
 const HEALTH_STATUSES_QUERY = {
   queryKey: HEALTH_STATUSES_KEY,
@@ -176,33 +177,13 @@ const lastSuccessAtOr = (checkData: LatestHealthCheck, fallback: string): string
   checkData.status === "healthy" ? checkedAtOr(checkData.checked_at, fallback) : fallback;
 
 const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
-  ...(current ?? { lastCheck: "None", lastSuccess: "None" }),
+  ...(current ?? { lastCheck: "None" }),
   status: "checking",
   loading: true,
-  replacedStoredCheck: current?.replacedStoredCheck ?? current?.lastCheck ?? STORED_CHECK_UNKNOWN,
 });
 
-const isAnyLoading = (statuses: HealthStatusMap): boolean => Object.values(statuses).some((status) => status.loading);
-
-const checkTime = (checkedAt: string): number => Date.parse(checkedAt) || 0;
-
-const knownStoredCheckTime = (current: HealthStatus): number =>
-  checkTime(current.replacedStoredCheck ?? current.lastCheck);
-
-const isSupersededBy = (current: HealthStatus, storedCheck: string): boolean =>
-  !current.loading && checkTime(storedCheck) > knownStoredCheckTime(current);
-
-const recordStoredCheck = (current: HealthStatus, storedCheck: string): HealthStatus =>
-  checkTime(storedCheck) >= knownStoredCheckTime(current) ? { ...current, replacedStoredCheck: storedCheck } : current;
-
-const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus => {
-  if (!current) return stored;
-  const isFirstStoredCheck = current.replacedStoredCheck === STORED_CHECK_UNKNOWN;
-  if (isFirstStoredCheck || !isSupersededBy(current, stored.lastCheck)) {
-    return recordStoredCheck(current, stored.lastCheck);
-  }
-  return stored;
-};
+const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus =>
+  current && (current.loading || stored.lastCheck === "None") ? current : stored;
 
 interface HealthCheckComponentProps {
   accessToken: string | null;
@@ -233,11 +214,13 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useModelHealthStatuses();
-  const { mutateAsync: listAllModels } = useMutation({
+  const listModelsMutation: UseMutationOptions<string[]> = {
     mutationKey: LIST_MODELS_KEY,
     mutationFn: fetchAllModelIds,
     networkMode: "always",
-  });
+    onError: () => toast.error(t("modelDashboard.healthCheckComponent.healthCheckFailed")),
+  };
+  const { mutateAsync: listAllModels } = useMutation(listModelsMutation);
   const isListingModels = useIsMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [errorModalVisible, setErrorModalVisible] = useState(false);
@@ -287,6 +270,10 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           Object.entries(latestHealthChecks.latest_health_checks).forEach(([modelId, rawCheck]) => {
             if (!rawCheck) return;
             const checkData = rawCheck as LatestHealthCheck;
+
+            // Key is model_id from the backend (guaranteed by DB schema)
+            const modelExists = modelData.data.some((m: any) => m.model_info?.id === modelId);
+            if (!modelExists) return;
 
             const fullError = checkData.error_message || undefined;
 
@@ -341,7 +328,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "unhealthy",
               lastCheck: currentTime,
-              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: prev[modelId]?.lastSuccess || "None",
               loading: false,
               error: errorMessage,
@@ -354,7 +340,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "healthy",
               lastCheck: currentTime,
-              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: currentTime,
               loading: false,
               successResponse: response,
@@ -369,10 +354,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           if (checkData) {
             const fullError = checkData.error_message || undefined;
             setModelHealthStatuses((prev) => {
-              const storedCheck = checkedAtOr(checkData.checked_at, "None");
-              if (prev[modelId] && !isSupersededBy(prev[modelId], storedCheck)) {
-                return { ...prev, [modelId]: recordStoredCheck(prev[modelId], storedCheck) };
-              }
+              if (prev[modelId]?.loading) return prev;
               return {
                 ...prev,
                 [modelId]: {
@@ -397,7 +379,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           [modelId]: {
             status: "unhealthy",
             lastCheck: currentTime,
-            replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
             lastSuccess: prev[modelId]?.lastSuccess || "None",
             loading: false,
             error: errorMessage,
@@ -414,9 +395,16 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     [rowSelection],
   );
 
+  const isBlockedByRunningCheck = (statuses: HealthStatusMap): boolean => {
+    const pageModels: { model_info?: { id: string } }[] = modelData?.data ?? [];
+    const pageModelIds = pageModels.map(({ model_info }) => model_info?.id ?? "");
+    const modelIdsToWaitFor = selectedModelIds.length > 0 ? pageModelIds : Object.keys(statuses);
+    return modelIdsToWaitFor.some((modelId) => statuses[modelId]?.loading);
+  };
+
   const runAllHealthChecks = async () => {
     const isAlreadyListing = queryClient.isMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
-    if (isAlreadyListing || isAnyLoading(getModelHealthStatuses())) return;
+    if (isAlreadyListing || isBlockedByRunningCheck(getModelHealthStatuses())) return;
 
     const hasSelection = selectedModelIds.length > 0;
     const modelsToCheck = hasSelection ? selectedModelIds : await listAllModels().catch(() => []);
@@ -442,7 +430,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "unhealthy",
               lastCheck: currentTime,
-              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: prev[modelId]?.lastSuccess || "None",
               loading: false,
               error: errorMessage,
@@ -455,7 +442,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
             [modelId]: {
               status: "healthy",
               lastCheck: currentTime,
-              replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
               lastSuccess: currentTime,
               loading: false,
               successResponse: response,
@@ -472,7 +458,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           [modelId]: {
             status: "unhealthy",
             lastCheck: currentTime,
-            replacedStoredCheck: prev[modelId]?.replacedStoredCheck,
             lastSuccess: prev[modelId]?.lastSuccess || "None",
             loading: false,
             error: errorMessage,
@@ -502,10 +487,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           setModelHealthStatuses((prev) => {
             const currentStatus = prev[modelId];
-            const storedCheck = checkedAtOr(checkData.checked_at, "None");
-            if (currentStatus && !isSupersededBy(currentStatus, storedCheck)) {
-              return { ...prev, [modelId]: recordStoredCheck(currentStatus, storedCheck) };
-            }
+            if (currentStatus?.loading) return prev;
             return {
               ...prev,
               [modelId]: {
@@ -583,7 +565,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   );
 
   const isPartialSelection = selectedModelIds.length > 0 && selectedModelIds.length < rowCount;
-  const anyCheckRunning = isListingModels || isAnyLoading(modelHealthStatuses);
+  const anyCheckRunning = isListingModels || isBlockedByRunningCheck(modelHealthStatuses);
 
   return (
     <div>

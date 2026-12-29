@@ -40,7 +40,7 @@ export default function HealthStatusPanel() {
 
   const fetchAllModelIds = async (): Promise<string[]> => {
     if (!accessToken || !userId || !userRole) return [];
-    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole);
+    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole, { suppressToast: true });
     return deployments.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
   };
 

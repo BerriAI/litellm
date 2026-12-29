@@ -19,7 +19,6 @@ export interface HealthStatus {
   lastCheck: string;
   lastSuccess?: string;
   loading: boolean;
-  replacedStoredCheck?: string;
   error?: string;
   fullError?: string;
   successResponse?: unknown;
