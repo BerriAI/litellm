@@ -75,7 +75,8 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
-    message_slot_texts,
+    effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
     message_speech_styles,
     stream_item_field,
     with_speech_style,
@@ -89,6 +90,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     has_unreadable_json_event,
     is_anthropic_sse_stream,
 )
+from litellm.proxy.guardrails.latest_role_message import latest_role_text_indices
 from litellm.types.guardrails import (
     GuardrailEventHooks,
     LitellmParams,
@@ -2471,7 +2473,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        latest_user_texts: Final = self._latest_user_text_indices(inputs) if input_type == "request" else None
+        latest_user_texts: Final = (
+            self._latest_user_text_indices(
+                inputs,
+                cast("Mapping[str, object] | None", request_data),  # cast-ok: apply_guardrail's request_data is untyped
+            )
+            if input_type == "request"
+            else None
+        )
         scanned: Final[GenericGuardrailAPIInputs] = {
             **inputs,
             "texts": [
@@ -2495,32 +2504,30 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ),
         }
 
-    def _latest_user_text_indices(self, inputs: "GenericGuardrailAPIInputs") -> frozenset[int] | None:
+    def _latest_user_text_indices(
+        self, inputs: "GenericGuardrailAPIInputs", request_data: Mapping[str, object] | None
+    ) -> frozenset[int] | None:
         """Positions in ``inputs["texts"]`` that come from the latest user message.
 
         Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
-        is off, the request has no user message, or the texts do not line up with
-        ``inputs["structured_messages"]``.
+        is off, the request has no user message, or the texts cannot be matched to
+        ``inputs["structured_messages"]`` message by message.
         """
         if self.experimental_use_latest_role_message_only is not True:
             return None
-        messages: Final = inputs.get("structured_messages") or []
-        counts: Final = tuple(len(message_slot_texts(message)) for message in messages)
-        if sum(counts) != len(inputs.get("texts", [])):
-            verbose_proxy_logger.debug(
-                "Presidio: texts do not line up with the request messages, scanning every text instead of the latest "
-                "user message"
-            )
-            return None
-        roles: Final = tuple(
-            cast("Mapping[str, object]", message).get("role")  # cast-ok: client messages can arrive without a role
-            for message in messages
+        indices: Final = latest_role_text_indices(
+            inputs.get("texts", []),
+            inputs.get("structured_messages") or [],
+            request_data or {},
+            roles=("user",),
+            skip_system=effective_skip_system_message_for_guardrail(self),
+            skip_tool=effective_skip_tool_message_for_guardrail(self),
         )
-        latest_user: Final = next((index for index in reversed(range(len(roles))) if roles[index] == "user"), None)
-        if latest_user is None:
-            return None
-        start: Final = sum(counts[:latest_user])
-        return frozenset(range(start, start + counts[latest_user]))
+        if indices is None:
+            verbose_proxy_logger.debug(
+                "Presidio: cannot tell which texts come from the latest user message, scanning every text instead"
+            )
+        return indices
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True
