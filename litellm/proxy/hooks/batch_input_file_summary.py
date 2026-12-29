@@ -157,7 +157,7 @@ def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally
     tallies: Final[dict[str | None, _Tally]] = {}  # mutable-ok: one accumulator keeps the count linear in rows
     for row in rows:
         tallies[row.row_model] = tallies.get(row.row_model, _Tally()).plus(row)
-        if len(tallies) > MAX_BATCH_ROW_MODELS:
+        if len(tallies) - (None in tallies) > MAX_BATCH_ROW_MODELS:
             return None
     return MappingProxyType(tallies)
 

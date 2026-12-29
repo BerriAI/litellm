@@ -247,6 +247,18 @@ def test_a_file_naming_up_to_the_model_cap_keeps_a_group_per_model():
     assert len(summary.row_groups) == MAX_BATCH_ROW_MODELS
 
 
+def test_rows_with_no_model_do_not_count_toward_the_model_cap():
+    modelless_row: Final = json.dumps(
+        {"custom_id": "no-model", "method": "POST", "url": "/v1/chat/completions", "body": {"messages": []}}
+    )
+    content: Final = _rows_naming(MAX_BATCH_ROW_MODELS) + b"\n" + modelless_row.encode()
+
+    summary: Final = summarize_batch_input(content, BatchInputFormat.OPENAI)
+
+    assert not summary.too_many_row_models
+    assert len(summary.row_groups) == MAX_BATCH_ROW_MODELS + 1
+
+
 def test_an_upload_naming_more_models_than_the_cap_stores_only_that_it_is_over():
     summary: Final = summarize_uploaded_batch_input(
         ("rows.jsonl", _rows_naming(MAX_BATCH_ROW_MODELS + 1), "application/jsonl")
