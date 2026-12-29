@@ -1,5 +1,5 @@
-import json
 import itertools
+import json
 from datetime import datetime
 from typing import Final
 from unittest.mock import patch
