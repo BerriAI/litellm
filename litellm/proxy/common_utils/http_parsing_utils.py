@@ -827,13 +827,18 @@ def _is_top_level_transcription_param(key: str, value: object) -> bool:
 
 
 def _form_extra_body_object(value: object) -> Mapping[str, object] | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or isinstance(decode_json_within_nesting_limit(value), UndecodableJson):
         return None
     match _decode_encodable_json_within_nesting_limit(value):
         case DecodedJson(value=decoded):
             return as_str_mapping(decoded)
-        case _:
-            return None
+        case UndecodableJson(reason=reason) | JsonNestedTooDeep(reason=reason):
+            raise ProxyException(
+                message=f"Invalid form payload: extra_body {reason}",
+                type="invalid_request_error",
+                param="extra_body",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
 
 
 def _parse_form_routing_field(field: str, value: object) -> object:

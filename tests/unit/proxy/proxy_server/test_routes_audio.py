@@ -1070,6 +1070,29 @@ def test_a_blank_form_extra_body_is_served_as_if_none_was_sent(
     ]
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ['{"num_speakers": "\\ud800"}', '{"a": ' * 2000 + "1" + "}" * 2000],
+    ids=["lone-surrogate", "nested-too-deep"],
+)
+def test_a_form_extra_body_no_provider_can_encode_is_rejected_as_a_bad_request(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    raw: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "extra_body": raw},
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "extra_body"
+    assert not onprem_transcription_upstream.called
+
+
 def test_drop_params_drops_a_form_extra_body_that_is_not_a_json_object(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
