@@ -429,7 +429,7 @@ class _ServedReply(NamedTuple):
     response: object
     upstream_charge: float | None
     route_cost: float | None
-    route_breakdown: CostBreakdown | None
+    breakdown: CostBreakdown | None
     bridged: ModelResponse | None
     cache_hit: bool
 
@@ -4424,12 +4424,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def _take_reply(self, response: object) -> _ServedReply:
         charge: Final = self._upstream_charge
         self._upstream_charge = None
-        route_cost: Final = self._route_priced_cost
         return _ServedReply(
             response=response,
             upstream_charge=charge,
-            route_cost=route_cost,
-            route_breakdown=None if route_cost is None else self.cost_breakdown,
+            route_cost=self._route_priced_cost,
+            breakdown=self.cost_breakdown,
             bridged=self.bridged_model_response,
             cache_hit=self._model_call_details_view.get("cache_hit") is True,
         )
@@ -4456,12 +4455,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
         with self.pricing_left_unrecorded():
-            self.cost_breakdown = discarded.route_breakdown
+            self.cost_breakdown = discarded.breakdown
             price: Final = self._price_without_recording(
                 discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
             )
         cost: Final = price.cost or 0.0
-        return _DiscardedRound(usage, cost, min(_fixed_margin(price.cost_breakdown), cost))
+        breakdown: Final = price.cost_breakdown
+        priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
+        return _DiscardedRound(usage, cost, min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
         """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""

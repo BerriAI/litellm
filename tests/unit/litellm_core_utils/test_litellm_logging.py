@@ -11866,8 +11866,8 @@ def test_a_refused_tool_loop_bills_no_cached_round_and_survives_unreadable_usage
     assert live[1] == pytest.approx(20 * price["input_cost_per_token"] + price["output_cost_per_token"])
 
 
-@pytest.mark.parametrize("priced_by_route", [False, True])
-def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.MonkeyPatch, priced_by_route: bool) -> None:
+@pytest.mark.parametrize("priced_by", ["usage", "route", "bridge"])
+def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.MonkeyPatch, priced_by: str) -> None:
     from litellm.utils import _schedule_async_success_logging
 
     fee: Final = 0.5
@@ -11888,9 +11888,14 @@ def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.Monk
             "model": "claude-haiku-5-5",
         }
         logging_obj.model_call_details["cache_hit"] = cache_hit
-        if priced_by_route:
+        if priced_by != "usage":
             logging_obj.cost_breakdown = {"margin_fixed_amount": fee, "total_cost": token_cost + fee}
+        if priced_by == "route":
             logging_obj.record_route_cost(token_cost + fee)
+        if priced_by == "bridge":
+            bridged = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=tokens, completion_tokens=1))
+            bridged._hidden_params["response_cost"] = token_cost + fee
+            logging_obj.record_bridged_model_response(bridged)
         _schedule_async_success_logging(logging_obj, reply, now, now, False)
         logging_obj.record_tool_loop_reply(reply)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
