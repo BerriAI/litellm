@@ -113,8 +113,11 @@ def test_conflict_target_is_the_full_unique_constraint():
 
 
 def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
-    team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
-    sql, _ = build_bulk_upsert(
+    team_txn = {
+        **{k: v for k, v in tag_txn(user_id="alice").items() if k not in ("tag", "request_id")},
+        "team_id": "team-a",
+    }
+    sql, params = build_bulk_upsert(
         TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
     )
 
@@ -127,6 +130,7 @@ def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted(
     insert_columns = sql.split("VALUES", 1)[0]
     assert '"user_id"' not in insert_columns
     assert '"ai_tool"' not in insert_columns
+    assert params[insert_columns.split("(", 1)[1].replace('"', "").split(", ").index("sole_user_id")] == ""
 
 
 @pytest.mark.parametrize(
@@ -158,21 +162,28 @@ def test_request_id_is_preserved_when_a_later_batch_carries_none():
     assert None in params
 
 
+SAVINGS_ADJUSTMENT = {"api_requests": 0, "spend": 0.0, "autorouter_savings_spend": 0.5}
+
+
 @pytest.mark.parametrize(
-    ("user_ids", "stored"),
+    ("writes", "stored"),
     [
-        (("alice", "alice"), "alice"),
-        (("alice", "bob"), ""),
-        (("alice", ""), ""),
-        (("alice", None), "alice"),
-        ((None, None), None),
-        (("", ""), ""),
+        (({"user_id": "alice"}, {"user_id": "alice"}), "alice"),
+        (({"user_id": "alice"}, {"user_id": "bob"}), ""),
+        (({"user_id": "alice"}, {"user_id": ""}), ""),
+        (({"user_id": ""}, {"user_id": ""}), ""),
+        (({"user_id": "alice"}, {}), ""),
+        (({"user_id": "alice"}, {"api_requests": 0}), ""),
+        (({"user_id": "alice"}, {"spend": 0.0}), ""),
+        (({"user_id": "alice"}, SAVINGS_ADJUSTMENT), "alice"),
+        ((SAVINGS_ADJUSTMENT, SAVINGS_ADJUSTMENT), None),
     ],
 )
-def test_a_tag_row_names_a_user_only_when_every_request_on_it_is_theirs(user_ids, stored):
-    merged = merge_by_conflict_key(TAG_TABLE, tuple(tag_txn(user_id=user_id) for user_id in user_ids))
+def test_a_tag_row_names_a_user_only_when_every_request_on_it_is_theirs(writes, stored):
+    merged = merge_by_conflict_key(TAG_TABLE, tuple(tag_txn(**write) for write in writes))
 
-    assert [(row["user_id"], row["api_requests"]) for _, row in merged] == [(stored, 2)]
+    requests = sum(write.get("api_requests", 1) for write in writes)
+    assert [(row["user_id"], row["api_requests"]) for _, row in merged] == [(stored, requests)]
     sql, params = build_bulk_upsert(TAG_TABLE, merged)
     columns = sql.split("(", 1)[1].split(")", 1)[0].replace('"', "").split(", ")
     assert params[columns.index("user_id")] == stored

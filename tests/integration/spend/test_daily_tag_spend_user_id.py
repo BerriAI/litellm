@@ -9,10 +9,18 @@ import pytest
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 
 TAG_TABLE: Final = DAILY_SPEND_TABLES["tag"]
-OLDER_RELEASE: Final[Mapping[str, str]] = {}
-ALICE: Final[Mapping[str, str]] = {"user_id": "alice"}
-BOB: Final[Mapping[str, str]] = {"user_id": "bob"}
-NO_USER: Final[Mapping[str, str]] = {"user_id": ""}
+QUEUED_BY_AN_OLDER_RELEASE: Final[Mapping[str, object]] = {"api_requests": 1}
+SAVINGS_ADJUSTMENT: Final[Mapping[str, object]] = {"api_requests": 0, "autorouter_savings_spend": 0.5}
+ALICE: Final[Mapping[str, object]] = {"user_id": "alice", "api_requests": 1}
+BOB: Final[Mapping[str, object]] = {"user_id": "bob", "api_requests": 1}
+NO_USER: Final[Mapping[str, object]] = {"user_id": "", "api_requests": 1}
+STORED: Final = 'SELECT user_id, api_requests, spend FROM "LiteLLM_DailyTagSpend" WHERE tag = $1'
+WRITTEN_BY_AN_OLDER_RELEASE: Final = """
+    INSERT INTO "LiteLLM_DailyTagSpend"
+        (id, tag, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, api_requests, spend,
+         updated_at)
+    VALUES (gen_random_uuid()::text, $1, '2026-12-28', 'one-key', '', '', '', '', $2, $3, now())
+"""
 
 
 @pytest.fixture
@@ -22,33 +30,50 @@ def database() -> Iterator[psycopg.Connection]:
         connection.rollback()
 
 
+def _row(tag: str, write: Mapping[str, object]) -> Mapping[str, object]:
+    return {"tag": tag, "date": "2026-12-28", "api_key": "one-key", **write}
+
+
+def _flush(database: psycopg.Connection, *rows: Mapping[str, object]) -> None:
+    statement, params = build_bulk_upsert(TAG_TABLE, merge_by_conflict_key(TAG_TABLE, rows))
+    database.execute(statement, params)
+
+
+@pytest.mark.parametrize("in_one_flush", [True, False], ids=["one_flush", "a_flush_each"])
 @pytest.mark.parametrize(
     ("writes", "stored"),
     [
         ((ALICE, ALICE), "alice"),
-        ((OLDER_RELEASE, ALICE), "alice"),
-        ((ALICE, OLDER_RELEASE), "alice"),
-        ((OLDER_RELEASE, OLDER_RELEASE), None),
         ((ALICE, BOB), ""),
         ((ALICE, BOB, ALICE), ""),
         ((NO_USER, ALICE), ""),
         ((ALICE, NO_USER), ""),
-        ((OLDER_RELEASE, ALICE, BOB), ""),
+        ((QUEUED_BY_AN_OLDER_RELEASE, ALICE), ""),
+        ((ALICE, QUEUED_BY_AN_OLDER_RELEASE), ""),
+        ((ALICE, SAVINGS_ADJUSTMENT), "alice"),
+        ((SAVINGS_ADJUSTMENT, ALICE), "alice"),
+        ((SAVINGS_ADJUSTMENT,), None),
     ],
 )
-def test_a_stored_tag_row_keeps_its_user_until_another_one_uses_the_same_key(
-    database: psycopg.Connection, writes: tuple[Mapping[str, str], ...], stored: str | None
+def test_a_stored_tag_row_names_a_user_only_while_all_of_its_usage_is_theirs(
+    database: psycopg.Connection, writes: tuple[Mapping[str, object], ...], stored: str | None, in_one_flush: bool
 ) -> None:
     tag: Final = f"tag-{uuid4().hex}"
-    for write in writes:
-        sql, params = build_bulk_upsert(
-            TAG_TABLE,
-            merge_by_conflict_key(
-                TAG_TABLE, ({"tag": tag, "date": "2026-12-28", "api_key": "one-key", "api_requests": 1, **write},)
-            ),
-        )
-        database.execute(sql, params)
+    rows: Final = tuple(_row(tag, write) for write in writes)
+    for flush in (rows,) if in_one_flush else tuple((row,) for row in rows):
+        _flush(database, *flush)
 
-    assert database.execute(
-        'SELECT user_id, api_requests FROM "LiteLLM_DailyTagSpend" WHERE tag = $1', (tag,)
-    ).fetchall() == [(stored, len(writes))]
+    assert database.execute(STORED, (tag,)).fetchall() == [
+        (stored, sum(int(str(write["api_requests"])) for write in writes), 0.0)
+    ]
+
+
+@pytest.mark.parametrize(("requests", "spend"), [(5, 0.25), (5, 0.0), (0, 0.25)])
+def test_a_user_never_takes_over_the_usage_an_older_release_stored(
+    database: psycopg.Connection, requests: int, spend: float
+) -> None:
+    tag: Final = f"tag-{uuid4().hex}"
+    database.execute(WRITTEN_BY_AN_OLDER_RELEASE, (tag, requests, spend))
+    _flush(database, _row(tag, ALICE))
+
+    assert database.execute(STORED, (tag,)).fetchall() == [("", requests + 1, spend)]

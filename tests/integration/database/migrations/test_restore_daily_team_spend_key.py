@@ -11,6 +11,10 @@ import pytest
 from litellm_proxy_extras.destructive_migrations import split_statements
 from psycopg import sql
 
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
+from litellm.proxy.db.destructive_migrations import WIDE_TEAM_SPEND_KEY_COLUMNS
+
+_TEAM_TABLE: Final = DAILY_SPEND_TABLES["team"]
 _NAME: Final = "20261210013000_restore_daily_team_spend_key"
 _MIGRATION: Final = Path(__file__).parents[4] / (
     f"litellm/proxy-extras/litellm_proxy_extras/destructive_migrations/{_NAME}.sql"
@@ -145,17 +149,30 @@ def test_a_database_that_never_had_the_nine_column_key_keeps_its_rows(
     assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
 
 
-def test_rows_the_dev_release_split_by_user_name_nobody_once_they_are_merged(
+def test_a_row_merged_with_what_a_dev_release_pod_wrote_for_somebody_else_names_nobody(
     connection: psycopg.Connection[tuple[object, ...]],
 ):
     connection.execute(_NINE_COLUMN_KEY)
-    for user_id in ("alice", "bob"):
-        connection.execute(_INSERT, (user_id, "team", user_id, "", *(1 for _ in _SUMMED)))
     with connection.transaction():
         connection.execute(_ADD_SOLE_USER_ID.read_text().encode())
+    alices_request: Final = {
+        "team_id": "team",
+        "date": "2026-12-01",
+        "api_key": "key",
+        "model": "gpt",
+        "custom_llm_provider": "openai",
+        "endpoint": "/chat",
+        "user_id": "alice",
+        "api_requests": 1,
+    }
+    statement, params = build_bulk_upsert(
+        _TEAM_TABLE, merge_by_conflict_key(_TEAM_TABLE, (alices_request,)), WIDE_TEAM_SPEND_KEY_COLUMNS
+    )
+    psycopg.RawCursor(connection).execute(statement.encode(), params)
+    connection.execute(_INSERT, ("dev", "team", "bob", "", *(1 for _ in _SUMMED)))
 
     _run_migration(connection)
 
-    assert connection.execute(
-        'SELECT "user_id", "sole_user_id", "api_requests" FROM "LiteLLM_DailyTeamSpend"'
-    ).fetchall() == [("alice", None, 2)]
+    assert connection.execute('SELECT "sole_user_id", "api_requests" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [
+        ("", 2)
+    ]

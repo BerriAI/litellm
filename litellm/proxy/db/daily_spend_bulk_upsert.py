@@ -35,12 +35,10 @@ class DailySpendTable:
     entity_id_column: str
     carries_request_id: bool = False
     # The user is not part of the unique key, because pods of an older release name that key
-    # in their upserts. A row that several users share therefore records no user at all.
+    # in their upserts. A row records no user at all when several users share it, or when it
+    # holds usage stored without a user, which may be somebody else's.
     carries_user_id: bool = False
     user_id_column: str = "user_id"
-    # Usage recorded without a user keeps the row nameless, since a user who comes later
-    # would otherwise be shown everything another user of the key spent before them.
-    unnamed_usage_stays_unnamed: bool = False
     parent_id_columns: tuple[str, ...] = ()
     # The customer table arbitrates on a bounded hash of its identity (model group
     # included) stored in ``id``, so three long customer ids never exceed an index entry
@@ -64,7 +62,6 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             entity_id_column="team_id",
             carries_user_id=True,
             user_id_column="sole_user_id",
-            unnamed_usage_stays_unnamed=True,
         ),
         "org": DailySpendTable(
             name="LiteLLM_DailyOrganizationSpend",
@@ -195,19 +192,17 @@ def hashed_row_id(table: DailySpendTable, key: tuple[str, ...]) -> str:
     return sha256(dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _recorded_user_id(table: DailySpendTable, row: SpendRow) -> str | None:
+def _recorded_user_id(row: SpendRow) -> str | None:
     user_id: Final = row.get("user_id")
     if user_id is not None:
         return _as_text(user_id)
     has_usage: Final = _as_int(row.get("api_requests")) > 0 or _as_float(row.get("spend")) > 0
-    return "" if table.unnamed_usage_stays_unnamed and has_usage else None
+    return "" if has_usage else None
 
 
-def _only_user_id(table: DailySpendTable, rows: Sequence[SpendRow]) -> str | None:
-    """The one user behind the rows, '' when they have none or several, None when no row says."""
-    recorded: Final = frozenset(
-        user_id for user_id in (_recorded_user_id(table, row) for row in rows) if user_id is not None
-    )
+def _only_user_id(rows: Sequence[SpendRow]) -> str | None:
+    """The one user behind the rows, '' when their usage is not all one user's, None when they hold no usage."""
+    recorded: Final = frozenset(user_id for user_id in map(_recorded_user_id, rows) if user_id is not None)
     if not recorded:
         return None
     return next(iter(recorded)) if len(recorded) == 1 else ""
@@ -228,7 +223,7 @@ def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
             if table.records_cache_cost
             else {}
         ),
-        **({"user_id": _only_user_id(table, group)} if table.carries_user_id else {}),
+        **({"user_id": _only_user_id(group)} if table.carries_user_id else {}),
     }
 
 
@@ -254,6 +249,8 @@ def _row_params(
     table: DailySpendTable,
     key: tuple[str, ...],
     transaction: SpendRow,
+    *,
+    names_user: bool,
 ) -> tuple[SqlValue, ...]:
     request_id: Final = transaction.get("request_id")
     model_group: Final = transaction.get("model_group")
@@ -269,7 +266,7 @@ def _row_params(
             else ()
         ),
         *((None if request_id is None else _as_text(request_id),) if table.carries_request_id else ()),
-        *((_only_user_id(table, (transaction,)),) if table.carries_user_id else ()),
+        *((_only_user_id((transaction,)) if names_user else "",) if table.carries_user_id else ()),
     )
 
 
@@ -297,7 +294,8 @@ def build_bulk_upsert(
 
     ``defaulted_key_columns`` are columns of a wider unique key an older release still
     writes against. They are left to their column default on insert and only named in the
-    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
+    conflict target, so the statement arbitrates on that key until its destructive migration runs.
+    That migration adds the usage of the other rows of a key to one of them, so no row names a user before it."""
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(
@@ -321,13 +319,9 @@ def build_bulk_upsert(
     )
     stored_user: Final = f'{quoted_table}."{table.user_id_column}"'
     new_user: Final = f'EXCLUDED."{table.user_id_column}"'
-    unnamed_usage: Final = (
-        f'WHEN {stored_user} IS NULL AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
-        if table.unnamed_usage_stays_unnamed
-        else ""
-    )
     user_id_update: Final = (
-        f', "{table.user_id_column}" = CASE WHEN {new_user} IS NULL THEN {stored_user} {unnamed_usage}'
+        f', "{table.user_id_column}" = CASE WHEN {new_user} IS NULL THEN {stored_user} '
+        f'WHEN {stored_user} IS NULL AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
         f"WHEN COALESCE({stored_user}, {new_user}) = {new_user} THEN {new_user} ELSE '' END"
         if table.carries_user_id
         else ""
@@ -340,4 +334,7 @@ def build_bulk_upsert(
         f"  {increments}{request_id_update}{user_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )
-    return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))
+    names_user: Final = not defaulted_key_columns
+    return sql, tuple(
+        value for key, transaction in batch for value in _row_params(table, key, transaction, names_user=names_user)
+    )

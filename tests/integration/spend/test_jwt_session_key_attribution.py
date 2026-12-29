@@ -814,7 +814,7 @@ def _send_tagged(proxy: Gateway, model: str, credentials: tuple[str, ...]) -> st
             "/v1/chat/completions",
             {"model": model, "messages": [{"role": "user", "content": f"tagged {uuid.uuid4().hex}"}]},
             key=credential,
-            headers={"User-Agent": agent},
+            headers={"User-Agent": f"{agent}/1.2.3"},
         )
         for credential in credentials
     ]
