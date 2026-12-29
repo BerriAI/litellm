@@ -91,6 +91,10 @@ impl MessagesAuth for EdenAiMessagesConfig {
 }
 
 impl MessagesDialect for EdenAiMessagesConfig {
+    fn filters_beta_headers(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

@@ -17,7 +17,7 @@ Python behavior Rust needs but does not own, behind one module per question. Rus
 ## Modules
 
 - One module answers one question
-  - `model_capabilities`: what a model can do
+  - `model_capabilities`: the live model map Rust reads what a model can do from
   - `callbacks_legacy_python`: the legacy callback registries
   - `settings`: configured snapshots
   - `cache`: the live configured cache

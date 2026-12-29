@@ -2,7 +2,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use litellm_host_python::json_from_py;
 use litellm_llms::{
-    anthropic::model_capabilities::{bedrock_model_capabilities, messages_route_capabilities},
+    anthropic::model_capabilities::{
+        anthropic_model_capabilities, bedrock_model_capabilities, capability_row_names,
+        messages_route_capabilities,
+    },
     base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
     vertex_ai::common_utils::supported_regions,
 };
@@ -10,24 +13,59 @@ use litellm_model_catalog::Catalog;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyBool, PyMapping},
+    types::{PyBool, PyDict, PyMapping},
 };
 
 use super::host::MODEL_CAPABILITIES_MODULE;
 
 type Version = (usize, usize, u64);
 
-static LIVE: Mutex<Option<(Version, Arc<Catalog>)>> = Mutex::new(None);
+/// The catalog parsed from the live model map, with the rows it was parsed from. The rows stay referenced, so a row
+/// replaced in the map never shares an address with the one the catalog read.
+struct Live {
+    version: Version,
+    catalog: Arc<Catalog>,
+    rows: Py<PyDict>,
+}
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 fn live_catalog(py: Python<'_>) -> PyResult<Arc<Catalog>> {
-    let known = LIVE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    live_catalog_reading(py, &[])
+}
+
+/// The live catalog, parsed again when a row under one of `names` was replaced without moving the map's version, as
+/// `litellm.model_cost[name] = row` does.
+fn live_catalog_reading(py: Python<'_>, names: &[String]) -> PyResult<Arc<Catalog>> {
+    let rows = py
+        .import("litellm")?
+        .getattr("model_cost")?
+        .cast_into::<PyDict>()?;
+    let known = LIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|live| {
+            (
+                live.version,
+                Arc::clone(&live.catalog),
+                live.rows.clone_ref(py),
+            )
+        });
+    let current = match known {
+        Some((version, catalog, read)) if holds_the_same(&rows, read.bind(py), names)? => {
+            Some((version, catalog))
+        }
+        _ => None,
+    };
+    let snapshot = rows.copy()?;
     let (version, document): (Version, Option<Bound<'_, PyAny>>) = py
         .import(MODEL_CAPABILITIES_MODULE)?
         .getattr("model_cost_document")?
-        .call1((known.as_ref().map(|(version, _)| *version),))?
+        .call1((current.as_ref().map(|(version, _)| *version),))?
         .extract()?;
     let Some(document) = document else {
-        return known
+        return current
             .map(|(_, catalog)| catalog)
             .ok_or_else(|| PyValueError::new_err("the model map came back without a document"));
     };
@@ -38,8 +76,29 @@ fn live_catalog(py: Python<'_>) -> PyResult<Arc<Catalog>> {
             .map_err(|error| PyValueError::new_err(error.to_string()))?
             .value,
     );
-    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some((version, Arc::clone(&catalog)));
+    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
+        version,
+        catalog: Arc::clone(&catalog),
+        rows: snapshot.unbind(),
+    });
     Ok(catalog)
+}
+
+fn holds_the_same(
+    rows: &Bound<'_, PyDict>,
+    read: &Bound<'_, PyDict>,
+    names: &[String],
+) -> PyResult<bool> {
+    for name in names {
+        let same = match (rows.get_item(name)?, read.get_item(name)?) {
+            (Some(row), Some(read)) => row.is(&read),
+            (row, read) => row.is_none() && read.is_none(),
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The live model map's `supported_regions` for a Claude on Vertex AI model.
@@ -76,6 +135,22 @@ pub(super) fn bedrock_capabilities(
         model,
         base_model,
         &declared_flags(model_info),
+    ))
+}
+
+/// The capabilities the live model map gives `model`, without what the deployment's `model_info` declares.
+pub(super) fn mapped_capabilities(
+    py: Python<'_>,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+) -> PyResult<MessagesModelCapabilities> {
+    let names = capability_row_names(model, custom_llm_provider);
+    Ok(anthropic_model_capabilities(
+        &*live_catalog_reading(py, &names)?,
+        model,
+        custom_llm_provider,
+        None,
+        &|_| None,
     ))
 }
 
