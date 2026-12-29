@@ -1415,16 +1415,8 @@ async def test_a_file_uploaded_straight_to_google_is_charged_to_the_batch_model_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "request_line",
-    [
-        {"url": "http://proxy.test/azure/v1/batches", "headers": {}},
-        {"url": "http://proxy.test/v1/batches", "headers": {"custom-llm-provider": "azure"}},
-    ],
-    ids=["provider route", "provider header"],
-)
-async def test_a_raw_azure_batch_file_is_read_from_the_provider_its_route_or_header_names(
-    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, request_line: dict[str, object]
+async def test_a_raw_azure_batch_file_is_read_from_the_provider_the_request_names(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("AZURE_API_BASE", "https://batch-provider.openai.azure.test")
     monkeypatch.setenv("AZURE_API_KEY", "azure-test-key")
@@ -1439,7 +1431,7 @@ async def test_a_raw_azure_batch_file_is_read_from_the_provider_its_route_or_hea
         await batch_limiter.async_pre_call_hook(
             user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
             cache=DualCache(),
-            data={"input_file_id": "file-azure-raw", "proxy_server_request": request_line},
+            data={"input_file_id": "file-azure-raw", "custom_llm_provider": "azure"},
             call_type="acreate_batch",
         )
 
@@ -1449,7 +1441,7 @@ async def test_a_raw_azure_batch_file_is_read_from_the_provider_its_route_or_hea
 
 
 @pytest.mark.asyncio
-async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider_its_route_names(
+async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider_the_request_names(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.proxy.hooks.parallel_request_limiter_v3_native import _prepared_batch
@@ -1464,10 +1456,7 @@ async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider
 
     prepared: Final = await _prepared_batch(
         batch_limiter,
-        {
-            "input_file_id": "file-azure-raw",
-            "proxy_server_request": {"url": "http://proxy.test/azure/v1/batches", "headers": {}},
-        },
+        {"input_file_id": "file-azure-raw", "custom_llm_provider": "azure"},
         UserAPIKeyAuth(api_key=hash_token("sk-azure-native"), rpm_limit=100),
     )
 
@@ -1478,14 +1467,35 @@ async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider_status", [404, 503])
-async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_the_file_cannot_be_read(
-    openai_files: respx.MockRouter, provider_status: int
+@pytest.mark.parametrize("routed_by", ["file id", "request model"])
+async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_a_file_read_through_its_deployment_fails(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider_status: int, routed_by: str
 ):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-batch",
+                    "litellm_params": {"model": "openai/gpt-5.5-mini", "api_key": "openai-test-key"},
+                    "model_info": {"id": "gpt-batch-deployment", "mode": "batch"},
+                }
+            ]
+        ),
+    )
     openai_files.get("https://api.openai.com/v1/files/file-unreadable/content").mock(
         return_value=httpx.Response(provider_status, json={"error": {"message": "cannot serve this file"}})
     )
     _, _, batch_limiter = _make_limiters()
-    data: Final = {"input_file_id": "file-unreadable"}
+    data: Final = (
+        {"input_file_id": encode_file_id_with_model("file-unreadable", "gpt-batch")}
+        if routed_by == "file id"
+        else {"input_file_id": "file-unreadable", "model": "gpt-batch"}
+    )
 
     admitted: Final = await batch_limiter.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-model-list"), models=["gpt-4o-mini"]),
@@ -1496,6 +1506,29 @@ async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_the_file_cann
 
     assert admitted is data
     assert "_batch_request_count" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "mistral"])
+async def test_a_model_list_key_with_no_limit_is_refused_when_a_raw_file_cannot_be_read(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str
+):
+    monkeypatch.setenv("MISTRAL_API_KEY", "mistral-test-key")
+    openai_files.get(url__regex=r"https://api\.(openai\.com|mistral\.ai)/v1/files/file-raw-unreadable/content.*").mock(
+        return_value=httpx.Response(422, json={"error": {"message": "cannot serve this file"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-model-list"), models=["gpt-4o-mini"]),
+            cache=DualCache(),
+            data={"input_file_id": "file-raw-unreadable", "custom_llm_provider": provider},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert refused.value.detail.startswith("LiteLLM could not read batch input file file-raw-unreadable")
 
 
 @pytest.mark.asyncio

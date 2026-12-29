@@ -708,6 +708,44 @@ async def test_create__fallback_provider_path_param(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path_provider", "body_provider", "header_provider", "created_at"),
+    [
+        ("azure", None, None, "azure"),
+        (None, None, "azure", "azure"),
+        (None, "bedrock", "azure", "bedrock"),
+        ("azure", "bedrock", "mistral", "azure"),
+    ],
+    ids=["route", "header", "body over header", "route over body and header"],
+)
+async def test_create__pre_call_hooks_see_the_provider_the_batch_is_created_at(
+    harness, path_provider, body_provider, header_provider, created_at
+):
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            **({"custom_llm_provider": body_provider} if body_provider else {}),
+        },
+    )
+    harness.provider_from_headers.return_value = header_provider
+    seen_by_hooks: Dict[str, Any] = {}
+
+    def pre_call(**_: Any):
+        seen_by_hooks["provider"] = harness.body["body"].get("custom_llm_provider")
+        return harness.body["body"], MagicMock()
+
+    harness.pre_call.side_effect = pre_call
+
+    await call_create(harness, provider=path_provider)
+
+    assert seen_by_hooks["provider"] == created_at
+    assert harness.acreate_kwargs()["custom_llm_provider"] == created_at
+
+
+@pytest.mark.asyncio
 async def test_create__fallback_body_custom_llm_provider(harness):
     set_body(
         harness,

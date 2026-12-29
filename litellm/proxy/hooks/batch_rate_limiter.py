@@ -153,32 +153,9 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
 
 
 def _batch_create_provider(data: Mapping[str, object]) -> str:
-    """The provider a model-less batch create goes to, picked the way the batches endpoint picks it."""
-    proxy_server_request: Final = data.get("proxy_server_request")
-    request_line: Final[Mapping[str, object]] = (
-        _BATCH_BODY_ADAPTER.validate_python(proxy_server_request)
-        if isinstance(proxy_server_request, Mapping)
-        else MappingProxyType({})
-    )
-    url: Final = request_line.get("url")
-    path_segments: Final = urlsplit(url).path.rstrip("/").split("/") if isinstance(url, str) else []
-    path_provider: Final = (
-        path_segments[-3] if path_segments[-2:] == ["v1", "batches"] and len(path_segments) >= 3 else None
-    )
-    headers: Final = request_line.get("headers")
-    header_provider: Final = (
-        _BATCH_BODY_ADAPTER.validate_python(headers).get("custom-llm-provider")
-        if isinstance(headers, Mapping)
-        else None
-    )
-    return next(
-        (
-            provider
-            for provider in (path_provider, data.get("custom_llm_provider"), header_provider)
-            if isinstance(provider, str) and provider in LlmProvidersSet
-        ),
-        "openai",
-    )
+    """The provider a model-less batch create goes to, which the batches endpoint resolves into the body first."""
+    provider: Final = data.get("custom_llm_provider")
+    return provider if isinstance(provider, str) and provider in LlmProvidersSet else "openai"
 
 
 IncrementAmounts: TypeAlias = dict[Literal["requests", "tokens"], int]
@@ -318,6 +295,17 @@ _RETRY_ADVICE: Final = "Create the batch again, and check the proxy logs if it k
 
 class UnreadableBatchInputFile(HTTPException):
     pass
+
+
+def _read_through_the_batch_deployment(input_file_id: str, data: Mapping[str, object]) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    model: Final = decode_model_from_file_id(input_file_id) or _batch_create_routing_model(data)
+    return (
+        model is not None
+        and llm_router is not None
+        and llm_router.registry().credentials(model, form="with_provider") is not None
+    )
 
 
 def _raise_if_the_routing_model_is_unknown(data: Mapping[str, object]) -> None:
@@ -1669,9 +1657,10 @@ class _PROXY_BatchRateLimiter(CustomLogger):
     ) -> BatchFileUsage | None:
         """The batch file's usage, or None to let the batch through uncounted.
 
-        A file LiteLLM cannot read refuses the batch only when a batch limit or pool applies to it. A key whose only
-        batch rule is a model list keeps the batch going, since its rows' models can only be checked once the file
-        can be read.
+        A file LiteLLM cannot read refuses the batch when a batch limit or pool applies to it. With no limit, which
+        leaves a key whose only batch rule is a model list, a file read through the deployment the batch is created
+        at (the model its id binds or the request names) goes ahead, and any other file is still refused, since its
+        rows' models are unchecked.
         """
         try:
             return await self.count_input_file_usage(
@@ -1682,7 +1671,9 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 descriptors=descriptors,
             )
         except UnreadableBatchInputFile:
-            if await self._batch_limits_apply(data, user_api_key_dict, has_enqueued_scopes, descriptors):
+            if not _read_through_the_batch_deployment(input_file_id, data) or await self._batch_limits_apply(
+                data, user_api_key_dict, has_enqueued_scopes, descriptors
+            ):
                 _raise_if_the_routing_model_is_unknown(data)
                 raise
             verbose_proxy_logger.warning(

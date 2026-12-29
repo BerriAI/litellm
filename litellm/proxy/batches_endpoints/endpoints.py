@@ -344,6 +344,11 @@ async def create_batch(
         cache_partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
             user_api_key_dict, proxy_config
         )
+        hook_provider: Final[object] = (
+            provider or data.get("custom_llm_provider") or get_custom_llm_provider_from_request_headers(request=request)
+        )
+        if hook_provider is not None:
+            data["custom_llm_provider"] = hook_provider
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
@@ -368,10 +373,9 @@ async def create_batch(
             router_model = data.get("model", None)
             is_router_model = is_known_model(model=router_model, llm_router=llm_router)
 
+        body_provider: Final[object] = data.pop("custom_llm_provider", None)
         requested_provider_value: Final[object] = (
-            provider
-            or data.pop("custom_llm_provider", None)
-            or get_custom_llm_provider_from_request_headers(request=request)
+            provider or body_provider or get_custom_llm_provider_from_request_headers(request=request)
         )
         _create_batch_data: Final = LiteLLMBatchCreateRequest(**data)
 
