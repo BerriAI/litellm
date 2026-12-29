@@ -163280,5 +163280,41 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "thinking_always_on": true
+    },
+    "fal_ai/krea/v2/large/image-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per image without style references, which the page prices at $0.06; an image that uses image_style_references is $0.065 and is tracked $0.005 low, since a flat per-image price cannot read the request's references"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://fal.ai/models/krea/v2/large/image-to-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/krea/v2/medium/image-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per image without style references, which the page prices at $0.03; an image that uses image_style_references is $0.035 and is tracked $0.005 low, since a flat per-image price cannot read the request's references"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://fal.ai/models/krea/v2/medium/image-to-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/krea/v2/medium/turbo/image-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per image without style references, which the page prices at $0.015; an image that uses image_style_references is $0.0175 and is tracked $0.0025 low, since a flat per-image price cannot read the request's references"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "source": "https://fal.ai/models/krea/v2/medium/turbo/image-to-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
     }
 }
