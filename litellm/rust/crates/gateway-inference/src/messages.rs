@@ -67,6 +67,9 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
                 .logged_request
                 .record_request_body(body, max_base64_length)
         });
+        if let Some(Value::Object(metadata)) = body.get("metadata") {
+            record::name_session(&call.headers, metadata);
+        }
     }
     serve::run(&call, body.map(|JsonObject(body)| body), |body| {
         MessagesAttempt::new(&call, body)
