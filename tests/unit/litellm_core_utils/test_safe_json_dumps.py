@@ -1,9 +1,15 @@
 import json
-from typing import Final
+from enum import IntEnum, StrEnum
+from typing import Final, NamedTuple
 
 import pytest
 
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure, strip_null_bytes
+from litellm.litellm_core_utils.safe_json_dumps import (
+    escape_surrogates,
+    safe_dumps,
+    safe_json_structure,
+    strip_null_bytes,
+)
 
 
 def test_primitive_types():
@@ -283,3 +289,203 @@ def test_surrogates_stay_escaped_with_ensure_ascii_off_so_the_text_encodes_as_ut
     assert dumped.encode("utf-8").decode("utf-8") == dumped
     assert dumped.startswith('{"content": "東京 \\u')
     assert json.loads(dumped) == json.loads(json.dumps(data))
+
+
+def test_safe_dumps_direct_path_handles_shared_dag_without_false_cycle() -> None:
+    shared_dict: Final = {"k": "v", "nums": [1, 2]}
+    shared_list: Final = [10, 20]
+    dag: Final = {
+        "a": shared_dict,
+        "b": shared_dict,
+        "lists": [shared_list, shared_list],
+        "nested": (shared_dict, shared_list),
+    }
+
+    dumped: Final = safe_dumps(dag)
+    assert json.loads(dumped) == {
+        "a": {"k": "v", "nums": [1, 2]},
+        "b": {"k": "v", "nums": [1, 2]},
+        "lists": [[10, 20], [10, 20]],
+        "nested": [{"k": "v", "nums": [1, 2]}, [10, 20]],
+    }
+
+
+def test_safe_dumps_detects_nested_cycles_while_keeping_siblings() -> None:
+    cyclic_list: list[object] = ["ok"]
+    cyclic_list.append(cyclic_list)
+    cyclic_dict: dict[str, object] = {"a": 1}
+    cyclic_dict["self"] = cyclic_dict
+
+    assert json.loads(safe_dumps({"list": cyclic_list, "dict": cyclic_dict})) == {
+        "list": ["ok", "CircularReference Detected"],
+        "dict": {"a": 1, "self": "CircularReference Detected"},
+    }
+
+
+def test_safe_dumps_strips_nul_bytes_in_keys_values_and_str_subclasses() -> None:
+    class _TaggedStr(str):
+        pass
+
+    payload: Final = {
+        "bad\x00key": "val\x00ue",
+        "nested": ["a\x00b", _TaggedStr("sub\x00str")],
+        _TaggedStr("sub\x00key"): "ok",
+    }
+
+    dumped: Final = safe_dumps(payload)
+    assert "\u0000" not in dumped
+    assert "\x00" not in dumped
+    assert json.loads(dumped) == {
+        "badkey": "value",
+        "nested": ["ab", "substr"],
+        "subkey": "ok",
+    }
+
+
+def test_safe_dumps_nul_key_collision_matches_safe_json_structure() -> None:
+    forward: Final = {"a\x00b": 1, "ab": 2}
+    reverse: Final = {"ab": 2, "a\x00b": 1}
+
+    assert json.loads(safe_dumps(forward)) == safe_json_structure(forward) == {"ab": 2}
+    assert json.loads(safe_dumps(reverse)) == safe_json_structure(reverse) == {"ab": 1}
+
+
+@pytest.mark.parametrize(
+    "bad_float",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "pos-inf", "neg-inf"],
+)
+def test_safe_dumps_non_finite_floats_root_and_nested(bad_float: float) -> None:
+    assert safe_dumps(bad_float, non_finite_as_null=True) == "null"
+    assert json.loads(safe_dumps({"x": [bad_float, 1.5]}, non_finite_as_null=True)) == {"x": [None, 1.5]}
+    raw_nested: Final = safe_dumps({"x": bad_float}, non_finite_as_null=False)
+    assert raw_nested in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}')
+
+
+def test_safe_dumps_preserves_negative_zero() -> None:
+    assert safe_dumps(-0.0) == "-0.0"
+    assert safe_dumps({"z": -0.0}, non_finite_as_null=True) == '{"z": -0.0}'
+
+
+def test_safe_dumps_subclasses_enums_and_namedtuple_match_structure_serializer() -> None:
+    class _StrSub(str):
+        pass
+
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    class _DictSub(dict):
+        pass
+
+    class _ListSub(list):
+        pass
+
+    class _Role(StrEnum):
+        USER = "user"
+        BAD = "bad\x00role"
+
+    class _Code(IntEnum):
+        OK = 200
+
+    class _Point(NamedTuple):
+        x: int
+        label: str
+
+    sub_dict = _DictSub({"ok": _IntSub(7), 99: "dropped", _StrSub("k\x00"): _FloatSub(float("nan"))})
+    sub_list = _ListSub([_StrSub("hi\x00"), _IntSub(3)])
+    payload: Final = {
+        "d": sub_dict,
+        "l": sub_list,
+        "role": _Role.USER,
+        "bad_role": _Role.BAD,
+        _Role.USER: _Code.OK,
+        "point": _Point(3, "p\x00t"),
+    }
+
+    dumped: Final = safe_dumps(payload, non_finite_as_null=True)
+    assert json.loads(dumped) == {
+        "d": {"ok": 7, "k": None},
+        "l": ["hi", 3],
+        "role": "user",
+        "bad_role": "badrole",
+        "user": 200,
+        "point": [3, "pt"],
+    }
+    assert json.loads(safe_dumps(_Point(1, "a\x00b"))) == [1, "ab"]
+    assert safe_json_structure({"i": _IntSub(500)}, integer_limit=100) == {"i": 100}
+
+
+def test_safe_dumps_depth_limits_empty_literals_and_value_transform() -> None:
+    calls: list[tuple[str | None, str]] = []
+
+    def _upper(key: str | None, value: str) -> str:
+        calls.append((key, value))
+        return value.upper()
+
+    assert safe_dumps({}) == "{}"
+    assert safe_dumps([]) == "[]"
+    assert safe_dumps(()) == "[]"
+    assert safe_dumps({}, value_transform=_upper) == "{}"
+    assert safe_dumps([], value_transform=_upper) == "[]"
+    assert safe_dumps((), value_transform=_upper) == "[]"
+    assert calls == []
+    assert safe_dumps({"k": "v"}, value_transform=_upper) == '{"k": "V"}'
+    assert calls == [("k", "v")]
+
+    for empty, expected in (({}, "{}"), ([], "[]"), ((), "[]")):
+        assert safe_dumps(empty, max_depth=0) == expected
+        assert safe_dumps(empty, max_depth=-1) == '"MaxDepthExceeded"'
+
+    assert safe_dumps((1,), max_depth=0) == '["MaxDepthExceeded"]'
+    assert safe_dumps((1,), max_depth=-1) == '"MaxDepthExceeded"'
+    assert json.loads(safe_dumps({"a": 1}, max_depth=0)) == {"a": "MaxDepthExceeded"}
+    assert json.loads(safe_dumps({"a": []}, max_depth=1)) == {"a": []}
+    assert json.loads(safe_dumps({"a": [1]}, max_depth=1)) == {"a": ["MaxDepthExceeded"]}
+    assert json.loads(safe_dumps({"a": {}}, max_depth=1)) == {"a": {}}
+    assert json.loads(safe_dumps({"a": {"b": 1}}, max_depth=1)) == {"a": {"b": "MaxDepthExceeded"}}
+
+
+def test_safe_dumps_handles_depth_500_without_recursion_error() -> None:
+    deep_list: object = "leaf"
+    deep_dict: object = "leaf"
+    for _ in range(500):
+        deep_list = [deep_list]
+        deep_dict = {"n": deep_dict}
+
+    parsed_list: object = json.loads(safe_dumps(deep_list, max_depth=510))
+    parsed_dict: object = json.loads(safe_dumps(deep_dict, max_depth=510))
+    for _ in range(500):
+        assert isinstance(parsed_list, list)
+        parsed_list = parsed_list[0]
+        assert isinstance(parsed_dict, dict)
+        parsed_dict = parsed_dict["n"]
+    assert parsed_list == "leaf"
+    assert parsed_dict == "leaf"
+
+
+def test_escape_surrogates_ascii_fast_path_subclass_and_non_finite_surrogates() -> None:
+    class _StrSub(str):
+        pass
+
+    plain_ascii: Final = '{"hello": "world", "n": 42}'
+    assert escape_surrogates(plain_ascii) is plain_ascii
+
+    sub_out: Final = escape_surrogates(_StrSub('{"a": 1}'))
+    assert sub_out == '{"a": 1}'
+    assert type(sub_out) is str
+
+    assert safe_dumps({"a": "plain"}, ensure_ascii=False) == '{"a": "plain"}'
+    lone: Final = safe_dumps({"a": "\ud800"}, ensure_ascii=False)
+    assert lone == '{"a": "\\ud800"}'
+    assert lone.encode("utf-8").decode("utf-8") == lone
+
+    non_finite_with_surrogate: Final = safe_dumps(
+        {"val": float("nan"), "text": "\u6771\u4eac \ud83d \u6674\u308c"},
+        non_finite_as_null=False,
+        ensure_ascii=False,
+    )
+    assert non_finite_with_surrogate == '{"val": NaN, "text": "\u6771\u4eac \\ud83d \u6674\u308c"}'
+    assert non_finite_with_surrogate.encode("utf-8").decode("utf-8") == non_finite_with_surrogate
