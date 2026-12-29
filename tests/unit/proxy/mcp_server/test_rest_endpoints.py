@@ -5278,6 +5278,50 @@ async def test_every_rest_route_dispatches_with_the_callers_selected_credential(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("tool_name", ["tickets-add", "mcp_tool_search", "mcp_tool_call"])
+@pytest.mark.parametrize("arguments", [[1], "x", 5, True])
+async def test_a_tool_call_whose_arguments_are_not_an_object_is_a_400_that_never_reaches_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, arguments: object
+) -> None:
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"server_id": "tickets", "name": tool_name, "arguments": arguments}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"detail": {"error": "invalid_parameter", "message": "arguments must be an object in request body"}},
+    )
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{}, {"arguments": None}, {"arguments": []}, {"arguments": 0}, {"arguments": ""}])
+async def test_a_tool_call_with_omitted_or_empty_arguments_still_runs_the_tool(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    body: Final = {"server_id": "tickets", "name": "tickets-add", **arguments}
+
+    response: Final = await _rest(stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
 @_REST_ROUTES
 @pytest.mark.parametrize("granted", ["ghost", "empty"])
 async def test_every_rest_route_refuses_an_unusable_profile_before_reaching_the_upstream(

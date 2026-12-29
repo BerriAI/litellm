@@ -1464,6 +1464,18 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
+    def _object_tool_arguments(data: Mapping[str, object]) -> Mapping[str, object]:
+        tool_arguments: Final[object] = data.get("arguments") or {}
+        if not is_str_keyed_dict(tool_arguments):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_parameter",
+                    "message": "arguments must be an object in request body",
+                },
+            )
+        return tool_arguments
+
     @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)], response_model=None)
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
@@ -1493,7 +1505,7 @@ if MCP_AVAILABLE:
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
             data = decoded_body if is_str_keyed_dict(decoded_body) else {**unpackable_mapping(decoded_body)}
-            tool_arguments: Final[object] = data.get("arguments") or {}
+            tool_arguments: Final = _object_tool_arguments(data)
 
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
