@@ -597,6 +597,7 @@ mod tests {
             requester_custom_headers: Some(BTreeMap::new()),
             client_sent_oauth_token: false,
             spend_logs_metadata: None,
+            asks_for_redaction: false,
         };
     }
 
