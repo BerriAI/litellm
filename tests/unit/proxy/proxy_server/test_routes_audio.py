@@ -794,6 +794,12 @@ def onprem_transcription_upstream(
     def _provider_reply(request: httpx.Request) -> httpx.Response:
         if b'name="response_format"\r\n\r\ntext\r\n' in request.content:
             return httpx.Response(200, text="hello world\n", headers={"content-type": "text/plain; charset=utf-8"})
+        if b'name="stream"\r\n\r\ntrue\r\n' in request.content:
+            return httpx.Response(
+                200,
+                content=b'data: {"type":"transcript.text.done","text":"hello world"}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
         return httpx.Response(200, json={"text": "hello world"})
 
     upstream: Final = respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(side_effect=_provider_reply)
@@ -1046,6 +1052,77 @@ def test_a_form_extra_body_never_sends_extra_headers_upstream(
     assert response.status_code == 200, response.text
     upstream_request: Final = onprem_transcription_upstream.calls.last.request
     assert "x-probe" not in upstream_request.headers
+    assert _upstream_text_fields(upstream_request) == [("model", "stt-model"), ("num_speakers", "2")]
+
+
+def test_a_text_stream_inside_a_form_extra_body_streams_like_the_top_level_field(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-compatible", "extra_body": '{"stream": "true"}'},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "hello world" in response.text
+
+
+def test_a_non_boolean_stream_inside_a_form_extra_body_is_rejected_like_the_top_level_field(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-compatible", "extra_body": '{"stream": [1]}'},
+        )
+
+    assert response.status_code == 400, response.text
+    assert "`stream` must be a boolean" in response.json()["error"]["message"]
+    assert not onprem_transcription_upstream.called
+
+
+def test_a_top_level_form_field_wins_over_a_mistyped_value_in_a_form_extra_body(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "language": "en", "extra_body": '{"language": 5}'},
+        )
+
+    assert response.status_code == 200, response.text
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("language", "en"),
+        ("model", "stt-model"),
+    ]
+
+
+def test_a_form_extra_body_cannot_add_a_second_file_or_model(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "extra_body": '{"file": "other.wav", "model": "other-model", "num_speakers": 2}'},
+        )
+
+    assert response.status_code == 200, response.text
+    upstream_request: Final = onprem_transcription_upstream.calls.last.request
+    assert upstream_request.content.count(b'name="file"') == 1
     assert _upstream_text_fields(upstream_request) == [("model", "stt-model"), ("num_speakers", "2")]
 
 

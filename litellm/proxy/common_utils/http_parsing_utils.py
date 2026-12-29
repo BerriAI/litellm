@@ -66,6 +66,7 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+_FORM_OWNED_FIELDS: Final = frozenset({"file", "model", "extra_headers"})
 MAX_JSON_NESTING: Final = 1024
 _FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
     {
@@ -796,14 +797,15 @@ def decode_form_routing_fields(form: Mapping[str, object]) -> Mapping[str, objec
 def decode_transcription_form_fields(form: Mapping[str, object]) -> Mapping[str, object]:
     """A form carries `extra_body` as JSON text. A JSON object there is sent like the OpenAI SDK's
     `extra_body`, except a transcription param LiteLLM itself reads moves to the top level when its
-    value has that param's type, a field the form also sends top-level keeps the top-level value, and
-    `extra_headers` is left out, as it is from the form's own fields."""
+    value has that param's type (`stream` always does, so the stream check sees it), a field the form
+    also sends top-level keeps the top-level value, and the fields the form itself carries (`file`,
+    `model`, `extra_headers`) are left out."""
     fields: Final = decode_form_routing_fields(form)
     extra_body: Final = _form_extra_body_object(fields.get("extra_body"))
     if extra_body is None:
         return fields
     lifted: Final = {key: value for key, value in extra_body.items() if _is_top_level_transcription_param(key, value)}
-    nested: Final = {key: value for key, value in extra_body.items() if key not in lifted and key != "extra_headers"}
+    nested: Final = {key: value for key, value in extra_body.items() if _stays_in_form_extra_body(key, lifted, fields)}
     return {
         **lifted,
         **{key: value for key, value in fields.items() if key != "extra_body"},
@@ -818,12 +820,16 @@ def _is_top_level_transcription_param(key: str, value: object) -> bool:
         case "temperature":
             return isinstance(value, int | float) and not isinstance(value, bool)
         case "stream":
-            return isinstance(value, bool)
+            return True
         case "timestamp_granularities" | "languages" | "keywords":
             items: Final = as_object_list(value)
             return items is not None and all(isinstance(item, str) for item in items)
         case _:
             return False
+
+
+def _stays_in_form_extra_body(key: str, lifted: Mapping[str, object], fields: Mapping[str, object]) -> bool:
+    return key not in lifted and key not in fields and key not in _FORM_OWNED_FIELDS
 
 
 def _form_extra_body_object(value: object) -> Mapping[str, object] | None:
