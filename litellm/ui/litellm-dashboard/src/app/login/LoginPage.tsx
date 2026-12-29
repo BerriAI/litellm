@@ -6,6 +6,7 @@ import LoadingScreen from "@/components/common_components/LoadingScreen";
 import {
   exchangeLoginCode,
   getProxyBaseUrl,
+  getServingProxyBaseUrl,
   getRuntimeBackendBaseUrl,
   switchToWorkerUrl,
 } from "@/components/networking";
@@ -30,7 +31,9 @@ import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useWorker } from "@/hooks/useWorker";
 import i18n from "@/i18n/i18n";
+import { uiHref } from "@/utils/uiHref";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { cn } from "@/lib/cva.config";
 
 const loginSchema = z.object({
   username: z.string().min(1, { error: () => i18n.t("login.schema.usernameRequired") }),
@@ -38,6 +41,31 @@ const loginSchema = z.object({
 });
 
 type LoginFormValues = z.infer<typeof loginSchema>;
+
+function LoginLogoImage({ sources, dark }: { sources: string[]; dark: boolean }) {
+  const [failed, setFailed] = useState<string[]>([]);
+  const src = sources.find((source) => !failed.includes(source)) ?? sources[sources.length - 1];
+  return (
+    <img
+      src={src}
+      alt={productNames.liteLLM}
+      onError={() => setFailed((urls) => (urls.includes(src) ? urls : [...urls, src]))}
+      className={cn("h-10 w-auto max-w-full object-contain", dark ? "hidden dark:block" : "dark:hidden")}
+    />
+  );
+}
+
+export function LoginLogo({ proxyBaseUrl }: { proxyBaseUrl?: string }) {
+  const bundled = uiHref("assets/logos/litellm_logo.png");
+  const bundledDark = uiHref("assets/logos/litellm_logo_dark.png");
+  const served = proxyBaseUrl !== undefined;
+  return (
+    <div className="flex justify-center">
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image`, bundled] : [bundled]} dark={false} />
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image?theme=dark`, bundledDark] : [bundledDark]} dark />
+    </div>
+  );
+}
 
 function SsoEnabledNotice() {
   const { t } = useTranslation();
@@ -199,9 +227,7 @@ function LoginPageContent() {
         <Card className="w-full max-w-lg shadow-md">
           <CardContent>
             <div className="flex w-full flex-col gap-4">
-              <div className="text-center">
-                <h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>
-              </div>
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <Alert variant="warning">
                 <TriangleAlert />
@@ -226,9 +252,7 @@ function LoginPageContent() {
         <CardContent>
           <TooltipProvider>
             <div className="flex w-full flex-col gap-4">
-              <div className="text-center">
-                <h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>
-              </div>
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <div className="text-center">
                 <h3 className="text-2xl font-semibold text-foreground">{t("login.form.title")}</h3>

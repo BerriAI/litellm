@@ -1,9 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import MCPToolsViewer from "./mcp_tools";
 import { listMCPTools, getMCPOAuthUserCredentialStatus } from "@/components/networking";
 import { isTokenValid, getToken } from "@/utils/mcpTokenStore";
+import { jsonResponse, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   listMCPTools: vi.fn(),
@@ -36,26 +35,68 @@ const GATE_TEXT = "Authentication required";
 const TOKEN_URL = "https://slack.com/api/oauth.v2.user.access";
 
 const renderViewer = (props: Record<string, unknown>) =>
-  render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <MCPToolsViewer
-        serverId="srv-1"
-        accessToken="litellm-key"
-        userRole="admin"
-        userID="tin@berri.ai"
-        serverAlias="slack"
-        auth_type="oauth2"
-        tokenUrl={TOKEN_URL}
-        {...props}
-      />
-    </QueryClientProvider>,
+  renderWithProviders(
+    <MCPToolsViewer
+      serverId="srv-1"
+      accessToken="litellm-key"
+      userRole="admin"
+      userID="tin@berri.ai"
+      serverAlias="slack"
+      auth_type="oauth2"
+      tokenUrl={TOKEN_URL}
+      {...props}
+    />,
   );
+
+beforeEach(() => {
+  testQueryClient.clear();
+});
 
 const credStatus = (overrides: Record<string, unknown> = {}) => ({
   server_id: "srv-1",
   has_credential: true,
   is_expired: false,
   ...overrides,
+});
+
+describe("MCPToolsViewer for someone who may see servers", () => {
+  const forbidden = { tools: [], error: "access_denied", message: "not allowed", status: 403 };
+  const managed = { tools: [{ name: "forecast", description: "d", mcp_info: {} }] };
+
+  beforeEach(() => {
+    vi.mocked(listMCPTools).mockReset().mockResolvedValue(forbidden);
+    vi.spyOn(globalThis, "fetch")
+      .mockReset()
+      .mockImplementation(async () => jsonResponse(managed));
+  });
+
+  const plainServer = { auth_type: "none", tokenUrl: null, serverAlias: "weather" };
+  const view = (props: Record<string, unknown> = {}) => renderViewer(Object.assign({}, plainServer, props));
+
+  it("lists the tools of a server the caller cannot call", async () => {
+    view({ managesServers: true });
+
+    expect(await screen.findByText("forecast")).toBeInTheDocument();
+    const [request] = vi.mocked(globalThis.fetch).mock.calls[0];
+    expect(request instanceof Request ? request.url : String(request)).toContain("/v1/mcp/server/srv-1/tools");
+  });
+
+  it("asks nothing more for someone else", async () => {
+    view();
+
+    await waitFor(() => expect(listMCPTools).toHaveBeenCalled());
+    expect(screen.queryByText("forecast")).not.toBeInTheDocument();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the caller's own list when they can call the server", async () => {
+    vi.mocked(listMCPTools).mockResolvedValue({ tools: [{ name: "own_tool", mcp_info: {} }], error: null });
+
+    view({ managesServers: true });
+
+    expect(await screen.findByText("own_tool")).toBeInTheDocument();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("MCPToolsViewer gatewayMintsClient wiring", () => {

@@ -16,7 +16,7 @@ _MOST_RETRIES: Final = 2**32 - 1
 
 if TYPE_CHECKING:
     from litellm.router_rust.core import Resolved
-    from litellm.rust_bridge._native import (  # pyright: ignore[reportPrivateUsage]  # the stub's handle
+    from litellm.rust_bridge._rust import (  # pyright: ignore[reportPrivateUsage]  # the stub's handle
         RouterCoreHandle,
     )
 

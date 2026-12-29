@@ -2,16 +2,16 @@ use std::{collections::HashMap, sync::Arc};
 
 use litellm_redis_store::{
     Number,
-    spend_counters::{LostSeed, PostCallSettlement, Reading, SpendCounter, SpendCounters},
+    spend_counters::{LostSeed, Reading, SpendCounter, SpendCounters},
 };
 use pyo3::prelude::*;
 
 use super::{
-    NativePending, PyData, PyNumber, duration, kind_error, pending, redis_async, remote,
-    request::{NativeRequestRedis, NativeSend},
+    PyData, PyNumber, RustPending, duration, kind_error, pending, redis_async, remote,
+    request::{PyRequestRedis, RustSend},
     ttl, unwrap_all,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// A counter's value and whether Redis answered it, a clean miss included.
 #[pyclass(frozen, eq, get_all, name = "SpendRead")]
@@ -26,18 +26,6 @@ impl PySpendRead {
     #[new]
     fn new(value: Option<PyNumber>, from_redis: bool) -> Self {
         Self { value, from_redis }
-    }
-}
-
-/// Whether every increment one `increment_many_post_call` declared has its reply.
-#[pyclass(frozen, name = "PostCallSettlement")]
-pub(crate) struct PyPostCallSettlement(PostCallSettlement);
-
-#[pymethods]
-impl PyPostCallSettlement {
-    #[getter]
-    fn settled(&self) -> bool {
-        self.0.is_settled()
     }
 }
 
@@ -58,26 +46,26 @@ fn numbers(values: Option<Vec<Option<Number>>>) -> Option<Vec<Option<PyNumber>>>
 }
 
 /// The proxy's spend counters, Redis first with this worker's memory copy behind it.
-#[pyclass(frozen, name = "NativeSpendCounters")]
-pub(crate) struct NativeSpendCounters(Arc<SpendCounters>);
+#[pyclass(frozen, name = "SpendCounters")]
+pub(crate) struct PySpendCounters(pub(super) Arc<SpendCounters>);
 
-impl NativeSpendCounters {
+impl PySpendCounters {
     pub(crate) fn store(&self) -> Arc<SpendCounters> {
         Arc::clone(&self.0)
     }
 }
 
 #[pymethods]
-impl NativeSpendCounters {
+impl PySpendCounters {
     #[new]
-    fn new(client: Option<PyRef<'_, NativeRedisClient>>) -> Self {
+    fn new(client: Option<PyRef<'_, PyRedisClient>>) -> Self {
         Self(Arc::new(SpendCounters::new(
             client.map(|client| remote(&client)),
         )))
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -118,116 +106,94 @@ impl NativeSpendCounters {
     fn read_many(
         &self,
         counters: Vec<PyData<SpendCounter>>,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         let read = self.0.read_many(send.send(), &unwrap_all(counters))?;
         Some(pending("async_batch_get_cache", kind_error, read, numbers))
     }
 
-    #[pyo3(signature = (counter, amount, ttl_seconds = None))]
     fn increment<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
         amount: PyNumber,
-        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let ttl = ttl(ttl_seconds)?;
         redis_async(py, "async_increment", kind_error, async move {
-            store
-                .increment(&counter.0, amount.0, ttl)
-                .await
-                .map(PyNumber)
+            store.increment(&counter.0, amount.0).await.map(PyNumber)
         })
     }
 
-    #[pyo3(signature = (increments, ttl_seconds = None))]
     fn increment_many<'py>(
         &self,
         py: Python<'py>,
         increments: Vec<(PyData<SpendCounter>, PyNumber)>,
-        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let increments = self::increments(increments);
-        let ttl = ttl(ttl_seconds)?;
         redis_async(py, "async_increment_pipeline", kind_error, async move {
-            let totals = store.increment_many(&increments, ttl).await?;
+            let totals = store.increment_many(&increments).await?;
             Ok(totals.into_iter().map(PyNumber).collect::<Vec<_>>())
         })
     }
 
-    /// Declares the increments on the request's post-call batch; `None` when there is no Redis.
-    #[pyo3(signature = (request, increments, ttl_seconds = None))]
+    /// Declares the increments on the request's post-call batch; `false` when there is no Redis.
+    /// The request tracks a committed counter's increment until it lands.
     fn increment_many_post_call(
         &self,
-        request: &NativeRequestRedis,
+        request: &PyRequestRedis,
         increments: Vec<(PyData<SpendCounter>, PyNumber)>,
-        ttl_seconds: Option<f64>,
-    ) -> PyResult<Option<PyPostCallSettlement>> {
-        Ok(self
-            .0
-            .increment_many_post_call(&request.0, &self::increments(increments), ttl(ttl_seconds)?)
-            .map(PyPostCallSettlement))
+    ) -> bool {
+        self.0
+            .increment_many_post_call(&request.0, &self::increments(increments))
     }
 
-    #[pyo3(signature = (counter, spend, ttl_seconds = None))]
     fn set_max<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
         spend: PyNumber,
-        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let ttl = ttl(ttl_seconds)?;
         redis_async(py, "async_set_max", kind_error, async move {
             store
-                .set_max(&counter.0, spend.0, ttl)
+                .set_max(&counter.0, spend.0)
                 .await
                 .map(|stored| stored.map(PyNumber))
         })
     }
 
-    #[pyo3(signature = (counter, spend, *, increment_if_lost, ttl_seconds = None))]
+    #[pyo3(signature = (counter, spend, *, increment_if_lost))]
     fn seed<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
         spend: PyNumber,
         increment_if_lost: bool,
-        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let ttl = ttl(ttl_seconds)?;
         let lost = if increment_if_lost {
             LostSeed::Increment
         } else {
-            LostSeed::Answer
+            LostSeed::ReturnSeed
         };
         redis_async(py, "async_set_cache", kind_error, async move {
-            store
-                .seed(&counter.0, spend.0, lost, ttl)
-                .await
-                .map(PyNumber)
+            store.seed(&counter.0, spend.0, lost).await.map(PyNumber)
         })
     }
 
-    #[pyo3(signature = (counter, spend, memory_ttl_seconds = None, redis_ttl_seconds = None))]
+    #[pyo3(signature = (counter, spend, ttl_seconds = None))]
     fn set<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
         spend: PyNumber,
-        memory_ttl_seconds: Option<f64>,
-        redis_ttl_seconds: Option<f64>,
+        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let memory_ttl = ttl(memory_ttl_seconds)?;
-        let redis_ttl = ttl(redis_ttl_seconds)?;
+        let ttl = ttl(ttl_seconds)?;
         redis_async(py, "async_set_cache", kind_error, async move {
-            store.set(&counter.0, spend.0, memory_ttl, redis_ttl).await
+            store.set(&counter.0, spend.0, ttl).await
         })
     }
 
@@ -243,17 +209,14 @@ impl NativeSpendCounters {
         })
     }
 
-    #[pyo3(signature = (counter, ttl_seconds = None))]
     fn refresh_ttl<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
-        ttl_seconds: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
-        let ttl = ttl(ttl_seconds)?;
         redis_async(py, "async_refresh_ttl", kind_error, async move {
-            store.refresh_ttl(&counter.0, ttl).await
+            store.refresh_ttl(&counter.0).await
         })
     }
 

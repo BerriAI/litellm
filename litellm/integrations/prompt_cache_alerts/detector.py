@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from redis.exceptions import RedisError
@@ -28,8 +28,10 @@ from redis.exceptions import RedisError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.models.alert import AlertDetection, AlertStore, PromptCacheEvidence
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 
 from .evidence import CacheablePrefix, NotCaching, cache_counters, cacheable_prefix, fingerprint_key, keyed_digest
 
@@ -212,13 +214,19 @@ class _Call(BaseModel):
 
 
 def observe(kwargs: Mapping[str, object], key: bytes, succeeded: bool) -> Update | None:
+    if is_redacted_no_log_call(kwargs.get("litellm_params")):
+        return None
     try:
         call: Final = _Call.model_validate(kwargs)
     except ValidationError:
         return None
     payload: Final = call.standard_logging_object
     deployment: Final = payload.model_id
-    if payload.custom_llm_provider != "anthropic" or payload.call_type not in _CALL_TYPES or not deployment:
+    if (
+        payload.custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
+        or payload.call_type not in _CALL_TYPES
+        or not deployment
+    ):
         return None
     if call.cache_hit is True:
         return None
@@ -270,6 +278,8 @@ class PromptCacheAlertLogger(CustomLogger):
     Redis client is unavailable, may have been what ended a streak, so before anything else reaches Redis the lost
     evidence's deployment is reset as of that request's end. A reset older than a proof's lifetime can no longer
     matter and is dropped."""
+
+    reads_original_response: ClassVar[bool] = True
 
     def __init__(
         self,

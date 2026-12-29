@@ -51,6 +51,7 @@ from litellm.proxy.v2_proxy_fields import (
 from litellm.redis.stores.rate_limits import RateLimitCounter, RateLimitScope, RateLimitStore
 from litellm.types.integrations.custom_logger_v2 import Outcome as AttemptOutcome
 from litellm.types.router import ModelGroupInfo
+from litellm.types.utils import Usage
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +461,14 @@ class NativeDynamicRateLimitHandler:
             user_api_key_dict=user_api_key_dict, requested_model=requested_model
         )
 
+    async def charge_realtime_capacity_turn(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        self._touched = True  # rebind-ok: the handler has counted on its store
+        await self.logger.charge_realtime_capacity_turn(
+            user_api_key_dict=user_api_key_dict, requested_model=requested_model, usage=usage
+        )
+
 
 def _resp_command(buffer: bytes) -> tuple[tuple[bytes, ...], bytes] | None:
     lines: Final = buffer.split(b"\r\n", 1)
@@ -717,9 +726,26 @@ class FakeRedis:
                 connection.sendall(b"".join(replies))
 
 
+SERVED_PORTS: Final[set[int]] = set()  # mutable-ok: the ports this process already put a fake Redis on
+FRESH_PORT_ATTEMPTS: Final = 64
+
+
+def _listener_on_a_fresh_port() -> socket.socket:
+    """The Rust Redis clients are shared per endpoint for the whole process, so one a finished test left
+    uncollected would answer for a new fake Redis that the OS put on the same port."""
+    for _ in range(FRESH_PORT_ATTEMPTS):
+        listener: Final = socket.create_server(("127.0.0.1", 0))
+        port: Final = listener.getsockname()[1]
+        if port not in SERVED_PORTS:
+            SERVED_PORTS.add(port)
+            return listener
+        listener.close()
+    raise AssertionError(f"no port left that this process has not put a fake Redis on, {len(SERVED_PORTS)} used")
+
+
 @contextmanager
 def listening() -> Generator[tuple[socket.socket, int], None, None]:
-    listener: Final = socket.create_server(("127.0.0.1", 0))
+    listener: Final = _listener_on_a_fresh_port()
     try:
         yield listener, listener.getsockname()[1]
     finally:
@@ -749,6 +775,7 @@ def fake_redis(
         yield redis
     finally:
         stopped.set()
+        socket.create_connection(("127.0.0.1", port)).close()
         servers.close()
         server.join(timeout=5)
 

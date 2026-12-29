@@ -22,6 +22,7 @@ import litellm
 from litellm import Router
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
@@ -547,6 +548,99 @@ def test_rag_ingest_json_body_ignores_a_request_field_it_does_not_read(client_te
     assert mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]["api_key"] == _TEAM_PROVIDER_KEY
 
 
+@pytest.mark.parametrize("credential_name", ["caller-openai", None, "", "   "])
+def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(
+    client_team_a: TestClient, credential_name: str | None
+) -> None:
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+
+    with (
+        aingest_patch as mock_aingest,
+        registry_patch,
+        patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        _patched_prisma_client(None),
+    ):
+        response: Final = client_team_a.post(
+            "/v1/rag/ingest",
+            **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": credential_name}),
+        )
+
+    assert response.status_code == 400, response.json()
+    assert "litellm_credential_name is not allowed in request body" in response.json()["detail"]["error"]
+    mock_aingest.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "user_role, status", [(LitellmUserRoles.PROXY_ADMIN, 200), (LitellmUserRoles.INTERNAL_USER, 400)]
+)
+@pytest.mark.parametrize(
+    "named_credential",
+    [
+        {"litellm_credential_name": "admin-openai"},
+        {"litellm_embedding_config": {"litellm_credential_name": "admin-openai"}},
+    ],
+    ids=["top-level", "embedding-config"],
+)
+def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(
+    user_role: LitellmUserRoles, status: int, named_credential: dict[str, object]
+) -> None:
+    caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=user_role)
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    try:
+        with aingest_patch as mock_aingest, registry_patch, _patched_prisma_client(None):
+            response: Final = TestClient(app).post(
+                "/v1/rag/ingest",
+                **_ingest_form({"custom_llm_provider": "openai", **named_credential}),
+            )
+    finally:
+        app.dependency_overrides = original_overrides
+
+    assert response.status_code == status, response.json()
+    if status != 200:
+        mock_aingest.assert_not_awaited()
+        return
+    forwarded: Final = mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]
+    assert {key: forwarded[key] for key in named_credential} == named_credential
+
+
+@pytest.mark.parametrize(
+    "embedding_config",
+    [
+        {"litellm_credential_name": "admin-openai", "api_base": "https://caller.example/v1"},
+        json.dumps({"litellm_credential_name": "admin-openai", "api_base": "https://caller.example/v1"}),
+    ],
+    ids=["object", "json-string"],
+)
+def test_rag_ingest_still_checks_the_rest_of_a_proxy_admins_embedding_config(embedding_config: object) -> None:
+    caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=LitellmUserRoles.PROXY_ADMIN)
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    try:
+        with aingest_patch as mock_aingest, registry_patch, _patched_prisma_client(None):
+            response: Final = TestClient(app).post(
+                "/v1/rag/ingest",
+                **_ingest_form({"custom_llm_provider": "openai", "litellm_embedding_config": embedding_config}),
+            )
+    finally:
+        app.dependency_overrides = original_overrides
+
+    assert response.status_code == 400, response.json()
+    assert "api_base" in response.json()["detail"]["error"]
+    mock_aingest.assert_not_awaited()
+
+
 def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(client_team_a):
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
@@ -557,6 +651,7 @@ def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(
         aingest_patch as mock_aingest,
         registry_patch,
         patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response: Final = client_team_a.post(
@@ -636,6 +731,7 @@ def test_rag_ingest_blank_caller_credential_name_uses_team_provider_credentials(
         aingest_patch as mock_aingest,
         registry_patch,
         patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response: Final = client_team_a.post(
@@ -701,7 +797,9 @@ class _ManagedFilesHookStub:
     async def get_unified_file_ids_for_provider_file_ids(
         self, provider_file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
     ) -> Mapping[str, str]:
-        return {file_id: self.unified_file_ids[file_id] for file_id in provider_file_ids if file_id in self.unified_file_ids}
+        return {
+            file_id: self.unified_file_ids[file_id] for file_id in provider_file_ids if file_id in self.unified_file_ids
+        }
 
 
 def _managed_file_id(provider_file_id: str) -> str:
@@ -811,7 +909,7 @@ def test_rag_ingest_registers_a_url_upload_with_the_type_its_path_names(client_t
             {"custom_llm_provider": "openai", "litellm_credential_name": "caller-openai"},
             None,
             {},
-            {},
+            {"allow_client_side_credentials": True},
             id="caller-credential-name",
         ),
         pytest.param(
@@ -874,7 +972,47 @@ def _team_wildcard_router() -> Router:
 _ONE_MODEL_TEAM_KEY: Final = UserAPIKeyAuth(user_id="test_team_user", team_id=_TEAM_ID, models=["openai/gpt-5.4-mini"])
 
 
-def test_rag_ingest_keeps_the_provider_file_id_for_a_key_the_team_deployment_checks_reject(client_team_a):
+def _key_model_allows(model: str, key_model: str) -> bool:
+    return model == key_model or model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=[key_model])
+
+
+@pytest.mark.parametrize("key_model", [*_ONE_MODEL_TEAM_KEY.models, "openai/gpt-4o*"])
+def test_rag_ingest_registers_the_upload_under_the_model_a_restricted_key_reaches_the_team_wildcard_by(
+    client_team_a, key_model: str
+):
+    caller: Final = UserAPIKeyAuth(user_id="test_team_user", team_id=_TEAM_ID, models=[key_model])
+    managed_file_id: Final = _managed_file_id("file_123")
+    hook: Final = _ManagedFilesHookStub(managed_file_id=managed_file_id)
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+
+    with (
+        aingest_patch as aingest,
+        registry_patch,
+        patch("litellm.proxy.proxy_server.llm_router", _team_wildcard_router()),
+        patch.dict(app.dependency_overrides, {user_api_key_auth: lambda: caller}),
+        _patched_prisma_client(None),
+        _installed_managed_files_hook(hook),
+    ):
+        response: Final = client_team_a.post("/v1/rag/ingest", **_ingest_form({"custom_llm_provider": "openai"}))
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["file_id"] == managed_file_id
+    (registration,) = hook.registrations
+    registered_model: Final = registration.deployment.public_model_name
+    assert "*" not in registered_model
+    assert _key_model_allows(registered_model, key_model)
+    assert aingest.await_args.kwargs["ingest_options"]["vector_store"]["api_key"] == _TEAM_PROVIDER_KEY
+
+
+def test_rag_ingest_keeps_the_environment_key_when_the_team_allows_no_model_the_key_reaches_its_deployment_by(
+    client_team_a,
+):
+    caller: Final = UserAPIKeyAuth(
+        user_id="test_team_user", team_id=_TEAM_ID, team_models=["claude-opus-4-6"], models=["openai/gpt-4o*"]
+    )
     hook: Final = _ManagedFilesHookStub(managed_file_id=_managed_file_id("file_123"))
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
@@ -885,7 +1023,7 @@ def test_rag_ingest_keeps_the_provider_file_id_for_a_key_the_team_deployment_che
         aingest_patch as aingest,
         registry_patch,
         patch("litellm.proxy.proxy_server.llm_router", _team_wildcard_router()),
-        patch.dict(app.dependency_overrides, {user_api_key_auth: lambda: _ONE_MODEL_TEAM_KEY}),
+        patch.dict(app.dependency_overrides, {user_api_key_auth: lambda: caller}),
         _patched_prisma_client(None),
         _installed_managed_files_hook(hook),
     ):
@@ -894,7 +1032,7 @@ def test_rag_ingest_keeps_the_provider_file_id_for_a_key_the_team_deployment_che
     assert response.status_code == 200, response.json()
     assert response.json()["file_id"] == "file_123"
     assert hook.registrations == ()
-    assert aingest.await_args.kwargs["ingest_options"]["vector_store"]["api_key"] == _TEAM_PROVIDER_KEY
+    assert "api_key" not in aingest.await_args.kwargs["ingest_options"]["vector_store"]
 
 
 @pytest.mark.parametrize(
@@ -1329,6 +1467,33 @@ def test_rag_query_managed_store_with_an_empty_key_uses_team_provider_credential
 
 
 @pytest.mark.usefixtures("httpx_transport")
+def test_rag_query_keeps_the_environment_openai_key_when_the_team_does_not_allow_the_team_deployment(
+    client_team_a: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", _ENVIRONMENT_OPENAI_KEY)
+    for unset in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(unset, raising=False)
+    search: Final = respx_mock.post("https://api.openai.com/v1/vector_stores/provider-native-store/search").respond(
+        json=_OPENAI_SEARCH_PAGE
+    )
+    caller: Final = UserAPIKeyAuth(
+        user_id="test_team_user", team_id=_TEAM_ID, team_models=["claude-opus-4-6"], models=["openai/team-provider"]
+    )
+
+    with patch.dict(app.dependency_overrides, {user_api_key_auth: lambda: caller}):
+        response: Final = _post_rag_query(
+            client_team_a,
+            retrieval_config={"vector_store_id": "provider-native-store", "custom_llm_provider": "openai"},
+            managed_stores=(),
+            router=_team_provider_router(),
+        )
+
+    assert response.status_code == 200, response.json()
+    assert search.call_count == 1
+    assert search.calls.last.request.headers["authorization"] == f"Bearer {_ENVIRONMENT_OPENAI_KEY}"
+
+
+@pytest.mark.usefixtures("httpx_transport")
 def test_rag_query_without_a_team_deployment_keeps_the_environment_openai_credentials(
     client_internal_user: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1378,8 +1543,9 @@ def test_rag_query_search_uses_the_forwarded_provider_key_over_team_provider_cre
 
 
 @pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 def test_rag_query_drop_params_drops_a_forwarded_key_that_cannot_be_an_http_header(
-    client_team_a: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    client_team_a: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", _ENVIRONMENT_OPENAI_KEY)
     for unset in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
@@ -1395,7 +1561,7 @@ def test_rag_query_drop_params_drops_a_forwarded_key_that_cannot_be_an_http_head
             managed_stores=(),
             router=_team_provider_router(),
             headers={"Authorization": "Bearer sk-litellm-virtual-key", "x-api-key": _HEADER_UNSAFE_PROVIDER_KEY},
-            body={"drop_params": True},
+            body={flag: True},
         )
 
     assert response.status_code == 200, response.json()
@@ -1848,6 +2014,7 @@ def test_rag_ingest_db_managed_store_drops_the_callers_credential_name(client_in
     with (
         aingest_patch as mock_aingest,
         registry_patch,
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response = client_internal_user.post(
@@ -1869,6 +2036,7 @@ def test_rag_ingest_registry_store_credential_name_beats_the_callers(client_inte
     with (
         aingest_patch as mock_aingest,
         registry_patch,
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response = client_internal_user.post(

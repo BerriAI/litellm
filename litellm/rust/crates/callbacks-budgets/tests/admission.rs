@@ -69,7 +69,7 @@ fn observed(spends: &[(&str, f64)]) -> Vec<BudgetCounterSpend> {
 
 async fn admit(budgets: &Budgets, plan: &BudgetPlan, spends: &[(&str, f64)]) -> Admission {
     budgets
-        .admit(plan.clone(), &observed(spends), None)
+        .admit(plan.clone(), &observed(spends))
         .await
         .unwrap()
 }
@@ -114,7 +114,6 @@ async fn settle(
             observed: &observed,
             actual,
             apply_consistent: true,
-            ttl: None,
         })
         .await
         .unwrap()
@@ -149,7 +148,7 @@ async fn an_admission_holds_and_returns_the_hold_as_the_reservation() {
 async fn a_plan_missing_a_required_member_fails_without_holding(#[case] plan: BudgetPlan) {
     let store = store(&[(KEY, 1.0)]);
     let budgets = Budgets::new(Arc::clone(&store));
-    assert!(budgets.admit(plan, &[], None).await.is_err());
+    assert!(budgets.admit(plan, &[]).await.is_err());
     assert_eq!(value(&store, KEY), Some(1.0));
 }
 
@@ -184,6 +183,9 @@ async fn a_refusal_returns_the_typed_budget_error() {
     assert_eq!(
         serde_json::Value::Object(fields),
         json!({
+            "counter_key": KEY,
+            "observed_spend": 10.0,
+            "estimate_only": false,
             "current_cost": 12.0,
             "max_budget": 10.0,
             "message": "Budget has been exceeded! Key=hashed Current cost: 12.0, Max budget: 10.0",

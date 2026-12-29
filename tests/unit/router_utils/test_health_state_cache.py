@@ -8,16 +8,16 @@ import pytest
 
 from litellm.redis.stores.deployment_health import DeploymentHealthStates, DeploymentHealthStore
 from litellm.router_utils.health_state_cache import DeploymentHealthCache
-from litellm.rust_bridge._native import NativeDeploymentHealth, NativeRedisClient
+from litellm.rust_bridge._rust import DeploymentHealth, RedisClient
 
 
 @pytest.fixture
-def handle() -> NativeDeploymentHealth:
-    return NativeDeploymentHealth(None)
+def handle() -> DeploymentHealth:
+    return DeploymentHealth(None)
 
 
 @pytest.fixture
-def store(handle: NativeDeploymentHealth) -> DeploymentHealthStore:
+def store(handle: DeploymentHealth) -> DeploymentHealthStore:
     return DeploymentHealthStore(handle)
 
 
@@ -107,7 +107,7 @@ def test_mixed_stale_and_fresh(health_cache):
 
 
 def test_malformed_state_entries_are_skipped(
-    health_cache: DeploymentHealthCache, handle: NativeDeploymentHealth
+    health_cache: DeploymentHealthCache, handle: DeploymentHealth
 ) -> None:
     """Records another writer left that are no dict are dropped alone when the store reads them."""
     now = time.time()
@@ -166,7 +166,7 @@ class _PodHandle:
     def has_redis(self) -> bool:
         return True
 
-    def attach(self, client: NativeRedisClient) -> bool:
+    def attach(self, client: RedisClient) -> bool:
         return False
 
     async def get(self) -> DeploymentHealthStates | None:
@@ -229,7 +229,7 @@ def test_failed_redis_read_falls_back_to_local_copy():
 class _UnreachableHealthHandle:
     has_redis: bool = True
 
-    def attach(self, client: NativeRedisClient) -> bool:
+    def attach(self, client: RedisClient) -> bool:
         return True
 
     async def get(self) -> DeploymentHealthStates | None:

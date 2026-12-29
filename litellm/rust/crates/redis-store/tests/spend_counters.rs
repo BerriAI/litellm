@@ -12,7 +12,7 @@ use litellm_redis_store::{
 };
 use litellm_redis_testing::{RedisDeployment, Topology};
 use rstest::rstest;
-use support::{COOLDOWN_POLICY, connect, connect_namespaced, connect_observed, remote, within};
+use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
 use tokio::runtime::Handle;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -221,7 +221,7 @@ async fn resets_and_repairs_write_mains_bytes_with_the_redis_ttl(
     let counter = team("t");
 
     for (spend, bytes) in SETS {
-        store.set(&counter, spend, None, None).await.unwrap();
+        store.set(&counter, spend, None).await.unwrap();
         assert_eq!(
             raw.send(commands::get::<String>(&counter.key()))
                 .await
@@ -231,7 +231,7 @@ async fn resets_and_repairs_write_mains_bytes_with_the_redis_ttl(
     }
     for (spend, bytes) in SET_MAXES {
         raw.send(commands::del(&[&counter.key()])).await.unwrap();
-        let repaired = store.set_max(&counter, spend, None).await.unwrap();
+        let repaired = store.set_max(&counter, spend).await.unwrap();
         assert_eq!(
             raw.send(commands::get::<String>(&counter.key()))
                 .await
@@ -241,12 +241,7 @@ async fn resets_and_repairs_write_mains_bytes_with_the_redis_ttl(
         assert_eq!(repaired, Some(Number::Float(spend.as_f64())));
     }
     store
-        .set(
-            &counter,
-            Number::Int(5),
-            None,
-            Some(Duration::from_secs(30)),
-        )
+        .set(&counter, Number::Int(5), Some(Duration::from_secs(30)))
         .await
         .unwrap();
     let Ttl::Expires(remaining) = raw.send(commands::ttl(&counter.key())).await.unwrap() else {
@@ -267,19 +262,10 @@ async fn set_max_only_ever_raises_a_counter(
         token: "hashed".to_owned(),
         window: None,
     };
-    store
-        .increment(&counter, Number::Float(9.5), None)
-        .await
-        .unwrap();
+    store.increment(&counter, Number::Float(9.5)).await.unwrap();
 
-    let lower = store
-        .set_max(&counter, Number::Float(4.0), None)
-        .await
-        .unwrap();
-    let higher = store
-        .set_max(&counter, Number::Float(12.0), None)
-        .await
-        .unwrap();
+    let lower = store.set_max(&counter, Number::Float(4.0)).await.unwrap();
+    let higher = store.set_max(&counter, Number::Float(12.0)).await.unwrap();
 
     assert_eq!(lower, Some(Number::Float(9.5)));
     assert_eq!(higher, Some(Number::Float(12.0)));
@@ -299,152 +285,49 @@ async fn set_max_only_ever_raises_a_counter(
     );
 }
 
-/// Mirrored by `tests/unit/redis/stores/test_spend_counters.py`, which checks the same fence keys
-/// against `RedisCache`, the writer of the fence.
+/// A pod on a release before the escaped member key counts a member under the unescaped key, so
+/// during a rolling upgrade both pods must add to that one Redis counter.
 #[rstest]
+#[case::colon("idp:group")]
+#[case::percent("a%3Ab")]
 #[tokio::test]
-async fn a_reset_fence_holds_a_repair_until_it_is_gone(
+async fn a_team_member_counter_is_shared_with_pods_that_write_the_unescaped_key(
+    #[case] team_id: &str,
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
-    #[values(
-        (None, "spend:team:t", "{spend:team:t}:reset_fence"),
-        (Some("litellm"), "litellm:spend:team:t", "litellm:{litellm:spend:team:t}:reset_fence"),
-    )]
-    wire: (Option<&str>, &str, &str),
 ) {
-    let (namespace, stored_as, fence) = wire;
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let raw = connect(&deployment);
-    let client = match namespace {
-        Some(namespace) => connect_namespaced(&deployment, namespace),
-        None => connect(&deployment),
+    let store = store(Some(connect(&deployment)));
+    let member = SpendCounter::TeamMember {
+        user_id: "u".to_owned(),
+        team_id: team_id.to_owned(),
     };
-    let store = store(Some(client));
-    let counter = team("t");
-    store
-        .set(&counter, Number::Float(0.0), None, None)
-        .await
-        .unwrap();
-    raw.send(commands::set(fence, "1", TTL)).await.unwrap();
-
-    let held = store
-        .set_max(&counter, Number::Float(12.0), None)
+    let older_pods_key = format!("spend:team_member:u:{team_id}");
+    raw.send(commands::set(&older_pods_key, "2.0", TTL))
         .await
         .unwrap();
 
-    assert_eq!(held, Some(Number::Float(0.0)));
     assert_eq!(
-        raw.send(commands::get::<String>(stored_as)).await.unwrap(),
-        Some("0.0".to_owned())
+        store.read(&member).await.unwrap(),
+        Reading::Redis(Some(Number::Float(2.0)))
     );
-
-    raw.send(commands::del(&[fence])).await.unwrap();
-    let repaired = store
-        .set_max(&counter, Number::Float(12.0), None)
-        .await
-        .unwrap();
-
-    assert_eq!(repaired, Some(Number::Float(12.0)));
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Write {
-    Increment,
-    IncrementMany,
-    PostCall,
-    SetMax,
-    Seed,
-    Set,
-    RefreshTtl,
-}
-
-#[rstest]
-#[case::increment(Write::Increment)]
-#[case::increment_many(Write::IncrementMany)]
-#[case::post_call(Write::PostCall)]
-#[case::set_max(Write::SetMax)]
-#[case::seed(Write::Seed)]
-#[case::set(Write::Set)]
-#[case::refresh_ttl(Write::RefreshTtl)]
-#[tokio::test]
-async fn every_write_lasts_for_the_ttl_its_caller_names(
-    #[case] write: Write,
-    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
-) {
-    let deployment = RedisDeployment::start(topology).await.unwrap();
-    let raw = connect(&deployment);
-    let store = store(Some(connect(&deployment)));
-    let counter = team("t");
-    let long = Some(Duration::from_secs(3600));
-    let one = Number::Int(1);
-
-    match write {
-        Write::Increment => {
-            store.increment(&counter, one, long).await.unwrap();
-        }
-        Write::IncrementMany => {
-            store
-                .increment_many(&[(counter.clone(), one)], long)
-                .await
-                .unwrap();
-        }
-        Write::PostCall => {
-            let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
-            assert!(
-                store
-                    .increment_many_post_call(&request, &[(counter.clone(), one)], long)
-                    .is_some()
-            );
-            request.flush_post().await;
-            litellm_redis_testing::eventually(async || store.get_local(&counter).unwrap()).await;
-        }
-        Write::SetMax => {
-            store.set_max(&counter, one, long).await.unwrap();
-        }
-        Write::Seed => {
-            store
-                .seed(&counter, one, LostSeed::Answer, long)
-                .await
-                .unwrap();
-        }
-        Write::Set => {
-            store.set(&counter, one, None, long).await.unwrap();
-        }
-        Write::RefreshTtl => {
-            store.increment(&counter, one, None).await.unwrap();
-            assert!(store.refresh_ttl(&counter, long).await.unwrap());
-        }
-    }
-
-    let Ttl::Expires(remaining) = raw.send(commands::ttl(&counter.key())).await.unwrap() else {
-        panic!("{write:?} left the counter without a TTL");
-    };
-    assert!(within(remaining, 3600), "{write:?} {remaining:?}");
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_reset_gives_memory_and_redis_their_own_ttl() {
-    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
-    let raw = connect(&deployment);
-    let store = store(Some(connect(&deployment)));
-    let counter = team("t");
-
-    store
-        .set(
-            &counter,
-            Number::Int(5),
-            Some(Duration::from_millis(1)),
-            Some(Duration::from_secs(3600)),
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    assert_eq!(store.get_local(&counter).unwrap(), None);
-    let Ttl::Expires(remaining) = raw.send(commands::ttl(&counter.key())).await.unwrap() else {
-        panic!("a reset counter has no TTL");
-    };
-    assert!(within(remaining, 3600), "{remaining:?}");
+    assert_eq!(
+        store.increment(&member, Number::Float(0.5)).await.unwrap(),
+        Number::Float(2.5)
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&older_pods_key))
+            .await
+            .unwrap(),
+        Some("2.5".to_owned())
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&member.key()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.get_local(&member).unwrap(), Some(Number::Float(2.5)));
 }
 
 #[rstest]
@@ -459,7 +342,7 @@ async fn increments_refresh_the_ttl_and_mirror_the_shared_total_into_memory(
     let store = store(Some(client));
     let [first, second] = [team("a"), team("b")];
     other_pod
-        .increment(&first, Number::Float(1.25), None)
+        .increment(&first, Number::Float(1.25))
         .await
         .unwrap();
     raw.send(commands::expire(&first.key(), Duration::from_secs(5)))
@@ -467,13 +350,10 @@ async fn increments_refresh_the_ttl_and_mirror_the_shared_total_into_memory(
         .unwrap();
 
     let totals = store
-        .increment_many(
-            &[
-                (first.clone(), Number::Float(0.5)),
-                (second.clone(), Number::Int(2)),
-            ],
-            None,
-        )
+        .increment_many(&[
+            (first.clone(), Number::Float(0.5)),
+            (second.clone(), Number::Int(2)),
+        ])
         .await
         .unwrap();
 
@@ -506,13 +386,13 @@ async fn a_post_call_increment_from_a_thread_without_a_runtime_lands_in_redis_an
 
     let declared = std::thread::spawn({
         let (store, request, counter) = (Arc::clone(&store), request.clone(), counter.clone());
-        move || store.increment_many_post_call(&request, &[(counter, Number::Float(3.5))], None)
+        move || store.increment_many_post_call(&request, &[(counter, Number::Float(3.5))])
     })
     .join()
     .expect("a Python thread has no Tokio context, and declaring there must not panic");
     request.flush_post().await;
 
-    assert!(declared.is_some());
+    assert!(declared);
     let mirrored =
         litellm_redis_testing::eventually(async || store.get_local(&counter).unwrap()).await;
     assert_eq!(mirrored, Number::Float(3.5));
@@ -536,12 +416,10 @@ async fn post_call_increments_wait_for_the_post_batch_then_land_in_memory(
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
     let counter = team("t");
 
-    let settlement = store
-        .increment_many_post_call(&request, &[(counter.clone(), Number::Float(3.5))], None)
-        .unwrap();
+    assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(3.5))]));
     request.flush_pre().await;
 
-    assert!(!settlement.is_settled());
+    assert_eq!(store.get_local(&counter).unwrap(), None);
     assert!(trips.seen().is_empty());
     assert_eq!(
         raw.send(commands::get::<String>(&counter.key()))
@@ -551,9 +429,7 @@ async fn post_call_increments_wait_for_the_post_batch_then_land_in_memory(
     );
 
     request.flush_post().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    assert!(settlement.is_settled());
     let increment = match topology {
         Topology::Standalone => Operation::Pipeline { ops: 1 },
         Topology::Cluster => Operation::Command("INCRBYFLOAT"),
@@ -626,11 +502,11 @@ async fn a_seed_lets_the_first_pod_win_and_others_answer_with_its_value(
     let counter = SpendCounter::Org("org".to_owned());
 
     let won = first
-        .seed(&counter, Number::Float(10.0), LostSeed::Answer, None)
+        .seed(&counter, Number::Float(10.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     let lost = second
-        .seed(&counter, Number::Float(99.0), LostSeed::Increment, None)
+        .seed(&counter, Number::Float(99.0), LostSeed::Increment)
         .await
         .unwrap();
 
@@ -661,16 +537,13 @@ async fn delete_drops_memory_and_redis_and_refresh_ttl_reports_whether_redis_hel
     let store = store(Some(connect(&deployment)));
     let counters = [team("a"), team("b")];
     for counter in &counters {
-        store
-            .increment(counter, Number::Int(1), None)
-            .await
-            .unwrap();
+        store.increment(counter, Number::Int(1)).await.unwrap();
     }
     raw.send(commands::expire(&counters[0].key(), Duration::from_secs(5)))
         .await
         .unwrap();
 
-    assert!(store.refresh_ttl(&counters[0], None).await.unwrap());
+    assert!(store.refresh_ttl(&counters[0]).await.unwrap());
     let Ttl::Expires(remaining) = raw.send(commands::ttl(&counters[0].key())).await.unwrap() else {
         panic!("a refreshed counter has no TTL");
     };
@@ -687,10 +560,10 @@ async fn delete_drops_memory_and_redis_and_refresh_ttl_reports_whether_redis_hel
         );
         assert_eq!(store.get_local(counter).unwrap(), None);
     }
-    assert!(!store.refresh_ttl(&counters[0], None).await.unwrap());
+    assert!(!store.refresh_ttl(&counters[0]).await.unwrap());
 }
 
-// main's read_spend_counter_cache_value: RedisCache.async_get_cache swallows a failed GET and
+// Python's read_spend_counter_cache_value: RedisCache.async_get_cache swallows a failed GET and
 // returns None, an authoritative miss. Only the breaker guard's refusal raises into the fallback
 // that reads this pod's memory
 #[rstest]
@@ -699,18 +572,12 @@ async fn a_failed_read_serves_the_local_counter_and_a_failed_increment_drops_the
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let store = store(Some(connect(&deployment)));
     let [kept, failed] = [team("kept"), team("failed")];
-    store
-        .increment(&kept, Number::Float(2.0), None)
-        .await
-        .unwrap();
-    store
-        .increment(&failed, Number::Float(3.0), None)
-        .await
-        .unwrap();
+    store.increment(&kept, Number::Float(2.0)).await.unwrap();
+    store.increment(&failed, Number::Float(3.0)).await.unwrap();
     deployment.stop().await.unwrap();
 
     let read = store.read(&kept).await.unwrap();
-    let increment = store.increment(&failed, Number::Float(1.0), None).await;
+    let increment = store.increment(&failed, Number::Float(1.0)).await;
 
     assert_eq!(read, Reading::Memory(Some(Number::Float(2.0))));
     assert!(increment.is_err());
@@ -739,10 +606,7 @@ async fn a_read_with_an_open_breaker_serves_the_local_counter() {
     );
     let store = store(Some(support::connect_guarded(&deployment, breaker)));
     let counter = team("t");
-    store
-        .increment(&counter, Number::Float(2.0), None)
-        .await
-        .unwrap();
+    store.increment(&counter, Number::Float(2.0)).await.unwrap();
     deployment.stop().await.unwrap();
 
     let failed = store.read(&counter).await.unwrap();
@@ -777,25 +641,52 @@ async fn a_failed_post_call_increment_drops_the_counter_from_memory() {
     let store = store(Some(connect(&deployment)));
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
     let counter = team("t");
-    store
-        .increment(&counter, Number::Float(1.0), None)
-        .await
-        .unwrap();
-    let settlement = store
-        .increment_many_post_call(&request, &[(counter.clone(), Number::Float(1.0))], None)
-        .unwrap();
+    store.increment(&counter, Number::Float(1.0)).await.unwrap();
+    assert!(store.increment_many_post_call(
+        &request,
+        &[
+            (counter.clone(), Number::Float(1.0)),
+            (committed(counter.clone()), Number::Float(1.0)),
+        ],
+    ));
     deployment.stop().await.unwrap();
 
     request.flush_post().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert_eq!(store.get_local(&counter).unwrap(), None);
-    assert!(settlement.is_settled());
+    assert!(request.tracked_writes_settled());
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_post_call_settlement_settles_when_the_deadline_sends_the_batch(
+async fn the_request_tracks_only_its_committed_spend_charges_until_they_land(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let store = store(Some(connect(&deployment)));
+    let live_only = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+    let charged = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+
+    assert!(store.increment_many_post_call(&live_only, &[(team("t"), Number::Float(1.0))]));
+    assert!(store.increment_many_post_call(
+        &charged,
+        &[
+            (team("t"), Number::Float(1.0)),
+            (committed(team("t")), Number::Float(1.0)),
+        ],
+    ));
+    let before_the_batch_went_out = charged.tracked_writes_settled();
+    live_only.flush_post().await;
+    charged.flush_post().await;
+
+    assert!(!before_the_batch_went_out);
+    assert!(!live_only.tracked_writes_settled());
+    assert!(charged.tracked_writes_settled());
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_request_sees_its_committed_charge_settle_when_the_deadline_sends_the_batch(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {
     let deployment = RedisDeployment::start(topology).await.unwrap();
@@ -804,12 +695,11 @@ async fn a_post_call_settlement_settles_when_the_deadline_sends_the_batch(
     let request = RequestRedis::new(Handle::current(), Duration::from_millis(50));
     let counter = committed(team("t"));
 
-    let settlement = store
-        .increment_many_post_call(&request, &[(counter.clone(), Number::Float(2.5))], None)
-        .unwrap();
+    assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(2.5))]));
 
-    assert!(!settlement.is_settled());
-    litellm_redis_testing::eventually(async || settlement.is_settled().then_some(())).await;
+    assert!(!request.tracked_writes_settled());
+    litellm_redis_testing::eventually(async || request.tracked_writes_settled().then_some(()))
+        .await;
     assert_eq!(
         raw.send(commands::get::<String>(&counter.key()))
             .await
@@ -849,28 +739,22 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
     .unwrap();
 
     store
-        .increment(&incremented, Number::Float(1.0), None)
+        .increment(&incremented, Number::Float(1.0))
         .await
         .unwrap();
     store
-        .increment_many(&[(pipelined.clone(), Number::Float(1.0))], None)
+        .increment_many(&[(pipelined.clone(), Number::Float(1.0))])
         .await
         .unwrap();
-    let settlement = store
-        .increment_many_post_call(&request, &[(post_call.clone(), Number::Float(1.0))], None)
-        .unwrap();
+    assert!(store.increment_many_post_call(&request, &[(post_call.clone(), Number::Float(1.0))]));
     request.flush_post().await;
     store
-        .seed(&seeded, Number::Float(1.0), LostSeed::Answer, None)
+        .seed(&seeded, Number::Float(1.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
-    store
-        .set_max(&repaired, Number::Float(1.0), None)
-        .await
-        .unwrap();
-    assert!(store.refresh_ttl(&refreshed, None).await.unwrap());
+    store.set_max(&repaired, Number::Float(1.0)).await.unwrap();
+    assert!(store.refresh_ttl(&refreshed).await.unwrap());
 
-    assert!(settlement.is_settled());
     let remaining =
         async |counter: &SpendCounter| match raw.send(commands::ttl(&counter.key())).await.unwrap()
         {
@@ -900,12 +784,10 @@ async fn a_post_call_charge_moves_a_committed_twins_expiry_out_to_the_committed_
         .await
         .unwrap();
 
-    let settlement = store
-        .increment_many_post_call(&request, &[(counter.clone(), Number::Float(1.0))], None)
-        .unwrap();
+    assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(1.0))]));
     request.flush_post().await;
 
-    assert!(settlement.is_settled());
+    assert!(request.tracked_writes_settled());
     match raw.send(commands::ttl(&counter.key())).await.unwrap() {
         Ttl::Expires(remaining) => assert!(within(remaining, COMMITTED_TTL.as_secs())),
         other => panic!("{} has no TTL: {other:?}", counter.key()),
@@ -919,23 +801,17 @@ async fn without_redis_counters_live_in_memory() {
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
 
     let totals = store
-        .increment_many(
-            &[
-                (counter.clone(), Number::Int(2)),
-                (counter.clone(), Number::Float(0.5)),
-            ],
-            None,
-        )
+        .increment_many(&[
+            (counter.clone(), Number::Int(2)),
+            (counter.clone(), Number::Float(0.5)),
+        ])
         .await
         .unwrap();
     let seeded = store
-        .seed(&counter, Number::Float(1.0), LostSeed::Answer, None)
+        .seed(&counter, Number::Float(1.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
-    let raised = store
-        .set_max(&counter, Number::Float(7.0), None)
-        .await
-        .unwrap();
+    let raised = store.set_max(&counter, Number::Float(7.0)).await.unwrap();
 
     assert_eq!(totals, [Number::Int(2), Number::Float(2.5)]);
     assert_eq!(seeded, Number::Float(2.5));
@@ -944,11 +820,7 @@ async fn without_redis_counters_live_in_memory() {
         store.read(&counter).await.unwrap(),
         Reading::Memory(Some(Number::Float(7.0)))
     );
-    assert!(
-        store
-            .increment_many_post_call(&request, &[(counter.clone(), Number::Int(1))], None)
-            .is_none()
-    );
+    assert!(!store.increment_many_post_call(&request, &[(counter.clone(), Number::Int(1))]));
     assert!(
         store
             .read_many(RedisSend::PreCall(&request), &[counter])
@@ -956,7 +828,7 @@ async fn without_redis_counters_live_in_memory() {
     );
 }
 
-// main's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
+// Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
 // a plain EVAL, SET EX NX for a seed and one multi-key DEL per chunk
 #[rstest]
 #[tokio::test]
@@ -972,7 +844,7 @@ async fn spend_counters_send_the_commands_main_sends(
         .unwrap();
 
     store
-        .increment(&counters[0], Number::Float(1.5), None)
+        .increment(&counters[0], Number::Float(1.5))
         .await
         .unwrap();
     store
@@ -982,11 +854,11 @@ async fn spend_counters_send_the_commands_main_sends(
         .unwrap()
         .unwrap();
     store
-        .set_max(&counters[0], Number::Float(9.0), None)
+        .set_max(&counters[0], Number::Float(9.0))
         .await
         .unwrap();
     store
-        .seed(&counters[1], Number::Float(2.0), LostSeed::Answer, None)
+        .seed(&counters[1], Number::Float(2.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     store.delete(&counters).await.unwrap();

@@ -26,11 +26,12 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from functools import cache
 from importlib.resources import files
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -44,6 +45,9 @@ _BETA_HEADERS_CONFIG: dict[str, object] | None = None
 _BETA_HEADERS_CONFIG_LOCK: Final = threading.Lock()
 _BETA_HEADERS_CONFIG_LOADER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-beta-headers-config")
 _BACKGROUND_LOAD_IN_FLIGHT: Final = threading.Lock()
+_UNLOADED_CONFIG_READ: Final[ContextVar[threading.Event | None]] = ContextVar(
+    "litellm_beta_headers_unloaded_config_read", default=None
+)
 
 BetaHeadersConfig: TypeAlias = Mapping[str, str | Mapping[str, str | None]]
 _BETA_HEADERS_CONFIG_ADAPTER: Final = TypeAdapter(BetaHeadersConfig)
@@ -51,6 +55,8 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 BetaPlacement: TypeAlias = Literal["header", "body"]
 _HEADER_ONLY_COLUMN_SUFFIX: Final = "_header_only"
+_HeadersT = TypeVar("_HeadersT", bound=MutableMapping[str, str])
+_BuiltT = TypeVar("_BuiltT")
 
 
 class GetAnthropicBetaHeadersConfig:
@@ -62,7 +68,7 @@ class GetAnthropicBetaHeadersConfig:
     """
 
     @staticmethod
-    def load_local_beta_headers_config() -> dict:
+    def load_local_beta_headers_config() -> dict[str, object]:
         """Load the local backup beta headers config bundled with the package."""
         try:
             content: Final = json.loads(
@@ -137,7 +143,7 @@ class GetAnthropicBetaHeadersConfig:
         return _DECODED_JSON.validate_python(response.json())
 
 
-def get_beta_headers_config(url: str) -> dict:
+def get_beta_headers_config(url: str) -> dict[str, object]:
     """
     Public entry point — returns the beta headers config dict.
 
@@ -194,6 +200,12 @@ def _load_beta_headers_config() -> dict:
     if _BETA_HEADERS_CONFIG is not None:
         return _BETA_HEADERS_CONFIG
 
+    unloaded_config_read: Final = _UNLOADED_CONFIG_READ.get()
+    if unloaded_config_read is not None:
+        # The caller is on the event loop: report the read instead of fetching, and hand back a config it discards
+        unloaded_config_read.set()
+        return GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+
     with _BETA_HEADERS_CONFIG_LOCK:
         if _BETA_HEADERS_CONFIG is not None:
             return _BETA_HEADERS_CONFIG
@@ -209,6 +221,21 @@ def _load_beta_headers_config() -> dict:
 async def aload_beta_headers_config() -> None:
     if _BETA_HEADERS_CONFIG is None:
         await asyncio.get_running_loop().run_in_executor(_BETA_HEADERS_CONFIG_LOADER, _load_beta_headers_config)
+
+
+async def abuild_with_beta_headers_config(build: Callable[[], _BuiltT]) -> _BuiltT:
+    """Run `build` on the event loop. When it reads a config that is not loaded yet, load the config on the loader
+    thread and run `build` again, so the fetch never blocks the loop and a `build` that reads nothing never waits"""
+    unloaded_config_read: Final = threading.Event()
+    token: Final = _UNLOADED_CONFIG_READ.set(unloaded_config_read)
+    try:
+        built: Final = build()
+    finally:
+        _UNLOADED_CONFIG_READ.reset(token)
+    if not unloaded_config_read.is_set():
+        return built
+    await aload_beta_headers_config()
+    return build()
 
 
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
@@ -232,7 +259,7 @@ def _bundled_beta_headers_config() -> BetaHeadersConfig:
     return _BETA_HEADERS_CONFIG_ADAPTER.validate_python(GetAnthropicBetaHeadersConfig.load_local_beta_headers_config())
 
 
-def reload_beta_headers_config() -> dict:
+def reload_beta_headers_config() -> dict[str, object]:
     """
     Force reload the beta headers configuration from source (remote or local).
     Clears the cache and fetches fresh configuration.
@@ -256,9 +283,12 @@ def get_provider_name(provider: str) -> str:
     Returns:
         Canonical provider name
     """
-    config: Final = _load_beta_headers_config()
-    aliases: Final = config.get("provider_aliases", {})
-    return aliases.get(provider, provider)
+    return _beta_provider_name(provider, _beta_column("provider_aliases"))
+
+
+def _beta_provider_name(provider: str, aliases: str | Mapping[str, str | None] | None) -> str:
+    alias: Final = aliases.get(provider) if isinstance(aliases, Mapping) else None
+    return alias if isinstance(alias, str) else provider
 
 
 def _beta_column(name: str) -> Mapping[str, str | None]:
@@ -288,8 +318,7 @@ def get_header_only_betas(provider: str) -> frozenset[str]:
 
 def has_beta_headers_config(provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    aliases: Final = config.get("provider_aliases", {})
-    canonical_provider: Final = (aliases.get(provider) if isinstance(aliases, Mapping) else None) or provider
+    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     return canonical_provider in config
 
 
@@ -345,64 +374,11 @@ def filter_and_transform_beta_headers(
     return sorted(list(filtered_headers))
 
 
-def is_beta_header_supported(
-    beta_header: str,
-    provider: str,
-) -> bool:
-    """
-    Check if a specific beta header is supported by a provider.
-
-    Args:
-        beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        True if the header is in the mapping with a non-null value, False otherwise
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-    provider_mapping: Final = config.get(provider, {})
-
-    # Header is supported if it's in the mapping and has a non-null value
-    return beta_header in provider_mapping and provider_mapping[beta_header] is not None
-
-
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    aliases: Final = config.get("provider_aliases", {})
-    canonical_provider: Final = (aliases.get(provider) if isinstance(aliases, Mapping) else None) or provider
+    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     provider_mapping: Final = config.get(canonical_provider, {})
     return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
-
-
-def get_provider_beta_header(
-    anthropic_beta_header: str,
-    provider: str,
-) -> str | None:
-    """
-    Get the provider-specific beta header name for a given Anthropic beta header.
-
-    This function handles header transformations/mappings (e.g., advanced-tool-use -> tool-search-tool).
-
-    Args:
-        anthropic_beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        The provider-specific header name if supported, or None if unsupported/unknown
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-
-    # Get the header mapping for this provider
-    provider_mapping: Final = config.get(provider, {})
-
-    # Check if header is in the mapping
-    if anthropic_beta_header not in provider_mapping:
-        return None
-
-    # Return the mapped value (could be None if unsupported)
-    return provider_mapping[anthropic_beta_header]
 
 
 FOUNDRY_API_BASE_HOST_SUFFIXES: Final[tuple[str, ...]] = (
@@ -433,11 +409,11 @@ def resolve_beta_provider(provider: str, api_base: str | None = None) -> str:
 
 
 def update_headers_with_filtered_beta(
-    headers: dict,
+    headers: _HeadersT,
     provider: str,
     api_base: str | None = None,
     keep: frozenset[str] = frozenset(),
-) -> dict:
+) -> _HeadersT:
     """
     Update headers dict by filtering and transforming anthropic-beta header values.
     Modifies the headers dict in place and returns it.
@@ -482,7 +458,7 @@ def update_headers_with_filtered_beta(
 
 
 def update_request_with_filtered_beta(
-    headers: dict,
+    headers: dict[str, str],
     request_data: dict,
     provider: str,
     api_base: str | None = None,

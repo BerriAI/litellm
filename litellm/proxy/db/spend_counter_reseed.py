@@ -21,8 +21,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
-from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm._logging import verbose_db_logger
+from litellm.constants import JWT_SESSION_KEY_PREFIX, SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
@@ -32,18 +32,18 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     record_spend_counter_value,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
-from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
+from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
+from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
     BudgetWindowSpendRepository,
     CustomerMemberRepository,
     CustomerOrganizationRepository,
     CustomerTeamRepository,
-    EndUserRepository,
-    SpendLogsRepository,
-    TeamMembershipRepository,
 )
+from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -65,6 +65,11 @@ _WINDOW_SPEND_ENTITY_TYPES: Final[Mapping[str, str]] = MappingProxyType(
         "customer_org": Litellm_EntityType.CUSTOMER_ORG.value,
         "customer_team": Litellm_EntityType.CUSTOMER_TEAM.value,
         "customer_member": Litellm_EntityType.CUSTOMER_MEMBER.value,
+        "app": Litellm_EntityType.APP.value,
+        "app_customer_org": Litellm_EntityType.APP_CUSTOMER_ORG.value,
+        "app_customer_member": Litellm_EntityType.APP_CUSTOMER_MEMBER.value,
+        "app_group": Litellm_EntityType.APP_GROUP.value,
+        "app_group_customer_org": Litellm_EntityType.APP_GROUP_CUSTOMER_ORG.value,
     }
 )
 
@@ -82,18 +87,20 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def recorded_window_spend(
-    row: "LiteLLM_BudgetWindowSpend | None", entity_type: str, expected_window_start: datetime | None
+    row: "LiteLLM_BudgetWindowSpend | None",
+    entity_type: str,
+    expected_window_start: datetime | None,
 ) -> float | None:
     if expected_window_start is None:
         return None
     if row is None or _as_utc(row.window_start) < _as_utc(expected_window_start):
-        return 0.0 if entity_type.startswith("customer_") else None
+        return 0.0 if entity_type.startswith(("customer_", "app")) else None
     return float(row.spend or 0.0)
 
 
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
 _CUSTOMER_COUNTER: Final = re.compile(
-    r"spend:(customer_org|customer_team|customer_member):(.+):"
+    r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
     r"(lifetime|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)"
 )
 
@@ -180,14 +187,16 @@ class SpendCounterReseed:
         # Per-window key/team counters share prefixes with primary counters
         # but don't correspond to a DB row. Do not reject arbitrary entity IDs
         # or tag names that merely contain ":window:".
-        if SpendCounterReseed.is_key_or_team_window_counter(counter_key):
+        if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
+            return None
+        if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
             return None
         try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
             )
         except Exception:
-            verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
@@ -197,18 +206,61 @@ class SpendCounterReseed:
         return float(getattr(row, "spend", 0.0) or 0.0)
 
     @staticmethod
+    async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:
+        from litellm.proxy.management_helpers.app_groups import AppGroupOrganizationRepository, AppGroupRepository
+        from litellm.proxy.management_helpers.apps import app_scope_identity
+
+        if family == "app_group":
+            return await AppGroupRepository(prisma_client).table.find_unique(where={"app_group_id": entity_id})
+        group_id, customer_id = app_scope_identity(entity_id)
+        return await AppGroupOrganizationRepository(prisma_client).table.find_unique(
+            where={"app_group_id_customer_org_id": {"app_group_id": group_id, "customer_org_id": customer_id}}
+        )
+
+    @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
         async with db_lookup_gate.current():
             customer: Final = _CUSTOMER_COUNTER.fullmatch(counter_key)
             if customer is not None:
                 family, entity_id, _ = customer.groups()
+                if family in ("app_group", "app_group_customer_org"):
+                    return await SpendCounterReseed._group_counter_row(prisma_client, family, entity_id)
+                if family == "app" or family.startswith("app_"):
+                    from litellm.proxy.management_helpers.apps import (
+                        AppCustomerMemberRepository,
+                        AppCustomerOrganizationRepository,
+                        AppRepository,
+                        app_scope_identity,
+                    )
+
+                    if family == "app":
+                        return await AppRepository(prisma_client).table.find_unique(where={"app_id": entity_id})
+                    app_id, customer_id = app_scope_identity(entity_id)
+                    if family == "app_customer_org":
+                        return await AppCustomerOrganizationRepository(prisma_client).table.find_unique(
+                            where={
+                                "app_id_customer_org_id": {
+                                    "app_id": app_id,
+                                    "customer_org_id": customer_id,
+                                },
+                            }
+                        )
+                    return await AppCustomerMemberRepository(prisma_client).table.find_unique(
+                        where={
+                            "app_id_customer_member_id": {
+                                "app_id": app_id,
+                                "customer_member_id": customer_id,
+                            },
+                        }
+                    )
                 if family == "customer_org":
                     return await CustomerOrganizationRepository(prisma_client).table.find_unique(
                         where={"customer_org_id": entity_id}, include={"budget": True}
                     )
                 if family == "customer_team":
                     return await CustomerTeamRepository(prisma_client).table.find_unique(
-                        where={"customer_team_id": entity_id}, include=_CUSTOMER_OVERRIDE_INCLUDE
+                        where={"customer_team_id": entity_id},
+                        include=_CUSTOMER_OVERRIDE_INCLUDE,
                     )
                 return await CustomerMemberRepository(prisma_client).table.find_unique(
                     where={"customer_member_id": entity_id}, include=_CUSTOMER_OVERRIDE_INCLUDE
@@ -217,10 +269,10 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
+                member: Final = parse_team_member_counter(counter_key)
+                if member is None:
                     return None
-                user_id, team_id = suffix.rsplit(":", 1)
+                user_id, team_id = member
                 return await TeamMembershipRepository(prisma_client).table.find_unique(
                     where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
                 )
@@ -252,14 +304,14 @@ class SpendCounterReseed:
                 EndUserRepository(prisma_client).table.find_unique(where=where), name="end_user_spend"
             )
         except Exception:  # noqa: BLE001  # a failed floor read falls back to the cached spend, like from_db
-            verbose_proxy_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
         return float(row.spend or 0.0)
 
     @staticmethod
-    def is_key_or_team_window_counter(counter_key: str) -> bool:
+    def _is_key_or_team_window_counter(counter_key: str) -> bool:
         for prefix in ("spend:key:", "spend:team:"):
             if not counter_key.startswith(prefix):
                 continue
@@ -312,7 +364,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, db_spend, increment_if_lost=False)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced: failed to warm counter %s",
                     counter_key,
                 )
@@ -374,7 +426,7 @@ class SpendCounterReseed:
                 }
             )
         except Exception:  # noqa: BLE001  # any read failure (DB, stale prisma client) must degrade to the aggregate path
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_table: failed for %s=%s window=%s",
                 entity_type,
                 entity_id,
@@ -442,7 +494,7 @@ class SpendCounterReseed:
                 sum={"spend": True},
             )
         except Exception:
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_spend_logs: failed for %s=%s",
                 entity_type,
                 entity_id,
@@ -491,7 +543,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, window_spend, increment_if_lost=True)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced_window: failed to warm counter %s",
                     counter_key,
                 )

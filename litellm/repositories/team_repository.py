@@ -11,13 +11,15 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
-from litellm.models.team import LiteLLM_TeamTable, Member
+from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member
+from litellm.repositories import rust_database
 from litellm.repositories.base_repository import (
     BaseRepository,
     DbRecord,
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -157,6 +159,20 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     async def find_by_id(self, team_id: str, id_field: str = "team_id") -> LiteLLM_TeamTable | None:
         return await super().find_by_id(team_id, id_field)
 
+    async def find_with_model_aliases(
+        self, team_id: str, *, use_writer: bool = False
+    ) -> LiteLLM_TeamTableCachedObj | None:
+        """A team with its model aliases, from the writer when asked."""
+        found: Final = await rust_database.required_repository(RustTeamRepository).find_with_model_aliases(
+            team_id, use_writer=use_writer
+        )
+        return rust_database.decode(LiteLLM_TeamTableCachedObj, found)
+
+    async def find_up_to_two_by_alias(self, team_alias: str) -> tuple[LiteLLM_TeamTableCachedObj, ...]:
+        """At most two teams with this alias, so the caller can refuse an ambiguous alias."""
+        found: Final = await rust_database.required_repository(RustTeamRepository).find_up_to_two_by_alias(team_alias)
+        return tuple(LiteLLM_TeamTableCachedObj.model_validate_json(team) for team in found)
+
     async def find_by_alias(self, team_alias: str) -> LiteLLM_TeamTable | None:
         """Find a team by alias."""
         records: Final = await self.table.find_many(where={"team_alias": team_alias})
@@ -167,16 +183,6 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_TeamTable]:
         """Find all teams belonging to an organization."""
         records: Final = await self.table.find_many(where={"organization_id": organization_id})
-        return self._to_model_list(records)
-
-    async def find_by_member(self, user_id: str) -> list[LiteLLM_TeamTable]:
-        """Find all teams where user is a member."""
-        records: Final = await self.table.find_many(where={"members": {"has": user_id}})
-        return self._to_model_list(records)
-
-    async def find_by_admin(self, user_id: str) -> list[LiteLLM_TeamTable]:
-        """Find all teams where user is an admin."""
-        records: Final = await self.table.find_many(where={"admins": {"has": user_id}})
         return self._to_model_list(records)
 
     async def create_team(
@@ -385,53 +391,3 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
         members: Final = [m for m in _team_arrays(team).members if m != user_id]
         return await self.update(team_id, {"members": members}, id_field="team_id")
-
-    async def add_admin(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
-        """Add an admin to a team using atomic array push operation."""
-        if not await self.exists(team_id, id_field="team_id"):
-            return None
-
-        record: Final = await self.table.update(
-            where={"team_id": team_id},
-            data={"admins": {"push": user_id}},
-        )
-        return self._to_model(record)
-
-    async def remove_admin(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
-        """Remove an admin from a team.
-
-        Note: Prisma doesn't support atomic array removal, so we use a
-        read-modify-write pattern here. For high-concurrency scenarios,
-        consider using raw SQL with array_remove().
-        """
-        team: Final = await self.find_by_id(team_id)
-        if team is None:
-            return None
-
-        admins: Final = [a for a in _team_arrays(team).admins if a != user_id]
-        return await self.update(team_id, {"admins": admins}, id_field="team_id")
-
-    async def add_models(self, team_id: str, models: list[str]) -> LiteLLM_TeamTable | None:
-        """Add models to a team's allowed models list using atomic array push."""
-        if not await self.exists(team_id, id_field="team_id"):
-            return None
-
-        record: Final = await self.table.update(
-            where={"team_id": team_id},
-            data={"models": {"push": models}},
-        )
-        return self._to_model(record)
-
-    async def remove_models(self, team_id: str, models: list[str]) -> LiteLLM_TeamTable | None:
-        """Remove models from a team's allowed models list.
-
-        Note: Prisma doesn't support atomic array removal, so we use a
-        read-modify-write pattern here. For high-concurrency scenarios,
-        consider using raw SQL with array_remove().
-        """
-        team: Final = await self.find_by_id(team_id)
-        if team is None:
-            return None
-
-        current_models: Final = [m for m in _team_arrays(team).models if m not in models]
-        return await self.update(team_id, {"models": current_models}, id_field="team_id")

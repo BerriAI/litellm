@@ -3,17 +3,16 @@ pub struct Namespace(Option<String>);
 
 impl Namespace {
     pub fn new(namespace: impl Into<String>) -> Self {
-        let namespace = namespace.into();
-        Self((!namespace.is_empty()).then_some(namespace))
+        Self(Some(namespace.into()))
     }
 
     pub fn as_str(&self) -> Option<&str> {
         self.0.as_deref()
     }
 
-    pub fn apply(&self, key: &str) -> String {
+    pub(crate) fn apply(&self, key: &str) -> String {
         match &self.0 {
-            Some(namespace) if !is_prefixed(key, namespace) => {
+            Some(namespace) if !namespace.is_empty() && !is_prefixed(key, namespace) => {
                 format!("{namespace}:{key}")
             }
             _ => key.to_owned(),

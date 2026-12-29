@@ -1,7 +1,4 @@
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use litellm_callbacks::{BudgetReservation, ReservationEntry};
 use litellm_python_compat::repr::float_repr;
@@ -66,8 +63,12 @@ pub struct Reservation {
     pub input_tokens: Option<i64>,
 }
 
+/// Public denial fields and the exact counter observation that caused admission to refuse.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exceeded {
+    pub counter_key: String,
+    pub observed_spend: f64,
+    pub estimate_only: bool,
     pub current_cost: f64,
     pub max_budget: f64,
     pub message: String,
@@ -112,12 +113,20 @@ impl From<litellm_redis_store::Error> for EngineError {
 
 pub const UNAVAILABLE: &str = "Budget enforcement unavailable: the budget reservation could not be written to the spend counter backend, and fail_closed_budget_enforcement is enabled, so the request was rejected to avoid exceeding the configured budget. Retry shortly.";
 
-fn exceeded(counter: &Counter, current_cost: f64, estimated_cost: Option<f64>) -> EngineError {
+fn budget_exceeded_error(
+    counter: &Counter,
+    observed_spend: f64,
+    current_cost: f64,
+    estimated_cost: Option<f64>,
+) -> EngineError {
     let planned = &counter.planned;
     let estimate = estimated_cost
         .map(|cost| format!("Estimated request cost: {}, ", float_repr(cost)))
         .unwrap_or_default();
     EngineError::Exceeded(Exceeded {
+        counter_key: counter.key().to_owned(),
+        observed_spend,
+        estimate_only: estimated_cost.is_some(),
         current_cost,
         max_budget: planned.max_budget,
         message: format!(
@@ -165,12 +174,11 @@ async fn can_apply(
 async fn increment_or_invalidate(
     store: &SpendCounters,
     applicable: Vec<(SpendCounter, Number)>,
-    ttl: Option<Duration>,
 ) -> Result<(), EngineError> {
     if applicable.is_empty() {
         return Ok(());
     }
-    if let Err(error) = store.increment_many(&applicable, ttl).await {
+    if let Err(error) = store.increment_many(&applicable).await {
         let counters: Vec<SpendCounter> = applicable.into_iter().map(|(c, _)| c).collect();
         store.invalidate(&counters).await;
         return Err(error.into());
@@ -196,7 +204,6 @@ async fn apply(
     store: &SpendCounters,
     adjustments: &[Adjustment],
     inconsistent: Inconsistent,
-    ttl: Option<Duration>,
 ) -> Result<Vec<bool>, EngineError> {
     let mut consistent = Vec::with_capacity(adjustments.len());
     for adjustment in adjustments {
@@ -224,7 +231,7 @@ async fn apply(
             )
         })
         .collect();
-    increment_or_invalidate(store, applicable, ttl).await?;
+    increment_or_invalidate(store, applicable).await?;
     if inconsistent == Inconsistent::Drop {
         for (adjustment, _) in adjustments
             .iter()
@@ -244,7 +251,6 @@ pub(crate) async fn apply_actual(
     entries: &mut [Entry],
     actual: f64,
     inconsistent: Inconsistent,
-    ttl: Option<Duration>,
 ) -> Result<(), EngineError> {
     let adjustments: Vec<Adjustment> = entries
         .iter()
@@ -261,28 +267,18 @@ pub(crate) async fn apply_actual(
             })
         })
         .collect();
-    apply(store, &adjustments, inconsistent, ttl).await?;
+    apply(store, &adjustments, inconsistent).await?;
     for adjustment in adjustments {
         entries[adjustment.index].applied_adjustment = adjustment.target;
     }
     Ok(())
 }
 
-pub(crate) async fn release_best_effort(
-    store: &SpendCounters,
-    entries: &mut [Entry],
-    ttl: Option<Duration>,
-) {
+pub(crate) async fn release_best_effort(store: &SpendCounters, entries: &mut [Entry]) {
     for entry in entries {
-        if apply_actual(
-            store,
-            std::slice::from_mut(entry),
-            0.0,
-            Inconsistent::Drop,
-            ttl,
-        )
-        .await
-        .is_err()
+        if apply_actual(store, std::slice::from_mut(entry), 0.0, Inconsistent::Drop)
+            .await
+            .is_err()
         {
             tracing::error!(
                 counter = entry.counter_key,
@@ -295,7 +291,6 @@ pub(crate) async fn release_best_effort(
 
 struct Admission<'a> {
     store: &'a SpendCounters,
-    ttl: Option<Duration>,
     observed: &'a [BudgetCounterSpend],
     plan: &'a Plan,
     applied: Vec<Entry>,
@@ -327,7 +322,7 @@ impl Admission<'_> {
             .iter()
             .map(|counter| (counter.counter.clone(), Number::Float(charged)))
             .collect();
-        let totals = match self.store.increment_many(&increments, self.ttl).await {
+        let totals = match self.store.increment_many(&increments).await {
             Ok(totals) => totals,
             Err(error) => {
                 tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");
@@ -361,23 +356,33 @@ impl Admission<'_> {
         if self.plan.throttle_counter.as_deref() == Some(counter.key()) {
             if let Some(position) = self.applied.iter().position(|entry| entry.id == id) {
                 let mut entry = self.applied.remove(position);
-                release_best_effort(self.store, std::slice::from_mut(&mut entry), self.ttl).await;
+                release_best_effort(self.store, std::slice::from_mut(&mut entry)).await;
             }
             return Ok(());
         }
-        let remaining = counter.planned.max_budget - (current - self.cost);
+        let observed_spend = current - self.cost;
+        let remaining = counter.planned.max_budget - observed_spend;
         if remaining <= EPSILON {
-            return Err(exceeded(counter, current, None));
+            return Err(budget_exceeded_error(
+                counter,
+                observed_spend,
+                current,
+                None,
+            ));
         }
         if self.plan.fail_closed && current - counter.planned.max_budget > EPSILON {
-            return Err(exceeded(counter, current - self.cost, Some(self.cost)));
+            return Err(budget_exceeded_error(
+                counter,
+                observed_spend,
+                observed_spend,
+                Some(self.cost),
+            ));
         }
         apply_actual(
             self.store,
             &mut self.applied,
             remaining,
             Inconsistent::Refuse,
-            self.ttl,
         )
         .await?;
         for entry in &mut self.applied {
@@ -393,19 +398,17 @@ pub async fn reserve(
     store: &SpendCounters,
     plan: &Plan,
     observed: &[BudgetCounterSpend],
-    ttl: Option<Duration>,
 ) -> Result<Option<Reservation>, EngineError> {
     let counters = plan.counters().map_err(EngineError::Plan)?;
     let mut admission = Admission {
         store,
-        ttl,
         observed,
         plan,
         applied: Vec::new(),
         cost: plan.reservation_cost,
     };
     if let Err(error) = admission.charge(&counters).await {
-        release_best_effort(store, &mut admission.applied, ttl).await;
+        release_best_effort(store, &mut admission.applied).await;
         return Err(error);
     }
     if admission.applied.is_empty() {
@@ -444,11 +447,18 @@ pub struct Settle<'a> {
     pub observed: &'a [Option<f64>],
     pub actual: f64,
     pub apply_consistent: bool,
-    pub ttl: Option<Duration>,
 }
 
-fn rejected(rejected: Option<&[String]>, member: &str) -> bool {
+fn is_rejected(rejected: Option<&[String]>, member: &str) -> bool {
     rejected.is_some_and(|names| names.iter().any(|name| name == member))
+}
+
+/// What a held entry settles at: nothing when its window reset by `now`, the actual cost otherwise.
+pub(crate) fn settled_cost(reset_at: Option<Moment>, now: &Moment, actual: f64) -> f64 {
+    match reset_at {
+        Some(reset_at) if reset_at <= *now => 0.0,
+        _ => actual,
+    }
 }
 
 fn held_adjustment(
@@ -460,7 +470,7 @@ fn held_adjustment(
     now: &Moment,
 ) -> Result<Option<(Adjustment, f64)>, EngineError> {
     let names = entry.rejected.as_deref();
-    if rejected(names, "counter_key") {
+    if is_rejected(names, "counter_key") {
         return Err(ReservationError::type_error(
             "str() of a reservation entry counter_key raises",
         )
@@ -469,15 +479,16 @@ fn held_adjustment(
     let Some(counter_key) = &entry.counter_key else {
         return Ok(None);
     };
-    let settled_cost = match window_reset.map(window::parse_reset).transpose()?.flatten() {
-        Some(reset_at) if reset_at <= *now => 0.0,
-        _ => actual,
-    };
+    let settled_cost = settled_cost(
+        window_reset.map(window::parse_reset).transpose()?.flatten(),
+        now,
+        actual,
+    );
     let reserved_cost = match entry.reserved_cost {
-        Some(cost) if !rejected(names, "reserved_cost") => cost,
+        Some(cost) if !is_rejected(names, "reserved_cost") => cost,
         _ => default_reserved_cost,
     };
-    if rejected(names, "applied_adjustment") {
+    if is_rejected(names, "applied_adjustment") {
         return Err(ReservationError::value_error(
             "could not convert the reservation entry applied_adjustment to float",
         )
@@ -550,7 +561,7 @@ pub async fn settle(
                 )
             })
             .collect();
-        increment_or_invalidate(store, applicable, request.ttl).await?;
+        increment_or_invalidate(store, applicable).await?;
     }
     let mut settlement = Settlement {
         adjustments: vec![None; entries.len()],
@@ -652,7 +663,7 @@ mod tests {
             ],
             3.0,
         );
-        let reservation = reserve(&store, &plan, &[], None).await.unwrap().unwrap();
+        let reservation = reserve(&store, &plan, &[]).await.unwrap().unwrap();
         assert_eq!(reservation.reserved_cost, 3.0);
         assert_eq!(reservation.input_cost, 0.75);
         assert_eq!(value(&store, KEY), Some(4.0));
@@ -674,7 +685,7 @@ mod tests {
             ],
             3.0,
         );
-        let reservation = reserve(&store, &plan, &[], None).await.unwrap().unwrap();
+        let reservation = reserve(&store, &plan, &[]).await.unwrap().unwrap();
         assert_eq!(reservation.reserved_cost, 1.0);
         assert_eq!(value(&store, KEY), Some(2.0));
         assert_eq!(value(&store, TEAM), Some(10.0));
@@ -682,26 +693,39 @@ mod tests {
 
     #[rstest]
     #[case::spent(
+        1.0,
         10.0,
+        1.0,
         false,
         "Budget has been exceeded! Team=t1 Current cost: 11.0, Max budget: 10.0",
         11.0
     )]
     #[case::fail_closed(
+        1.0,
         9.5,
+        1.0,
         true,
         "Budget has been exceeded! Team=t1 Current cost: 9.5, Estimated request cost: 1.0, Max budget: 10.0",
         9.5
     )]
-    #[rstest]
+    #[case::after_shrinking_the_hold(
+        9.0,
+        10.0,
+        3.0,
+        false,
+        "Budget has been exceeded! Team=t1 Current cost: 11.0, Max budget: 10.0",
+        11.0
+    )]
     #[tokio::test]
     async fn an_over_budget_counter_refuses_and_releases_what_was_charged(
+        #[case] key_spend: f64,
         #[case] team_spend: f64,
+        #[case] cost: f64,
         #[case] fail_closed: bool,
         #[case] message: &str,
         #[case] current_cost: f64,
     ) {
-        let store = store(&[(KEY, 1.0), (TEAM, team_spend)]);
+        let store = store(&[(KEY, key_spend), (TEAM, team_spend)]);
         let plan = Plan {
             fail_closed,
             ..plan(
@@ -709,16 +733,19 @@ mod tests {
                     counter(KEY, 10.0, "Key", "hashed"),
                     counter(TEAM, 10.0, "Team", "t1"),
                 ],
-                1.0,
+                cost,
             )
         };
-        let Err(EngineError::Exceeded(exceeded)) = reserve(&store, &plan, &[], None).await else {
+        let Err(EngineError::Exceeded(exceeded)) = reserve(&store, &plan, &[]).await else {
             panic!("expected a refusal");
         };
         assert_eq!(exceeded.message, message);
         assert_eq!(exceeded.current_cost, current_cost);
         assert_eq!(exceeded.entity_type, Some("team"));
-        assert_eq!(value(&store, KEY), Some(1.0));
+        assert_eq!(exceeded.counter_key, TEAM);
+        assert_eq!(exceeded.observed_spend, team_spend);
+        assert_eq!(exceeded.estimate_only, fail_closed);
+        assert_eq!(value(&store, KEY), Some(key_spend));
         assert_eq!(value(&store, TEAM), Some(team_spend));
     }
 
@@ -736,7 +763,7 @@ mod tests {
                 1.0,
             )
         };
-        let reservation = reserve(&store, &plan, &[], None).await.unwrap().unwrap();
+        let reservation = reserve(&store, &plan, &[]).await.unwrap().unwrap();
         assert_eq!(reservation.entries.len(), 1);
         assert_eq!(reservation.entries[0].counter_key, TEAM);
         assert_eq!(value(&store, KEY), Some(10.0));
@@ -796,7 +823,6 @@ mod tests {
                 observed: &observed,
                 actual,
                 apply_consistent,
-                ttl: None,
             },
             &Moment::from_unix_micros(NOW),
         )
@@ -823,7 +849,7 @@ mod tests {
             ],
             2.0,
         );
-        let record = record(&reserve(&store, &plan, &[], None).await.unwrap().unwrap());
+        let record = record(&reserve(&store, &plan, &[]).await.unwrap().unwrap());
         store
             .invalidate(&[SpendCounter::parse(TEAM).unwrap()])
             .await;
@@ -851,7 +877,7 @@ mod tests {
     async fn a_counter_the_caller_saw_missing_is_reseeded_whatever_the_store_holds_now() {
         let store = store(&[(KEY, 1.0)]);
         let plan = plan(vec![counter(KEY, 10.0, "Key", "hashed")], 2.0);
-        let record = record(&reserve(&store, &plan, &[], None).await.unwrap().unwrap());
+        let record = record(&reserve(&store, &plan, &[]).await.unwrap().unwrap());
         let settlement = settle(
             &store,
             &Settle {
@@ -860,7 +886,6 @@ mod tests {
                 observed: &[None],
                 actual: 0.5,
                 apply_consistent: true,
-                ttl: None,
             },
             &Moment::from_unix_micros(NOW),
         )
@@ -888,7 +913,7 @@ mod tests {
     ) {
         let store = store(&[(KEY, 1.0)]);
         let plan = plan(vec![counter(KEY, 10.0, "Key", "hashed")], 2.0);
-        let mut record = record(&reserve(&store, &plan, &[], None).await.unwrap().unwrap());
+        let mut record = record(&reserve(&store, &plan, &[]).await.unwrap().unwrap());
         let settlement = settle_now(&store, &record, &[], actual).await.unwrap();
         assert_eq!(settlement.adjustments, vec![Some(actual - 2.0)]);
         stamp(&mut record, &settlement);
@@ -914,7 +939,7 @@ mod tests {
             ],
             2.0,
         );
-        let record = record(&reserve(&store, &plan, &[], None).await.unwrap().unwrap());
+        let record = record(&reserve(&store, &plan, &[]).await.unwrap().unwrap());
         let key = SpendCounter::parse(KEY).unwrap();
         match before_settle {
             Some(spend) => store.set_local(&key, Number::Float(spend), None).unwrap(),
@@ -951,7 +976,7 @@ mod tests {
             ],
             2.0,
         );
-        let record = record(&reserve(&store, &plan, &[], None).await.unwrap().unwrap());
+        let record = record(&reserve(&store, &plan, &[]).await.unwrap().unwrap());
         store
             .invalidate(&[SpendCounter::parse(TEAM).unwrap()])
             .await;

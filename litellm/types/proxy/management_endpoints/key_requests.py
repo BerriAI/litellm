@@ -1,13 +1,23 @@
 import enum
 from collections.abc import Iterator, Mapping
 from datetime import datetime
+from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from pydantic import Field, PositiveInt, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
-from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase
+from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase, LiteLLM_ObjectPermissionBase
 from litellm.types.router import ContentPolicyFallbackRules, UpdateRouterConfig
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
@@ -23,6 +33,9 @@ def _fallback_targets(rules: ContentPolicyFallbackRules) -> Iterator[object]:
             yield from targets
 
 
+_ALLOWED_IPS: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)  # mutable-ok: validates JSON arrays
+
+
 class KeyRequestBase(GenerateRequestBase):
     key: str | None = None
     tpd_limit: int | None = None
@@ -35,7 +48,28 @@ class KeyRequestBase(GenerateRequestBase):
     enable_prompt_caching: bool | None = None
     throttle_on_budget_exceeded: bool | None = None
     enforced_params: list[str] | None = None
-    allowed_routes: list[Any] | None = []
+    allowed_routes: list[object] | None = []
+    allowed_ips: list[str] | None = Field(  # mutable-ok: key update payloads pass the list directly to Prisma
+        default=None,
+        description="Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.",
+    )
+
+    @field_validator("allowed_ips", mode="before")
+    @classmethod
+    def validate_allowed_ips(cls, value: object) -> list[str] | None:  # mutable-ok: returns the validated JSON list
+        try:
+            entries: Final = _ALLOWED_IPS.validate_python(value, strict=True)
+            for entry in entries or ():
+                ip_network(entry, strict=False)
+        except (ValidationError, ValueError) as exc:
+            message: Final = "allowed_ips must be a list of valid IP addresses or CIDR ranges"
+            try:
+                from fastapi import HTTPException
+            except ImportError:
+                raise ValueError(message) from exc
+            raise HTTPException(400, message) from exc
+        return entries
+
     allowed_passthrough_routes: list[object] | None = None
     denied_passthrough_routes: list[str] | None = None
     allowed_vector_store_indexes: list[AllowedVectorStoreIndexItem] | None = None
@@ -72,7 +106,26 @@ class LiteLLMKeyType(str, enum.Enum):
     DEFAULT = "default"  # Uses default allowed routes
 
 
+class NewKeyPermission(LiteLLM_ObjectPermissionBase):
+    model_config = ConfigDict(frozen=True)
+
+    # Only the atomic key writer can persist grants. Keep them out of ordinary permission writes.
+    mcp_auth_profiles: Mapping[str, str] | None = Field(
+        default=None,
+        max_length=256,
+        exclude=True,
+        description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
+    )
+
+
 class GenerateKeyRequest(KeyRequestBase):
+    @field_validator("object_permission", mode="before", json_schema_input_type=NewKeyPermission | None)
+    @classmethod
+    def parse_new_key_permission(cls, value: object) -> object:
+        if _is_mapping(value) and "mcp_auth_profiles" in value:
+            return NewKeyPermission.model_validate(value)
+        return value
+
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     soft_budget: float | None = None
@@ -102,6 +155,7 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: 
 
 
 class UpdateKeyRequest(KeyRequestBase):
+    fleet_key_id: str | None = Field(default=None, min_length=1, exclude=True)
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     # Note: the defaults of all Params here MUST BE NONE
@@ -110,6 +164,14 @@ class UpdateKeyRequest(KeyRequestBase):
     spend: float | None = None
     soft_budget: float | None = None
     metadata: dict[Any, Any] | None = None
+    lens_enabled: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Enable or disable Lens tracing for this key. Omit to retain its policy or send null to inherit "
+            "the team policy. This updates only metadata.lens_enabled and preserves other stored metadata. "
+            "When metadata is also supplied, this field takes precedence over metadata.lens_enabled."
+        ),
+    )
     temp_budget_increase: float | None = None
     temp_budget_expiry: datetime | None = None
     auto_rotate: bool | None = None
@@ -144,12 +206,17 @@ class UpdateKeyRequest(KeyRequestBase):
 
     @model_validator(mode="after")
     def validate_key_identifier(self) -> "UpdateKeyRequest":
-        if self.key is None and self.key_alias is None:
-            raise ValueError("either key or key_alias must be provided")
+        if self.key is None and self.key_alias is None and self.fleet_key_id is None:
+            raise ValueError("one of key, key_alias, or fleet_key_id must be provided")
         return self
 
 
 class RegenerateKeyRequest(GenerateKeyRequest):
+    @field_validator("object_permission", mode="before")
+    @classmethod
+    def parse_new_key_permission(cls, value: object) -> object:
+        return value
+
     # This needs to be different from UpdateKeyRequest, because "key" is optional for this
     key: str | None = None
     new_key: str | None = None

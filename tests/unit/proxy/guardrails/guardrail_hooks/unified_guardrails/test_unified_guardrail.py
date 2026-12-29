@@ -4,10 +4,11 @@ import asyncio
 import contextlib
 import gc
 import io
+import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from types import SimpleNamespace
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
@@ -21,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -942,9 +944,12 @@ class _StreamingTextGuardrail(CustomGuardrail):
     exercise the streaming underflow guard.
     """
 
-    def __init__(self, *, holdback_schedule=None, shrink_to=None, shrink_after=0, sampling_rate=1):
+    def __init__(
+        self, *, holdback_schedule=None, shrink_to=None, shrink_after=0, sampling_rate=1, hold_tool_calls=False
+    ):
         super().__init__(guardrail_name="streaming-text-guardrail")
         self.streaming_transform_mode = "incremental_diff"
+        self.streaming_hold_tool_calls = hold_tool_calls
         self.streaming_sampling_rate = sampling_rate
         self.streaming_end_of_stream_only = False
         self.guardrail_config = {}
@@ -1013,6 +1018,20 @@ def _delta_text(item):
     return item.choices[0].delta.content or ""
 
 
+def _refusal_stream(*pieces: str) -> list[ModelResponseStream]:
+    return [
+        _stream_chunk(""),
+        *(ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=piece))]) for piece in pieces),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    ]
+
+
+def _streamed_refusal(out: list[object]) -> str:
+    return "".join(
+        getattr(item.choices[0].delta, "refusal", None) or "" for item in out if getattr(item, "choices", None)
+    )
+
+
 class TestStreamingTransform:
     """Streaming text-transformation (incremental_diff) path on the OpenAI chat
     completions streaming surface."""
@@ -1059,6 +1078,49 @@ class TestStreamingTransform:
         assert "hello" not in streamed
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("hold_tool_calls", [False, True])
+    @pytest.mark.parametrize("first_chunk_is_tool_call", [False, True])
+    async def test_incremental_diff_keeps_the_vllm_prompt_fields_on_the_first_chunk_it_sends(
+        self, first_chunk_is_tool_call: bool, hold_tool_calls: bool
+    ):
+        """vLLM puts its prompt fields on the first raw chunk only, and incremental_diff withholds that chunk"""
+        prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": "<|im_start|>user\nSay hi."}
+        tool_call_chunk: Final = ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content=None,
+                        tool_calls=[
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ],
+                    ),
+                )
+            ],
+        )
+        first_chunk: Final = tool_call_chunk if first_chunk_is_tool_call else _stream_chunk("hello ")
+        chunks: Final = [
+            first_chunk.model_copy(update=prompt_fields),
+            tool_call_chunk,
+            _stream_chunk("world"),
+            _stream_chunk("", finish_reason="stop"),
+        ]
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _StreamingTextGuardrail(hold_tool_calls=hold_tool_calls), chunks
+        )
+        sent: Final = [json.loads(item.model_dump_json()) for item in out]
+
+        assert {field: sent[0].get(field) for field in prompt_fields} == prompt_fields
+        assert not any(set(prompt_fields) & set(later) for later in sent[1:])
+        assert "".join(_delta_text(item) for item in out).endswith("WORLD")
+
+    @pytest.mark.asyncio
     async def test_incremental_diff_holdback_boundary(self):
         """Holdback=5 on the first sample withholds the trailing chars until the
         next round; the final concatenation matches with no loss or duplication."""
@@ -1093,7 +1155,8 @@ class TestStreamingTransform:
         frame = out[-1]
         assert isinstance(frame, bytes)
         payload = _json.loads(frame.decode()[len("data: ") :])
-        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["provider_specific_fields"]["error"] == "stream_transform_underflow"
+        assert payload["error"]["message"] == payload["error"]["provider_specific_fields"]["message"]
         assert payload["error"]["code"] == "400"
 
     @pytest.mark.asyncio
@@ -1113,6 +1176,44 @@ class TestStreamingTransform:
         assert out, "expected at least one synthetic chunk"
         assert out[-1].choices[0].finish_reason == "stop"
         assert "".join(_delta_text(i) for i in out) == "HELLO WORLD"
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_delivers_a_guardrailed_refusal_and_its_finish_reason(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _StreamingTextGuardrail(), _refusal_stream("I'm sorry, ", "I can't help.")
+        )
+
+        assert _streamed_refusal(out) == "I'M SORRY, I CAN'T HELP."
+        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["stop"]
+        assert out[-1].choices[0].finish_reason == "stop"
+        assert [served.refusal for served in served_stream_output_texts(out) or ()] == ["I'M SORRY, I CAN'T HELP."]
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_blocked_refusal_never_reaches_the_client(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _MarkerBlockingStreamingTextGuardrail(), _refusal_stream("I'm sorry, BLOCKME")
+        )
+
+        assert out
+        assert "BLOCKME" not in _streamed_refusal(out)
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_finishes_a_refused_choice_beside_an_answered_one(self):
+        chunks: Final = [
+            _stream_chunk("hi", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I can't help."))]),
+            _stream_chunk("", finish_reason="stop", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        refused_choice: Final = [
+            (getattr(choice.delta, "refusal", None), choice.finish_reason) for choice in choices if choice.index == 1
+        ]
+        assert refused_choice == [("I CAN'T HELP.", None), (None, "stop")]
+        assert [choice.finish_reason for choice in choices if choice.index == 0 and choice.finish_reason] == ["stop"]
 
     @pytest.mark.asyncio
     async def test_end_of_stream_only_emits_single_final_chunk(self):
@@ -1172,7 +1273,119 @@ class TestStreamingTransform:
         payload = emitted[0]
         assert isinstance(payload, dict)
         assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["data"] == {}
         assert payload["id"] == "req-1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("detail", "message", "data"),
+        [
+            pytest.param(
+                {"error": {"message": "Prompt blocked by policy", "category": "policy"}, "guardrail_name": "g"},
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-with-message",
+            ),
+            pytest.param(
+                {
+                    "error": {
+                        "error": False,
+                        "errors": [],
+                        "message": "Prompt blocked by policy",
+                        "category": "policy",
+                    },
+                    "guardrail_name": "g",
+                },
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"error": False, "errors": [], "category": "policy"}},
+                id="nested-object-with-its-own-error-flag",
+            ),
+            pytest.param(
+                {"error": {"error": "profile not found", "message": "Blocked"}},
+                "Blocked",
+                {"error": {"error": "profile not found"}},
+                id="nested-object-with-its-own-error-text",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g", "error": {"guardrail_name": "inner"}},
+                id="both-values-kept-on-a-key-clash",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="nested-object-with-only-a-message",
+            ),
+            pytest.param(
+                {"error": {"category": "policy"}, "guardrail_name": "g"},
+                '{"error": {"category": "policy"}, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-without-message",
+            ),
+            pytest.param(
+                {"error": 7, "guardrail_name": "g"},
+                '{"error": 7, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": 7},
+                id="non-string-error",
+            ),
+            pytest.param(
+                {"error": 429, "message": "Too many requests", "guardrail_name": "g"},
+                "Too many requests",
+                {"guardrail_name": "g", "error": 429},
+                id="non-string-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": ["pii", "toxicity"], "message": "Blocked"},
+                "Blocked",
+                {"error": ["pii", "toxicity"]},
+                id="list-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": "content_policy_violation", "message": "Blocked by policy", "guardrail_name": "g"},
+                "content_policy_violation",
+                {"guardrail_name": "g"},
+                id="string-error-kind-stays-the-message",
+            ),
+            pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
+            pytest.param(
+                MappingProxyType({"error": "Blocked", "guardrail_name": "g"}),
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="read-only-mapping",
+            ),
+            pytest.param(
+                MappingProxyType({"error": MappingProxyType({"message": "Blocked", "category": "policy"})}),
+                "Blocked",
+                {"error": {"category": "policy"}},
+                id="read-only-nested-object",
+            ),
+        ],
+    )
+    async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
+        self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
+    ):
+        """JSON-RPC requires a string `message`. A string `error` stays the message as before. A nested error
+        object gives its own message, and its other fields, its own `error` included, stay together under
+        `data.error` beside the top-level ones, so a shared field name loses neither value. Any other `error`
+        value stays in `data.error`, and a shape without a string message falls back to the detail as JSON
+        text."""
+        exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
+
+        emitted: Final = [
+            item
+            async for item in UnifiedLLMGuardrails().emit_streaming_http_error(
+                exc,
+                call_type=CallTypes.asend_message.value,
+                responses_so_far=[{"id": "req-1"}],
+                request_data={},
+            )
+        ]
+
+        assert emitted == [
+            {"jsonrpc": "2.0", "id": "req-1", "error": {"code": -32000, "message": message, "data": data}}
+        ]
 
     def test_final_chunk_preserves_per_choice_finish_reason(self):
         """The final flush must carry each choice's own finish_reason, not
@@ -3021,6 +3234,47 @@ class TestStreamingScanDedup:
 
         assert out == chunks
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
+
+    @pytest.mark.asyncio
+    async def test_end_of_stream_only_stream_work_grows_linearly_with_stream_length(self):
+        short_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(200)
+        long_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(400)
+
+        assert long_stream_reads <= 2.5 * short_stream_reads
+
+
+_CHOICES_READS: Final = itertools.count()
+
+
+class _ChoicesReadCountingChunk(ModelResponseStream):
+    def __getattribute__(self, name: str) -> object:
+        if name == "choices":
+            next(_CHOICES_READS)
+        return super().__getattribute__(name)
+
+
+async def _choices_reads_for_end_of_stream_only_stream(length: int) -> int:
+    chunks: Final = [
+        _ChoicesReadCountingChunk(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content="x", role="assistant"),
+                    finish_reason="stop" if position == length - 1 else None,
+                )
+            ]
+        )
+        for position in range(length)
+    ]
+    guardrail: Final = _ScanCountingGuardrail(end_of_stream_only=True)
+    reads_before: Final = next(_CHOICES_READS)
+
+    out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+    reads_after: Final = next(_CHOICES_READS)
+    assert out == chunks
+    assert [scan["texts"] for scan in guardrail.scans] == [["x" * length]]
+    return reads_after - reads_before - 1
 
 
 class _BackgroundScanGuardrail(_MarkerBlockingScanGuardrail):
