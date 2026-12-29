@@ -17371,12 +17371,12 @@ async def test_a_team_created_on_another_worker_is_found_as_soon_as_its_broadcas
     from litellm.redis.stores.auth_cache import AuthCacheStore
     from litellm.redis.stores.cache_invalidation import CacheInvalidation, PythonCaches
     from litellm.redis.stores.connection import RedisStores
-    from litellm.repositories.team_repository import TeamRepository
+    from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
     from tests.unit.redis.stores.cache_invalidation_double import FakeChannel, Worker
 
     fake: Final = FakeChannel()
     cache: Final = UserApiKeyCache()
-    created: Final[list[str]] = []
+    teams: Final = FakeTeamStore()
 
     def connect_fake(
         redis: RedisStores,
@@ -17388,29 +17388,25 @@ async def test_a_team_created_on_another_worker_is_found_as_soon_as_its_broadcas
         fake.workers.append(Worker(cache, python_caches))
         return CacheInvalidation(fake)
 
-    def another_worker_creates_the_team() -> None:
-        created.append("team-a")
+    async def another_worker_announces_the_team() -> None:
         _ = fake.publish("team_id:team-a")
 
-    async def read(_self: TeamRepository, team_id: str, *, use_writer: bool = False) -> LiteLLM_TeamTable | None:
-        if team_id in created:
-            return auth_checks.LiteLLM_TeamTableCachedObj(team_id=team_id)
-        if created_during_the_lookup:
-            another_worker_creates_the_team()
-        return None
+    if created_during_the_lookup:
+        teams.during_writer_read = another_worker_announces_the_team
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=teams))
 
     monkeypatch.setattr(proxy_server_module, "connect_invalidation", connect_fake)
     monkeypatch.setattr(auth_checks, "db_cache_expiry", 3600)
-    monkeypatch.setattr(TeamRepository, "find_with_model_aliases", read)
     proxy_config: Final = proxy_server_module.ProxyConfig()
     proxy_config.start_cache_invalidation_subscriber(
         redis_cache=RedisCache(host="127.0.0.1", port=1), user_api_key_cache=cache
     )
     try:
         with pytest.raises(auth_checks.TeamNotFoundError):
-            await auth_checks.get_team_object("team-a", mock.MagicMock(), cache)
+            await auth_checks.get_team_object("team-a", mock.MagicMock(), cache, check_db_only=True)
         if not created_during_the_lookup:
-            another_worker_creates_the_team()
+            await another_worker_announces_the_team()
+        teams.rows["team-a"] = LiteLLM_TeamTable(team_id="team-a")
 
         assert (await auth_checks.get_team_object("team-a", mock.MagicMock(), cache)).team_id == "team-a"
     finally:
