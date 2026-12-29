@@ -101,6 +101,16 @@ describe("AccessGroupBudgetsPanel", () => {
     expect(screen.getByTestId("access-group-action-clear-budget")).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("tells the admin why a group defined only in configuration takes no budget", async () => {
+    GET.mockResolvedValue({ data: { access_groups: [{ ...BUDGETED_GROUP, budget_writable: false }] } });
+    renderPanel();
+    await openActions("premium");
+
+    expect(
+      await screen.findByText("Budgets can only be changed for groups with database-backed deployments"),
+    ).toBeVisible();
+  });
+
   it("sends the filled fields to the group's budget route", async () => {
     renderPanel();
     await openActions("shared");

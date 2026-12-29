@@ -12,7 +12,10 @@ import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
@@ -64,6 +67,14 @@ function AccessGroupRowActions({ accessGroup, canWrite, onSetBudget, onClearBudg
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
+        {blocked !== undefined && (
+          <>
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>{blocked}</DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+          </>
+        )}
         <DropdownMenuItem
           disabled={blocked !== undefined}
           title={blocked}
