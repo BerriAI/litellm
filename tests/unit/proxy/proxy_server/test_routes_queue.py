@@ -226,27 +226,6 @@ def test_a_queued_request_hands_the_router_none_of_the_trusted_callback_vars_the
     assert "litellm_trusted_callback_vars" not in patched_queue.schedule_acompletion.call_args.kwargs
 
 
-def test_a_queued_request_logs_none_of_the_callback_credentials_the_caller_sent_in_string_metadata(
-    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _queue_router(monkeypatch, default_priority=0)
-    logger: Final = _QueueRequestLogger()
-    monkeypatch.setattr(litellm, "callbacks", [logger])
-    with auth_as():
-        response: Final = client.post(
-            "/queue/chat/completions",
-            json={
-                "model": "gpt-4",
-                "messages": [{"role": "user", "content": "hi"}],
-                "metadata": json.dumps({"dd_api_key": "caller-datadog-value", "tags": ["queue-string-metadata"]}),
-            },
-        )
-    assert response.status_code == 200, response.text
-    logged: Final = json.dumps(logger.requests.get_nowait()["litellm_params"], default=str)
-    assert "caller-datadog-value" not in logged
-    assert "queue-string-metadata" in logged
-
-
 @pytest.mark.parametrize("storage_mode", [None, "latest_turn"])
 @pytest.mark.parametrize(
     ("key_setting", "team_setting", "stored"),

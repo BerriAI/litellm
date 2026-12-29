@@ -1135,27 +1135,9 @@ def _strip_client_callback_credentials(
         )
 
 
-def _without_blocked_callback_params(raw: object) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    parsed: Final = _metadata_json(raw)
-    if not isinstance(parsed, dict):
-        return None
-    fields: Final = _REQUEST_FIELDS.validate_python(parsed)
-    if _request_blocked_callback_params.isdisjoint(fields):
-        return None
-    return json.dumps({key: value for key, value in fields.items() if key not in _request_blocked_callback_params})
-
-
-def strip_client_callback_credentials_from_raw_request(
-    data: dict[str, object],  # mutable-ok: strips in place on a request body whose metadata may still be a JSON string
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
 ) -> None:
-    cleaned: Final = {
-        slot: text
-        for slot in ("metadata", "litellm_metadata")
-        if (text := _without_blocked_callback_params(data.get(slot))) is not None
-    }
-    data.update(cleaned)
     _strip_client_callback_credentials(data)
 
 
