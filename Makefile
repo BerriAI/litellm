@@ -5,7 +5,7 @@
 	test-unit-integrations test-unit-core-utils test-unit-other test-unit-root \
 	test-proxy-unit-a test-proxy-unit-b test-integration test-unit-helm \
 	test-rust-extension rust-sqlx-prepare lint-rust-clippy \
-	info lint lint-inner lint-dev lint-checks check-light format \
+	info lint lint-inner lint-dev lint-checks check-light lint-light format \
 	lint-basedpyright lint-e2e-basedpyright lint-type-discipline \
 	lint-ruff-strict lint-gate lint-test-quality lint-openapi-docs \
 	install-dev install-proxy-dev install-test-deps install-hooks \
@@ -27,6 +27,7 @@ help:
 	@echo "  make check              - Run CI-equivalent lint on staged files, or on the diff vs the base branch when nothing is staged"
 	@echo "  make pre-commit         - Legacy alias for make check"
 	@echo "  make check-light        - Seconds-long pre-push lint over only the changed Python files (CI still runs the whole-tree gates)"
+	@echo "  make lint-light         - Same as make check-light"
 	@echo "  make format             - Apply ruff format code formatting"
 	@echo "  make format-check       - Check ruff format code formatting (matches CI)"
 	@echo "  make lint               - Run all linting (Ruff, basedpyright, format check, circular imports, import safety)"
@@ -287,6 +288,8 @@ check-inner: bootstrap
 check-light: install-dev
 	@$(UV_RUN) python litellm/scripts/light_check.py --base "$(BASE_REF)"
 
+lint-light: check-light
+
 pre-commit:
 	@echo "make pre-commit is a legacy alias; use make check" >&2
 	@$(MAKE) check
@@ -300,11 +303,19 @@ lint-rust-clippy:
 test-rust-extension:
 	@temporary=$$(mktemp -d) && \
 	trap 'rm -rf "$$temporary"' EXIT HUP INT TERM && \
+	if [ -n "$$RUNTIME_WHEEL" ]; then \
+		runtime="$$RUNTIME_WHEEL"; \
+	else \
+		$(UV) build --package litellm-runtime --python 3.12 --wheel --out-dir "$$temporary/runtime" || exit 1; \
+		set -- "$$temporary"/runtime/litellm_runtime-*.whl; \
+		[ "$$#" -eq 1 ] && runtime="$$1"; \
+	fi && \
 	$(UV) build --python 3.12 --wheel --out-dir "$$temporary/wheels" && \
 	set -- "$$temporary"/wheels/*.whl && \
 	[ "$$#" -eq 1 ] && \
-	UV_PROJECT_ENVIRONMENT="$$temporary/venv" $(UV) sync --python 3.12 --frozen --no-install-project --all-groups --all-extras && \
-	$(UV) pip install --python "$$temporary/venv/bin/python" --no-deps "$$1" && \
+	UV_PROJECT_ENVIRONMENT="$$temporary/venv" $(UV) sync --python 3.12 --frozen --no-install-project --no-install-package litellm-runtime --all-groups --all-extras && \
+	$(UV) pip install --python "$$temporary/venv/bin/python" --no-deps "$$1" "$$runtime" && \
+	LITELLM_LOCAL_MODEL_COST_MAP=True "$$temporary/venv/bin/python" -I tests/base_sdk_tests/check_base_sdk_install.py --profile native && \
 	"$$temporary/venv/bin/python" -I -m mypy.stubtest \
 		--mypy-config-file tests/unit/rust_bridge/stubtest.ini \
 		litellm.rust_bridge._rust && \

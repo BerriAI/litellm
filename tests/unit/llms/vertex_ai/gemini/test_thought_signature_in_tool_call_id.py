@@ -616,14 +616,14 @@ def test_streamed_function_call_carries_its_thought_signature_only_in_its_id_by_
     assert getattr(function_calls[0], "provider_specific_fields", None) is None
 
 
-def _deepseek_answer() -> httpx.Response:
+def _chat_answer() -> httpx.Response:
     return httpx.Response(
         200,
         json={
             "id": "chatcmpl-1",
             "object": "chat.completion",
             "created": 1,
-            "model": "deepseek-v4-flash",
+            "model": "chat-model",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sunny"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
         },
@@ -631,8 +631,16 @@ def _deepseek_answer() -> httpx.Response:
 
 
 @pytest.mark.parametrize("request_params", [{}, SHORT_IDS])
-def test_responses_function_call_provider_fields_reach_the_provider_only_with_short_ids(
-    request_params: Mapping[str, object],
+@pytest.mark.parametrize(
+    ("model", "api_base", "forwards_provider_fields"),
+    [
+        ("custom_openai/gemini-3.5-flash", "https://downstream-litellm.invalid/v1", True),
+        ("deepseek/deepseek-v4-flash", "https://api.deepseek.com/v1", False),
+    ],
+    ids=["downstream-litellm-proxy", "strict-provider"],
+)
+def test_responses_function_call_provider_fields_reach_only_a_downstream_proxy_and_only_with_short_ids(
+    request_params: Mapping[str, object], model: str, api_base: str, forwards_provider_fields: bool
 ):
     replayed_item: Final = {
         "type": "function_call",
@@ -643,23 +651,24 @@ def test_responses_function_call_provider_fields_reach_the_provider_only_with_sh
     }
 
     with respx.mock:
-        route: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*").mock(return_value=_deepseek_answer())
+        route: Final = respx.post(f"{api_base}/chat/completions").mock(return_value=_chat_answer())
         litellm.responses(
-            model="deepseek/deepseek-v4-flash",
+            model=model,
             input=[
                 {"role": "user", "content": USER_TURN["content"]},
                 replayed_item,
                 {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 21}'},
             ],
             tools=[RESPONSES_WEATHER_TOOL],
-            api_key="test-deepseek-key",
+            api_base=api_base,
+            api_key="test-key",
             **request_params,
         )
         sent_body: Final = json.loads(route.calls.last.request.content)
 
     sent_tool_calls: Final = list(chain.from_iterable(message.get("tool_calls") or () for message in sent_body["messages"]))
     assert len(sent_tool_calls) == 1
-    assert ("provider_specific_fields" in sent_tool_calls[0]) is bool(request_params)
+    assert ("provider_specific_fields" in sent_tool_calls[0]) is (forwards_provider_fields and bool(request_params))
 
 
 @pytest.mark.parametrize("client_keeps_provider_fields", [True, False])

@@ -16,7 +16,3 @@ class LensController:
             return False
         store: Final = STORE_SETTINGS.validate_python(settings).get("store")
         return isinstance(store, Mapping) and STORE_SETTINGS.validate_python(store).get("type") == "lens"
-
-
-def is_lens_tracing_enabled(settings: object, environ: Mapping[str, str] = os.environ) -> bool:
-    return LensController.is_lens_setup(settings, environ)

@@ -20,9 +20,10 @@ presenting no token is the resolver arm's 401, and an IdP that does not return a
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Final, Literal, Protocol
+from typing import Final, Protocol
 
 from typing_extensions import assert_never
 
@@ -124,33 +125,6 @@ class TokenExchanger(Protocol):
     ) -> None: ...
 
 
-def _cache_key(subject_token: str, tenant_id: str, config: TokenExchangeConfig) -> str:
-    """Bind the cache entry to the caller token, the tenant, AND the exchange config that minted it.
-
-    A rotated caller token, a different tenant, profile, endpoint, audience, scope, client_id, secret,
-    auth method, or subject_token_type all change the key, so two tenants behind the same opaque token
-    never share an entry and a config change (including a profile flip that alters the wire form)
-    forces a fresh exchange instead of serving a token minted for the old config until TTL. Everything
-    is hashed, so no secret is held in the key.
-    """
-    secret: Final = config.client_secret.get_secret_value() if config.client_secret else ""
-    material: Final = "\x00".join(
-        (
-            subject_token,
-            tenant_id,
-            config.profile,
-            config.token_exchange_endpoint or "",
-            config.audience or "",
-            config.subject_token_type,
-            config.client_id or "",
-            secret,
-            config.token_endpoint_auth_method or "",
-            " ".join(config.scopes),
-        )
-    )
-    return hashlib.sha256(material.encode()).hexdigest()
-
-
 def _parse_expires_in(raw: object) -> int | None:
     if isinstance(raw, bool):
         return None
@@ -169,6 +143,7 @@ def _rfc8693_form(
     subject_token: str,
     subject_token_type: str,
     audience: str | None,
+    resource: str | None,
     scopes: tuple[str, ...],
 ) -> dict[str, str]:
     return {
@@ -176,6 +151,7 @@ def _rfc8693_form(
         "subject_token": subject_token,
         "subject_token_type": subject_token_type,
         **({"audience": audience} if audience else {}),
+        **({"resource": resource} if resource else {}),
         **({"scope": " ".join(scopes)} if scopes else {}),
     }
 
@@ -201,28 +177,37 @@ def _entra_obo_form(
     }
 
 
-def _build_exchange_form(
-    *,
-    profile: Literal["rfc8693", "entra_obo"],
-    subject_token: str,
-    subject_token_type: str,
-    audience: str | None,
-    scopes: tuple[str, ...],
-) -> dict[str, str]:
-    match profile:
+def _exchange_form(subject_token: str, config: TokenExchangeConfig) -> Mapping[str, str]:
+    match config.profile:
         case "rfc8693":
             return _rfc8693_form(
                 subject_token=subject_token,
-                subject_token_type=subject_token_type,
-                audience=audience,
-                scopes=scopes,
+                subject_token_type=config.subject_token_type,
+                audience=config.audience,
+                resource=config.resource,
+                scopes=config.scopes,
             )
         case "entra_obo":
-            return _entra_obo_form(
-                subject_token=subject_token,
-                scopes=scopes,
-            )
-    assert_never(profile)
+            return _entra_obo_form(subject_token=subject_token, scopes=config.scopes)
+        case _:
+            assert_never(config.profile)
+
+
+def _exchange_request(subject_token: str, tenant_id: str, config: TokenExchangeConfig) -> tuple[Mapping[str, str], str]:
+    """Use the profile's actual grant fields for both the request and its cache key."""
+    grant: Final = _exchange_form(subject_token, config)
+    # Client authentication can travel in a header, so bind it separately from the grant.
+    identity: Final = (
+        tenant_id,
+        config.profile,
+        config.token_exchange_endpoint,
+        config.client_id,
+        config.client_secret.get_secret_value() if config.client_secret else None,
+        config.token_endpoint_auth_method,
+        grant,
+    )
+    cache_key: Final = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return grant, cache_key
 
 
 class OboTokenExchanger:
@@ -280,7 +265,7 @@ class OboTokenExchanger:
                 CredError.of_misconfigured("entra_obo token exchange requires a scope (e.g. api://<app-id>/.default)")
             )
 
-        cache_key: Final = _cache_key(subject_token, tenant_id, config)
+        grant, cache_key = _exchange_request(subject_token, tenant_id, config)
         server_id: Final = server.server_id
         cached: Final = await self._cache.get(cache_key, server_id)
         if cached is not None:
@@ -292,23 +277,14 @@ class OboTokenExchanger:
             client_id=client_id,
             client_secret=client_secret.get_secret_value(),
         )
-        form: Final = {
-            **_build_exchange_form(
-                profile=config.profile,
-                subject_token=subject_token,
-                subject_token_type=config.subject_token_type,
-                audience=config.audience,
-                scopes=config.scopes,
-            ),
-            **client_auth.body,
-        }
+        form: Final = {**grant, **client_auth.body}
 
         async def run_exchange() -> OAuthToken | None:
             fresh: Final = await self._cache.get(cache_key, server_id)
             if fresh is not None:
                 return fresh
             verbose_logger.debug(
-                "Exchanging token for MCP server %s at %s (audience=%s)", server_id, endpoint, config.audience
+                "Exchanging token for MCP server %s at %s (audience=%s)", server_id, endpoint, grant.get("audience")
             )
             body: Final = (
                 await self._trusted_http_post(endpoint, form, client_auth.headers, config.endpoint_trust)
@@ -360,7 +336,8 @@ class OboTokenExchanger:
         self, subject_token: str, server: ServerSpec, config: TokenExchangeConfig, *, tenant_id: str = ""
     ) -> None:
         """Drop the cached exchanged token so the next call re-exchanges (e.g. after an upstream 401)."""
-        await self._cache.delete(_cache_key(subject_token, tenant_id, config), server.server_id)
+        _, cache_key = _exchange_request(subject_token, tenant_id, config)
+        await self._cache.delete(cache_key, server.server_id)
 
     def _token_from_body(self, body: Mapping[str, object]) -> OAuthToken | None:
         access_token: Final = body.get("access_token")

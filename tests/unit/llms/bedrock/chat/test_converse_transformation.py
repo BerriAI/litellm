@@ -18,10 +18,16 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+import litellm.llms.bedrock.common_utils as bedrock_common_utils
 from litellm import ModelResponse, Router, completion
 from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
+)
 from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
@@ -36,16 +42,13 @@ from litellm.llms.anthropic.chat.transformation import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import (
-    BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
-    BedrockError,
-    BedrockModelInfo,
-)
+from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError, BedrockModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
+from tests.unit.llms.bedrock.passthrough.guardrail_translation.test_handler import _build_event_stream_frame
 
 
 @pytest.mark.parametrize(
@@ -2163,6 +2166,279 @@ def test_map_openai_params_enforces_minimum_max_tokens_for_openai_compat_models(
     assert optional_params["maxTokens"] == expected_max_tokens
 
 
+_BEDROCK_CONVERSE_FLOOR_FAMILY: Final = re.compile(r"openai\.gpt-|xai\.grok-|moonshotai\.kimi-k3")
+_BEDROCK_CONVERSE_FLOOR_FAMILY_IDS: Final = tuple(
+    key
+    for key, row in GetModelCostMap.loaded_model_cost_map().items()
+    if row.get("litellm_provider") in ("bedrock", "bedrock_converse") and _BEDROCK_CONVERSE_FLOOR_FAMILY.search(key)
+)
+
+
+@pytest.mark.parametrize("model", _BEDROCK_CONVERSE_FLOOR_FAMILY_IDS)
+def test_every_bedrock_gpt_grok_and_kimi_row_floors_max_tokens_at_its_own_value_except_gpt_oss(model: str):
+    row: Final = GetModelCostMap.loaded_model_cost_map()[model]
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == (1 if "gpt-oss" in model else row["bedrock_converse_min_max_tokens"])
+
+
+@pytest.mark.parametrize(
+    ("model", "row", "expected_max_tokens"),
+    [
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16}, 16),
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 8}, 8),
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16.0}, 16),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": 0}, 1),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": 0.0}, 1),
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16.5}, 1),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": True}, 16),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": -1}, 16),
+    ],
+)
+def test_max_tokens_floor_follows_the_cost_map_row_over_the_model_name(
+    model: str, row: dict[str, object], expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    litellm.register_model({model: {"litellm_provider": "bedrock_converse", "mode": "chat", **row}})
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize("route", ["", "converse/", "bedrock/converse/"])
+@pytest.mark.parametrize(("regional_floor", "expected_max_tokens"), [(32, 32), (0, 1)])
+def test_max_tokens_floor_reads_the_deployment_region_row_before_its_bare_and_global_rows(
+    route: str, regional_floor: int, expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    litellm.register_model(
+        {
+            key: {"litellm_provider": "bedrock_converse", "mode": "chat", "bedrock_converse_min_max_tokens": floor}
+            for key, floor in (
+                ("openai.gpt-example-v1", 16),
+                ("global.openai.gpt-example-v1", 16),
+                ("us.openai.gpt-example-v1", regional_floor),
+            )
+        }
+    )
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=f"{route}us.openai.gpt-example-v1",
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us-gov-east-1/openai.gpt-example-v1",
+        "converse/us-gov-east-1/openai.gpt-example-v1",
+        "us-gov-east-1/converse/openai.gpt-example-v1",
+    ],
+)
+@pytest.mark.parametrize(("aws_region_floor", "expected_max_tokens"), [(48, 48), (0, 1)])
+def test_max_tokens_floor_reads_the_deployment_aws_region_row_before_its_bare_row(
+    model: str,
+    aws_region_floor: int,
+    expected_max_tokens: int,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, floor in (
+        ("openai.gpt-example-v1", 16),
+        ("bedrock/us-gov-east-1/openai.gpt-example-v1", aws_region_floor),
+    ):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            key,
+            {"litellm_provider": "bedrock_converse", "mode": "chat", "bedrock_converse_min_max_tokens": floor},
+        )
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("apac.openai.gpt-6-luna", 16),
+        ("eu.openai.gpt-9-unlisted", 16),
+        ("eu.xai.grok-9-unlisted", 16),
+        ("eu.openai.gpt-oss-999b", 1),
+        ("eu.example.unlisted-v1", 1),
+    ],
+)
+def test_max_tokens_floor_for_a_model_without_its_own_cost_map_row(model: str, expected_max_tokens: int) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("us.openai.gpt-example-v1", 16),
+        ("us.xai.grok-example-v1", 16),
+        ("us.moonshotai.kimi-k3-example-v1", 16),
+        ("us.openai.gpt-oss-example-v1", 1),
+        ("us.example.chat-v1", 1),
+    ],
+)
+def test_max_tokens_floor_for_a_registered_model_that_leaves_out_the_floor_field(
+    model: str, expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            }
+        }
+    )
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+_COST_MAP_ROW: Final = TypeAdapter(dict[str, object])
+
+
+def _without_converse_floor(row: object) -> object:
+    if not isinstance(row, dict):
+        return row
+    fields: Final = _COST_MAP_ROW.validate_python(row)
+    return {field: value for field, value in fields.items() if field != "bedrock_converse_min_max_tokens"}
+
+
+@pytest.fixture
+def cost_map_from_before_the_converse_floor_field(local_model_cost_map: None) -> None:
+    bundled: Final = GetModelCostMap.load_local_model_cost_map()
+    catalog: Final = {key: _without_converse_floor(row) for key, row in bundled.items()}
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("us.openai.gpt-5.6-sol", 16),
+        ("us.openai.gpt-daybreak-blue-6-luna", 16),
+        ("us.xai.grok-4.7", 16),
+        ("openai.gpt-oss-120b-1:0", 1),
+    ],
+)
+def test_max_tokens_floor_survives_a_cost_map_refresh_that_predates_the_floor_field(
+    model: str, expected_max_tokens: int, cost_map_from_before_the_converse_floor_field: None
+) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+_ROWS_WITHOUT_THE_FLOOR_FIELD: Final = (
+    "us.openai.gpt-7-example",
+    "eu.openai.gpt-7-example",
+    "us.xai.grok-9-example",
+    "us.openai.gpt-oss-999b-example",
+    "us.example.chat-v2",
+)
+
+
+@pytest.fixture
+def self_hosted_cost_map_with_rows_that_leave_out_the_floor_field(local_model_cost_map: None) -> None:
+    bundled: Final = GetModelCostMap.load_local_model_cost_map()
+    new_rows: Final = {
+        key: {"litellm_provider": "bedrock_converse", "mode": "chat", "input_cost_per_token": 1e-06}
+        for key in _ROWS_WITHOUT_THE_FLOOR_FIELD
+    }
+    assert isinstance(install_model_cost_map(json.dumps({**bundled, **new_rows}).encode()), ModelCostMapReloaded)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("us.openai.gpt-7-example", 16),
+        ("eu.openai.gpt-7-example", 16),
+        ("us.xai.grok-9-example", 16),
+        ("us.openai.gpt-oss-999b-example", 1),
+        ("us.example.chat-v2", 1),
+        ("us.openai.gpt-6-luna", 16),
+    ],
+)
+def test_max_tokens_floor_for_a_self_hosted_cost_map_row_that_leaves_out_the_floor_field(
+    model: str, expected_max_tokens: int, self_hosted_cost_map_with_rows_that_leave_out_the_floor_field: None
+) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    ("floor", "model", "expected_max_tokens"),
+    [
+        ("16", "us.example.chat-v3", 1),
+        ("0", "us.openai.gpt-7-example", 16),
+        (True, "us.openai.gpt-7-example", 16),
+    ],
+)
+def test_max_tokens_floor_ignores_a_self_hosted_floor_that_is_not_a_json_number(
+    floor: str | bool, model: str, expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    bundled: Final = GetModelCostMap.load_local_model_cost_map()
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "bedrock_converse_min_max_tokens": floor,
+    }
+    assert isinstance(install_model_cost_map(json.dumps({**bundled, model: row}).encode()), ModelCostMapReloaded)
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
 @pytest.mark.parametrize(
     "model",
     [
@@ -2960,6 +3236,7 @@ _APPLICATION_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:applic
     "model, optional_params, litellm_params, replays_redacted",
     [
         ("us.anthropic.claude-sonnet-4-6", {}, {}, True),
+        ("in.anthropic.claude-sonnet-5", {}, {}, True),
         ("arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", {}, {}, True),
         ("anthropic.claude-sonnet-4-6", {"model_id": _APPLICATION_PROFILE_ARN}, {}, True),
         (_APPLICATION_PROFILE_ARN, {}, {"base_model": "anthropic.claude-sonnet-4-6"}, True),
@@ -7391,40 +7668,6 @@ def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(s
     assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == ["The capital of a country"]
 
 
-@pytest.mark.parametrize(
-    ("model", "native_key", "thinking_params", "native"),
-    [
-        ("us.anthropic.claude-haiku-5-5", "legacy", {}, True),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {}, True),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {}, False),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {"thinking": ADAPTIVE_THINKING}, True),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {"thinking": {"type": "enabled", "budget_tokens": 1024}}, True),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {"reasoning_effort": "low"}, True),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {"reasoning_effort": "none"}, False),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {"thinking": {"type": "disabled"}}, False),
-    ],
-    ids=[
-        "legacy-key",
-        "bedrock-key-thinking-by-default",
-        "bedrock-key-thinking-off-by-default",
-        "bedrock-key-adaptive",
-        "bedrock-key-enabled",
-        "bedrock-key-effort",
-        "bedrock-key-effort-none",
-        "bedrock-key-thinking-disabled",
-    ],
-)
-def test_bedrock_native_output_key_applies_only_when_the_model_will_think(
-    set_native_structured_output, model, native_key, thinking_params, native
-):
-    set_native_structured_output(model, native_key)
-
-    _, request = _converse_request_for_json_schema(model, False, thinking_params)
-
-    assert ("outputConfig" in request) is native
-    assert ("toolConfig" in request) is not native
-
-
 _FORCED_JSON_TOOL_CHOICE: Final = {"tool": {"name": "json_tool_call"}}
 
 
@@ -7432,22 +7675,22 @@ _FORCED_JSON_TOOL_CHOICE: Final = {"tool": {"name": "json_tool_call"}}
     ("forced_tool_use", "map_flag", "model_info", "thinking_params", "native", "tool_choice"),
     [
         (False, None, None, None, True, None),
-        (False, None, None, {"thinking": {"type": "adaptive"}}, False, None),
+        (False, None, None, {"thinking": {"type": "adaptive"}}, True, None),
         (False, True, None, {"thinking": {"type": "adaptive"}}, True, None),
         (False, False, None, None, False, None),
         (False, None, {"supports_bedrock_native_structured_output": False}, None, False, None),
-        (True, True, None, {"thinking": {"type": "disabled"}}, False, _FORCED_JSON_TOOL_CHOICE),
+        (True, True, None, {"thinking": {"type": "disabled"}}, True, None),
     ],
     ids=[
         "cannot-force-tool",
         "cannot-force-tool-thinking",
-        "cannot-force-tool-thinking-key-true",
+        "cannot-force-tool-map-default",
         "cannot-force-tool-key-false",
         "cannot-force-tool-deployment-opt-out",
-        "can-force-tool",
+        "native-map-default",
     ],
 )
-def test_a_model_that_cannot_force_the_json_tool_gets_native_output_without_thinking_unless_opted_out(
+def test_native_output_decision_ignores_thinking_and_honors_explicit_opt_out(
     set_native_structured_output: Callable[[str, NativeStructuredOutputKey], None],
     monkeypatch: pytest.MonkeyPatch,
     forced_tool_use: bool,
@@ -7458,10 +7701,12 @@ def test_a_model_that_cannot_force_the_json_tool_gets_native_output_without_thin
     tool_choice: Mapping[str, object] | None,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
-    set_native_structured_output(model, "bedrock" if map_flag else None)
-    if map_flag is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
+    if map_flag is None and model_info is None:
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output_by_default")
+        write_cost_map_field(monkeypatch, model, "supports_native_structured_output", False)
+    else:
+        set_native_structured_output(model, "bedrock" if map_flag else None)
 
     _, request = _converse_request_for_json_schema(model, False, thinking_params, model_info=model_info)
 
@@ -7598,12 +7843,28 @@ def _converse_capital_answer(request: httpx.Request) -> httpx.Response:
     )
 
 
+def _converse_stream_capital_answer(request: httpx.Request) -> httpx.Response:
+    text: Final = '{"city":"Paris","country":"France"}'
+    events: Final = (
+        ("messageStart", {"role": "assistant"}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("messageStop", {"stopReason": "end_turn"}),
+        ("metadata", {"usage": {"inputTokens": 1, "outputTokens": 12, "totalTokens": 13}, "metrics": {"latencyMs": 1}}),
+    )
+    content: Final = b"".join(_build_event_stream_frame(event_type, payload) for event_type, payload in events)
+    return httpx.Response(
+        200,
+        content=content,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        request=request,
+    )
+
+
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("model", ["global.anthropic.claude-sonnet-5-5"])
-def test_streamed_json_schema_on_a_model_that_cannot_force_a_tool_still_calls_converse_without_streaming(
-    model: str,
-) -> None:
-    respond: Final = MagicMock(wraps=_converse_capital_answer)
+def test_streamed_json_schema_on_a_by_default_model_streams_natively(model: str) -> None:
+    respond: Final = MagicMock(wraps=_converse_stream_capital_answer)
 
     stream: Final = litellm.completion(
         model=f"bedrock/{model}",
@@ -7619,8 +7880,10 @@ def test_streamed_json_schema_on_a_model_that_cannot_force_a_tool_still_calls_co
     assert isinstance(stream, CustomStreamWrapper)
     streamed: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream)
     sent: Final = respond.call_args.args[0]
-    assert sent.url.path.endswith("/converse")
-    assert "textFormat" in json.loads(sent.content)["outputConfig"]
+    body: Final = json.loads(sent.content)
+    assert sent.url.path.endswith("/converse-stream")
+    assert "textFormat" in body["outputConfig"]
+    assert "toolConfig" not in body
     assert json.loads(streamed) == {"city": "Paris", "country": "France"}
 
 
@@ -7685,7 +7948,7 @@ def _sends_native_output(body: Mapping[str, object], route: str) -> bool:
 
 
 @pytest.mark.parametrize("route", ["converse", "invoke"])
-def test_a_deployment_native_output_opt_in_stays_on_that_deployment(set_native_structured_output, route):
+def test_deprecated_deployment_native_output_flag_is_honored(set_native_structured_output, route):
     set_native_structured_output("us.anthropic.claude-opus-4-8", None)
     litellm_params: Final = {
         "model": f"bedrock/{route}/us.anthropic.claude-opus-4-8",
@@ -7911,26 +8174,28 @@ def test_schema_past_a_native_output_size_limit_keeps_the_tool_path(
     assert past_limit["toolConfig"]["tools"][0]["toolSpec"]["name"] == "json_tool_call"
 
 
-@pytest.mark.parametrize(
-    ("native_key", "native_past_limit"),
-    [("legacy", True), ("default", True), ("bedrock", False)],
-    ids=["legacy-key", "default-key", "bedrock-key"],
-)
-def test_field_count_limit_sends_the_json_tool_only_on_the_bedrock_native_key(
-    set_native_structured_output, native_key, native_past_limit
-):
+def test_by_default_native_output_has_no_converse_property_cap(set_native_structured_output):
     model: Final = "us.anthropic.claude-opus-4-8"
-    set_native_structured_output(model, native_key)
+    set_native_structured_output(model, "default")
 
-    at_limit: Final = _converse_request_for_schema(
-        model, _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, True)
-    )
-    past_limit: Final = _converse_request_for_schema(
-        model, _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES + 1, True)
-    )
+    request: Final = _converse_request_for_schema(model, _flat_schema({"type": "string"}, 120, True))
 
-    assert "outputConfig" in at_limit
-    assert ("outputConfig" in past_limit) is native_past_limit
+    assert "outputConfig" in request
+    assert "toolConfig" not in request
+
+
+@pytest.mark.parametrize(
+    "profile",
+    ["in.anthropic.claude-sonnet-5", "in.anthropic.claude-opus-5", "ca.anthropic.claude-haiku-5-5"],
+)
+def test_geo_inference_profile_sends_native_output_past_the_field_limit_like_the_global_profile(profile: str) -> None:
+    schema: Final = _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES + 1, True)
+    global_profile: Final = "global." + profile.split(".", 1)[1]
+
+    request: Final = _converse_request_for_schema(profile, schema)
+
+    assert request == _converse_request_for_schema(global_profile, schema)
+    assert "outputConfig" in request
 
 
 NUMERIC_FORMAT_SCHEMA: Final = {
@@ -8128,7 +8393,9 @@ def test_tool_defs_past_the_inlining_budget_fall_back_through_context_window_fal
 
 
 @pytest.mark.parametrize(
-    ("native_key", "forwarded"), [("legacy", True), ("bedrock", False)], ids=["legacy-key", "bedrock-key"]
+    ("native_key", "forwarded"),
+    [("legacy", True), ("bedrock", True), (None, False)],
+    ids=["legacy-key", "by-default-key", "no-native-key"],
 )
 def test_recursive_output_config_format_follows_the_profile_native_key(
     set_native_structured_output, native_key, forwarded
@@ -12133,6 +12400,13 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("us.anthropic.claude-fable-5", None),
         ("us.anthropic.claude-opus-5-5", None),
         ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("anthropic.claude-sonnet-5-6", None),
+        ("us.anthropic.claude-sonnet-5-6", None),
+        ("global.anthropic.claude-sonnet-5-6", None),
+        ("in.anthropic.claude-sonnet-5-6", None),
+        ("us-gov.anthropic.claude-sonnet-5-6", None),
+        ("us-gov-east-1/anthropic.claude-sonnet-5-6", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
@@ -12149,6 +12423,32 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
     )
 
     assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "us-gov.anthropic.claude-sonnet-5-6",
+        "us-gov-east-1/anthropic.claude-sonnet-5-6",
+        "us-gov-west-1/anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_reasoning_effort_none_never_sends_between_tools_to_regional_sonnet_5_6_converse(
+    local_model_cost_map: None, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    with pytest.raises(litellm.BadRequestError, match="cannot disable thinking"):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=False
+        )
+
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=True
+    )
+    assert "thinking" not in dropped
 
 
 @pytest.mark.parametrize(
@@ -13624,6 +13924,29 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
     ]
 
 
+def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile() -> None:
+    def transform(model: str) -> RequestObject:
+        return litellm.AmazonConverseConfig()._transform_request(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "You are terse.", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+            optional_params={},
+            litellm_params={},
+        )
+
+    india: Final = transform("in.anthropic.claude-haiku-4-5-20251001-v1:0")
+
+    assert india == transform("global.anthropic.claude-haiku-4-5-20251001-v1:0")
+    assert india["system"] == [{"text": "You are terse."}, {"cachePoint": {"type": "default"}}]
+
+
 def test_converse_keeps_the_first_and_last_prompt_cache_breakpoints_within_the_cap():
     messages: Final = [
         {
@@ -14593,22 +14916,6 @@ def test_bedrock_openai_route_detection():
         print(f"✓ Route detection works for: {model} -> {route}")
 
 
-def test_bedrock_openai_explicit_route_check():
-    """
-    Test the explicit OpenAI route checker helper method.
-    """
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
-
-    assert BedrockModelInfo._explicit_openai_route("openai/arn:aws:bedrock:us-east-1:123:imported-model/test") is True
-    assert (
-        BedrockModelInfo._explicit_openai_route("bedrock/openai/arn:aws:bedrock:us-east-1:123:imported-model/test")
-        is True
-    )
-
-    assert BedrockModelInfo._explicit_openai_route("anthropic.claude-3-sonnet") is False
-    assert BedrockModelInfo._explicit_openai_route("arn:aws:bedrock:us-east-1:123:imported-model/test") is False
-
-    print("✓ Explicit route check works correctly")
 
 
 def test_bedrock_openai_config_initialization():
@@ -15016,69 +15323,100 @@ def _converse_params(
     )
 
 
-_OUTPUT_CONFIG_FORMAT: Final = {
-    "output_config": {"format": {"type": "json_schema", "schema": CAPITAL_RESPONSE_FORMAT["json_schema"]["schema"]}}
-}
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bare_sonnet_55_without_thinking_uses_native_output() -> None:
+    _, request = _converse_request_for_json_schema("anthropic.claude-sonnet-5-5", False)
+
+    assert request["outputConfig"]["textFormat"]["type"] == "json_schema"
+    assert "toolConfig" not in request
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_opus_47_uses_native_output() -> None:
+    _, request = _converse_request_for_json_schema("us.anthropic.claude-opus-4-7", False)
+
+    assert request["outputConfig"]["textFormat"]["type"] == "json_schema"
+    assert "toolConfig" not in request
 
 
 @pytest.mark.parametrize(
-    "request_params",
+    "model",
     [
-        {"response_format": CAPITAL_RESPONSE_FORMAT, "thinking": ADAPTIVE_THINKING},
-        {"response_format": CAPITAL_RESPONSE_FORMAT, "reasoning_effort": "low"},
-        {"response_format": CAPITAL_RESPONSE_FORMAT, "thinking": {"type": "enabled", "budget_tokens": 2048}},
-        _OUTPUT_CONFIG_FORMAT,
+        pytest.param("bedrock/us-gov-east-1/anthropic.claude-fable-5-1", id="bedrock-east"),
+        pytest.param("us-gov-east-1/anthropic.claude-fable-5-1", id="east"),
+        pytest.param("us-gov-west-1/anthropic.claude-fable-5-1", id="west"),
     ],
-    ids=["adaptive", "reasoning_effort", "budget", "output_config_format"],
 )
-@pytest.mark.parametrize("model", ["us.anthropic.claude-opus-4-8", "global.anthropic.claude-sonnet-5"])
-def test_uses_opt_in_native_output_when_the_opt_in_drove_native_output(
-    set_native_structured_output, model, request_params
-):
-    set_native_structured_output(model, "bedrock")
-    optional_params: Final = _converse_params(model, None, request_params)
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_govcloud_fable_51_uses_native_output(model: str) -> None:
+    model_cost_key: Final = model if model.startswith("bedrock/") else f"bedrock/{model}"
+    assert litellm.get_model_info(model_cost_key)["supports_bedrock_native_structured_output_by_default"] is True
+    assert bedrock_common_utils.bedrock_chat_uses_native_structured_output(model, "bedrock") is True
 
-    assert AmazonConverseConfig().uses_opt_in_native_output(model, optional_params, {"model_info": {"id": "d1"}})
+    _, request = _converse_request_for_json_schema(model, False)
+
+    assert request["outputConfig"]["textFormat"]["type"] == "json_schema"
+    assert "toolConfig" not in request
 
 
 @pytest.mark.parametrize(
-    ("model", "model_info", "request_params"),
+    "model",
     [
-        ("us.anthropic.claude-opus-4-8", None, {"response_format": CAPITAL_RESPONSE_FORMAT}),
-        (
-            "us.anthropic.claude-opus-4-8",
-            {"supports_bedrock_native_structured_output": False},
-            {"response_format": CAPITAL_RESPONSE_FORMAT, "thinking": ADAPTIVE_THINKING},
-        ),
-        (
-            "us.anthropic.claude-sonnet-4-6",
-            {"supports_bedrock_native_structured_output": True},
-            {"response_format": CAPITAL_RESPONSE_FORMAT, "thinking": ADAPTIVE_THINKING},
-        ),
+        pytest.param("bedrock/us-gov-east-1/anthropic.claude-fable-5-1", id="bedrock-east"),
+        pytest.param("us-gov-east-1/anthropic.claude-fable-5-1", id="east"),
+        pytest.param("us-gov-west-1/anthropic.claude-fable-5-1", id="west"),
     ],
-    ids=["no_thinking", "deployment_opt_out", "native_model"],
 )
-def test_uses_opt_in_native_output_is_false_when_native_output_did_not_come_from_the_opt_in(
-    local_model_cost_map, model, model_info, request_params
-):
-    optional_params: Final = _converse_params(model, model_info, request_params)
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_govcloud_fable_51_exact_region_default_precedes_stripped_row(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_cost_key: Final = model if model.startswith("bedrock/") else f"bedrock/{model}"
+    base_model_cost_key: Final = model.rsplit("/", 1)[-1]
+    exact_model_info: Final = {
+        **litellm.model_cost[model_cost_key],
+        "supports_bedrock_native_structured_output_by_default": False,
+    }
+    stripped_model_info: Final = {
+        **litellm.model_cost[base_model_cost_key],
+        "supports_bedrock_native_structured_output_by_default": True,
+    }
+    monkeypatch.setitem(litellm.model_cost, model_cost_key, exact_model_info)
+    monkeypatch.setitem(litellm.model_cost, base_model_cost_key, stripped_model_info)
 
-    assert not AmazonConverseConfig().uses_opt_in_native_output(model, optional_params, {"model_info": model_info})
+    assert bedrock_common_utils.bedrock_chat_uses_native_structured_output(model, "bedrock") is False
+    _, request = _converse_request_for_json_schema(model, False)
+
+    assert "outputConfig" not in request
+    assert [tool["toolSpec"]["name"] for tool in request["toolConfig"]["tools"]] == ["json_tool_call"]
 
 
-def test_uses_opt_in_native_output_reads_the_base_model_of_an_application_inference_profile(
-    set_native_structured_output,
-):
-    set_native_structured_output("us.anthropic.claude-opus-4-8", "bedrock")
-    profile: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id"
-    litellm_params: Final = {"base_model": "bedrock/us.anthropic.claude-opus-4-8"}
-    optional_params: Final = _converse_params(
-        "us.anthropic.claude-opus-4-8",
-        None,
-        {"response_format": CAPITAL_RESPONSE_FORMAT, "thinking": ADAPTIVE_THINKING},
-    )
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_deployment_native_output_opt_outs_keep_the_json_tool() -> None:
+    model: Final = "us.anthropic.claude-sonnet-5-5"
+    for model_info in (
+        {"supports_native_structured_output": False},
+        {"supports_bedrock_native_structured_output": False},
+    ):
+        _, request = _converse_request_for_json_schema(model, False, model_info=model_info)
+        assert "outputConfig" not in request
+        assert [tool["toolSpec"]["name"] for tool in request["toolConfig"]["tools"]] == ["json_tool_call"]
 
-    assert AmazonConverseConfig().uses_opt_in_native_output(profile, optional_params, litellm_params)
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_deprecated_native_output_opt_out_logs_once_across_requests() -> None:
+    model_info: Final = {"supports_bedrock_native_structured_output": False}
+    bedrock_common_utils._warn_deprecated_bedrock_native_output_model_info.cache_clear()
+    with patch.object(bedrock_common_utils.verbose_logger, "warning") as warning:
+        requests: Final = tuple(
+            _converse_request_for_json_schema("us.anthropic.claude-sonnet-5-5", False, model_info=model_info)[1]
+            for _ in range(2)
+        )
+    bedrock_common_utils._warn_deprecated_bedrock_native_output_model_info.cache_clear()
+
+    assert all("outputConfig" not in request for request in requests)
+    assert warning.call_count == 1
+    assert "supports_native_structured_output" in warning.call_args.args[0]
 
 
 _CALLER_OUTPUT_CONFIG_WITH_A_SCHEMA_OBJECT: Final = {
@@ -16279,3 +16617,54 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follo
     merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
     pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
     assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "in.anthropic.claude-opus-5-6",
+        "in.anthropic.claude-sonnet-5-6[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5-6",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_india_claude_profile_not_listed_as_converse_stays_on_invoke_model(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "invoke"
+    assert BedrockModelInfo.get_bedrock_route(model) == "invoke"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5",
+        "in.anthropic.claude-opus-5",
+        "in.anthropic.claude-haiku-5-5",
+        "in.moonshotai.kimi-k3",
+        "in.anthropic.claude-sonnet-5[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5",
+        "converse/in.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    ],
+)
+def test_profile_listed_as_converse_or_outside_india_keeps_the_converse_route(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-terra",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.5",
+        "in.openai.gpt-5.5",
+        "ap-south-1/in.openai.gpt-5.5",
+    ],
+)
+def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model: str) -> None:
+    us_model: Final = model.replace("ap-south-1", "us-east-1").replace("in.openai", "us.openai")
+    assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+    assert BedrockModelInfo.get_bedrock_route(model) == "converse"
