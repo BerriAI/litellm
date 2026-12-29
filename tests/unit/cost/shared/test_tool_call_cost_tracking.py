@@ -804,6 +804,88 @@ def test_responses_code_interpreter_bills_each_openai_container_once(
     assert cost == pytest.approx(gigabytes_billed * session_price * OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION)
 
 
+@pytest.mark.parametrize(
+    ("answered_tool", "requested_memory_limit", "container_ids", "gigabytes_billed"),
+    [
+        pytest.param(_code_interpreter(memory_limit=None), "4g", ("cntr_1",), 4, id="size-from-the-request"),
+        pytest.param(_code_interpreter(), "4g", ("cntr_1",), 4, id="streamed-answer-without-the-field"),
+        pytest.param(_code_interpreter(memory_limit=None), None, ("cntr_1",), 1, id="no-size-anywhere"),
+        pytest.param(_code_interpreter(memory_limit="16g"), "4g", ("cntr_1",), 16, id="the-answer-wins"),
+        pytest.param(
+            _code_interpreter(memory_limit=None), "4g", ("cntr_1", "cntr_1"), 4, id="two-runs-in-one-container"
+        ),
+        pytest.param(_code_interpreter(memory_limit=None), "4g", ("cntr_1", "cntr_2"), 8, id="two-containers"),
+        pytest.param(_code_interpreter(memory_limit=None), "4g", (), 0, id="no-code-ran"),
+        pytest.param(_CALLER_CREATED_CONTAINER, "4g", ("cntr_1",), 0, id="charged-at-creation"),
+    ],
+)
+def test_responses_container_size_falls_back_to_the_request(
+    local_model_cost_map: None,
+    answered_tool: dict[str, object],
+    requested_memory_limit: str | None,
+    container_ids: tuple[str, ...],
+    gigabytes_billed: int,
+) -> None:
+    """OpenAI answers `"memory_limit": null` for a container it made with 4 GB, so only the request says 4."""
+    cost: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model="gpt-6.3-astra",
+        response_object=_openai_responses_response(
+            "gpt-6.3-astra", [_code_run(container_id) for container_id in container_ids], tools=[answered_tool]
+        ),
+        custom_llm_provider="openai",
+        standard_built_in_tools_params=(
+            None
+            if requested_memory_limit is None
+            else StandardBuiltInToolsParams(code_interpreter_memory_limit=requested_memory_limit)
+        ),
+    )
+
+    session_price: Final = litellm.model_cost["openai/container"]["code_interpreter_cost_per_session"]
+    assert cost == pytest.approx(gigabytes_billed * session_price * OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION)
+
+
+@pytest.mark.parametrize(
+    ("tools", "memory_limit"),
+    [
+        pytest.param([_code_interpreter(memory_limit="4g")], "4g", id="auto-container-with-a-size"),
+        pytest.param([{"type": "file_search"}, _code_interpreter(memory_limit="16g")], "16g", id="after-another-tool"),
+        pytest.param(
+            [_code_interpreter(memory_limit="4g"), _code_interpreter(memory_limit="64g")], "4g", id="first-tool"
+        ),
+        pytest.param([_code_interpreter()], None, id="no-size"),
+        pytest.param([_CALLER_CREATED_CONTAINER], None, id="container-by-id"),
+        pytest.param([_SANDBOX_FUNCTION_TOOL], None, id="no-code-interpreter"),
+        pytest.param(None, None, id="no-tools"),
+    ],
+)
+def test_get_code_interpreter_memory_limit_reads_the_requested_size(
+    tools: list[dict[str, object]] | None, memory_limit: str | None
+) -> None:
+    assert StandardBuiltInToolCostTracking.get_code_interpreter_memory_limit({"tools": tools}) == memory_limit
+
+
+def test_responses_requested_container_size_reaches_completion_cost(local_model_cost_map: None) -> None:
+    def cost(tool_params: StandardBuiltInToolsParams | None) -> float:
+        return litellm.completion_cost(
+            completion_response=_openai_responses_response(
+                "gpt-6.3-astra", [_code_run("cntr_1")], tools=[_code_interpreter(memory_limit=None)]
+            ),
+            model="gpt-6.3-astra",
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=tool_params,
+        )
+
+    one_gigabyte: Final = cost(None) - litellm.completion_cost(
+        completion_response=_openai_responses_response("gpt-6.3-astra", [], tools=[_code_interpreter()]),
+        model="gpt-6.3-astra",
+        custom_llm_provider="openai",
+    )
+    assert one_gigabyte > 0
+    assert cost(StandardBuiltInToolsParams(code_interpreter_memory_limit="4g")) - cost(None) == pytest.approx(
+        3 * one_gigabyte
+    )
+
+
 def test_responses_container_and_file_search_costs_are_additive(local_model_cost_map: None) -> None:
     def cost(*output: dict[str, object]) -> float:
         return litellm.completion_cost(

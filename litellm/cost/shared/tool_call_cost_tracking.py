@@ -144,7 +144,9 @@ class StandardBuiltInToolCostTracking:
             response_object=response_object
         )
         container_cost: Final = StandardBuiltInToolCostTracking._handle_openai_container_cost(
-            response_object=response_object, custom_llm_provider=custom_llm_provider
+            response_object=response_object,
+            custom_llm_provider=custom_llm_provider,
+            requested_memory_limit=tool_params.get("code_interpreter_memory_limit"),
         )
         base_cost: Final = google_maps_grounding_cost + image_generation_cost + container_cost
         if not has_web_search and not has_file_search:
@@ -523,10 +525,13 @@ class StandardBuiltInToolCostTracking:
         )
 
     @staticmethod
-    def _handle_openai_container_cost(response_object: object, custom_llm_provider: str | None) -> float:
+    def _handle_openai_container_cost(
+        response_object: object, custom_llm_provider: str | None, requested_memory_limit: str | None = None
+    ) -> float:
         """
         A Responses call names the containers its code ran in, but not how long they ran, so each one is charged
         OpenAI's minimum. A container the caller passed by ID is skipped, because its creation was already charged.
+        OpenAI's response leaves `memory_limit` null, so the size is the one the request asked for.
         """
         if custom_llm_provider != LlmProviders.OPENAI.value or not isinstance(response_object, ResponsesAPIResponse):
             return 0.0
@@ -543,7 +548,8 @@ class StandardBuiltInToolCostTracking:
             if _output_item_type(output_item) == "code_interpreter_call"
             and isinstance(container_id := _output_item_field(output_item, "container_id"), str)
         )
-        memory_limit: Final = str(_output_item_field(container, "memory_limit")).removesuffix("g")
+        size: Final = _output_item_field(container, "memory_limit") or requested_memory_limit
+        memory_limit: Final = str(size).removesuffix("g")
         gigabytes: Final = int(memory_limit) if memory_limit.isdecimal() else 1
         session_price: Final = (
             StandardBuiltInToolCostTracking._get_code_interpreter_cost_from_model_map(provider=custom_llm_provider)
@@ -1087,6 +1093,20 @@ class StandardBuiltInToolCostTracking:
         return None
 
     _get_file_search_tool_call = get_file_search_tool_call
+
+    @staticmethod
+    def get_code_interpreter_memory_limit(kwargs: Mapping[str, object]) -> str | None:
+        tools: Final = StandardBuiltInToolCostTracking._get_tools_from_kwargs(kwargs, "code_interpreter")
+        container: Final = next(
+            (
+                _output_item_field(tool, "container")
+                for tool in tools or ()
+                if _output_item_type(tool) == "code_interpreter"
+            ),
+            None,
+        )
+        memory_limit: Final = _output_item_field(container, "memory_limit")
+        return memory_limit if isinstance(memory_limit, str) else None
 
     @staticmethod
     def _is_web_search_tool_call(tool: Mapping[str, object]) -> bool:
