@@ -69,7 +69,7 @@ describe("AccessGroupBudgetsPanel", () => {
     expect(screen.getByText("$1.2500")).toBeInTheDocument();
     expect(screen.getByText("of $2.50")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
-    expect(GET).toHaveBeenCalledWith("/access_group/list");
+    expect(GET).toHaveBeenCalledWith("/access_group/list", { params: { query: { scope: "expand" } } });
   });
 
   it("keeps a sub-cent budget readable instead of rounding it away to $0.00", async () => {

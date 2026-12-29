@@ -29,7 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, json_contains, require_attributes
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -49,6 +49,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
+from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
     AccessGroupBudgetRequest,
@@ -790,7 +791,15 @@ def _config_memberships(router: "Router") -> Iterator[_ConfigMembership]:
             yield _ConfigMembership(model_id, name, {"access_groups": tuple(g for g in groups if isinstance(g, str))})
 
 
-async def _listed_access_groups(prisma_client: PrismaClient, router: "Router | None") -> Mapping[str, AccessGroupInfo]:
+def _router_in_scope(scope: str | None, caller: UserAPIKeyAuth, router: "Router | None") -> "Router | None":
+    if scope is not None and scope != "expand":
+        raise _http_error(400, f"Invalid scope parameter. Only 'expand' is currently supported. Received: {scope}")
+    return router if scope == "expand" and user_api_key_has_admin_view(caller) else None
+
+
+async def _access_groups_in_scope(
+    prisma_client: PrismaClient, router: "Router | None"
+) -> Mapping[str, AccessGroupInfo]:
     if router is None:
         return await get_all_access_groups_from_db(prisma_client)
     stored: Final = await ModelRepository(prisma_client).table.find_many()
@@ -1000,6 +1009,7 @@ async def create_model_group(
 )
 async def list_access_groups(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    scope: str | None = None,
 ):
     """
     List all access groups.
@@ -1013,8 +1023,15 @@ async def list_access_groups(
       -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     
+    Parameters:
+    - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+      deployments defined in config.yaml, which are left out by default
+    
     Returns:
     - ListAccessGroupsResponse with all access groups
+    
+    Raises:
+    - HTTPException 400: If scope is anything other than 'expand'
     """
     from litellm.proxy.proxy_server import llm_router, prisma_client
 
@@ -1024,10 +1041,10 @@ async def list_access_groups(
             detail={"error": "Database not connected."},
         )
 
+    router_in_scope: Final = _router_in_scope(scope, user_api_key_dict, llm_router)
+
     try:
-        access_groups_map: Final = await _listed_access_groups(
-            prisma_client, llm_router if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN else None
-        )
+        access_groups_map: Final = await _access_groups_in_scope(prisma_client, router_in_scope)
         budget_rows: Final = await _model_access_group_budget_rows(prisma_client)
 
         access_groups_list: Final = sorted(
@@ -1053,6 +1070,7 @@ async def list_access_groups(
 async def get_access_group_info(
     access_group: str,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    scope: str | None = None,
 ):
     """
     Get information about a specific access group.
@@ -1065,14 +1083,17 @@ async def get_access_group_info(
     
     Parameters:
     - access_group: str - The access group name (URL path parameter)
+    - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+      deployments defined in config.yaml, which are left out by default
     
     Returns:
     - AccessGroupInfo with the access group details, its shared budget and its spend
     
     Raises:
+    - HTTPException 400: If scope is anything other than 'expand'
     - HTTPException 404: If access group not found
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None:
         raise HTTPException(
@@ -1080,8 +1101,10 @@ async def get_access_group_info(
             detail={"error": "Database not connected."},
         )
 
+    router_in_scope: Final = _router_in_scope(scope, user_api_key_dict, llm_router)
+
     try:
-        access_groups_map: Final = await get_all_access_groups_from_db(prisma_client=prisma_client)
+        access_groups_map: Final = await _access_groups_in_scope(prisma_client, router_in_scope)
 
         if access_group not in access_groups_map:
             raise HTTPException(

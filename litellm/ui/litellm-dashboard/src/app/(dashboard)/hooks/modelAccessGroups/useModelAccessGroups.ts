@@ -11,7 +11,7 @@ export type ModelAccessGroup = components["schemas"]["AccessGroupInfo"];
 export const modelAccessGroupKeys = createQueryKeys("modelAccessGroups");
 
 const fetchModelAccessGroups = async (): Promise<ModelAccessGroup[]> => {
-  const { data } = await fetchClient.GET("/access_group/list");
+  const { data } = await fetchClient.GET("/access_group/list", { params: { query: { scope: "expand" } } });
   return data?.access_groups ?? [];
 };
 
@@ -24,7 +24,7 @@ export const useModelAccessGroups = () => {
   const { accessToken, userRole } = useAuthorized();
 
   return useQuery<ModelAccessGroup[]>({
-    queryKey: modelAccessGroupKeys.list({ filters: { userRole: userRole ?? "" } }),
+    queryKey: modelAccessGroupKeys.list({}),
     queryFn: fetchModelAccessGroups,
     enabled: Boolean(accessToken) && all_admin_roles.includes(userRole || ""),
   });
