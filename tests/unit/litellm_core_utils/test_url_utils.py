@@ -1343,3 +1343,21 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com:abc/img.png",
+        "https://example.com:99999/img.png",
+        "http://[::1/img.png",
+    ],
+)
+def test_validate_url_rejects_a_malformed_url_as_an_ssrf_error(url: str) -> None:
+    with pytest.raises(SSRFError):
+        validate_url(url)
+
+
+def test_assert_same_origin_rejects_a_malformed_port_as_an_ssrf_error() -> None:
+    with pytest.raises(SSRFError):
+        assert_same_origin("https://api.example.com:abc/poll", "https://api.example.com")
