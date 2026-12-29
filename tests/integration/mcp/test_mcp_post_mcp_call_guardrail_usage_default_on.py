@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import chain, product
 from pathlib import Path
 from typing import Final, Literal
 
@@ -211,7 +212,7 @@ class Rig:
         keys: Final = {route: self.key(self.priced) for route in WARM_UP_ROUTES}
         eventually(
             lambda: self._warm_round(keys),
-            lambda served: all((route, pid) in served for route in keys for pid in workers),
+            lambda served: all(pair in served for pair in product(keys, workers)),
             seconds=WARM_UP_SECONDS,
         )
 
@@ -229,7 +230,10 @@ class Rig:
             assert (mcp.status_code, rest.status_code) == (200, 200), (mcp.text, rest.text)
             searched: Final = _search_and_call(fresh, self.alias, keys["search"], "warm-up")
             assert not searched.get("isError"), searched
-        return frozenset((route, payload["pid"]) for route, key in keys.items() for payload in self._payloads_of(key))
+        return frozenset(chain.from_iterable(self._served_by(route, key) for route, key in keys.items()))
+
+    def _served_by(self, route: str, key: str) -> Iterator[tuple[str, JsonValue]]:
+        return ((route, payload["pid"]) for payload in self._payloads_of(key))
 
     def tool_row(self, key: str) -> dict[str, JsonValue]:
         rows: Final = eventually(
