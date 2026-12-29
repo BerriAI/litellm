@@ -20,6 +20,7 @@ from integration._support.mcp_connect import (
 )
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
+from mcp import ClientSession
 from mcp.types import TextContent
 
 
@@ -66,8 +67,7 @@ class Connect:
         assert isinstance(granted, bool)
         return granted
 
-    def consent(self, decision: Literal["approve", "deny"]) -> None:
-        server: Final = self.selected
+    def consent(self, server: ProtectedServer, decision: Literal["approve", "deny"]) -> None:
         with (
             wire_server(lambda _: Reply()) as listener,
             httpx.Client(base_url=self.base, headers={"x-litellm-api-key": self.owner}, trust_env=False) as member,
@@ -114,6 +114,12 @@ class Connect:
             assert not server.issuer.clients
             assert not server.issuer.codes
 
+    def refuse_finish(self, flow: str) -> None:
+        refused: Final = self.browser.post("/authorize/complete", data={"flow": flow, "decision": "approve"})
+        assert refused.status_code == 400
+        assert JSON_OBJECT.validate_json(refused.content)["error"] == "invalid_request"
+        assert self.desktop.listener.received.empty()
+
     def finish(self, flow: str, decision: Literal["approve", "deny"]) -> None:
         completed: Final = self.browser.post("/authorize/complete", data={"flow": flow, "decision": decision})
         assert completed.status_code == 303
@@ -147,7 +153,8 @@ def test_finish_connects_only_the_selected_server_and_member(gateway: Gateway, i
     with connect(gateway, index) as case:
         flow: Final = case.start()
         assert case.connected(flow) is False
-        case.consent("approve")
+        case.refuse_finish(flow)
+        case.consent(case.selected, "approve")
         assert case.connected(flow) is True
         assert case.has_grant(case.selected) is True
         assert case.has_grant(case.other) is False
@@ -172,19 +179,42 @@ def test_finish_connects_only_the_selected_server_and_member(gateway: Gateway, i
         assert not case.other.issuer.access_tokens
 
 
+async def refused_call(client: ClientSession, tool: str) -> str:
+    result: Final = await client.call_tool(tool, {"a": 20, "b": 22})
+    assert result.is_error
+    (content,) = result.content
+    assert isinstance(content, TextContent)
+    return content.text
+
+
 async def assert_native_denial(case: Connect) -> None:
     async with sdk(case.base, case.second) as client:
-        result: Final = await client.call_tool(case.selected.tool, {"a": 20, "b": 22})
-        assert result.is_error
-        (content,) = result.content
-        assert isinstance(content, TextContent)
-        assert "unauthorized" in content.text.lower()
+        assert "unauthorized" in (await refused_call(client, case.selected.tool)).lower()
+
+
+async def assert_other_server_out_of_reach(case: Connect, session_token: str) -> None:
+    async with sdk(case.base, session_token) as client:
+        names: Final = [item.name for item in (await client.list_tools()).tools]
+        assert case.selected.tool in names and case.other.tool not in names
+        await refused_call(client, case.other.tool)
+
+
+def test_session_reaches_only_the_selected_server(gateway: Gateway) -> None:
+    with connect(gateway, 0) as case:
+        flow: Final = case.start()
+        case.consent(case.selected, "approve")
+        case.finish(flow, "approve")
+        session: Final = case.desktop.exchange()
+        case.consent(case.other, "approve")
+        assert case.has_grant(case.other) is True
+        asyncio.run(assert_other_server_out_of_reach(case, session))
+        assert case.other.executions.empty()
 
 
 def test_cancel_after_consent(gateway: Gateway) -> None:
     with connect(gateway, 0) as case:
         flow: Final = case.start()
-        case.consent("approve")
+        case.consent(case.selected, "approve")
         assert case.connected(flow)
         case.finish(flow, "deny")
         (callback,) = case.desktop.listener.drain()
@@ -198,8 +228,9 @@ def test_cancel_after_consent(gateway: Gateway) -> None:
 def test_deny_at_the_vendor_leaves_the_server_unconnected(gateway: Gateway) -> None:
     with connect(gateway, 0) as case:
         flow: Final = case.start()
-        case.consent("deny")
+        case.consent(case.selected, "deny")
         assert case.connected(flow) is False
+        case.refuse_finish(flow)
         assert case.has_grant(case.selected) is False
         assert case.desktop.listener.received.empty()
         assert case.selected.executions.empty() and case.other.executions.empty()
@@ -209,7 +240,7 @@ def test_deny_at_the_vendor_leaves_the_server_unconnected(gateway: Gateway) -> N
 def test_desktop_exchange_rejects_wrong_redirect_and_replay(gateway: Gateway, wrong_redirect: bool) -> None:
     with connect(gateway, 0) as case:
         flow: Final = case.start()
-        case.consent("approve")
+        case.consent(case.selected, "approve")
         case.finish(flow, "approve")
         (callback,) = case.desktop.listener.drain()
         authorization: Final = case.desktop.authorization
