@@ -265,6 +265,25 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
 
 _LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
 _RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
+_AZURE_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
+# Entra ID auth params (mirrors AZURE_ENTRA_LITELLM_PARAM_KEYS in
+# litellm/llms/azure_ai/common_utils.py, plus the token provider callable).
+# completion() parks these in extra_body for _complete_azure() to consume;
+# the Responses bridge bypasses that path, so they must not be forwarded
+# into the upstream request body, where Azure rejects them (and a literal
+# token would be serialized into the body).
+_AZURE_AUTH_EXTRA_BODY_PARAMS: Final = frozenset(
+    {
+        "azure_ad_token",
+        "azure_ad_token_provider",
+        "azure_password",
+        "azure_scope",
+        "azure_username",
+        "client_id",
+        "client_secret",
+        "tenant_id",
+    }
+)
 _REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
 
 
@@ -1872,13 +1891,16 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         remaining_extra_body: Final = as_str_mapping(typed_optional_params.get("extra_body"))
         existing_extra_body: Final = as_str_mapping(request_data.get("extra_body"))
         if remaining_extra_body or existing_extra_body:
+            is_azure: Final = provider in _AZURE_PROVIDERS or (
+                provider is None and model.startswith(("azure/", "azure_ai/"))
+            )
+            blocked_extra_body_params: Final = _RESERVED_EXTRA_BODY_PARAMS | (
+                _AZURE_AUTH_EXTRA_BODY_PARAMS if is_azure else frozenset[str]()
+            )
             merged_extra_body: Final = {
-                **{
-                    key: value
-                    for key, value in (existing_extra_body or {}).items()
-                    if key not in _RESERVED_EXTRA_BODY_PARAMS
-                },
-                **(remaining_extra_body or {}),
+                key: value
+                for key, value in {**(existing_extra_body or {}), **(remaining_extra_body or {})}.items()
+                if key not in blocked_extra_body_params
             }
             if merged_extra_body:
                 request_data["extra_body"] = merged_extra_body
