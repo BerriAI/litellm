@@ -335,6 +335,34 @@ async def test_a_key_the_guardrail_writes_into_the_request_is_kept() -> None:
     assert result["prompt"] == "a red kite"
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param([{"role": "user", "content": "a kite"}], id="prompt_mirrored_by_the_endpoint"),
+        pytest.param(
+            [{"role": "system", "content": "Flat style. "}, {"role": "user", "content": "a kite"}],
+            id="plain_text_messages_from_a_hook",
+        ),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": "a kite"}]}],
+            id="content_parts_from_a_hook",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_key_a_guardrail_writes_reaches_the_live_request_when_its_return_value_is_dropped(
+    messages: list[dict[str, str]],
+) -> None:
+    live_request: Final[dict[str, object]] = {"prompt": "a kite", "messages": messages}
+
+    await OpenAIImageGenerationHandler().process_input_messages(
+        live_request, _RequestTaggingGuardrail(guardrail_name="tag", run_in_parallel=True)
+    )
+
+    written: Final = {key: live_request.get(key) for key in ("prompt", "messages", "guardrail_note")}
+    assert written == {"prompt": "a kite", "messages": messages, "guardrail_note": "checked"}
+
+
 def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
     texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
     outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]

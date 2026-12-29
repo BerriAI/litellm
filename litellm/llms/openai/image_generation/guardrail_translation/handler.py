@@ -88,7 +88,11 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 if prompt_is_rebuilt_from_messages
                 else prompt
             )
-            guarded_request: Final = {**data, "messages": guarded_messages} if prompt_is_rebuilt_from_messages else data
+            guarded_request: Final = (
+                {**data, "messages": guarded_messages}
+                if prompt_is_rebuilt_from_messages and guarded_messages != messages
+                else data
+            )
             inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
             if isinstance(model, str) and model:
@@ -99,6 +103,8 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 input_type="request",
                 logging_obj=litellm_logging_obj,
             )
+            if guarded_request is not data:
+                data.update({key: value for key, value in guarded_request.items() if key != "messages"})
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
             mirrored_messages: Final = (
