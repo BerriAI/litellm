@@ -3326,6 +3326,34 @@ async def test_a_toolset_request_holding_none_of_its_servers_lists_none_of_the_t
     assert await manager.get_allowed_mcp_servers(scoped) == []
 
 
+@pytest.mark.asyncio
+async def test_a_key_refused_by_its_own_toolsets_gets_no_server_or_tool_from_a_request_naming_its_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    await proxy_server.mcp_state_cache.async_set_cache(key="toolset_perms:ts-dead", value={})
+    key_in_a_toolset_team: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        team_id="t1",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-key", mcp_servers=["id-direct"], mcp_toolsets=["ts-dead"]
+        ),
+    )
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-dead"],
+        resolved_mcp_servers=["direct-name", "open-name"],
+        user_api_key_auth=key_in_a_toolset_team,
+    )
+
+    assert await manager.get_allowed_mcp_servers(scoped) == []
+    servers: Final = ("id-direct", "id-team", "id-toolset", "id-open")
+    tools: Final = {server: await MCPRequestHandler.get_allowed_tools_for_server(server, scoped) for server in servers}
+    assert tools == dict.fromkeys(servers, [])
+
+
 @pytest.mark.parametrize(
     ("requested", "key_tools", "kept"),
     [

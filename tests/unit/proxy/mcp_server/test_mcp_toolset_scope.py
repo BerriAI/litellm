@@ -94,7 +94,9 @@ class TestApplyToolsetScope:
         auth: Final = UserAPIKeyAuth(
             api_key="<API_KEY>",
             team_id="team-a",
-            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="key-op", mcp_toolsets=["toolset-123"]),
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="key-op", mcp_toolsets=["toolset-123"]
+            ),
         )
         with patch(
             "litellm.proxy.mcp_server.server.global_mcp_server_manager.resolve_toolset_tool_permissions",
@@ -104,6 +106,7 @@ class TestApplyToolsetScope:
                 await apply_toolset_scope(auth, "toolset-123", granted=_granted_through_team())
 
         assert exc_info.value.status_code == 403
+        assert "toolset-123" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     async def test_admin_creates_object_permission_when_none(self):
