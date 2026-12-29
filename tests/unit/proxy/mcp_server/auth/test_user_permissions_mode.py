@@ -1868,3 +1868,14 @@ async def test_a_user_grant_does_not_reopen_a_key_whose_toolsets_grant_nothing(w
     auth: Final = _toolset_caller(world, "key", toolset_id)
 
     assert await _reach(auth) == frozenset()
+
+
+@pytest.mark.parametrize("holder", ["user", "team"])
+async def test_a_key_keeps_its_access_group_servers_when_it_picks_a_live_toolset(world: World, holder: str) -> None:
+    from litellm.proxy.mcp_server.server import apply_toolset_scope
+
+    world.team_row(**({"mcp_toolsets": ["toolset-x"]} if holder == "team" else {"mcp_servers": list(SERVERS)}))
+    world.user("alice", "toolset" if holder == "user" else "nogrant", teams=["team"])
+    scoped: Final = await apply_toolset_scope(_key("group", team_id="team"), "toolset-x")
+
+    assert await _reach(scoped) == {("x", "t1"), ("c", "t1")}
