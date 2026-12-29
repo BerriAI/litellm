@@ -148,6 +148,39 @@ describe("Fallbacks", () => {
     });
   });
 
+  describe("when a fallback target is a dict with per-fallback overrides", () => {
+    const dictTarget = { model: "claude-3-opus", reasoning_effort: "none", extra_headers: {} };
+
+    beforeEach(() => {
+      vi.mocked(networkingModule.getCallbacksCall).mockResolvedValue({
+        router_settings: { fallbacks: [{ "gpt-4": [dictTarget, "gpt-3.5-turbo"] }, { "gpt-3.5-turbo": ["gpt-4"] }] },
+      });
+    });
+
+    it("renders the target by its model name and lists its override keys", async () => {
+      renderWithQueryClient(<Fallbacks {...defaultProps} />);
+
+      expect(await screen.findByText("claude-3-opus")).toBeInTheDocument();
+      expect(screen.getByText("reasoning_effort, extra_headers")).toBeInTheDocument();
+      expect(screen.getAllByTestId("delete-fallback-button")).toHaveLength(2);
+    });
+
+    it("saves the dict target unchanged when another row is deleted", async () => {
+      const user = userEvent.setup();
+      renderWithQueryClient(<Fallbacks {...defaultProps} />);
+      await screen.findByText("claude-3-opus");
+
+      await user.click(screen.getAllByTestId("delete-fallback-button")[1]);
+      await user.click(await screen.findByRole("button", { name: /delete/i }));
+
+      await waitFor(() => {
+        expect(networkingModule.setCallbacksCall).toHaveBeenCalledWith(mockAccessToken, {
+          router_settings: { fallbacks: [{ "gpt-4": [dictTarget, "gpt-3.5-turbo"] }] },
+        });
+      });
+    });
+  });
+
   it("should show delete button for each fallback row when fallbacks exist", async () => {
     renderWithQueryClient(<Fallbacks {...defaultProps} />);
 

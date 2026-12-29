@@ -696,6 +696,35 @@ fn snapshot(values: &[(&str, &str)]) -> SecretSnapshot {
 }
 
 #[rstest]
+fn sentinel_monitors_keep_the_username_when_a_credential_provider_supplies_the_password() {
+    let settings = redis_cache_kwargs(json!({
+        "sentinel_nodes": [["sentinel-a", 26379]],
+        "service_name": "primary",
+        "sentinel_password": "sentinel-secret",
+        "username": "cache-user",
+        "credential_provider": "host-object",
+    }));
+
+    let resolved = settings
+        .resolve(
+            &SecretSnapshot::from_environment(settings.secret_names(), &|_: &str| None),
+            &|_: &str| None,
+        )
+        .unwrap();
+    let Target::Sentinel(sentinel) = resolved.target else {
+        panic!("expected a sentinel endpoint");
+    };
+
+    assert_eq!(
+        sentinel.monitor_auth,
+        Some(StaticAuth {
+            username: Some(litellm_secret_value::SecretValue::new("cache-user")),
+            password: Some(litellm_secret_value::SecretValue::new("sentinel-secret")),
+        })
+    );
+}
+
+#[rstest]
 fn secret_manager_values_reach_the_resolver_through_the_snapshot() {
     let settings = redis_cache_kwargs(json!({"host": "os.environ/COORD_HOST"}));
     let secrets =

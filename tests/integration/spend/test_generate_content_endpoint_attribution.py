@@ -190,7 +190,7 @@ def _upstream(request: Request) -> Reply:
         return Reply(status=500, body=_UPSTREAM_ERROR)
     if path.endswith("/complete"):
         return Reply(body=_chat_reply())
-    if path.endswith(":streamGenerateContent"):
+    if path.endswith((":streamGenerateContent", "/stream-generate")):
         return _sse(_GEMINI_FRAMES, fault)
     if path.endswith((":generateContent", "/generate")):
         return Reply(body=json.dumps(_GEMINI_REPLY).encode())
@@ -335,6 +335,10 @@ def _assert_one_failure(gateway: Gateway, tenant: _Tenant, label: str) -> None:
     _assert_matches_rows(metrics, rows)
 
 
+def _sse_payloads(body: bytes) -> list[JsonValue]:
+    return [json.loads(event.removeprefix(b"data: ")) for event in body.split(b"\n\n") if event.strip()]
+
+
 def _paths(wire: Wire) -> tuple[str, ...]:
     return tuple(urlsplit(request.target).path for request in wire.drain())
 
@@ -438,6 +442,23 @@ def test_custom_provider_generate_content_lands_under_the_label(
         assert (metrics.api_requests, metrics.successful_requests, metrics.failed_requests) == (1, 1, 0), metrics
         _assert_matches_rows(metrics, _spend_rows(provider_rig.gateway, tenant.key))
         assert _paths(provider_rig.wire) == (upstream_path,)
+
+
+def test_custom_provider_native_stream_relays_its_frames_and_bills_its_usage(provider_rig: _Rig) -> None:
+    provider_rig.wire.drain()
+    with provider_rig.gateway.scenario() as scenario:
+        tenant: Final = _tenant(scenario, "studio-native")
+        response: Final = _generate(provider_rig.gateway, "studio-native", tenant.key, True)
+        assert response.status_code == 200, response.text
+        assert _sse_payloads(response.content) == _sse_payloads(b"".join(_GEMINI_FRAMES)), response.text
+        metrics: Final = _only_under(provider_rig.gateway, tenant.team, _STREAM_LABEL)
+        assert (metrics.api_requests, metrics.successful_requests, metrics.failed_requests) == (1, 1, 0), metrics
+        assert (metrics.prompt_tokens, metrics.completion_tokens) == (
+            _GEMINI_USAGE["promptTokenCount"],
+            _GEMINI_USAGE["candidatesTokenCount"],
+        ), metrics
+        _assert_matches_rows(metrics, _spend_rows(provider_rig.gateway, tenant.key))
+        assert _paths(provider_rig.wire) == ("/stream-generate",)
 
 
 @_STREAMS

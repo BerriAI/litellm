@@ -113,7 +113,8 @@ def _initialize(sdk: types.ModuleType) -> None:
         except BaseException:
             _become(sdk, _SDKUntilFirstUse)
             raise
-        _become(sdk, types.ModuleType)
+        if isinstance(sdk, _SDKInitializing):
+            _become(sdk, types.ModuleType)
         _restore_interpreter_imports()
 
 
@@ -211,6 +212,18 @@ def _trust_system_certificates() -> None:
     import truststore
 
     truststore.inject_into_ssl()
+    _reload_requests_ca_bundle_into_its_preloaded_truststore_context()
+
+
+def _reload_requests_ca_bundle_into_its_preloaded_truststore_context() -> None:
+    import requests.adapters
+    import requests.utils
+    import truststore
+
+    preloaded: Final[object] = getattr(requests.adapters, "_preloaded_ssl_context", None)
+    ca_bundle: Final[object] = getattr(requests.utils, "DEFAULT_CA_BUNDLE_PATH", None)
+    if isinstance(preloaded, truststore.SSLContext) and isinstance(ca_bundle, str):
+        preloaded.load_verify_locations(ca_bundle)
 
 
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
@@ -255,6 +268,7 @@ def proxy_worker_app() -> "ASGIApp":
         from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 
         ProxyInitializationHelpers.apply_worker_log_config(os.environ)
+        ProxyInitializationHelpers.apply_worker_logging_settings(os.environ)
         from litellm.proxy.proxy_server import app
         from litellm.proxy.rust_forward.mode import rust_forward_mode
         from litellm.proxy.rust_forward.peer import wrap

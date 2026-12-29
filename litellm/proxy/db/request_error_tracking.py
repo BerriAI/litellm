@@ -25,17 +25,21 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
-from litellm.caching import RedisCache
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_REQUEST_ERRORS_BUFFER_KEY,
+    REDIS_TRANSACTION_BUFFER_MAX_LEN,
+    REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
     REQUEST_ERRORS_MAX_ROWS_PER_UPSERT,
     REQUEST_ERRORS_UNKNOWN_STATUS_CODE,
 )
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.types.proxy.request_errors import RequestErrorKey, RequestErrorSnapshot
+from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -48,7 +52,6 @@ REQUEST_ERRORS_JOB_NAME: Final = "update_request_errors_job"
 
 _BufferedRow: TypeAlias = tuple[str, str, str, str, str, int, int]
 _BUFFERED_ROWS: Final = TypeAdapter(tuple[_BufferedRow, ...])
-_BUFFERED_ENTRIES: Final = TypeAdapter(tuple[str | bytes, ...])
 _NO_COUNTS: Final[RequestErrorSnapshot] = MappingProxyType({})
 
 
@@ -217,7 +220,7 @@ async def commit_request_errors_to_db(
         except asyncio.CancelledError:
             raise RequestErrorCommitCancelled(_rows_from(chunks, index)) from None
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - statement %d of %d failed, %d rows go back for retry",
                 index + 1,
                 len(chunks),
@@ -225,20 +228,46 @@ async def commit_request_errors_to_db(
                 exc_info=True,
             )
             return _rows_from(chunks, index)
-        verbose_proxy_logger.debug("Request error tracking - committed %d aggregated rows in one statement", len(chunk))
+        verbose_db_logger.debug("Request error tracking - committed %d aggregated rows in one statement", len(chunk))
     return _NO_COUNTS
 
 
 class RequestErrorRedisBuffer:
     """Folds every worker's snapshot through one Redis list so a single pod per interval writes the table."""
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
-        self._redis_cache: Final = redis_cache
+    def __init__(self, *, buffer: TransactionBufferStore, pod_lock_manager: PodLockManager) -> None:
+        self._buffer: Final = buffer
         self._pod_lock_manager: Final = pod_lock_manager
+        self._last_reported_queue_size: int = 0
+
+    async def _emit_queue_size(self, queue_size: int, call_type: str) -> None:
+        try:
+            await service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # ServiceLogging has untyped hook kwargs
+                service=ServiceTypes.REDIS_REQUEST_ERRORS_QUEUE,
+                duration=0,
+                call_type=call_type,
+                event_metadata={
+                    "gauge_labels": ServiceTypes.REDIS_REQUEST_ERRORS_QUEUE,
+                    "gauge_value": queue_size,
+                },
+            )
+        except Exception:  # noqa: BLE001 -- metric hook failure must not disrupt buffer writes or drains
+            return
+        self._last_reported_queue_size = queue_size
+
+    async def _refresh_queue_size_if_nonzero(self) -> None:
+        if self._last_reported_queue_size <= 0:
+            return
+        try:
+            (current_len,) = await self._buffer.lengths((REDIS_REQUEST_ERRORS_BUFFER_KEY,))
+        except Exception:  # noqa: BLE001 -- metric refresh must not disrupt idle flush ticks
+            return
+        await self._emit_queue_size(current_len, call_type="request_error_redis_buffer_refresh")
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
     async def push(self, snapshot: RequestErrorSnapshot) -> None:
         if not snapshot:
+            await self._refresh_queue_size_if_nonzero()
             return
         rows: Final[tuple[_BufferedRow, ...]] = tuple(
             (key.date, key.api_key, key.team_id, key.user_id, key.model_group, key.status_code, count)
@@ -247,30 +276,40 @@ class RequestErrorRedisBuffer:
         await self._rpush((json.dumps(rows),))
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
-    async def _rpush(self, entries: tuple[str | bytes, ...]) -> None:
+    async def _rpush(self, entries: tuple[str, ...]) -> None:
         if not entries:
             return
-        await self._redis_cache.async_rpush(  # pyright: ignore[reportUnknownMemberType]  # redis cache span parameter is untyped
-            key=REDIS_REQUEST_ERRORS_BUFFER_KEY, values=entries
+        pre_trim_len: Final = await self._buffer.push_trimmed(
+            REDIS_REQUEST_ERRORS_BUFFER_KEY,
+            entries,
+            max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
         )
+        overflowed: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN > 0 and pre_trim_len > REDIS_TRANSACTION_BUFFER_MAX_LEN
+        if overflowed:
+            verbose_db_logger.warning(
+                "Redis transaction buffer %s exceeded cap of %d; dropped %d oldest entry(s)",
+                REDIS_REQUEST_ERRORS_BUFFER_KEY,
+                REDIS_TRANSACTION_BUFFER_MAX_LEN,
+                pre_trim_len - REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            )
+        queue_size: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN if overflowed else pre_trim_len
+        await self._emit_queue_size(queue_size, call_type="request_error_redis_buffer_push")
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
-    async def _pop_batch(self) -> tuple[str | bytes, ...]:
-        popped: Final[object] = await self._redis_cache.async_lpop(  # pyright: ignore[reportUnknownMemberType]  # span parameter is untyped
-            key=REDIS_REQUEST_ERRORS_BUFFER_KEY, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT
-        )
-        if not popped:
-            return ()
-        return _BUFFERED_ENTRIES.validate_python(popped if isinstance(popped, list) else (popped,))
+    async def _pop_batch(self) -> tuple[str, ...]:
+        return tuple(await self._buffer.pop(REDIS_REQUEST_ERRORS_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT))
 
     async def pop(self) -> RequestErrorSnapshot:
         """Drains the Redis list; a cancellation mid-drain puts the popped entries back before propagating."""
-        entries: Final[list[str | bytes]] = []  # mutable-ok: bounded drain, folded once per call
+        entries: Final[list[str]] = []  # mutable-ok: bounded drain, folded once per call
+        drained_cleanly = False  # rebind-ok: set true only after drain completes without error
         try:
             while True:
                 batch = await self._pop_batch()
                 entries.extend(batch)
                 if len(batch) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
+                    drained_cleanly = True
                     break
         except asyncio.CancelledError:
             try:
@@ -279,9 +318,11 @@ class RequestErrorRedisBuffer:
                 raise RequestErrorCommitCancelled(fold_counts(_buffered_counts(entries))) from None
             raise
         except Exception:  # noqa: BLE001 -- fold what was already popped; unread entries stay queued in Redis
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - Redis read failed, folding the entries already popped", exc_info=True
             )
+        if drained_cleanly:
+            await self._emit_queue_size(0, call_type="request_error_redis_buffer_drain")
         return fold_counts(_buffered_counts(entries))
 
     async def commit_if_leader(self, prisma_client: "PrismaClient") -> RequestErrorSnapshot:
@@ -302,15 +343,13 @@ class RequestErrorRedisBuffer:
         try:
             await self.push(uncommitted)
         except Exception:  # noqa: BLE001 -- the rows go back to the caller's accumulator instead
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - Redis re-queue failed, keeping %d rows in memory",
                 len(uncommitted),
                 exc_info=True,
             )
             return uncommitted
-        verbose_proxy_logger.warning(
-            "Request error tracking - re-queued %d uncommitted rows to Redis", len(uncommitted)
-        )
+        verbose_db_logger.warning("Request error tracking - re-queued %d uncommitted rows to Redis", len(uncommitted))
         return _NO_COUNTS
 
 
@@ -332,7 +371,7 @@ async def flush_request_errors(
         await redis_buffer.push(snapshot)
     except Exception:  # noqa: BLE001 -- a failed push must not stop the scheduler
         accumulator.restore(snapshot)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Request error tracking - failed to buffer %d rows, retrying on the next flush",
             len(snapshot),
             exc_info=True,
@@ -344,7 +383,7 @@ async def flush_request_errors(
         accumulator.restore(cancelled.uncommitted)
         raise
     except Exception:  # noqa: BLE001 -- entries still in Redis are drained by the next flush
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Request error tracking - leader drain failed, buffered rows stay in Redis for the next flush",
             exc_info=True,
         )

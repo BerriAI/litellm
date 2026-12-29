@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.prisma_client import PrismaWrapper
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -156,7 +157,7 @@ class RoutingPrismaWrapper:
         consult this rather than `writer`, and `__getattr__` routes through it
         so the two cannot drift apart.
         """
-        return self._writer if self._reader_unavailable else self._reader
+        return self._writer if self._reader_unavailable or strict_cache_refill() else self._reader
 
     @property
     def reader_unavailable(self) -> bool:
@@ -176,7 +177,7 @@ class RoutingPrismaWrapper:
         self._writer_unavailable = False
 
     def _should_use_reader(self) -> bool:
-        return not self._reader_unavailable
+        return not self._reader_unavailable and not strict_cache_refill()
 
     @staticmethod
     async def _try_connect(client: PrismaWrapper, timeout: int | timedelta | None = None) -> Exception | None:
@@ -192,11 +193,11 @@ class RoutingPrismaWrapper:
         writer_error: Final = await self._try_connect(self._writer, timeout)
         if writer_error is None:
             self._writer_unavailable = False
-            verbose_proxy_logger.info("[writer] DB connected")
+            verbose_db_logger.info("[writer] DB connected")
         reader_error: Final = await self._try_connect(self._reader, timeout)
         if reader_error is None:
             self._reader_unavailable = False
-            verbose_proxy_logger.info("[reader] DB connected")
+            verbose_db_logger.info("[reader] DB connected")
         if writer_error is None and reader_error is None:
             return
         if writer_error is not None and reader_error is not None:
@@ -207,14 +208,14 @@ class RoutingPrismaWrapper:
             # Aborting startup here would tie proxy availability to an
             # opt-in, best-effort reader endpoint.
             self._reader_unavailable = True
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Failed to connect to read replica DB: %s. "
                 "Falling back to the writer for reads until the reader is reachable.",
                 reader_error,
             )
             return
         self._writer_unavailable = True
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Failed to connect to primary (writer) DB: %s. "
             "Serving reads from the read replica; writes will fail until the writer recovers.",
             writer_error,
@@ -228,7 +229,7 @@ class RoutingPrismaWrapper:
             except Exception as e:
                 if first_error is None:
                     first_error = e
-                verbose_proxy_logger.warning("Error disconnecting Prisma client: %s", e)
+                verbose_db_logger.warning("Error disconnecting Prisma client: %s", e)
         if first_error is not None:
             raise first_error
 
@@ -329,7 +330,7 @@ class RoutingPrismaWrapper:
             ),
         )
         if recovered:
-            verbose_proxy_logger.info("Reader Prisma client recovered; reads are routed to the reader again.")
+            verbose_db_logger.info("Reader Prisma client recovered; reads are routed to the reader again.")
         return recovered
 
     async def _recreate_and_probe_reader(self) -> None:
@@ -341,7 +342,7 @@ class RoutingPrismaWrapper:
         try:
             await step
         except Exception as e:
-            verbose_proxy_logger.warning(failure_message, e)
+            verbose_db_logger.warning(failure_message, e)
             return False
         return True
 

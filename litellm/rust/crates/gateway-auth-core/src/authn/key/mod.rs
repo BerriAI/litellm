@@ -157,9 +157,11 @@ pub(crate) async fn verify<H: AuthHost>(
         lookup::Gate::MasterKey => return Ok(Verified::MasterKey { hash, end_user }),
         lookup::Gate::Denied(denial) => return Err(Refused::new(denial, row.as_ref())),
         lookup::Gate::Held(key) => (key, shown),
-        lookup::Gate::Unread => match host.db_key(&hash, &end_user).await? {
-            Some(key) => (key, Shown::Stored(&hash)),
-            None => return Err(Refused::new(crate::KeyDenial::NotFound { hash }, None)),
+        lookup::Gate::Unread => match host.db_key(&hash, &end_user).await {
+            Ok(Some(key)) => (key, Shown::Stored(&hash)),
+            Ok(None) => return Err(Refused::new(crate::KeyDenial::NotFound { hash }, None)),
+            Err(crate::Error::DatabaseUnavailable) => return Err(crate::Error::KeyUnread.into()),
+            Err(error) => return Err(error.into()),
         },
     };
     expiry::usable(&key.record, request.now, shown, settings)

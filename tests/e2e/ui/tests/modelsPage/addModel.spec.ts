@@ -1,8 +1,7 @@
 import { test, expect, type Page as PlaywrightPage } from "@playwright/test";
 import { ADMIN_STORAGE_PATH, E2E_TEAM_CRUD_ID } from "../../constants";
 import { Role, users } from "../../fixtures/users";
-import { navigateToPage } from "../../helpers/navigation";
-import { Page } from "../../fixtures/pages";
+import { openAddModel, openModelDetail, showModelsColumn } from "../../helpers/models";
 import { captureRequestBody, readBack } from "../../helpers/roundTrip";
 import { sendChatCompletion } from "../../helpers/traffic";
 import { proxyIsPremium } from "../../helpers/premium";
@@ -73,8 +72,7 @@ test.describe("Add Model", () => {
   });
 
   test("Able to see all models for a specific provider in the model dropdown", async ({ page }) => {
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
 
     await selectProvider(page, "Anthropic");
 
@@ -117,16 +115,7 @@ test.describe("Add Model", () => {
     const createdModelId = (await createResponse.json()).model_info?.id;
     expect(createdModelId, "model id from /model/new").toBeTruthy();
 
-    // Navigate to Model Management
-    await page.goto("/ui");
-    await page.getByText("Model Management").click();
-
-    // The Model ID cell is the drill-in control; the row itself is not clickable.
-    const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
-    await expect(modelIdCell).toBeVisible({ timeout: 10_000 });
-    await modelIdCell.click();
-
-    await expect(page.getByText("Back to Models").first()).toBeVisible({ timeout: 10_000 });
+    await openModelDetail(page, { modelId: createdModelId, modelName });
 
     // Edit Settings → change TPM/RPM → Save
     await page.getByRole("button", { name: "Edit Settings" }).click();
@@ -169,8 +158,7 @@ test.describe("Add Model", () => {
   test("Add a model through the UI, pass Test Connect, and serve traffic with it", async ({ page, request }) => {
     // Every other test here stops at "the row appears", which an unroutable model also does.
     // OpenAI-Compatible exposes API Base, so this points at the mock LLM and needs no credential.
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
 
     // Labels come from /public/providers/fields, not the frontend Providers enum, and the two differ.
     await selectProvider(page, "OpenAI-Compatible Endpoints (Together AI, etc.)");
@@ -271,8 +259,7 @@ test.describe("Add Model", () => {
       .toBeGreaterThanOrEqual(CREDENTIAL_PROBE_SUCCESSES);
 
     try {
-      await navigateToPage(page, Page.Models);
-      await page.getByRole("tab", { name: "Add Model" }).click();
+      await openAddModel(page);
 
       await selectProvider(page, "OpenAI-Compatible Endpoints (Together AI, etc.)");
 
@@ -338,8 +325,7 @@ test.describe("Add Model", () => {
   });
 
   test("Test connection with bad credentials shows failure", async ({ page }) => {
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
 
     await selectProvider(page, "Anthropic");
 
@@ -363,8 +349,7 @@ test.describe("Add Model", () => {
   });
 
   test("Add specific model and verify it appears in Deployed Models", async ({ page }) => {
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
 
     await selectProvider(page, "Anthropic");
 
@@ -425,21 +410,20 @@ test.describe("Add Model", () => {
       const res = await request.get("/v2/model/info", { headers: auth });
       if (!res.ok()) return;
       const body = await res.json();
-      const matches: Array<{ id: string }> = (body?.data ?? []).filter(
+      const matches: Array<{ model_info: { id: string } }> = (body?.data ?? []).filter(
         (m: any) =>
           typeof m?.model_name === "string" &&
           m.model_name.startsWith("cohere") &&
           m?.model_info?.team_id === E2E_TEAM_CRUD_ID,
       );
       for (const m of matches) {
-        await request.post("/model/delete", { headers: auth, data: { id: m.id } });
+        await request.post("/model/delete", { headers: auth, data: { id: m.model_info.id } });
       }
     };
     await deleteTeamScopedCohereModels();
 
     try {
-      await navigateToPage(page, Page.Models);
-      await page.getByRole("tab", { name: "Add Model" }).click();
+      await openAddModel(page);
 
       await selectProvider(page, "Cohere");
 
@@ -468,7 +452,6 @@ test.describe("Add Model", () => {
         timeout: 15_000,
       });
 
-      // The Models table renders team-scoped models with the team id in the row.
       await page.getByRole("tab", { name: "Deployed Models" }).click();
       await expect(page.getByPlaceholder("Search model names")).toBeVisible();
 
@@ -478,6 +461,7 @@ test.describe("Add Model", () => {
       await expect(page.getByTestId("pagination-range")).toHaveText(/Showing \d+-\d+ of \d+/, {
         timeout: 15_000,
       });
+      await showModelsColumn(page, "Team ID");
 
       // Pin to one row carrying both the name and the team, so the sibling test's
       // team-less cohere row can't satisfy it.
@@ -489,8 +473,7 @@ test.describe("Add Model", () => {
   });
 
   test("Add wildcard route and verify it appears in Deployed Models", async ({ page }) => {
-    await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await openAddModel(page);
 
     await selectProvider(page, "Cohere");
 

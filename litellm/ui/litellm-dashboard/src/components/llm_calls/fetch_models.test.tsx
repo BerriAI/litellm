@@ -166,3 +166,16 @@ it("retains explicit native search support without assuming it for unknown model
     { model_group: "unknown" },
   ]);
 });
+
+it("carries the endpoints a model group serves so decision models can be told apart", async () => {
+  modelHubCallMock.mockResolvedValue({
+    data: [
+      { model_group: "luna", mode: "chat", supported_endpoints: ["/v1/responses", "/v1/decisions"] },
+      { model_group: "plain", mode: "chat", supported_endpoints: null },
+    ],
+  });
+  expect(await fetchAvailableModels("token")).toEqual([
+    { model_group: "luna", mode: "chat", supported_endpoints: ["/v1/responses", "/v1/decisions"] },
+    { model_group: "plain", mode: "chat" },
+  ]);
+});

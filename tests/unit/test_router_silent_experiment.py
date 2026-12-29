@@ -863,6 +863,86 @@ def respx_provider_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
 
 
+_SCHEMA_WITH_SETTING_NAMES: Final = {
+    "type": "object",
+    "properties": {
+        "model": {"$ref": "#/$defs/Headers", "default": {"api_base": "caller-default"}},
+        "nested": {"type": "object", "properties": {"password": {"type": "string"}, "api_base": True}},
+    },
+    "$defs": {"Headers": {"type": "string"}},
+    "discriminator": {"propertyName": "kind", "mapping": {"password": "#/$defs/Headers"}},
+    "dependentRequired": {"model": ["nested"]},
+    "required": ["model"],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize(
+    ("tool_extras", "body_extras", "mirrored"),
+    [
+        pytest.param({}, {}, True, id="schema-names-only"),
+        pytest.param({}, {"model": "overridden-model"}, False, id="model-override-beside-the-tools"),
+        pytest.param({}, {"properties": {"headers": {"x-team": "a"}}}, False, id="schema-shaped-field-outside-a-tool"),
+        pytest.param({"headers": {"x-team": "a"}}, {}, False, id="setting-on-the-tool-itself"),
+    ],
+)
+async def test_generic_silent_model_mirrors_tool_schemas_whose_field_names_match_upstream_settings(
+    respx_mock: respx.MockRouter,
+    surface: str,
+    tool_extras: dict[str, object],
+    body_extras: dict[str, object],
+    mirrored: bool,
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": f"https://{name}.example.test/v1"
+                    if surface == "responses"
+                    else f"https://{name}.example.test",
+                    "api_key": f"{name}-test-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+    )
+    tool: Final = (
+        {"type": "function", "name": "lookup", "parameters": _SCHEMA_WITH_SETTING_NAMES}
+        if surface == "responses"
+        else {"name": "lookup", "input_schema": _SCHEMA_WITH_SETTING_NAMES}
+    )
+    extra_body: Final = {"tools": [{**tool, **tool_extras}], **body_extras}
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", extra_body=extra_body)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, extra_body=extra_body
+        )
+    _ = await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent"))
+    )
+
+    sent: Final = {
+        name: [json.loads(call.request.content).get("tools") for call in route.calls] for name, route in routes.items()
+    }
+    assert len(sent["primary"]) == 1
+    assert sent["shadow"] == sent["primary"] * mirrored
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])
@@ -1216,6 +1296,80 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
         )
         for call in recording_logger.success_kwargs[:2]
     } == {"primary": guardrail_charge, "shadow": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_params", "primary_params", "shadow_params", "request_params", "stored"),
+    [
+        ({}, {"extra_body": {"store": False}}, {"extra_body": {"store": True}}, {}, False),
+        ({}, {"store": False}, {"store": True}, {}, False),
+        ({}, {"store": False}, {}, {}, False),
+        ({}, {"store": False}, {}, {"store": True}, True),
+        ({}, {"store": False}, {}, {"extra_body": {"store": True}}, True),
+        ({}, {"store": False}, {}, {"extra_body": {"user": "someone"}}, False),
+        ({"store": False}, {}, {"extra_body": {"store": True}}, {}, False),
+        ({"extra_body": {"store": False}}, {}, {"store": True}, {}, False),
+        ({"store": False}, {}, {}, {"store": True}, True),
+    ],
+    ids=[
+        "deployment-extra-body",
+        "deployment-top-level",
+        "shadow-sets-nothing",
+        "caller-overrides-top-level",
+        "caller-overrides-in-extra-body",
+        "caller-extra-body-beside-top-level",
+        "router-default-top-level",
+        "router-default-extra-body",
+        "caller-overrides-router-default",
+    ],
+)
+async def test_generic_silent_model_stores_only_what_the_primary_request_stores(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    default_params: dict[str, object],
+    primary_params: dict[str, object],
+    shadow_params: dict[str, object],
+    request_params: dict[str, object],
+    stored: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "<API_KEY>",
+                    **params,
+                },
+            }
+            for name, params in (
+                ("primary", {"silent_model": "shadow", **primary_params}),
+                ("shadow", shadow_params),
+            )
+        ],
+        default_litellm_params=default_params,
+        num_retries=0,
+    )
+
+    _ = await router.aresponses(model="primary", input="hello", **request_params)
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: json.loads(route.calls.last.request.content).get("store") for name, route in routes.items()} == {
+        "primary": stored,
+        "shadow": stored,
+    }
 
 
 @pytest.mark.asyncio
@@ -1577,3 +1731,97 @@ async def test_streaming_responses_are_mirrored_as_non_streaming_requests(
     assert json.loads(primary.calls.last.request.content)["stream"] is True
     assert not json.loads(shadow.calls.last.request.content).get("stream", False)
     assert json.loads(shadow.calls.last.request.content)["temperature"] == 0.2
+
+
+@pytest.mark.asyncio
+async def test_a_mirrored_call_does_not_carry_the_caller_s_otel_span_from_either_metadata_bucket(
+    recording_logger: _RecordingLogger,
+) -> None:
+    span: Final = threading.Lock()
+    router: Final = Router(model_list=_streaming_model_list("shadow-b"))
+    await router.acompletion(
+        model="primary-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="pong",
+        metadata={"litellm_parent_otel_span": span},
+        litellm_metadata={"litellm_parent_otel_span": span},
+    )
+    await _wait_for_shadow_successes(recording_logger, expected=1)
+
+    shadow_params: Final = recording_logger.shadow_successes()[0]["litellm_params"]
+    assert shadow_params["metadata"].get("litellm_parent_otel_span") is not span
+    assert shadow_params["litellm_metadata"]["litellm_parent_otel_span"] is not span
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+async def test_generic_silent_copy_keeps_the_logged_request_tags_and_anthropic_headers_without_caller_credentials(
+    respx_mock: respx.MockRouter, recording_logger: _RecordingLogger, surface: str
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    base_suffix: Final = "/v1" if surface == "responses" else ""
+    for group in ("primary", "shadow"):
+        _ = respx_mock.post(f"https://{group}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, group))
+        )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest",
+                    "api_base": f"https://{group}.example.test{base_suffix}",
+                    "api_key": f"{group}-test-key",
+                    **({"silent_model": "shadow"} if group == "primary" else {}),
+                },
+            }
+            for group in ("primary", "shadow")
+        ]
+    )
+    client_body: Final = {"model": "primary", "note": "client body"}
+    request_context: Final = {
+        "proxy_server_request": {
+            "url": f"http://proxy.example.test{path}",
+            "method": "POST",
+            "headers": {"user-agent": "test-client/1.0", "x-client-private-header": "primary-only"},
+            "body": client_body,
+            "credential_fields": {"api_key": "caller-test-key"},
+        },
+        "provider_specific_header": [
+            {
+                "custom_llm_provider": "anthropic",
+                "extra_headers": {"anthropic-beta": "example-beta-1", "x-client-private-header": "primary-only"},
+            },
+            {"custom_llm_provider": "anthropic", "extra_headers": {"x-other-private-header": "primary-only"}},
+        ],
+        "litellm_metadata": {"tags": ["team-a"]},
+    }
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", **request_context)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **request_context
+        )
+    await _wait_for_shadow_successes(recording_logger, expected=1)
+
+    shadow_request: Final = respx_mock.calls[-1].request
+    assert shadow_request.url.host == "shadow.example.test"
+    assert (
+        shadow_request.headers.get("anthropic-beta"),
+        shadow_request.headers.get("x-client-private-header"),
+        shadow_request.headers.get("x-other-private-header"),
+    ) == ("example-beta-1" if surface == "messages" else None, None, None)
+    shadow_log: Final = recording_logger.shadow_successes()[0]
+    assert shadow_log["litellm_params"]["proxy_server_request"] == {
+        "url": f"http://proxy.example.test{path}",
+        "method": "POST",
+        "headers": {"user-agent": "test-client/1.0"},
+        "body": client_body,
+    }
+    assert shadow_log["litellm_params"]["proxy_server_request"]["body"] is not client_body
+    assert sorted(shadow_log["standard_logging_object"]["request_tags"]) == [
+        "User-Agent: test-client",
+        "User-Agent: test-client/1.0",
+        "team-a",
+    ]

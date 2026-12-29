@@ -68,7 +68,7 @@ async def test_openapi_local_tool_runs_pre_call_tool_check() -> None:
     fake_server.server_id = "srv-1"
     fake_server.uses_auth_profile = False
     fake_server.auth_profile_id = None
-    fake_server.additional_auth = None
+    fake_server.auth_profiles = None
     fake_server.auth_profiles_unreadable = False
     fake_server.server_name = "openapi-petstore"
     fake_server.alias = None
@@ -159,7 +159,7 @@ async def test_openapi_local_tool_blocked_when_pre_call_check_raises():
     fake_server.server_id = "srv-1"
     fake_server.uses_auth_profile = False
     fake_server.auth_profile_id = None
-    fake_server.additional_auth = None
+    fake_server.auth_profiles = None
     fake_server.auth_profiles_unreadable = False
     fake_server.server_name = "openapi-petstore"
     fake_server.alias = None
@@ -933,6 +933,8 @@ def test_the_openapi_arm_keeps_the_shared_client_when_no_guard_is_needed(resolve
     # Authorization is already stripped across origins by the HTTP client, so taking the guarded
     # path for it would give up the shared connection pool for nothing.
     from litellm.proxy.mcp_server.openapi_to_mcp_generator import (
+        _connect_to_checked_address,
+        _keep_redirects_on_starting_origin,
         _upstream_client,
         request_resolved_auth_headers,
     )
@@ -940,7 +942,7 @@ def test_the_openapi_arm_keeps_the_shared_client_when_no_guard_is_needed(resolve
     token = request_resolved_auth_headers.set(resolved)
     try:
         client = _upstream_client()
-        assert not client.client.event_hooks.get("request")
+        assert client.client.event_hooks["request"] == [_keep_redirects_on_starting_origin, _connect_to_checked_address]
     finally:
         request_resolved_auth_headers.reset(token)
 
@@ -991,7 +993,7 @@ def test_an_openapi_tool_call_takes_no_caller_credential_for_a_selected_profile(
     from litellm.proxy.mcp_server.mcp_server_manager import resolve_openapi_tool_auth
 
     server: Final = tickets_server()
-    profile: Final = next((p for p in server.additional_auth or () if p.id == granted), None)
+    profile: Final = next((p for p in server.auth_profiles or () if p.id == granted), None)
 
     authorization, _, _ = resolve_openapi_tool_auth(
         with_auth_profile(server, profile), None, {"tickets": {"Authorization": f"Bearer {CALLER_TOKEN}"}}, None, None
