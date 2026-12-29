@@ -3,8 +3,8 @@
 //! honored by reading nothing. A key a Messages call reads never belongs here, whatever else
 //! reads it.
 
-/// Keys, sign-in, teams and users. A custom hook here is called when a key, a team or an SSO user
-/// is created or changed, never for a call.
+/// Keys, sign-in, teams and users. A role only opens a management route to a person, and a custom
+/// hook here is called when a key, a team or an SSO user is created or changed, never for a call.
 const MANAGEMENT: &[&str] = &[
     "allow_agents_for_team_admins",
     "allow_cli_sso_verification_uri_complete",
@@ -27,6 +27,8 @@ const MANAGEMENT: &[&str] = &[
     "disable_model_add_for_internal_users",
     "disable_password_login_when_sso_enabled",
     "disable_vector_stores_for_internal_users",
+    "enable_change_requests",
+    "enable_roles",
     "failed_login_block_seconds",
     "failed_login_window_seconds",
     "hide_default_credentials_hint",
@@ -47,8 +49,9 @@ const MANAGEMENT: &[&str] = &[
 ];
 
 /// Routes only Python serves: files and batches, MCP, health, model listing, pass-throughs, the
-/// Responses websocket, vector stores, search, agents and the marketplaces.
+/// Responses API and websocket, moderations, vector stores, search, agents and the marketplaces.
 const OTHER_ROUTES: &[&str] = &[
+    "agent_access_default_deny",
     "allow_public_health_readiness_details",
     "allow_unmanaged_response_ids",
     "allowed_file_extensions",
@@ -58,6 +61,8 @@ const OTHER_ROUTES: &[&str] = &[
     "claude_code_gateway_managed_settings",
     "claude_code_marketplace_auth_required",
     "disable_batch_input_file_rate_limiting",
+    "disable_bedrock_agent_runtime_passthrough",
+    "disable_responses_id_security",
     "drain_endpoint_token",
     "enable_claude_code_gateway",
     "enable_drain_endpoint",
@@ -70,6 +75,7 @@ const OTHER_ROUTES: &[&str] = &[
     "max_file_downloads_per_minute",
     "max_file_size_mb",
     "mcp_advertised_versions",
+    "mcp_allow_all_keys_respects_mcp_scope",
     "mcp_allowed_clients",
     "mcp_client_id_header",
     "mcp_disabled_capabilities",
@@ -80,35 +86,47 @@ const OTHER_ROUTES: &[&str] = &[
     "mcp_events_enabled",
     "mcp_events_public_base_url",
     "mcp_internal_ip_ranges",
+    "mcp_passthrough_trust_team_header",
     "mcp_prefer_client_id_metadata_document",
+    "mcp_remove_single_server_prefix",
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
+    "mcp_session_token_signing",
+    "mcp_stdio_true_passthrough_key_sign_in",
     "mcp_trusted_proxy_ranges",
     "mcp_user_permissions_mode",
     "mcp_xff_num_trusted_hops",
     "meter_webrtc_calls",
     "model_list_healthy_only",
+    "moderation_model",
     "passthrough_managed_object_ids",
+    "require_end_user_mcp_access_defined",
     "require_key_mcp_access_defined",
     "responses_websocket_session_limit_seconds",
     "return_wildcard_routes",
+    "search_tool_deny_by_default",
     "skill_scanner",
+    "skip_batch_input_file_rate_limiting_for_models",
+    "skip_batch_input_file_rate_limiting_for_providers",
     "transcribe_media_buckets",
     "user_mcp_management_mode",
     "vertex_ai_pass_through_drop_anthropic_betas",
 ];
 
-/// When and how the Python process runs its own jobs. `background_health_checks`, which starts
-/// one, is a `PythonEnforced` setting. The spend log cleanup keys only tune the jobs one of those
-/// starts.
+/// When and how the Python process runs its own jobs. `background_health_checks` and `ldap_sync`,
+/// which start one, are `PythonEnforced` settings, and the config types do not name the second. The
+/// spend log cleanup keys only tune the jobs one of those starts. A guardrail is refused over
+/// `guardrails`.
 const JOBS: &[&str] = &[
     "background_health_check_model_groups",
     "disable_model_info_refresh",
     "disable_prisma_schema_update",
     "disable_reset_budget",
+    "fail_startup_on_invalid_guardrail",
     "health_check_skip_blocked_background_models",
     "health_check_skip_disabled_background_models",
     "key_expiry_alert_days",
+    "ldap_sync",
     "maximum_spend_logs_cleanup_batch_size",
     "maximum_spend_logs_cleanup_batch_timeout",
     "maximum_spend_logs_cleanup_cron",

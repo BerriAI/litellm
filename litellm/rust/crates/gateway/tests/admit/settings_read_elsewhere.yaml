@@ -24,8 +24,30 @@ config:
     suppress_debug_info: true
     model_fallbacks: []
     telemetry: false
+  mcp_servers:
+    docs: {url: https://mcp.example/mcp, transport: http, extra_headers: [x-docs-token]}
+  mcp_tools: [{name: clock, description: the time, input_schema: {type: object}, handler: tools.clock}]
+  search_tools: [{search_tool_name: docs, litellm_params: {search_provider: tavily}}]
+  sandbox_tools: [{sandbox_tool_name: py, litellm_params: {sandbox_provider: e2b}}]
+  files_settings: [{custom_llm_provider: openai, api_base: https://files.example}]
+  finetune_settings: [{custom_llm_provider: openai, api_base: https://tuning.example}]
+  default_vertex_config: {vertex_project: project-1, vertex_location: us-east5}
+  worker_registry: [{worker_id: eu, name: EU, url: https://eu.example}]
+  assistant_settings: {custom_llm_provider: openai}
+  logging_settings: {facilities: {proxy: WARNING, database: ERROR}}
   general_settings:
     master_key: gateway-key
+    enable_roles: true
+    enable_change_requests: true
+    mcp_client_side_auth_header_name: x-docs-auth
+    mcp_remove_single_server_prefix: true
+    require_end_user_mcp_access_defined: true
+    skip_batch_input_file_rate_limiting_for_providers: [openai]
+    disable_responses_id_security: true
+    moderation_model: omni-moderation-latest
+    search_tool_deny_by_default: true
+    agent_access_default_deny: true
+    ldap_sync: {enabled: true}
     ui_access_mode: admin_only
     control_plane_url: https://control.example
     custom_key_generate: hooks.generate_key

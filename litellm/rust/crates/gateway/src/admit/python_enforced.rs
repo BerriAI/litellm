@@ -32,6 +32,8 @@ pub enum PythonEnforced {
     SpendLogsSize,
     #[strum(serialize = "general_settings.background_health_checks")]
     BackgroundHealthChecks,
+    #[strum(serialize = "general_settings.ldap_sync")]
+    LdapSync,
 }
 
 /// What enforces a [`PythonEnforced`] setting, and how far porting it to Rust has come.
@@ -43,6 +45,11 @@ pub struct Enforcement {
 
 const HEALTH_CHECKS: Enforcement = Enforcement {
     by: "the Python health check loop, `_run_background_health_check` in litellm/proxy/proxy_server.py",
+    port: "not yet ported to Rust",
+};
+
+const LDAP_SYNC: Enforcement = Enforcement {
+    by: "the Python job scheduler, litellm/proxy/common_utils/ldap_sync.py",
     port: "not yet ported to Rust",
 };
 
@@ -60,12 +67,14 @@ impl PythonEnforced {
             | Self::DailyTagSpendRetentionPeriod
             | Self::SpendLogsSize => SPEND_LOG_CLEANUP,
             Self::BackgroundHealthChecks => HEALTH_CHECKS,
+            Self::LdapSync => LDAP_SYNC,
         }
     }
 
     /// A `null` asks Python for nothing, as `_wants_cleanup_jobs` reads it. A size starts the
     /// retention job under `maximum_spend_logs_cleanup_cron` and its own size check job without it.
-    const fn is_set(self, config: &Config) -> bool {
+    /// An LDAP sync starts once its block is `enabled`.
+    fn is_set(self, config: &Config) -> bool {
         let settings = &config.general_settings;
         match self {
             Self::SpendLogsRetentionPeriod => {
@@ -87,6 +96,11 @@ impl PythonEnforced {
             Self::BackgroundHealthChecks => {
                 matches!(settings.background_health_checks, Some(true))
             }
+            Self::LdapSync => settings
+                .additional_fields
+                .get("ldap_sync")
+                .and_then(|sync| sync.get("enabled"))
+                .is_some_and(|enabled| enabled.as_bool() != Some(false)),
         }
     }
 
@@ -214,6 +228,22 @@ mod tests {
     )]
     #[case::health_checks_written_off(
         "general_settings:\n  background_health_checks: false\n",
+        vec![]
+    )]
+    #[case::an_ldap_sync(
+        "general_settings:\n  ldap_sync:\n    enabled: true\n",
+        vec![PythonEnforced::LdapSync]
+    )]
+    #[case::an_ldap_sync_enabled_in_text(
+        "general_settings:\n  ldap_sync:\n    enabled: \"yes\"\n",
+        vec![PythonEnforced::LdapSync]
+    )]
+    #[case::an_ldap_sync_written_off(
+        "general_settings:\n  ldap_sync:\n    enabled: false\n",
+        vec![]
+    )]
+    #[case::an_ldap_sync_never_enabled(
+        "general_settings:\n  ldap_sync:\n    url: ldap://directory.test\n",
         vec![]
     )]
     #[case::unset("model_list: []\n", vec![])]
