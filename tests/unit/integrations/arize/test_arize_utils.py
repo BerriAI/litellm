@@ -188,8 +188,8 @@ def test_arize_set_attributes():
 def test_arize_labels_a_request_with_no_resolved_provider_unknown():
     from unittest.mock import MagicMock
 
-    span = MagicMock()
-    kwargs = {
+    span: Final = MagicMock()
+    kwargs: Final = {
         "model": "gpt-4o",
         "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "pass_through_endpoint"},
         "optional_params": {},

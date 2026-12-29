@@ -1575,7 +1575,7 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
 
     def test_a_request_with_no_resolved_provider_is_labelled_unknown(self):
         self.assertEqual(self._set_attributes_keys(self._make(), provider=None).get("gen_ai.system"), "Unknown")
-        span = MagicMock()
+        span: Final = MagicMock()
         self._make().set_raw_request_attributes(
             span,
             {
@@ -1584,7 +1584,7 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
             },
             {},
         )
-        names = {c.args[0] for c in span.set_attribute.call_args_list if c.args}
+        names: Final = {c.args[0] for c in span.set_attribute.call_args_list if c.args}
         self.assertIn("llm.Unknown.model", names)
 
     def test_legacy_mode_emits_system_not_provider_name(self):
