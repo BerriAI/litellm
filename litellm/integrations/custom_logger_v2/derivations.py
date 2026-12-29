@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -725,6 +726,8 @@ def _guardrail_entry(entry: object) -> GuardrailEntry:
             "mapping": True,
             "modes": _guardrail_modes(mode),
             "duration": entry_mapping.get("duration"),
+            "start_time": entry_mapping.get("start_time"),
+            "end_time": entry_mapping.get("end_time"),
         },
     )
 
@@ -780,6 +783,7 @@ def deployment(args: HookArgs) -> Deployment | None:
 def attempt_timing(args: HookArgs) -> AttemptTiming | None:
     request: Final = mapping(args.request) or {}
     hidden: Final = mapping(member(payload_of(args), "hidden_params")) or {}
+    received: Final = litellm_metadata(args).get("litellm_received_at")
     return coerce_record(
         AttemptTiming,
         {
@@ -792,6 +796,7 @@ def attempt_timing(args: HookArgs) -> AttemptTiming | None:
             "overhead_ms": hidden.get("litellm_overhead_time_ms"),
             "logged_start": request.get("start_time"),
             "logged_end": request.get("end_time") or None,
+            "received": received if isinstance(received, datetime) else None,
         },
     )
 
@@ -844,7 +849,11 @@ def rate_limit_state(args: HookArgs) -> RateLimitState | None:
             else _metadata_value(metadata, f"litellm-key-remaining-tokens-{group}"),
             "limiter_headers": None
             if header_map is None
-            else {key: value for key, value in header_map.items() if key.startswith(_LIMITER_HEADER_PREFIX)},
+            else {
+                key: value
+                for key, value in header_map.items()
+                if isinstance(key, str) and key.startswith(_LIMITER_HEADER_PREFIX)
+            },
             "provider_remaining_requests": member(header_map, "x_ratelimit_remaining_requests"),
             "provider_remaining_tokens": member(header_map, "x_ratelimit_remaining_tokens"),
             "hidden_params_present": isinstance(hidden, Mapping),

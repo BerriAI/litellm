@@ -402,7 +402,14 @@ async def test_typed_records_reach_the_rust_with_the_python_values_json_mode_wou
     assert math.isnan(response_cost)
     assert (identity["team_id"], identity["end_user_id"], identity["rejected"]) == (10**20, float("inf"), ("agent_id",))
     assert fields["guardrail_info"] == (
-        {"rejected": None, "mapping": True, "modes": ("pre_call", None), "duration": None},
+        {
+            "rejected": None,
+            "mapping": True,
+            "modes": ("pre_call", None),
+            "duration": None,
+            "start_time": None,
+            "end_time": None,
+        },
     )
     assert fields["outcome"] == "success"
 

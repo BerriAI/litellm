@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     labels::{LabelContext, Settings, label_strings},
-    store::{FamilyId, Op, Store},
+    store::{FamilyId, Op, Store, Target},
     wire::{is_py_int, is_py_number, py_big_int, py_float_text, py_number, py_type_name},
 };
 
@@ -206,6 +206,15 @@ impl Emitter<'_> {
             self.track_end_user(id, labels);
         }
         Ok(())
+    }
+
+    /// Applies `op` to `metric` itself, which has no labels. A metric the store lacks records
+    /// nothing.
+    pub(crate) fn record_unlabelled(&self, metric: &str, op: Op) -> Result<(), CallbackError> {
+        self.store
+            .family(metric)
+            .map_or(Ok(()), |id| self.store.apply(id, &Target::Parent, op))
+            .map_err(|error| callback_error(error.to_string()))
     }
 
     fn track_end_user(&self, id: FamilyId, labels: &Labels) {

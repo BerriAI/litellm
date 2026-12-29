@@ -1,5 +1,6 @@
-//! `async_log_failure_event` of Python's `PrometheusLogger`: a failed attempt counted as a failed
-//! request, then as a zero-cost request when its cost was zero.
+//! `async_log_failure_event` of Python's `PrometheusLogger`: a failed attempt counted as an MCP
+//! tool call when the model was given its tool error, as a failed request, then as a zero-cost
+//! request when its cost was zero.
 
 use std::cell::RefCell;
 
@@ -7,7 +8,7 @@ use litellm_callbacks::CallbackError;
 use serde_json::Value;
 
 use crate::{
-    attempt::AttemptFacts,
+    attempt::{AttemptFacts, py},
     emit::{Emitter, callback_error},
     labels::LabelValues,
     success::{LogLine, Success, get, metadata, metadata_item},
@@ -50,6 +51,8 @@ impl Failure<'_> {
         .with("model", facts.model.clone())
         .with("team", team)
         .with("team_alias", team_alias)
+        .with("project_id", py(identity.project_id.as_ref()))
+        .with("project_alias", py(identity.project_alias.as_ref()))
         .with("user", user_id)
         .with(
             "model_id",
@@ -57,11 +60,6 @@ impl Failure<'_> {
         )
         .with("requested_model", get(labels, "model_group").clone())
         .with("api_provider", get(labels, "custom_llm_provider").clone());
-        let context = values
-            .checked_context(facts.settings())
-            .map_err(callback_error)?;
-        self.emit
-            .inc("litellm_llm_api_failed_requests_metric", &context, 1.0)?;
         let success = Success {
             emit: Emitter {
                 store: self.emit.store,
@@ -71,6 +69,14 @@ impl Failure<'_> {
             input_sequence_length: Value::Null,
             logs: self.logs,
         };
+        if facts.is_tool_error_answered_to_model {
+            success.mcp_tool_call(&values, &Value::from(0))?;
+        }
+        let context = values
+            .checked_context(facts.settings())
+            .map_err(callback_error)?;
+        self.emit
+            .inc("litellm_llm_api_failed_requests_metric", &context, 1.0)?;
         success.zero_cost(&values)
     }
 }

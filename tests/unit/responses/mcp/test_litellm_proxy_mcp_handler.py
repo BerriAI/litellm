@@ -73,10 +73,8 @@ from litellm.types.utils import CallTypes, CallTypesLiteral, GenericGuardrailAPI
 from litellm.utils import Rules, function_setup
 
 if TYPE_CHECKING:
-    from prometheus_client import Counter
     from prometheus_client.samples import Sample
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-    from litellm.integrations.prometheus import PrometheusLogger
     from opentelemetry.sdk.trace import ReadableSpan
 
 
@@ -4273,7 +4271,6 @@ class _Reporting(NamedTuple):
     proxy_logging: ProxyLogging
     slack: respx.Route
     pagerduty: respx.Route
-    prometheus: "PrometheusLogger"
     metrics: "InMemoryMetricReader"
     outcomes: _LoggedOutcomes
 
@@ -4291,11 +4288,11 @@ class _Reporting(NamedTuple):
     def counted(self) -> list[tuple[Mapping[str, str], float]]:
         return [
             ({name: sample.labels[name] for name in _ON_REPORTS}, sample.value)
-            for sample in _totals(self.prometheus.litellm_mcp_tool_calls_total)
+            for sample in _totals("litellm_mcp_tool_calls_total")
         ]
 
     def tool_spend(self) -> list[float]:
-        return [sample.value for sample in _totals(self.prometheus.litellm_mcp_tool_call_spend_metric)]
+        return [sample.value for sample in _totals("litellm_mcp_tool_call_spend_metric_total")]
 
     def measured(self) -> dict[str, list[tuple[str, int, float]]]:
         data: Final = self.metrics.get_metrics_data()
@@ -4309,9 +4306,11 @@ class _Reporting(NamedTuple):
         }
 
 
-def _totals(counter: "Counter") -> list["Sample"]:
-    samples: Final = chain.from_iterable(metric.samples for metric in counter.collect())
-    return [sample for sample in samples if sample.name.endswith("_total")]
+def _totals(name: str) -> list["Sample"]:
+    from prometheus_client import REGISTRY
+
+    samples: Final = chain.from_iterable(metric.samples for metric in REGISTRY.collect())
+    return [sample for sample in samples if sample.name == name]
 
 
 @pytest_asyncio.fixture
@@ -4359,7 +4358,7 @@ async def reporting(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRoute
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.update_values(alerting=["slack"], redis_cache=None, alert_types=[AlertType.llm_exceptions])
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
-    reporting: Final = _Reporting(proxy_logging, slack, pagerduty, prometheus, metrics, outcomes)
+    reporting: Final = _Reporting(proxy_logging, slack, pagerduty, metrics, outcomes)
     yield reporting
     # an alert left queued would be sent by this logger's periodic flush during a later test
     await reporting.alerts()

@@ -24,9 +24,11 @@ mod emit;
 pub mod exposition;
 mod failure;
 pub mod families;
+mod guardrails;
 pub mod labels;
 pub mod multiproc;
 pub mod ops;
+pub mod payload;
 pub mod services;
 pub mod store;
 mod success;
@@ -41,7 +43,7 @@ use serde_json::Value;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::store::ManualClock;
 pub use crate::{
-    attempt::{AttemptFacts, HostFacts, Moment},
+    attempt::{AttemptFacts, HostFacts, Moment, Timestamps},
     callback::{Attempt, Event, LogSink, Prometheus, READS, Stop, StopKind},
     store::{
         Action, Clock, FamilySpec, Forwarded, GaugeMode, Kind, Op, Store, StoreError, SystemClock,
@@ -314,5 +316,95 @@ mod tests {
             vec![(vec!["team-1".to_owned()], 1.0)]
         );
         assert_eq!(series("litellm_zero_cost_requests_total"), zero_cost);
+    }
+
+    fn counter(store: &Store, declared: &str, labelnames: &[&str]) {
+        store
+            .register(FamilySpec {
+                declared: declared.to_owned(),
+                documentation: "doc".to_owned(),
+                kind: Kind::Counter,
+                labelnames: labelnames.iter().map(|name| (*name).to_owned()).collect(),
+                excluded: Vec::new(),
+                buckets: Vec::new(),
+                mode: GaugeMode::All,
+                is_wrapped: false,
+                is_overflow_shared: true,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn counted(store: &Store, name: &str) -> Vec<(Vec<String>, f64)> {
+        let id = store
+            .family(name)
+            .unwrap_or_else(|| panic!("{name} is registered"));
+        store
+            .snapshot(id)
+            .series
+            .into_iter()
+            .map(|(values, series)| (values, series.value))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::filtered(Some("SAFETY"), &["api_provider", "reason"], vec![(vec!["openai".to_owned(), "SAFETY".to_owned()], 1.0)])]
+    #[case::reason_label_left_out(Some("SAFETY"), &["api_provider"], vec![(vec!["openai".to_owned()], 1.0)])]
+    #[case::every_label_left_out(Some("SAFETY"), &[], vec![(vec![], 1.0)])]
+    #[case::let_through(None, &["api_provider", "reason"], vec![])]
+    fn the_head_step_counts_a_response_the_provider_filtered(
+        store: Store,
+        #[case] reason: Option<&str>,
+        #[case] labelnames: &[&str],
+        #[case] expected: Vec<(Vec<String>, f64)>,
+    ) {
+        let name = "litellm_provider_filtered_responses_total";
+        counter(&store, name, labelnames);
+        let facts = AttemptFacts {
+            provider_filter_reason: reason.map(str::to_owned),
+            ..facts(json!(10))
+        };
+        let recorded = record(&store, &facts, Step::SuccessHead, None);
+        assert!(recorded.outcome.is_ok());
+        assert_eq!(counted(&store, name), expected);
+        assert_eq!(
+            totals(&store).last(),
+            Some(&("litellm_output_tokens_metric", vec![10.0]))
+        );
+    }
+
+    #[rstest]
+    #[case::answered(true, vec![(vec!["search".to_owned(), "team-1".to_owned()], 1.0)])]
+    #[case::not_answered(false, vec![])]
+    fn the_failure_step_counts_a_tool_call_whose_error_the_model_was_given(
+        store: Store,
+        #[case] is_tool_error_answered_to_model: bool,
+        #[case] calls: Vec<(Vec<String>, f64)>,
+    ) {
+        for (name, labelnames) in [
+            ("litellm_mcp_tool_calls_total", ["mcp_tool_name", "team"]),
+            (
+                "litellm_mcp_tool_call_spend_metric",
+                ["mcp_tool_name", "team"],
+            ),
+        ] {
+            counter(&store, name, &labelnames);
+        }
+        counter(&store, "litellm_llm_api_failed_requests_metric", &["team"]);
+        let facts = AttemptFacts {
+            mcp: Some(decoded(json!({"name": "search"}))),
+            is_tool_error_answered_to_model,
+            ..facts(json!(10))
+        };
+        let recorded = record(&store, &facts, Step::Failure, None);
+        assert!(recorded.outcome.is_ok());
+        assert_eq!(counted(&store, "litellm_mcp_tool_calls_total"), calls);
+        assert_eq!(
+            counted(&store, "litellm_mcp_tool_call_spend_metric"),
+            vec![]
+        );
+        assert_eq!(
+            counted(&store, "litellm_llm_api_failed_requests_metric"),
+            vec![(vec!["team-1".to_owned()], 1.0)]
+        );
     }
 }

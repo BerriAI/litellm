@@ -334,6 +334,7 @@ class AttemptTiming(Record):
     overhead_ms: Scalar | None = None
     logged_start: MomentInput | None = None
     logged_end: MomentInput | None = None
+    received: MomentInput | None = None
 
 
 class UsageRecord(Record):
@@ -408,6 +409,8 @@ class GuardrailEntry(Record):
     mapping: bool | None = None
     modes: tuple[ScalarItem, ...] | None = None
     duration: Scalar | None = None
+    start_time: Scalar | None = None
+    end_time: Scalar | None = None
 
 
 class RateLimitState(Record):

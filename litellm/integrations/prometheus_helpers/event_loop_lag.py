@@ -7,6 +7,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Final, Protocol
 
+from litellm.types.integrations.prometheus import NoOpMetric
+
 EVENT_LOOP_LAG_METRIC: Final = "litellm_event_loop_lag_seconds"
 EVENT_LOOP_LAG_SAMPLE_INTERVAL_SECONDS: Final = 1.0
 
@@ -34,11 +36,11 @@ async def sample_event_loop_lag(
         gauge.set(await _timer_lateness(loop_clock, sleep, interval_seconds))
 
 
-def start_event_loop_lag_sampler(gauge_factory: Callable[..., object]) -> asyncio.Task[None] | None:
+def start_event_loop_lag_sampler(
+    gauge_factory: Callable[..., _SettableGauge | NoOpMetric],
+) -> asyncio.Task[None] | None:
     """Sample the running loop's lag into a gauge with one series per live worker. Returns None when no loop is
     running, since there is nothing to measure, or when the factory leaves the metric out."""
-    from prometheus_client import Gauge
-
     try:
         loop: Final = asyncio.get_running_loop()
     except RuntimeError:
@@ -48,4 +50,4 @@ def start_event_loop_lag_sampler(gauge_factory: Callable[..., object]) -> asynci
         "Seconds the worker's event loop ran its last one second timer late, a saturation signal",
         multiprocess_mode="liveall",
     )
-    return loop.create_task(sample_event_loop_lag(gauge)) if isinstance(gauge, Gauge) else None
+    return None if isinstance(gauge, NoOpMetric) else loop.create_task(sample_event_loop_lag(gauge))
