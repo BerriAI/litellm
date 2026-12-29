@@ -25,10 +25,14 @@ from pydantic_core import PydanticSerializationError
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import changed_in_place
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
@@ -1779,12 +1783,18 @@ async def test_a_stream_held_for_guardrails_leaves_the_provider_model_for_the_ch
     iterator: Final = _make_header_iterator(
         headers={}, config=_headers_config(served_model="gpt-4o-mini-2024-07-18"), logging_obj=logging_obj
     )
-    async for _ in iterator:
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(iterator, sync_stream=False),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    async for _ in chat_stream:
         pass
-    parked: Final = logging_obj._deferred_stream_complete_args[0]
-    parked.dispatch.close()
+    assembled: Final = logging_obj._deferred_stream_complete_args[0]
+    assert isinstance(assembled, litellm.ModelResponse)
 
-    logging_obj.record_provider_response_model(litellm.ModelResponse(model="gpt-4o-mini"))
+    logging_obj.record_provider_response_model(assembled)
 
     assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
