@@ -117,7 +117,7 @@ async def session_turn(
     turn.queue_behind(lambda: holders.get(session_id))
     async with lock:
         turn.start_turn()
-        holders[session_id] = turn
+        holders[session_id] = turn  # rebind-ok: records whose turn it is
         yield
 
 
