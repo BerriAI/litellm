@@ -90,13 +90,19 @@ def _budget_limits_change(data: UpdateKeyRequest, existing: LiteLLM_Verification
     """
     Window spend counters are keyed by the exact `budget_duration` string, so a window only
     counts as kept when the same string survives with a cap no higher than before.
+    A window that follows a plain budget edit is judged like one the request names.
     """
-    if "budget_limits" not in data.model_fields_set:
+    windows: Final = (
+        data.budget_limits or ()
+        if "budget_limits" in data.model_fields_set
+        else windows_following_key_budget(data, existing)
+    )
+    if windows is None:
         return "unchanged"
     stored: Final = _stored_caps(existing)
     if stored is None:
         return "loosened"
-    requested: Final = _caps_by_duration(data.budget_limits or ())
+    requested: Final = _caps_by_duration(windows)
     kept_or_lowered: Final = all(d in requested and requested[d] <= cap for d, cap in stored.items())
     return "tightened" if kept_or_lowered else "loosened"
 

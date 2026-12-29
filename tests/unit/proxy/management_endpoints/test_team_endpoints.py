@@ -20132,6 +20132,45 @@ async def test_update_team_caps_a_granted_team_admin_raise_at_the_org_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_budget", [20.0, 5.0])
+@pytest.mark.parametrize(
+    ("caller", "window_moves"),
+    [
+        pytest.param(_TEAM_ADMIN_CALLER, False, id="team-admin"),
+        pytest.param(_PROXY_ADMIN_CALLER, True, id="proxy-admin"),
+    ],
+)
+async def test_update_team_moves_the_equal_window_only_for_callers_who_may_edit_windows(
+    disable_audit_logging_for_mocked_team: None,
+    caller: UserAPIKeyAuth,
+    window_moves: bool,
+    max_budget: float,
+):
+    """`budget_limits` is not grantable to a team admin, so a granted max_budget edit leaves the window alone."""
+    import contextlib
+
+    from litellm.proxy import proxy_server
+
+    window: Final = {"budget_duration": "7d", "max_budget": 10.0, "reset_at": "2099-07-16T00:00:00+00:00"}
+    with contextlib.ExitStack() as stack:
+        store = _granted_raise(stack, None, None)
+        store.row.update({"budget_duration": "7d", "budget_limits": [window]})
+        _wire_member_add_tx(proxy_server.prisma_client)
+        tx: Final = proxy_server.prisma_client.tx.return_value.__aenter__.return_value
+        tx.query_raw = AsyncMock(return_value=[dict(store.row)])
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", max_budget=max_budget),
+            http_request=_update_request_stub(),
+            user_api_key_dict=caller,
+        )
+
+    stored: Final = store.row["budget_limits"]
+    windows: Final = json.loads(stored) if isinstance(stored, str) else stored
+    assert store.row["max_budget"] == max_budget
+    assert [w["max_budget"] for w in windows] == [max_budget if window_moves else 10.0]
+
+
+@pytest.mark.asyncio
 async def test_update_team_still_stops_a_granted_team_admin_removing_the_budget(
     disable_audit_logging_for_mocked_team: None,
 ):
