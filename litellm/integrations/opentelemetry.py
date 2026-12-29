@@ -2846,7 +2846,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             # The Generative AI Provider: Azure, OpenAI, etc.
-            provider_name: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            provider_name: Final = litellm_params.get("custom_llm_provider") or "Unknown"
             # Latest-experimental semconv replaced gen_ai.system with
             # gen_ai.provider.name; emit only the conformant key in that mode.
             if self._gen_ai_semconv_latest_experimental:
@@ -3315,7 +3315,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             litellm_params: Final = require_attributes(
                 kwargs.get("litellm_params", {}) or {}, _SupportsGetWithDefault, "get"
             )
-            custom_llm_provider: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            custom_llm_provider: Final = litellm_params.get("custom_llm_provider") or "Unknown"
 
             _raw_response = kwargs.get("original_response")
             _additional_args: Final = require_attributes(

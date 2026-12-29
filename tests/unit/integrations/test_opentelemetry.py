@@ -1546,14 +1546,14 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertNotIn("gen_ai.usage.cache_creation.input_tokens", keys)
         self.assertNotIn("gen_ai.usage.cache_read.input_tokens", keys)
 
-    def _set_attributes_keys(self, h):
+    def _set_attributes_keys(self, h, provider="openai"):
         """Run set_attributes with a minimal chat payload; return {key: value}."""
         span = MagicMock()
         kwargs = {
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
             "optional_params": {},
-            "litellm_params": {"custom_llm_provider": "openai"},
+            "litellm_params": {"custom_llm_provider": provider},
             "standard_logging_object": {
                 "id": "test-id",
                 "call_type": "completion",
@@ -1572,6 +1572,20 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         keys = self._set_attributes_keys(self._make(env="gen_ai_latest_experimental"))
         self.assertEqual(keys.get("gen_ai.provider.name"), "openai")
         self.assertNotIn("gen_ai.system", keys)
+
+    def test_a_request_with_no_resolved_provider_is_labelled_unknown(self):
+        self.assertEqual(self._set_attributes_keys(self._make(), provider=None).get("gen_ai.system"), "Unknown")
+        span = MagicMock()
+        self._make().set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": None},
+                "additional_args": {"complete_input_dict": {"model": "gpt-4"}},
+            },
+            {},
+        )
+        names = {c.args[0] for c in span.set_attribute.call_args_list if c.args}
+        self.assertIn("llm.Unknown.model", names)
 
     def test_legacy_mode_emits_system_not_provider_name(self):
         keys = self._set_attributes_keys(self._make())
