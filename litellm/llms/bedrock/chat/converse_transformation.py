@@ -8,7 +8,6 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from functools import partial
 from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
@@ -62,7 +61,6 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_lookaround_regex_patterns,
     is_object_schema,
     tool_with_sanitized_parameters,
-    with_sanitized_schema_at,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
@@ -114,7 +112,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
-    converse_tool_schema_bedrock_accepts,
+    converse_tools_bedrock_accepts,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -342,14 +340,10 @@ def _converse_tool_blocks(
         deployment_model=deployment_model,
         model_info=model_info,
     )
-    return tuple(_with_size_limits_the_model_accepts(block, model) for block in blocks)
-
-
-def _with_size_limits_the_model_accepts(tool_block: BedrockToolBlock, model: str) -> BedrockToolBlock:
-    sized: Final = with_sanitized_schema_at(
-        tool_block, ("toolSpec", "inputSchema", "json"), partial(converse_tool_schema_bedrock_accepts, model=model)
+    return tuple(
+        cast(BedrockToolBlock, block)  # cast-ok: the same tool block, with only limits in its schema lowered
+        for block in converse_tools_bedrock_accepts(blocks, model)
     )
-    return cast(BedrockToolBlock, sized)  # cast-ok: the same tool block, with only limits in its schema lowered
 
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
