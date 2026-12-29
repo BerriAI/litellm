@@ -390,8 +390,8 @@ def test_a_user_added_while_the_team_moves_joins_the_organization_the_team_moved
     gateway: Final = identities.gateway
     assert gateway.database_url is not None
     with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
-        seeded: Final = _org_team(scenario)
         destination: Final = scenario.organization()
+        seeded: Final = _org_team(scenario)
         model: Final = scenario.model()
         gateway.post("/team/update", {"team_id": seeded.team, "models": [model]})
         request: Final[dict[str, JsonValue]] = {
