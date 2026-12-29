@@ -154,6 +154,8 @@ fn mantle_capabilities(
     MessagesModelCapabilities {
         supports_sampling_params: requested.supports_sampling_params,
         supports_speed: requested.supports_speed,
+        supports_anthropic_user_profile_id: requested.supports_anthropic_user_profile_id
+            || route.supports_anthropic_user_profile_id,
         bedrock: with_invoke_flags(bedrock, invoke),
         ..route
     }
@@ -672,6 +674,35 @@ mod tests {
                 capabilities.bedrock.supports_adaptive_thinking,
                 capabilities.bedrock.supports_effort_param,
             ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::own_row_flagged("bedrock/mantle/anthropic.claude-profile-own-5", true)]
+    #[case::lookup_row_flagged("bedrock/mantle/anthropic.claude-profile-route-5", true)]
+    #[case::neither_row_flagged("bedrock/mantle/anthropic.claude-profile-none-5", false)]
+    fn a_mantle_route_takes_the_profile_id_when_its_own_row_or_the_lookup_row_flags_it(
+        #[case] model: &str,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "bedrock/mantle/anthropic.claude-profile-own-5": {
+                    "litellm_provider": "bedrock", "mode": "chat", "supports_anthropic_user_profile_id": true
+                },
+                "anthropic.claude-profile-route-5": {
+                    "litellm_provider": "bedrock", "mode": "chat", "supports_anthropic_user_profile_id": true
+                },
+                "bedrock/mantle/anthropic.claude-profile-none-5": {"litellm_provider": "bedrock", "mode": "chat"}
+            }"#,
+        )
+        .unwrap()
+        .value;
+
+        assert_eq!(
+            messages_route_capabilities(&catalog, model, None, None, &|_| None)
+                .supports_anthropic_user_profile_id,
             expected
         );
     }

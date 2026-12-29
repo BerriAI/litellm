@@ -1964,11 +1964,11 @@ async def handle_bedrock_count_tokens(
 
 
 def _mantle_count_request(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     counted_model: str,
     deployment: Mapping[str, object] | None,
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     pinned: Final = pinned_anthropic_user_profile_id(user_api_key_dict)
     if pinned is None:
         return request_body
@@ -2056,8 +2056,10 @@ async def _bedrock_count_tokens(
         )
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
-                request_data=_mantle_count_request(
-                    request_body, user_api_key_dict, get_bedrock_base_model(counted_model), deployment
+                request_data=dict(
+                    _mantle_count_request(
+                        request_body, user_api_key_dict, get_bedrock_base_model(counted_model), deployment
+                    )
                 ),
                 litellm_params=mantle_params,
                 resolved_model=get_bedrock_base_model(counted_model),

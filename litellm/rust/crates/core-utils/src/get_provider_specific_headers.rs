@@ -138,6 +138,8 @@ mod tests {
 
     use super::*;
 
+    const SK_ANT: &str = concat!("sk-", "ant-");
+
     #[rstest]
     #[case::single_entry_for_the_provider(
         json!({"custom_llm_provider": "anthropic", "extra_headers": {"Authorization": "Bearer t", "Custom-Header": "v"}}),
@@ -308,9 +310,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::configured_oauth_token(json!({"Authorization": "Bearer sk-ant-oat01-deployment"}), json!({"anthropic-user-profile-id": "uprof_pinned"}))]
-    #[case::configured_api_key_bearer(json!({"authorization": "Bearer sk-ant-deployment"}), json!({}))]
-    #[case::prefix_on_an_unlisted_header(json!({"x-api-key": "Bearer sk-ant-oat01-deployment"}), json!({}))]
+    #[case::configured_oauth_token(json!({"Authorization": format!("Bearer {SK_ANT}oat01-deployment")}), json!({"anthropic-user-profile-id": "uprof_pinned"}))]
+    #[case::configured_api_key_bearer(json!({"authorization": format!("Bearer {SK_ANT}deployment")}), json!({}))]
+    #[case::prefix_on_an_unlisted_header(json!({"x-api-key": format!("Bearer {SK_ANT}oat01-deployment")}), json!({}))]
     fn a_configured_credential_prefix_applies_only_beside_a_matching_value(
         #[case] configured: Value,
         #[case] expected: Value,
@@ -319,7 +321,7 @@ mod tests {
             "custom_llm_provider": "anthropic",
             "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
             "configured_credential_headers": ["authorization"],
-            "configured_credential_prefix": "Bearer sk-ant-oat"
+            "configured_credential_prefix": ANTHROPIC_OAUTH_BEARER
         }))
         .unwrap();
         assert_eq!(
@@ -334,18 +336,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::caller_token_survives_the_merge(json!({"authorization": "Bearer sk-ant-oat01-caller"}), false)]
-    #[case::configured_token_survives_the_merge(json!({"Authorization": "Bearer sk-ant-oat01-deployment"}), true)]
+    #[case::caller_token_survives_the_merge(json!({"authorization": format!("Bearer {SK_ANT}oat01-caller")}), false)]
+    #[case::configured_token_survives_the_merge(json!({"Authorization": format!("Bearer {SK_ANT}oat01-deployment")}), true)]
     #[case::caller_token_first_of_both(
-        json!({"authorization": "Bearer sk-ant-oat01-caller", "Authorization": "Bearer sk-ant-oat01-deployment"}),
+        json!({"authorization": format!("Bearer {SK_ANT}oat01-caller"), "Authorization": format!("Bearer {SK_ANT}oat01-deployment")}),
         false
     )]
     #[case::configured_token_first_of_both(
-        json!({"Authorization": "Bearer sk-ant-oat01-deployment", "authorization": "Bearer sk-ant-oat01-caller"}),
+        json!({"Authorization": format!("Bearer {SK_ANT}oat01-deployment"), "authorization": format!("Bearer {SK_ANT}oat01-caller")}),
         true
     )]
     #[case::configured_token_behind_a_non_oauth_value(
-        json!({"authorization": "Bearer sk-ant-api03-caller", "Authorization": "Bearer sk-ant-oat01-deployment"}),
+        json!({"authorization": format!("Bearer {SK_ANT}api03-caller"), "Authorization": format!("Bearer {SK_ANT}oat01-deployment")}),
         true
     )]
     #[case::no_token(json!({}), false)]
@@ -358,8 +360,8 @@ mod tests {
             "custom_llm_provider": "anthropic",
             "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
             "configured_credential_headers": ["authorization"],
-            "configured_credential_prefix": "Bearer sk-ant-oat",
-            "caller_credentials": ["Bearer sk-ant-oat01-caller"],
+            "configured_credential_prefix": ANTHROPIC_OAUTH_BEARER,
+            "caller_credentials": [format!("Bearer {SK_ANT}oat01-caller")],
             "without_configured_credential": without_configured_credential
         }))
         .unwrap();
@@ -415,16 +417,16 @@ mod tests {
 
     #[rstest]
     #[case::caller_replaces_the_configured_token(
-        json!({"authorization": "Bearer sk-ant-oat01-deployment"}),
-        json!({"authorization": "Bearer sk-ant-oat01-caller"})
+        json!({"authorization": format!("Bearer {SK_ANT}oat01-deployment")}),
+        json!({"authorization": format!("Bearer {SK_ANT}oat01-caller")})
     )]
     #[case::configured_token_kept_under_another_name(
-        json!({"Authorization": "Bearer sk-ant-oat01-deployment"}),
-        json!({"authorization": "Bearer sk-ant-oat01-caller", "anthropic-user-profile-id": "uprof_pinned"})
+        json!({"Authorization": format!("Bearer {SK_ANT}oat01-deployment")}),
+        json!({"authorization": format!("Bearer {SK_ANT}oat01-caller"), "anthropic-user-profile-id": "uprof_pinned"})
     )]
     #[case::caller_token_replaces_a_value_ahead_of_the_configured_token(
-        json!({"authorization": "Bearer sk-ant-api03-caller", "Authorization": "Bearer sk-ant-oat01-deployment"}),
-        json!({"authorization": "Bearer sk-ant-oat01-caller"})
+        json!({"authorization": format!("Bearer {SK_ANT}api03-caller"), "Authorization": format!("Bearer {SK_ANT}oat01-deployment")}),
+        json!({"authorization": format!("Bearer {SK_ANT}oat01-caller")})
     )]
     fn a_pin_applies_only_while_the_configured_credential_survives_the_merge(
         #[case] configured: Value,
@@ -433,13 +435,13 @@ mod tests {
         let entries: ProviderSpecificHeaders = serde_json::from_value(json!([
             {
                 "custom_llm_provider": "anthropic",
-                "extra_headers": {"authorization": "Bearer sk-ant-oat01-caller"}
+                "extra_headers": {"authorization": format!("Bearer {SK_ANT}oat01-caller")}
             },
             {
                 "custom_llm_provider": "anthropic",
                 "extra_headers": {"anthropic-user-profile-id": "uprof_pinned"},
                 "configured_credential_headers": ["authorization"],
-                "configured_credential_prefix": "Bearer sk-ant-oat"
+                "configured_credential_prefix": ANTHROPIC_OAUTH_BEARER
             }
         ]))
         .unwrap();

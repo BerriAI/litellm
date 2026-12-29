@@ -47,8 +47,9 @@ use crate::{
         messages::invoke::{
             request::{
                 BEDROCK_INVOKE_REQUEST_SETTINGS, InvokeRequestSettings,
-                clamp_adaptive_reasoning_effort_for_bedrock, transform_anthropic_messages_request,
-                with_logged_tools,
+                clamp_adaptive_reasoning_effort_for_bedrock, take_user_profile_id,
+                transform_anthropic_messages_request, with_logged_tools,
+                with_user_profile_id_field,
             },
             transformation::{
                 bearer_token, invoke_headers, native_output_fallback_litellm_params,
@@ -65,8 +66,6 @@ const MANTLE_API_BASE_ENV: &str = "BEDROCK_MANTLE_API_BASE";
 const MANTLE_OPENAI_BASE_SUFFIXES: [&str; 2] = ["/openai/v1", "/v1"];
 const DEFAULT_ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MANTLE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 1] = ["service_tier"];
-const USER_PROFILE_ID_HEADER: &str = "anthropic-user-profile-id";
-const USER_PROFILE_ID_FIELD: &str = "user_profile_id";
 const BEDROCK_MANTLE_DEFAULT_REGION: &str = "us-east-1";
 const REGION_ENVS: [&str; 3] = ["BEDROCK_MANTLE_REGION", "AWS_REGION_NAME", "AWS_REGION"];
 const KEY_ENVS: [&str; 2] = ["BEDROCK_MANTLE_API_KEY", AWS_BEARER_TOKEN_BEDROCK];
@@ -654,20 +653,6 @@ fn move_betas_into_header(request: &MessagesRequest, headers: Headers) -> Result
     })
 }
 
-/// Python's `bedrock_user_profile_fields` with the signing strip: Mantle takes the profile id as a body
-/// field, so every casing of the header leaves the headers and a non-empty first value is returned.
-fn take_user_profile_id(headers: Headers) -> (Option<String>, Headers) {
-    let (profile, headers): (Headers, Headers) = headers
-        .into_iter()
-        .partition(|(name, _)| name.eq_ignore_ascii_case(USER_PROFILE_ID_HEADER));
-    let profile_id = profile
-        .into_iter()
-        .next()
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_empty());
-    (profile_id, headers)
-}
-
 /// Python's `AmazonMantleMessagesConfig.transform_anthropic_messages_request` up to the body: the
 /// Invoke transform runs on `model_id` with the Mantle overrides, then the betas move into the
 /// header and the user profile id into the body. The request keeps its own model, which `wire_body`
@@ -695,12 +680,7 @@ fn transform_mantle_messages_request(
         .params
         .stream
         .filter(|stream| *stream == Recognized::Known(true));
-    let extra = request
-        .params
-        .extra
-        .into_iter()
-        .chain(profile_id.map(|id| (USER_PROFILE_ID_FIELD.to_string(), Value::String(id))))
-        .collect();
+    let extra = with_user_profile_id_field(request.params.extra, profile_id);
     Ok((
         MessagesRequest {
             model,

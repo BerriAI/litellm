@@ -112,6 +112,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
+    bedrock_user_profile_fields,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -3149,8 +3150,12 @@ class AmazonConverseConfig(BaseConfig):
         data: Final[CommonRequestObject] = {
             "inferenceConfig": self._transform_inference_params(inference_params=inference_params),
         }
-        if additional_request_params:
-            data["additionalModelRequestFields"] = additional_request_params
+        additional_model_request_fields: Final = {
+            **additional_request_params,
+            **bedrock_user_profile_fields(headers or {}),
+        }
+        if additional_model_request_fields:
+            data["additionalModelRequestFields"] = additional_model_request_fields
         if "thinking" in additional_request_params or AnthropicModelInfo.thinks_by_default(model, "bedrock"):
             data["additionalModelResponseFieldPaths"] = ("/usage/output_tokens_details",)
         if system_content_blocks:

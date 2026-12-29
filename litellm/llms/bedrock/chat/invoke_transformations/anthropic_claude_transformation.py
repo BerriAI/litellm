@@ -38,6 +38,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_retry_requested,
     bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
+    bedrock_user_profile_fields,
     deployment_model_info,
     get_anthropic_beta_from_headers,
     normalize_bedrock_opus_output_config_effort,
@@ -276,16 +277,17 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         if beta_list:
             _anthropic_request["anthropic_beta"] = beta_list
 
-        return dict(
-            strip_beta_gated_request_body(
+        return {
+            **strip_beta_gated_request_body(
                 _anthropic_request,  # pyright: ignore[reportUnknownArgumentType]  # built by the base signature's bare dict transform
                 {},
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the base signature's bare dict
                 model=model,
                 provider="bedrock_invoke",
                 supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
-            )
-        )
+            ),
+            **bedrock_user_profile_fields(headers),
+        }
 
     def transform_extra_body(
         self,
