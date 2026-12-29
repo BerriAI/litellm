@@ -6,10 +6,12 @@ from typing import Final
 import pytest
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.proxy.guardrails.latency_added import CallBeside, GuardrailRun
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 
 _CALL_END: Final = 4_000_000_000.0
+_SHIPPED: Final = CustomGuardrail(guardrail_name="scan")
 _Hooks = GuardrailEventHooks | list[GuardrailEventHooks] | Mode
 
 
@@ -43,9 +45,13 @@ def _ended_call() -> CallBeside:
 
 
 async def _during(beside: CallBeside, *logs: Callable[[], None]) -> None:
-    async def hook() -> None:
+    async def checks() -> None:
+        await asyncio.sleep(0)
         for log in logs:
             log()
+
+    async def hook() -> None:
+        await GuardrailRun(beside, lambda: 0.0).timed(checks())
 
     await beside.start_during(hook())
 
@@ -187,7 +193,7 @@ class _Clock:
 
 async def _timed(beside: CallBeside, guardrail: Callable[[], Awaitable[None]], clock: _Clock | None = None) -> None:
     async def hook() -> None:
-        run: Final = GuardrailRun.beside_a_call()
+        run: Final = GuardrailRun.beside_a_call(_SHIPPED)
         assert run is not None
         await (run.timed(guardrail()) if clock is None else GuardrailRun(beside, clock).timed(guardrail()))
 
@@ -322,7 +328,7 @@ async def test_a_timed_run_returns_what_the_guardrail_returns_and_raises_what_it
         raise ValueError("blocked by the guardrail")
 
     async def hook() -> None:
-        run: Final = GuardrailRun.beside_a_call()
+        run: Final = GuardrailRun.beside_a_call(_SHIPPED)
         assert run is not None
         outcomes.append(await run.timed(answers()))
         with pytest.raises(ValueError, match="blocked by the guardrail"):
@@ -372,8 +378,44 @@ async def test_a_timed_run_is_cancelled_with_the_task_running_it() -> None:
         await task
 
 
+class _GuardrailOfYourOwn(CustomGuardrail):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail",
+    [
+        _GuardrailOfYourOwn(guardrail_name="mine"),
+        CustomCodeGuardrail(
+            custom_code="def apply_guardrail(inputs, request_data, input_type):\n    return allow()\n",
+            guardrail_name="code",
+        ),
+    ],
+    ids=["a guardrail class of your own", "custom code"],
+)
+async def test_a_guardrail_whose_work_may_run_in_tasks_of_its_own_counts_its_whole_run(
+    guardrail: CustomGuardrail,
+) -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    async def checks() -> None:
+        await asyncio.sleep(0)
+        _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.25, duration=1.5)
+
+    async def hook() -> None:
+        run: Final = GuardrailRun.beside_a_call(guardrail)
+        await (checks() if run is None else run.timed(checks()))
+
+    await beside.start_during(hook())
+    beside.record_latency_added()
+
+    assert "latency_added" not in _runs(request)[0]
+
+
 def test_a_guardrail_run_outside_a_during_hook_task_is_not_timed() -> None:
-    assert GuardrailRun.beside_a_call() is None
+    assert GuardrailRun.beside_a_call(_SHIPPED) is None
 
 
 @pytest.mark.asyncio

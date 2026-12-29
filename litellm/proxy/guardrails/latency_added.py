@@ -1,6 +1,8 @@
 """The wait a during_call or during_mcp_call guardrail adds: the part of its run past the end of the call it runs
 beside, since the caller waits for both, or the time its own steps held the event loop, which held that call back too,
-whichever is larger."""
+whichever is larger. Only guardrails litellm ships are timed this way, since their checks run in the hook's own task.
+Custom Code runs user code in tasks and threads of its own, and any other guardrail class may too, which step timing
+cannot see, so those runs count their whole duration."""
 
 import asyncio
 import math
@@ -17,6 +19,8 @@ from litellm.types.guardrails import GuardrailEventHooks
 
 _T = TypeVar("_T")
 _DURING_MODES: Final = (GuardrailEventHooks.during_call, GuardrailEventHooks.during_mcp_call)
+_SHIPPED: Final = "litellm."
+_RUNS_USER_CODE: Final = "litellm.proxy.guardrails.guardrail_hooks.custom_code."
 
 
 def _records(
@@ -102,7 +106,10 @@ class CallBeside:
         self._held.clear()
 
     def _latency_added(self, run: Mapping[str, object], end: float) -> float | None:
-        counted: Final = max(self._held.get(id(run), 0.0), self._wait_past_call(run.get("start_time"), end))
+        held: Final = self._held.get(id(run))
+        if held is None:
+            return None
+        counted: Final = max(held, self._wait_past_call(run.get("start_time"), end))
         whole: Final = run.get("duration")
         if isinstance(whole, float):
             return min(counted, whole)
@@ -111,6 +118,11 @@ class CallBeside:
 
 def _is_native_coroutine(run: object) -> bool:
     return isinstance(run, types.CoroutineType)
+
+
+def _checks_in_its_own_task(guardrail: object) -> bool:
+    module: Final = type(guardrail).__module__
+    return module.startswith(_SHIPPED) and not module.startswith(_RUNS_USER_CODE)
 
 
 class GuardrailRun:
@@ -129,9 +141,9 @@ class GuardrailRun:
         self.yielded: bool = False
 
     @classmethod
-    def beside_a_call(cls) -> "GuardrailRun | None":
+    def beside_a_call(cls, guardrail: object) -> "GuardrailRun | None":
         beside: Final = during_records.get()
-        return cls(beside) if isinstance(beside, CallBeside) else None
+        return cls(beside) if isinstance(beside, CallBeside) and _checks_in_its_own_task(guardrail) else None
 
     def add(self, record: object) -> None:
         if self._collecting:

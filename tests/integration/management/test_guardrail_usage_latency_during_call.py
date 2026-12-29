@@ -47,7 +47,7 @@ _TOOL: Final = "note"
 _PET_TOOL: Final = "-getpet"
 _IN_PROCESS: Final = "filter"
 _HOLDING: Final = "holding"
-_PAUSING: Final = "pausing"
+_CHILD_TASK: Final = "child-task"
 _ALLOW: Final = Reply(body=json.dumps({"action": "NONE"}).encode())
 _BLOCK: Final = Reply(body=json.dumps({"action": "BLOCKED", "blocked_reason": "scripted block"}).encode())
 
@@ -204,9 +204,9 @@ def _config(path: Path, urls: tuple[str, str], servers: Mapping[str, JsonValue],
                 },
             },
             {
-                "guardrail_name": names[_PAUSING],
+                "guardrail_name": names[_CHILD_TASK],
                 "litellm_params": {
-                    "guardrail": "integration._support.loop_holding_guardrail.PausingThenHoldingGuardrail",
+                    "guardrail": "integration._support.loop_holding_guardrail.ChildTaskHoldingGuardrail",
                     "mode": ["during_call", "during_mcp_call"],
                     "default_on": False,
                 },
@@ -233,7 +233,7 @@ def _server_id(gateway: Gateway, alias: str) -> str:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-during-latency")
     tag: Final = uuid.uuid4().hex[:12]
-    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _HOLDING, _PAUSING)}
+    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _HOLDING, _CHILD_TASK)}
     alias: Final = f"notes{tag[:6]}"
     pets_alias: Final = f"pets{tag[:6]}"
     with (
@@ -483,27 +483,17 @@ def test_a_during_call_guardrail_that_holds_the_event_loop_counts_its_whole_run(
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 
-def test_a_during_guardrail_that_holds_the_event_loop_counts_its_whole_run_on_chat_and_mcp(rig: _Rig) -> None:
-    status: Final = _call(rig, _HOLDING)
-    replies: Final = (_tool_call(rig, _HOLDING, "mcp"), _tool_call(rig, _HOLDING, "rest"))
+@pytest.mark.parametrize("cell", [_HOLDING, _CHILD_TASK])
+def test_a_during_guardrail_class_of_your_own_counts_its_whole_run_on_chat_and_mcp(rig: _Rig, cell: str) -> None:
+    status: Final = _call(rig, cell)
+    replies: Final = (_tool_call(rig, cell, "mcp"), _tool_call(rig, cell, "rest"))
     assert (status, replies) == (200, ("noted", "noted")), (status, replies)
-    detail: Final = _settled(rig, _HOLDING, 3)
-    stored: Final = _stored_runs(rig, _HOLDING)
+    detail: Final = _settled(rig, cell, 3)
+    stored: Final = _stored_runs(rig, cell)
     assert len(stored) == 3, stored
-    assert all(_seconds(run, "latency_added") == _seconds(run, "duration") >= _HOLD_SECONDS for run in stored), stored
+    assert all(_seconds(run, "duration") >= _HOLD_SECONDS for run in stored), stored
+    assert all("latency_added" not in run for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
-
-
-def test_a_during_guardrail_that_pauses_then_holds_the_event_loop_counts_the_time_it_held_it(rig: _Rig) -> None:
-    status: Final = _call(rig, _PAUSING)
-    replies: Final = (_tool_call(rig, _PAUSING, "mcp"), _tool_call(rig, _PAUSING, "rest"))
-    assert (status, replies) == (200, ("noted", "noted")), (status, replies)
-    detail: Final = _settled(rig, _PAUSING, 3)
-    stored: Final = _stored_runs(rig, _PAUSING)
-    assert len(stored) == 3, stored
-    assert all(_HOLD_SECONDS <= _seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored), stored
-    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
-    assert detail["avgLatency"] >= 1000 * _HOLD_SECONDS, (detail, stored)
 
 
 def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:

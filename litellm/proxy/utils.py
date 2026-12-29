@@ -4821,7 +4821,7 @@ class ProxyLogging:
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
-        beside_a_call: Final = GuardrailRun.beside_a_call() if hook_type == "during_call" else None
+        beside_a_call: Final = GuardrailRun.beside_a_call(callback) if hook_type == "during_call" else None
         try:
             result: Final = await (coro if beside_a_call is None else beside_a_call.timed(coro))
         except SensitiveDataRouteException as e:
