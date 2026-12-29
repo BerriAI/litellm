@@ -1,6 +1,7 @@
 import base64
 from collections.abc import Mapping, Sequence
 from typing import Final
+from urllib.parse import urlsplit
 
 from httpx import Headers, Response
 from pydantic import TypeAdapter
@@ -40,6 +41,7 @@ from litellm.types.utils import (
 )
 
 INTERACTIONS_API_REVISION: Final = "2026-05-20"
+_API_VERSION_PATH_SEGMENTS: Final = frozenset({"v1alpha", "v1beta"})
 WORD_INFO_ANNOTATION_TYPE: Final = "word_info"
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -111,7 +113,10 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        return join_api_base(GeminiModelInfo.get_api_base(api_base), "v1beta/interactions")
+        resolved_api_base: Final = GeminiModelInfo.get_api_base(api_base)
+        last_path_segment: Final = urlsplit(resolved_api_base).path.rstrip("/").rpartition("/")[2]
+        route: Final = "interactions" if last_path_segment in _API_VERSION_PATH_SEGMENTS else "v1beta/interactions"
+        return join_api_base(resolved_api_base, route)
 
     def transform_audio_transcription_request(
         self,

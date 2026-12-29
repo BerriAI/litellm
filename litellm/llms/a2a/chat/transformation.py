@@ -135,6 +135,10 @@ class A2AConfig(BaseConfig):
 
         return api_base, api_key, headers
 
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Return list of supported OpenAI parameters"""
         return [
@@ -402,25 +406,6 @@ class A2AConfig(BaseConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
-
-    def _openai_message_to_a2a_message(self, message: Mapping[str, object]) -> dict[str, object]:
-        """
-        Convert OpenAI message to A2A message format.
-
-        Args:
-            message: OpenAI message dict
-
-        Returns:
-            A2A message dict
-        """
-        content: Final = message.get("content", "")
-        role: Final = message.get("role", "user")
-
-        return {
-            "role": role,
-            "parts": [{"kind": "text", "text": str(content)}],
-            "messageId": str(uuid.uuid4()),
-        }
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """Return appropriate error class for A2A errors"""

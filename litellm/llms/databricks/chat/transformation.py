@@ -3,6 +3,7 @@ Translates from OpenAI's `/v1/chat/completions` to Databricks' `/chat/completion
 """
 
 import os
+import re
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain, takewhile
@@ -16,7 +17,11 @@ import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    drops_unsupported_params,
+)
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -30,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
+    reasoning_content_from_thinking_blocks,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -85,12 +91,138 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
 
 
+def _serves_logprobs(model: str) -> bool:
+    from litellm.utils import supports_factory
+
+    return supports_factory(model=model, custom_llm_provider="databricks", key="supports_logprobs")
+
+
+def _without_text_completion_logprobs(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    count: Final = params.get("logprobs")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return params
+    if not drops_unsupported_params(drop_params):
+        raise litellm.UnsupportedParamsError(
+            status_code=400,
+            message=f"databricks takes a boolean logprobs, not the text completion style integer, for model={model}. "
+            + "To drop it, set `litellm.drop_params=True`.",
+        )
+    return {key: value for key, value in params.items() if key != "logprobs"}
+
+
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
     """Databricks rejects assistant messages with neither content nor tool calls, e.g. a replayed
     thinking-only turn once its `thinking_blocks` are stripped."""
     return message_dict.get("role") == "assistant" and not any(
         message_dict.get(key) for key in ("content", "tool_calls", "function_call")
     )
+
+
+_OPENAI_PARTNER_MODEL_NAME: Final = re.compile(r"^(?:o[134](?:-|$)|gpt-(?!oss)|chatgpt)")
+_HOSTED_MODEL_NAMESPACE: Final = re.compile(
+    "^(?:" + "|".join(re.escape(prefix) for prefix in DATABRICKS_HOSTED_MODEL_PREFIXES) + ")+"
+)
+
+
+def _normalized_hosted_model_name(model: str) -> str:
+    """Lowercase and strip Databricks's hosted-model namespaces so family checks run on the bare model name."""
+    return _HOSTED_MODEL_NAMESPACE.sub("", model.lower())
+
+
+def _is_openai_partner_model(normalized_model: str) -> bool:
+    """OpenAI partner models (`gpt-*`, `o1/o3/o4-*`, `chatgpt*`) ride Databricks's OpenAI translator and
+    reject replayed reasoning. `gpt-oss` is an open-weight hosted FMAPI model, not an OpenAI partner model,
+    so the `gpt-` branch must not swallow it (nor `cohere`, which contains neither token at a boundary)."""
+    return bool(_OPENAI_PARTNER_MODEL_NAME.match(_normalized_hosted_model_name(normalized_model)))
+
+
+def _is_hosted_reasoning_model(normalized_model: str) -> bool:
+    from litellm.utils import supports_reasoning
+
+    bare: Final = _normalized_hosted_model_name(normalized_model)
+    return bare.startswith("gpt-oss") or any(
+        supports_reasoning(model=name, custom_llm_provider="databricks")
+        for name in (normalized_model, f"databricks-{bare}")
+    )
+
+
+def _should_replay_reasoning_as_content_block(model: str) -> bool:
+    """Only hosted models known to reason get prior reasoning replayed as a public `reasoning` content block.
+    Text-only hosted models 400 on any non-text content part, Databricks's Claude and Gemini translators mint
+    empty signatures for unsigned reasoning (which their upstreams 400 on), and OpenAI partner models and Grok
+    reject replayed reasoning outright."""
+    normalized: Final = model.lower()
+    return (
+        "claude" not in normalized
+        and "gemini" not in normalized
+        and "grok" not in normalized
+        and not _is_openai_partner_model(normalized)
+        and _is_hosted_reasoning_model(normalized)
+    )
+
+
+def _reasoning_text_to_replay(message: Mapping[str, object]) -> str | None:
+    """The reasoning text an assistant turn carries, in the order LiteLLM decorates messages with it."""
+    extra_fields: Final[Mapping[str, object]] = as_str_mapping(
+        message.get("provider_specific_fields")
+    ) or MappingProxyType({})
+    for candidate in (message.get("reasoning_content"), extra_fields.get("reasoning_content")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    blocks: Final = as_object_list(message.get("thinking_blocks") or extra_fields.get("thinking_blocks"))
+    if blocks is not None:
+        readable: Final = tuple(fields for block in blocks if (fields := as_str_mapping(block)) is not None)
+        text: Final = reasoning_content_from_thinking_blocks(
+            cast(  # cast-ok: thinking blocks arrive untyped in provider messages; non-Mapping entries are dropped above
+                "list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]",
+                readable,
+            )
+        )
+        if text.strip():
+            return text
+    return None
+
+
+def _content_with_prepended_reasoning(
+    content: object, blocks: Sequence[object] | None, reasoning_block: Mapping[str, object]
+) -> Sequence[object] | None:
+    """The assistant content with the reasoning block in front, or None when the shape is not replayable."""
+    match content:
+        case None | "":
+            return (reasoning_block,)
+        case str() as text:
+            return (reasoning_block, {"type": "text", "text": text})
+        case list() if blocks is not None:
+            return (reasoning_block, *blocks)
+        case _:
+            return None
+
+
+def _inject_reasoning_content_block(message_dict: Mapping[str, object]) -> Mapping[str, object]:
+    """Prepend prior assistant reasoning as Databricks's public `reasoning` content block without mutating the input.
+
+    Multi-turn reasoning models need their earlier reasoning replayed; a turn that already carries a
+    `reasoning` block is left untouched so nothing is duplicated, and turns without usable reasoning
+    pass through unchanged (empty strings never become empty reasoning blocks).
+    """
+
+    def _is_reasoning_block(block: object) -> bool:
+        fields: Final = as_str_mapping(block)
+        return fields is not None and fields.get("type") == "reasoning"
+
+    blocks: Final = as_object_list(message_dict.get("content"))
+    if blocks is not None and any(_is_reasoning_block(block) for block in blocks):
+        return message_dict
+    reasoning_text: Final = _reasoning_text_to_replay(message_dict)
+    if not reasoning_text:
+        return message_dict
+    reasoning_block: Final = {"type": "reasoning", "summary": [{"type": "summary_text", "text": reasoning_text}]}
+    prepended: Final = _content_with_prepended_reasoning(message_dict.get("content"), blocks, reasoning_block)
+    if prepended is None:
+        return message_dict
+    return {**message_dict, "content": [*prepended]}
 
 
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[object, ...])
@@ -166,20 +298,49 @@ def _json_mode_message(message: AllMessageValues, drop_params: bool) -> AllMessa
     return cast(AllMessageValues, {**candidate, "content": "".join(texts)})  # cast-ok: spread keeps the shape
 
 
-def _is_dropped_on_send(message: Mapping[str, object]) -> bool:
+def _is_dropped_on_send(message: Mapping[str, object], model: str) -> bool:
+    """Predict whether `_transform_messages` drops this message, so json_object mode knows which trailing
+    messages it may rewrite. A thinking-only assistant turn that would gain a replayed reasoning block is
+    not dropped, so the prediction must mirror the injection exactly."""
+    injected: Final = (
+        _inject_reasoning_content_block(message)
+        if message.get("role") == "assistant" and _should_replay_reasoning_as_content_block(model)
+        else message
+    )
+    sanitized: Final = {**injected}
+    _sanitize_empty_content(sanitized)
+    return _is_bare_assistant_message(sanitized)
+
+
+def _is_system_or_dropped(message: Mapping[str, object], model: str) -> bool:
+    return _is_system(message) or _is_dropped_on_send(message, model)
+
+
+def _json_checked_start(messages: Sequence[AllMessageValues], model: str) -> int:
+    trailing: Final = tuple(takewhile(lambda message: _is_system_or_dropped(message, model), reversed(messages)))
+    last_sent_offset: Final = 0 if any(_is_system(message) for message in trailing) else 1
+    return max(len(messages) - len(trailing) - last_sent_offset, 0)
+
+
+def _message_mapping(message: AllMessageValues) -> AllMessageValues:
+    return (
+        cast(AllMessageValues, message.model_dump(exclude_none=True))  # cast-ok: SDK history holds message objects
+        if isinstance(message, BaseModel)
+        else message
+    )
+
+
+def _is_reasoning_only_assistant_turn(message: Mapping[str, object]) -> bool:
     sanitized: Final = {**message}
     _sanitize_empty_content(sanitized)
     return _is_bare_assistant_message(sanitized)
 
 
-def _is_system_or_dropped(message: Mapping[str, object]) -> bool:
-    return _is_system(message) or _is_dropped_on_send(message)
-
-
-def _json_checked_start(messages: Sequence[AllMessageValues]) -> int:
-    trailing: Final = tuple(takewhile(_is_system_or_dropped, reversed(messages)))
-    last_sent_offset: Final = 0 if any(_is_system(message) for message in trailing) else 1
-    return max(len(messages) - len(trailing) - last_sent_offset, 0)
+def _without_trailing_reasoning_only_turns(messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    """Databricks reads the json_object "json" check off the last message, and a replayed reasoning block has no
+    text to carry it, so a reasoning-only assistant turn may not end a json_object request."""
+    trailing: Final = sum(1 for _ in takewhile(_is_reasoning_only_assistant_turn, reversed(messages)))
+    return messages[: len(messages) - trailing]
 
 
 def _json_object_ready_messages(
@@ -190,10 +351,11 @@ def _json_object_ready_messages(
 ) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
     match response_format:
         case {"type": "json_object"} if "claude" not in model and model.startswith(DATABRICKS_HOSTED_MODEL_PREFIXES):
-            checked_start: Final = _json_checked_start(messages)
+            sendable: Final = _without_trailing_reasoning_only_turns(tuple(map(_message_mapping, messages)))
+            checked_start: Final = _json_checked_start(sendable, model)
             return [
-                *messages[:checked_start],
-                *(_json_mode_message(message, drop_params) for message in messages[checked_start:]),
+                *sendable[:checked_start],
+                *(_json_mode_message(message, drop_params) for message in sendable[checked_start:]),
             ]
         case _:
             return messages
@@ -507,6 +669,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             "reasoning_effort",
             "thinking",
             "service_tier",
+            *(("logprobs", "top_logprobs") if model is None or _serves_logprobs(model) else ()),
         ]
 
     @staticmethod
@@ -613,7 +776,12 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             drop_params=drop_params,
             handling=self.hosted_mcp_tool_handling(model),
         )
-        mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
+        mapped_params: Final = super().map_openai_params(
+            dict(_without_text_completion_logprobs(request_params, model, drop_params)),
+            optional_params,
+            model,
+            drop_params,
+        )
         if "claude" in model:
             AnthropicConfig.map_disabled_thinking(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks"
@@ -756,9 +924,12 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         """
         Databricks does not support:
         - 'name' in user message.
-        - litellm's internal `thinking_blocks` / `reasoning_content` on assistant messages.
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
+
+        Hosted FMAPI reasoning models replay prior assistant reasoning as a public `reasoning` content block.
+        Claude, Gemini, and OpenAI partner models 400 on unsigned replayed reasoning and text-only models 400 on
+        any non-text content part, so it stays stripped for them and for models not known to reason.
         """
         new_messages = []
         for idx, message in enumerate(messages):
@@ -767,10 +938,15 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             else:
                 _message = message
             _message = strip_name_from_message(_message, allowed_name_roles=["user"])
-            _message = strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
             # Move message-level cache_control into a content block when content is a string.
             if "cache_control" in _message and isinstance(_message.get("content"), str):
                 _message = self._move_cache_control_into_string_content_block(_message)
+            # Replay reasoning before it is stripped, while the internal fields are still readable.
+            if _message["role"] == "assistant" and _should_replay_reasoning_as_content_block(model):
+                _message = cast(  # cast-ok: injection returns a copy of the same message shape
+                    AllMessageValues, _inject_reasoning_content_block(_message)
+                )
+            _message = strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
             _sanitize_empty_content(cast(dict[str, object], _message))
             if _is_bare_assistant_message(_message):
                 continue
@@ -870,7 +1046,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     def resolve_reasoning_and_content(
         message: DatabricksMessage, block_reasoning_content: str | None
     ) -> tuple[str | None, str | None]:
-        content_str: Final = DatabricksConfig.extract_content_str(message["content"])
+        content_str: Final = DatabricksConfig.extract_content_str(message.get("content"))
         if block_reasoning_content is not None:
             return block_reasoning_content, content_str
         return extract_reasoning_content({**message, "content": content_str})
@@ -971,7 +1147,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 finish_reason=finish_reason,
                 index=choice["index"],
                 message=translated_message,
-                logprobs=None,
+                logprobs=choice.get("logprobs"),
                 enhancements=None,
             )
 

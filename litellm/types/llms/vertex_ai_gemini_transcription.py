@@ -22,6 +22,7 @@ class VertexGeminiTranscriptionContent(TypedDict):
 
 class VertexGeminiTranscriptionAudioConfig(TypedDict, total=False):
     languageCodes: ReadOnly[tuple[str, ...]]
+    customVocabulary: ReadOnly[tuple[str, ...]]
     wordTimestamp: ReadOnly[bool]
     diarization: ReadOnly[bool]
 

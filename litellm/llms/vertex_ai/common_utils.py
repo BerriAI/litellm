@@ -9,7 +9,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_args, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -20,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.cost.row_configs import with_row_configs
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
@@ -73,7 +74,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
-        key.startswith("gemini_")
+        key in get_args(GeminiRowFlag)
         and isinstance(row, AliasedCostEntry)
         and bool(row.names)
         and name != row.names[0]
@@ -81,25 +82,34 @@ def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) ->
     )
 
 
-def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+def _gemini_catalog_rows(model: str, custom_llm_provider: str | None) -> tuple[tuple[str, Mapping[str, object]], ...]:
     name: Final = model.rsplit("/", 1)[-1]
-    qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the published catalog contains model rows
         Mapping[str, Mapping[str, object]], model_cost_table.published()
     )
     candidates: Final = (
-        (model, qualified_name, f"vertex_ai/{name}", name)
+        (model, f"gemini/{name}", f"vertex_ai/{name}", name)
         if custom_llm_provider is None
         else (f"{custom_llm_provider}/{name}", name)
     )
-    for candidate in candidates:
-        row = catalog.get(candidate)
-        if row is None or _is_served_under_an_alias(row, candidate, key):
-            continue
-        flag = row.get(key)
-        if isinstance(flag, bool):
-            return flag
-    defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
+    return tuple((candidate, catalog[candidate]) for candidate in candidates if candidate in catalog)
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+    flags: Final = tuple(
+        flag
+        for flag in (
+            row.get(key)
+            for candidate, row in _gemini_catalog_rows(model, custom_llm_provider)
+            if not _is_served_under_an_alias(row, candidate, key)
+        )
+        if isinstance(flag, bool)
+    )
+    if flags:
+        return flags[0]
+    defaults: Final = match_fill_missing_generalizations(
+        f"gemini/{model.rsplit('/', 1)[-1]}", custom_llm_provider or "gemini"
+    )
     default_flag: Final = defaults.get(key) if defaults is not None else None
     return default_flag if isinstance(default_flag, bool) else None
 
@@ -118,6 +128,39 @@ def gemini_media_capability(
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_takes_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider) is not False
+
+
+def gemini_sizes_original_images(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider)
+    if flag is not None:
+        return flag
+    rows: Final = _gemini_catalog_rows(model, custom_llm_provider)
+    return not rows or rows[0][1].get("mode") != "image_generation"
+
+
+def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return False
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_global_media_resolution", custom_llm_provider)
+    return "gemini-2" in model if flag is None else flag
+
+
+def gemini_supports_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return gemini_takes_media_resolution(model, custom_llm_provider) and gemini_media_capability(
+        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
+    )
+
+
+def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return True
+    return _gemini_catalog_flag(
+        model, "supports_part_media_resolution", custom_llm_provider
+    ) is False and not gemini_supports_global_media_resolution(model, custom_llm_provider)
 
 
 GeminiRowFlag: TypeAlias = Literal[
@@ -156,6 +199,21 @@ def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str 
     # Rows without the flag, and models not in the cost map, keep the behavior their name implies.
     is_gemini_3_or_newer: Final = VertexGeminiConfig.is_gemini_3_or_newer(model)
     return not is_gemini_3_or_newer if key == "gemini_supports_penalty_parameters" else is_gemini_3_or_newer
+
+
+def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
+    """Whether the model's cost map row says Vertex returns speaker labels once customVocabulary is set."""
+    name: Final = model.rsplit("/", 1)[-1]
+    catalog: Final = cast(  # cast-ok: the published catalog contains model rows
+        Mapping[str, Mapping[str, object]], model_cost_table.published()
+    )
+    return any(
+        with_row_configs(
+            row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+        ).get("vertex_ai_supports_speaker_labels_with_custom_vocabulary")
+        is True
+        for row in (catalog.get(candidate, {}) for candidate in (f"vertex_ai/{name}", name))
+    )
 
 
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
@@ -199,8 +257,11 @@ def normalize_youtube_url(url: str) -> str:
     return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
 
 
-def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
-    if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
+def map_vertex_image_size(size: object, model: str, drop_params: bool) -> Mapping[str, str] | None:
+    if (
+        not isinstance(size, str)
+        or (image_config := map_openai_size_to_gemini_image_config(size, model, drop_params)) is None
+    ):
         return None
 
     width, height = map(int, size.lower().split("x"))
@@ -594,6 +655,13 @@ def get_vertex_ai_fine_tuned_endpoint_id(model: str) -> str | None:
     """
     candidate: Final = model.split("/")[-1] if "gemini/" in model else model
     return candidate if candidate.isdigit() else None
+
+
+_CONTAINING_MULTI_REGIONS: Final = (("us-", "us"), ("europe-", "eu"))
+
+
+def containing_multi_region(location: str) -> str:
+    return next((region for prefix, region in _CONTAINING_MULTI_REGIONS if location.startswith(prefix)), location)
 
 
 def validate_vertex_location(vertex_location: str | None) -> str:
@@ -1169,6 +1237,63 @@ def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int
         _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, depth=depth + 1)
 
 
+def _is_not_forbidden(subschema: JsonValue) -> bool:
+    return subschema is not False
+
+
+def _any_value_as_empty_schema(subschema: JsonValue) -> JsonValue:
+    return {} if subschema is True else subschema
+
+
+def _without_names(names: JsonValue, dropped: frozenset[str]) -> JsonValue:
+    if not isinstance(names, list):
+        return names
+    return [name for name in names if not (isinstance(name, str) and name in dropped)]
+
+
+def _boolean_free_properties(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    properties: Final = schema.get("properties")
+    if not isinstance(properties, dict):
+        return {}
+    forbidden: Final = frozenset(name for name, subschema in properties.items() if subschema is False)
+    kept: Final = {
+        name: _any_value_as_empty_schema(subschema)
+        for name, subschema in properties.items()
+        if _is_not_forbidden(subschema)
+    }
+    names: Final = {
+        keyword: _without_names(schema[keyword], forbidden)
+        for keyword in ("required", "propertyOrdering")
+        if forbidden and keyword in schema
+    }
+    return {**names, "properties": kept}
+
+
+def _boolean_free_branches(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {
+        keyword: [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
+        for keyword in ("anyOf", "oneOf")
+        if isinstance(branches := schema.get(keyword), list) and any(isinstance(branch, bool) for branch in branches)
+    }
+
+
+def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    replaced: Final = {
+        **_boolean_free_properties(schema),
+        **({"items": {}} if isinstance(schema.get("items"), bool) else {}),
+        **_boolean_free_branches(schema),
+    }
+    for keyword, value in replaced.items():
+        if value == [] and keyword in ("anyOf", "oneOf"):
+            del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+        else:
+            schema[keyword] = value  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _replace_boolean_subschemas(subschema, depth + 1)
+
+
 def build_vertex_schema(
     parameters: dict,
     add_property_ordering: bool = False,
@@ -1216,6 +1341,9 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
+    _replace_boolean_subschemas(
+        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+    )
     if pin_consts:
         _pin_scalar_consts(
             cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
