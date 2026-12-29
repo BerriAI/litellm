@@ -3669,11 +3669,14 @@ def test_custom_openai_endpoint_gets_the_thinking_order_outside_the_blocks(model
         pytest.param("google/gemini-unlisted-preview", "image_url", id="gemini_name_missing_from_the_cost_map"),
         pytest.param("gpt-4.1-mini", "file", id="openai_model_in_the_cost_map"),
         pytest.param("my-team-alias", "file", id="alias_missing_from_the_cost_map"),
+        pytest.param("team-pdf-reader", "image_url", id="alias_without_the_name_listed_as_gemini"),
+        pytest.param("vertex_ai/gemini-3-pro-preview", "image_url", id="gemini_name_listed_under_vertex_ai"),
     ],
 )
 def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_model_name(
-    model: str, expected_part_type: str
+    model: str, expected_part_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setitem(litellm.model_cost, "team-pdf-reader", {"litellm_provider": "gemini"})
     sent: Final = OpenAIGPTConfig().transform_request(
         model=model,
         messages=[

@@ -178,9 +178,8 @@ def _cost_map_entry(model: str) -> Mapping[str, object]:
 def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
     if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
         return False
-    cost_map_provider: Final = _cost_map_entry(model).get("litellm_provider")
-    if isinstance(cost_map_provider, str):
-        return cost_map_provider in _GEMINI_COST_MAP_PROVIDERS
+    if _cost_map_entry(model).get("litellm_provider") in _GEMINI_COST_MAP_PROVIDERS:
+        return True
     return "gemini" in model.lower()
 
 
