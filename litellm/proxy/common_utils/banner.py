@@ -1,6 +1,5 @@
 from typing import Final
 
-# LiteLLM ASCII banner
 LITELLM_BANNER: Final = """   ██╗     ██╗████████╗███████╗██╗     ██╗     ███╗   ███╗
    ██║     ██║╚══██╔══╝██╔════╝██║     ██║     ████╗ ████║
    ██║     ██║   ██║   █████╗  ██║     ██║     ██╔████╔██║
@@ -9,11 +8,9 @@ LITELLM_BANNER: Final = """   ██╗     ██╗████████╗
    ╚══════╝╚═╝   ╚═╝   ╚══════╝╚══════╝╚══════╝╚═╝     ╚═╝"""
 
 
-def show_banner():
-    """Display the LiteLLM CLI banner."""
-    try:
-        import click
-
-        click.echo(f"\n{LITELLM_BANNER}\n")
-    except ImportError:
-        print("\n")  # noqa: T201
+LITELLM_BANNER_ASCII: Final = r"""    _       _____  _______  ______  _       _       __  __
+   | |     |_   _||__   __||  ____|| |     | |     |  \/  |
+   | |       | |     | |   | |__   | |     | |     | \  / |
+   | |       | |     | |   |  __|  | |     | |     | |\/| |
+   | |____  _| |_    | |   | |____ | |____ | |____ | |  | |
+   |______||_____|   |_|   |______||______||______||_|  |_|"""

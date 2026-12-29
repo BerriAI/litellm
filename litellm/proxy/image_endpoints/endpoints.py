@@ -9,7 +9,7 @@ from typing import Annotated, Final, Protocol, get_type_hints
 
 import anyio
 import meteorjson
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import TypeAdapter
 
 import litellm
@@ -33,8 +33,6 @@ from litellm.proxy.common_request_processing import (
     await_llm_call_cancelling_on_disconnect,
     create_response,
     hierarchical_router_settings_updates,
-    log_llm_api_exception,
-    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     response_cost_with_failed_attempts,
     stream_response_cost_header_value,
@@ -43,19 +41,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
     dispatches_url_model,
     numeric_form_fields,
+    read_json_route_body,
     resolve_inference_model,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
-from litellm.proxy.common_utils.openai_error_payload import (
-    error_status_code,
-    failed_call_headers,
-    openai_error_param,
-    openai_error_type,
-    relayable_raised_headers,
-    relayed_provider_specific_fields,
-    under_caller_headers,
-)
-from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
@@ -208,7 +197,7 @@ async def image_generation(
     data = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
@@ -351,37 +340,14 @@ async def image_generation(
 
         return response
     except Exception as e:
-        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
+        raise await ProxyBaseLLMRequestProcessing(
+            data=data, route_type=CallTypes.aimage_generation.value
+        ).handle_llm_api_exception(
+            e=e,
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=data,
-            dispatched_call_type=CallTypes.aimage_generation.value,
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
         )
-        log_llm_api_exception(e, litellm_call_id)
-        failure_headers: Final = failed_call_headers(
-            litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
-        )
-        if replacement is not None:
-            raise proxy_exception_from_http_exception(replacement, failure_headers)
-        if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e)),
-                type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
-                param=openai_error_param(e),
-                headers=under_caller_headers(relayable_raised_headers(e), failure_headers),
-                code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
-            )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=openai_error_type(e, error_status_code(e, 500)),
-                param=openai_error_param(e),
-                headers=failure_headers,
-                openai_code=getattr(e, "code", None),
-                code=error_status_code(e, 500),
-                provider_specific_fields=relayed_provider_specific_fields(e),
-            )
 
 
 @router.post(

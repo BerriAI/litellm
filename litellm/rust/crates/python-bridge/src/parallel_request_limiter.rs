@@ -792,6 +792,23 @@ impl PyParallelRequestLimiter {
         to_py_value(py, &self.limiter.descriptors(&state.0))
     }
 
+    fn lend_parallel_slot(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
+        state.0.lend_slot()
+    }
+
+    fn return_borrowed_slot<'py>(
+        &self,
+        py: Python<'py>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = Arc::clone(&state.0);
+        let limiter = Arc::clone(&self.limiter);
+        limiter_async(py, async move {
+            limiter.return_borrowed_slot(&state).await;
+            Ok(())
+        })
+    }
+
     fn take_parallel_slot<'py>(
         &self,
         py: Python<'py>,

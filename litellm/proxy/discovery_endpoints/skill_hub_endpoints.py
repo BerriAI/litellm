@@ -1,15 +1,16 @@
 import asyncio
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from itertools import chain
 from typing import Annotated, Final, Literal
 from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from pydantic import Json
+from pydantic import Json, SecretStr
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import (
@@ -94,6 +95,7 @@ from litellm.types.proxy.discovery_endpoints.agent_skills_endpoints import Agent
 from litellm.types.proxy.skill_hub import (
     ImportSkillRequest,
     RefreshSkillRequest,
+    SkillHostKind,
     SkillHubAgentSkill,
     SkillHubList,
     SkillHubMetadata,
@@ -562,18 +564,57 @@ async def refresh_skill(
         raise HTTPException(existing.status, existing.message)
     if existing is None:
         raise HTTPException(404, "Skill not found")
+    fetched: Final = await fetch_source_refresh(
+        existing, client, request_body.ref, request_body.git_host, request_body.access_token
+    )
+    if isinstance(fetched, SkillMutationError):
+        raise HTTPException(fetched.status, fetched.message)
+    if not fetched.changed and request_body.version is None:
+        return await get_skill(request, name, uploads, caller)
+    publication: Final = await prepare_source_refresh(
+        partial(plugin_archive_url, request), fetched, existing, request_body.version, caller.user_id
+    )
+    return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
+
+
+RESTORED_OVER_DIGEST_KEY: Final = "_litellm_restored_over_digest"
+
+
+def published_skill_digest(manifest: Mapping[str, object]) -> str | None:
+    match manifest.get("agent_skill"):
+        case {"digest": str() as digest}:
+            return digest
+        case _:
+            return None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRefresh:
+    archive: SkillArchive
+    declared: SkillHubAgentSkill
+    source: SkillImportSource
+    changed: bool
+
+
+async def fetch_source_refresh(
+    existing: PluginSnapshot,
+    client: httpx.AsyncClient,
+    ref: str | None = None,
+    git_host: SkillHostKind | None = None,
+    access_token: SecretStr | None = None,
+) -> SourceRefresh | SkillMutationError:
     stored_source: Final = (
         read_import_source(existing.manifest) if has_agent_skill_metadata(existing.manifest) else None
     )
     if stored_source is None:
-        raise HTTPException(409, "This skill was not imported from a remote Git source and cannot be refreshed")
-    resolved: Final = resolve_refresh_sources(stored_source, request_body.ref, request_body.git_host)
+        return SkillMutationError(409, "This skill was not imported from a remote Git source and cannot be refreshed")
+    resolved: Final = resolve_refresh_sources(stored_source, ref, git_host)
     if isinstance(resolved, SkillImportError):
-        raise HTTPException(resolved.status, resolved.message)
+        return SkillMutationError(resolved.status, resolved.message)
     parsed_sources, updated_source = resolved
-    imported: Final = await import_skill_archive_with_source(parsed_sources, client, request_body.access_token)
+    imported: Final = await import_skill_archive_with_source(parsed_sources, client, access_token)
     if isinstance(imported, SkillImportError):
-        raise HTTPException(imported.status, imported.message)
+        return SkillMutationError(imported.status, imported.message)
     archive, matched_source = imported
     persisted_source: Final = (
         canonical_import_source(matched_source)
@@ -582,19 +623,29 @@ async def refresh_skill(
     )
     declared: Final = SkillHubAgentSkill.model_validate(existing.manifest["agent_skill"])
     if archive.declared_name != declared.name:
-        raise HTTPException(422, "Refreshed SKILL.md must declare the existing skill name and a description")
-    if archive.digest == declared.digest and request_body.version is None and persisted_source == stored_source:
-        return await get_skill(request, name, uploads, caller)
-    publication: Final = await _prepare_agent_skill_replacement(
-        request,
+        return SkillMutationError(422, "Refreshed SKILL.md must declare the existing skill name and a description")
+    return SourceRefresh(
         archive,
         declared,
-        existing,
-        request_body.version,
-        caller.user_id,
         persisted_source,
+        changed=archive.digest != declared.digest or persisted_source != stored_source,
     )
-    return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
+
+
+async def prepare_source_refresh(
+    archive_url: Callable[[str, str], str],
+    refresh: SourceRefresh,
+    existing: PluginSnapshot,
+    version: str | None,
+    created_by: str | None,
+) -> PluginPublication:
+    publication: Final = await _prepare_agent_skill_replacement(
+        archive_url, refresh.archive, refresh.declared, existing, version, created_by, refresh.source
+    )
+    return replace(
+        publication,
+        manifest={key: value for key, value in publication.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
+    )
 
 
 async def _import_archive_with_source(
@@ -760,11 +811,26 @@ async def replace_skill_archive(
         raise HTTPException(404, "Skill not found")
     content: Final = await read_skill_zip(file)
     publication: Final = await prepare_skill_replacement(request, content, existing, version, caller.user_id)
-    return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
+    replaced_digest: Final = published_skill_digest(existing.manifest)
+    diverges_from_source: Final = (
+        read_import_source(existing.manifest) is not None
+        and replaced_digest is not None
+        and replaced_digest != published_skill_digest(publication.manifest)
+    )
+    return await _mutate(
+        request,
+        replace(publication, manifest={RESTORED_OVER_DIGEST_KEY: replaced_digest, **publication.manifest})
+        if diverges_from_source
+        else publication,
+        existing,
+        _require_store(uploads),
+        submissions,
+        caller,
+    )
 
 
 async def _prepare_agent_skill_replacement(
-    request: Request,
+    archive_url: Callable[[str, str], str],
     archive: SkillArchive,
     declared: SkillHubAgentSkill | None,
     existing: PluginSnapshot | SkillProposal,
@@ -783,8 +849,8 @@ async def _prepare_agent_skill_replacement(
             ),
         }
     )
-    prepared: Final = await prepare_skill_publication(
-        request,
+    prepared: Final = await build_skill_publication(
+        archive_url,
         archive,
         version,
         import_source.url if import_source is not None else None,
@@ -818,7 +884,7 @@ async def prepare_skill_replacement(
         raise HTTPException(422, "Replacement SKILL.md must declare the existing skill name and a description")
     if archive is not None:
         return await _prepare_agent_skill_replacement(
-            request,
+            partial(plugin_archive_url, request),
             archive,
             declared,
             existing,
@@ -885,6 +951,20 @@ async def prepare_skill_publication(
     metadata: SkillHubUpload | None = None,
     import_source: SkillImportSource | None = None,
 ) -> PluginPublication:
+    return await build_skill_publication(
+        partial(plugin_archive_url, request), archive, version, origin, created_by, metadata, import_source
+    )
+
+
+async def build_skill_publication(
+    archive_url: Callable[[str, str], str],
+    archive: SkillArchive,
+    version: str | None,
+    origin: str | None,
+    created_by: str | None,
+    metadata: SkillHubUpload | None = None,
+    import_source: SkillImportSource | None = None,
+) -> PluginPublication:
     name: Final = metadata.name if metadata is not None else archive.declared_name
     if name is None:
         raise HTTPException(422, "SKILL.md must declare a skill name")
@@ -897,7 +977,7 @@ async def prepare_skill_publication(
     digest: Final = hashlib.sha256(plugin).hexdigest()
     source: Final = {
         "source": "archive",
-        "url": plugin_archive_url(request, name, digest),
+        "url": archive_url(name, digest),
         "sha256": digest,
     }
     description: Final = (
@@ -946,7 +1026,7 @@ def _version_response(request: Request, name: str, version: PluginVersion) -> Sk
         id=version.id,
         version=version.version,
         description=version.description,
-        manifest=version.manifest,
+        manifest={key: value for key, value in version.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
         published_at=version.published_at,
         published_by=version.published_by,
         content_kind="stored_archive" if version.archive_available else "source_reference",
@@ -1063,12 +1143,15 @@ async def restore_skill_version(
         raise HTTPException(409, "This version has no verified retained archive to restore")
     digest: Final = hashlib.sha256(content).hexdigest()
     review: Final = read_plugin_review(version.manifest)
+    current_manifest: Final = MANIFEST_FIELDS.validate_json(metadata.manifest_json or "{}")
+    replaced_digest: Final = current_manifest.get(RESTORED_OVER_DIGEST_KEY) or published_skill_digest(current_manifest)
     publication: Final = PluginPublication(
         name=name,
         version=body.version,
         description=version.description,
         manifest={
-            **version.manifest,
+            **{key: value for key, value in version.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
+            **({RESTORED_OVER_DIGEST_KEY: replaced_digest} if replaced_digest is not None else {}),
             "source": {
                 "source": "archive",
                 "url": plugin_archive_url(request, name, digest),

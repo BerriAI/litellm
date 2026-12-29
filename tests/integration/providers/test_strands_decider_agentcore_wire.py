@@ -237,7 +237,7 @@ def _deployment(name: str, **litellm_params: JsonValue) -> dict[str, JsonValue]:
     return {
         "model_name": name,
         "litellm_params": {"model": _MODEL, **litellm_params},
-        "model_info": {"id": name, "mode": "evaluation"},
+        "model_info": {"id": name, "mode": "decisions"},
     }
 
 
@@ -545,7 +545,7 @@ def test_health_and_test_connection_probe_the_runtime_signed(agentcore: Gateway,
         "/health/test_connection",
         {
             "litellm_params": {"model": _MODEL, "api_base": _arn("audit_test_connection"), **_SIGNING},
-            "mode": "evaluation",
+            "mode": "decisions",
         },
     )
     assert connection.status_code == 200, connection.text

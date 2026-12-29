@@ -35,6 +35,30 @@ describe("TopAgents row navigation", () => {
     expect(onOpenAgent).toHaveBeenCalledWith(expect.objectContaining({ id: "claude-desktop", tags: [desktopTag] }));
   });
 
+  it("shows the Moyai logo and filters on its User-Agent without counting the attribution tag twice", async () => {
+    const user = userEvent.setup();
+    const onOpenAgent = vi.fn();
+    const tag = "User-Agent: Moyai";
+    render(
+      <TopAgents
+        rows={[row(tag, 100), row("moyai", 100)]}
+        daily={[]}
+        loading={false}
+        totalTokens={100}
+        onOpenAgent={onOpenAgent}
+      />,
+    );
+
+    const moyai = screen.getByRole("button", { name: "View Moyai usage" });
+    expect(within(moyai).getByRole("img", { name: "Moyai logo" })).toHaveAttribute(
+      "src",
+      expect.stringContaining("moyai-favicon"),
+    );
+    expect(within(moyai).getByText("100 tokens")).toBeInTheDocument();
+    await user.click(moyai);
+    expect(onOpenAgent).toHaveBeenCalledWith(expect.objectContaining({ tags: [tag] }));
+  });
+
   it("should open a focused agent row with the keyboard", async () => {
     const user = userEvent.setup();
     const onOpenAgent = vi.fn();

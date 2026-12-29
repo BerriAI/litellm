@@ -61,7 +61,7 @@ def test_transform_image_generation_response_appends_to_images_already_on_the_re
         {"images": "https://fal.media/a.png"},
         {"images": {"url": "https://fal.media/a.png"}},
         {"images": 429},
-        {"image": {"url": "https://fal.media/a.png"}},
+        {"image": "https://fal.media/a.png"},
     ],
 )
 def test_transform_image_generation_response_without_an_image_list_is_empty(payload: dict[str, object]):
@@ -78,6 +78,28 @@ def test_transform_image_generation_response_rejects_non_object_bodies_without_e
     assert [(error["type"], error["loc"]) for error in exc_info.value.errors()] == [("dict_type", ())]
     assert "input_value" not in str(exc_info.value)
     assert "fal.media" not in str(exc_info.value)
+
+
+def test_transform_image_generation_response_maps_a_single_image_object():
+    response = _transform(
+        {
+            "image": {
+                "url": "https://fal.media/files/panorama.jpg",
+                "content_type": "image/jpeg",
+                "width": 4096,
+                "height": 2048,
+            },
+            "seed": 7,
+        }
+    )
+
+    assert [(image.url, image.b64_json, image.provider_specific_fields) for image in response.data] == [
+        (
+            "https://fal.media/files/panorama.jpg",
+            None,
+            {"width": 4096, "height": 2048, "content_type": "image/jpeg"},
+        )
+    ]
 
 
 def test_transform_image_generation_response_reports_a_body_that_is_not_json_as_a_provider_error():

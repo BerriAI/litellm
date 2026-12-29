@@ -64,22 +64,38 @@ async fn pages_features_and_extra_options_map_to_the_analyze_call() {
     );
 }
 
+fn pages_error(param: &str, fault: PagesFault) -> Error {
+    Error::Pages {
+        param: param.into(),
+        fault,
+    }
+}
+
 #[rstest]
-#[case::boolean_page(json!({"pages": [true]}), Error::Pages(PagesFault::Mixed))]
-#[case::mixed_pages(json!({"pages": [1, "2"]}), Error::Pages(PagesFault::Mixed))]
-#[case::negative_page(json!({"pages": [-1]}), Error::Pages(PagesFault::Negative))]
-#[case::injected_pages(json!({"pages": "1&&features=bad"}), Error::Pages(PagesFault::Range))]
-#[case::injected_features(json!({"features": "languages&pages=1"}), Error::Features)]
+#[case::boolean_page(json!({"pages": [true]}), pages_error("pages", PagesFault::Mixed))]
+#[case::mixed_pages(json!({"pages": [1, "2"]}), pages_error("pages", PagesFault::Mixed))]
+#[case::negative_page(json!({"pages": [-1]}), pages_error("pages", PagesFault::Negative))]
+#[case::injected_pages(json!({"pages": "1&&features=bad"}), pages_error("pages", PagesFault::Range))]
+#[case::injected_features(json!({"features": "languages&pages=1"}), Error::Features { param: "features".into() })]
 #[case::bad_req_format(json!({"req_format": "azure"}), Error::RequestFormat)]
-#[case::bad_format(json!({"outputContentFormat": "html"}), Error::OutputContentFormat)]
-#[case::extra_body_bad_format(json!({"extra_body": {"outputContentFormat": "html"}}), Error::OutputContentFormat)]
-#[case::extra_body_negative_page(json!({"extra_body": {"pages": [-1]}}), Error::Pages(PagesFault::Negative))]
-#[case::extra_body_zero_page(json!({"extra_body": {"pages": [0]}}), Error::Pages(PagesFault::BelowFirstPage))]
-#[case::extra_body_bad_features(json!({"extra_body": {"features": 5}}), Error::Features)]
-#[case::bad_top_level_pages_under_extra_body_pages(json!({"pages": "abc", "extra_body": {"pages": "2"}}), Error::Pages(PagesFault::Range))]
+#[case::bad_format(json!({"outputContentFormat": "html"}), Error::OutputContentFormat { param: "outputContentFormat".into() })]
+#[case::extra_body_bad_format(
+    json!({"extra_body": {"outputContentFormat": "html"}}),
+    Error::OutputContentFormat { param: "extra_body.outputContentFormat".into() }
+)]
+#[case::extra_body_negative_page(json!({"extra_body": {"pages": [-1]}}), pages_error("extra_body.pages", PagesFault::Negative))]
+#[case::extra_body_zero_page(json!({"extra_body": {"pages": [0]}}), pages_error("extra_body.pages", PagesFault::BelowFirstPage))]
+#[case::extra_body_bad_features(json!({"extra_body": {"features": 5}}), Error::Features { param: "extra_body.features".into() })]
+#[case::bad_top_level_pages_under_extra_body_pages(
+    json!({"pages": "abc", "extra_body": {"pages": "2"}}),
+    pages_error("pages", PagesFault::Range)
+)]
 #[case::extra_body_bad_query_fields(
     json!({"extra_body": {"queryFields": 5}}),
-    Error::RequestField { path: "extra_body.queryFields".into(), cause: None }
+    Error::UnsupportedParam {
+        param: "extra_body.queryFields".into(),
+        reason: "expected a list of non-empty field names",
+    }
 )]
 #[tokio::test]
 async fn invalid_pages_features_and_format_are_rejected_before_sending(
@@ -109,6 +125,43 @@ async fn invalid_pages_features_and_format_are_rejected_before_sending(
     );
     assert_eq!(error.http_status_code(), Some(400));
     assert_eq!(error.to_string(), expected.to_string());
+}
+
+#[rstest]
+#[case::negative_page(
+    json!({"pages": [-1], "features": ["languages"], "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::injected_pages(
+    json!({"pages": "1&&features=bad", "features": "languages", "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::numeric_features(json!({"pages": [0], "features": [1], "drop_params": true}), [Some("1"), None])]
+#[case::injected_features(
+    json!({"pages": [0], "features": "languages&pages=9", "drop_params": true}),
+    [Some("1"), None]
+)]
+#[tokio::test]
+async fn drop_params_sends_the_call_without_only_the_invalid_pages_or_features(
+    #[case] options: Value,
+    #[case] expected: [Option<&str>; 2],
+) {
+    let upstream = upstream([json_response(json!({
+        "status": "succeeded",
+        "analyzeResult": {"pages": [{"pageNumber": 1, "lines": [{"content": "hello"}]}]}
+    }))])
+    .await;
+
+    perform(read_request(&upstream.uri(), options))
+        .await
+        .unwrap();
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(
+        ["pages", "features"].map(|name| sent.query(name)),
+        expected.map(|value| value.map(String::from))
+    );
+    assert_eq!(sent.query("drop_params"), None);
 }
 
 #[rstest]

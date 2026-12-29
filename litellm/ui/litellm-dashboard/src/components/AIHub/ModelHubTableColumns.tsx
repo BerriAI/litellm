@@ -16,7 +16,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
 import i18n from "@/i18n/i18n";
-import { displayMode } from "@/lib/decisionModels";
 import { copyToClipboard } from "@/utils/dataUtils";
 
 import { ModelCustomTags, type ModelCustomMetadataValue } from "./ModelCustomMetadata";
@@ -178,7 +177,7 @@ export const getModelHubTableColumns = ({
     },
     {
       id: "mode",
-      accessorFn: (row) => (row.mode ? displayMode(row.mode) : ""),
+      accessorFn: (row) => row.mode ?? "",
       meta: { title: i18n.t("aiHub.modelHubColumns.mode"), className: "hidden lg:table-cell" },
       header: ({ column }) => <DataTableSortHeader column={column} title={i18n.t("aiHub.modelHubColumns.mode")} />,
       size: 110,
@@ -187,7 +186,7 @@ export const getModelHubTableColumns = ({
       cell: ({ row }) =>
         row.original.mode ? (
           <span className="font-mono text-xs text-muted-foreground">
-            {showProviderLogos ? formatModelModeLabel(row.original.mode) : displayMode(row.original.mode)}
+            {showProviderLogos ? formatModelModeLabel(row.original.mode) : row.original.mode}
           </span>
         ) : (
           <span className="text-xs text-muted-foreground">-</span>

@@ -1,5 +1,6 @@
 """Provider / exporter factory + the Baggage span processor."""
 
+import json
 import queue
 import threading
 import time
@@ -79,6 +80,7 @@ from litellm.integrations.otel.plumbing.context import (
     claimed_server_span,
     ending_datastore_for,
     ending_span_masked_observations,
+    exporting_request_destinations,
     request_destinations,
     request_metadata,
     request_traces_excluded,
@@ -88,6 +90,7 @@ from litellm.integrations.otel.plumbing.context import (
 from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
@@ -484,13 +487,36 @@ def _is_message_content(key: str) -> bool:
     return key in _MESSAGE_CONTENT_KEYS or key.startswith(_INDEXED_MESSAGE_PREFIXES)
 
 
+def _redacted_provider_error_attribute(value: AttributeValue) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed: Final[object] = json.loads(value)
+    except ValueError:
+        return None
+    redacted: Final = redact_prompt_fields_from_provider_error(parsed)
+    if not isinstance(redacted, Mapping):
+        return None
+    return json.dumps(redacted, default=str)
+
+
 def without_message_content(span: ReadableSpan) -> ReadableSpan:
     """``span`` without its prompt and response content, everything else left as it was."""
     attributes: Final = span.attributes or _NO_ATTRIBUTES
-    if not any(_is_message_content(key) for key in attributes):
+    has_content: Final = any(_is_message_content(key) for key in attributes)
+    has_provider_fields: Final = LiteLLMError.PROVIDER_SPECIFIC_FIELDS in attributes
+    if not has_content and not has_provider_fields:
         return span
-    kept: Final = MappingProxyType({key: value for key, value in attributes.items() if not _is_message_content(key)})
-    return _CountedSpanView(span, kept)
+    kept: Final[dict[str, AttributeValue]] = {  # mutable-ok: built once then wrapped in MappingProxyType
+        key: value
+        for key, value in attributes.items()
+        if not _is_message_content(key) and key != LiteLLMError.PROVIDER_SPECIFIC_FIELDS
+    }
+    if has_provider_fields:
+        redacted_fields: Final = _redacted_provider_error_attribute(attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS])
+        if redacted_fields is not None:
+            kept[LiteLLMError.PROVIDER_SPECIFIC_FIELDS] = redacted_fields
+    return _CountedSpanView(span, MappingProxyType(kept))
 
 
 class _CountedSpanView(_SpanView):
@@ -872,6 +898,14 @@ def _keeps_tree(destination: "OtelDestination", failed: bool, trace_id: int) -> 
     return int.from_bytes(digest[:8], "big") < round(rate * 2**64)
 
 
+def _drops_any_outcome(destination: "OtelDestination", trace_id: int) -> bool:
+    """Whether the destination's rates drop a tree of ``trace_id`` both when it succeeds
+    and when a span of it fails, so the verdict is known before the request has run."""
+    if destination.success_sampling_rate is None or destination.error_sampling_rate is None:
+        return False
+    return not (_keeps_tree(destination, False, trace_id) or _keeps_tree(destination, True, trace_id))
+
+
 def _in_scope(span: ReadableSpan, scope: "OtelSpanScope") -> bool:
     return scope == "full" or is_llm_call_span(span)
 
@@ -1075,7 +1109,7 @@ class TenantFanOutSpanProcessor(SpanProcessor):
                     self._span_limits,
                 ),
             )
-            for destination in request_destinations()
+            for destination in exporting_request_destinations(span.context.trace_id if span.context is not None else 0)
             if not (
                 self._operator_already_writes(span, destination, suppressed)
                 or not _in_scope(span, destination.span_scope)
@@ -1304,6 +1338,25 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         override at all.
         """
         return tuple(destination for destination in destinations if self._buildable(destination))
+
+    def sampled_out(self, destinations: Iterable["OtelDestination"], trace_id: int) -> tuple["OtelDestination", ...]:
+        """The subset of ``destinations`` whose rates drop the trace ``trace_id`` whatever
+        its outcome, so the request can skip the span and content work done for them.
+
+        A destination naming an account the operator's exporter writes to is left out:
+        that exporter's copy follows the destination's content mode and is not sampled.
+        """
+        return tuple(
+            destination
+            for destination in destinations
+            if _drops_any_outcome(destination, trace_id) and not self._names_operator_sink(destination)
+        )
+
+    def _names_operator_sink(self, destination: "OtelDestination") -> bool:
+        sink: Final = _sink_key(destination.endpoint, destination.headers)
+        return sink is not None and (
+            sink in self._operator_sinks or any(sink in sinks for sinks in self._operator_datastore_sinks.values())
+        )
 
     def _buildable(self, destination: "OtelDestination") -> bool:
         """Whether a processor for ``destination`` exists or can be built right now."""
@@ -2095,7 +2148,12 @@ def deliverable_destinations(
     fan-out attached, or with an exporter that will not build, the request keeps
     exactly the routing it would have had without any override.
     """
-    fan_out: Final = next(
+    fan_out: Final = _attached_fan_out(provider)
+    return fan_out.deliverable(destinations) if fan_out is not None else ()
+
+
+def _attached_fan_out(provider: trace.TracerProvider | None) -> TenantFanOutSpanProcessor | None:
+    return next(
         (
             processor
             for processor in _attached_processors(provider if provider is not None else trace.get_tracer_provider())
@@ -2103,7 +2161,20 @@ def deliverable_destinations(
         ),
         None,
     )
-    return fan_out.deliverable(destinations) if fan_out is not None else ()
+
+
+def sampled_out_destinations(
+    destinations: Iterable["OtelDestination"],
+    provider: trace.TracerProvider | None = None,
+) -> tuple[int, tuple["OtelDestination", ...]]:
+    """The trace of the span in scope, and the ``destinations`` whose sampling rates
+    already drop that trace: decided as the request arrives instead of once its last
+    span has ended, on the same hash of the trace id, so every process agrees."""
+    trace_id: Final = trace.get_current_span().get_span_context().trace_id
+    fan_out: Final = _attached_fan_out(provider)
+    if not trace_id or fan_out is None:
+        return (0, ())
+    return (trace_id, fan_out.sampled_out(destinations, trace_id))
 
 
 def operator_sink_scopes(*configs: OpenTelemetryV2Config) -> 'Mapping[_SinkKey, "OtelSpanScope"]':

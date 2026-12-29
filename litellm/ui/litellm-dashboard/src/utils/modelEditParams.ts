@@ -1,3 +1,4 @@
+import { isFormPricingParam } from "@/components/model-edit/customPricing";
 import { isMaskedSecret } from "./maskedSecretUtils";
 
 const FORM_PARAMS = new Set([
@@ -11,11 +12,6 @@ const FORM_PARAMS = new Set([
   "stream_timeout",
   "keepalive_timeout",
   "model",
-  "input_cost_per_token",
-  "output_cost_per_token",
-  "cache_read_input_token_cost",
-  "cache_creation_input_token_cost",
-  "cache_creation_input_token_cost_above_1hr",
   "litellm_credential_name",
   "cache_control_injection_points",
   "vector_store_ids",
@@ -24,7 +20,11 @@ const FORM_PARAMS = new Set([
 ]);
 
 export const editableModelExtraParams = (params: Record<string, unknown>): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(params).filter(([key, value]) => !FORM_PARAMS.has(key) && !isMaskedSecret(value)));
+  Object.fromEntries(
+    Object.entries(params).filter(
+      ([key, value]) => !FORM_PARAMS.has(key) && !isFormPricingParam(key) && !isMaskedSecret(value),
+    ),
+  );
 
 export const parseModelExtraParams = (value: string | undefined): Record<string, unknown> | null => {
   try {

@@ -70,8 +70,12 @@ fn raised_refusal(raised: &PublicDenial) -> Refusal {
             ..
         } => (*status, message.clone(), (*error_type).into()),
         PublicDenial::Http { status, detail }
-        | PublicDenial::InvalidVirtualKey { status, detail }
-        | PublicDenial::ModelAccess { status, detail, .. } => (*status, detail.clone(), AUTH_ERROR),
+        | PublicDenial::InvalidVirtualKey { status, detail } => {
+            (*status, detail.clone(), AUTH_ERROR)
+        }
+        PublicDenial::ModelAccess {
+            detail, error_type, ..
+        } => (404, detail.clone(), (*error_type).into()),
         PublicDenial::Plain { message }
         | PublicDenial::NoMatchingJwtPublicKey { message }
         | PublicDenial::IdJagNotBearer { message } => {
@@ -112,7 +116,7 @@ fn team_not_found(team_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use litellm_gateway_auth_core::KeyHash;
+    use litellm_gateway_auth_core::{ErrorType, KeyHash};
     use rstest::rstest;
 
     use super::*;
@@ -129,6 +133,15 @@ mod tests {
     #[case::a_jwt_no_public_key_matches(
         PublicDenial::NoMatchingJwtPublicKey { message: "no key".to_owned() },
         r#"{"type":"error","error":{"type":"authentication_error","message":"Authentication Error, no key","litellm_error_type":"auth_error"}}"#
+    )]
+    #[case::a_jwt_team_that_may_not_call_the_model(
+        PublicDenial::ModelAccess {
+            status: 403,
+            detail: "No team has access to the requested model: opus.".to_owned(),
+            internal_message: "No team has access to the requested model: opus.".to_owned(),
+            error_type: ErrorType::TeamModelAccessDenied,
+        },
+        r#"{"type":"error","error":{"type":"not_found_error","message":"No team has access to the requested model: opus.","litellm_error_type":"team_model_access_denied"}}"#
     )]
     fn a_denial_the_core_decided_is_answered_as_the_proxys_handler_renders_it(
         #[case] raised: PublicDenial,

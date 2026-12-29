@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    ManagementEndpointLoggingPayload,
     Member,
     UserAPIKeyAuth,
 )
@@ -205,6 +206,44 @@ async def test_management_otel_span_drops_keys_nested_in_a_bulk_generate_respons
         "failed_members": [],
         "members_remaining": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_management_otel_span_drops_accounts_from_servers_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_MCPServerTable
+    from litellm.proxy.management_helpers import utils as mgmt_utils
+
+    captured: Final[list[dict[str, object] | None]] = []
+
+    class _FakeOtelLogger:
+        async def async_management_endpoint_success_hook(
+            self, logging_payload: ManagementEndpointLoggingPayload, parent_otel_span: object
+        ) -> None:
+            captured.append(logging_payload.response)
+
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
+    monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
+
+    server: Final = LiteLLM_MCPServerTable(server_id="srv-1", transport="http")
+    named: Final = {"auth_profiles": "mine"}
+    moment: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for result in ({"metadata": named, "items": [server], **named}, server):
+        await mgmt_utils._emit_management_endpoint_otel_span(
+            func=lambda: None,
+            kwargs={},
+            parent_otel_span=object(),
+            start_time=moment,
+            end_time=moment,
+            result=result,
+        )
+
+    own, of_server = captured
+    assert own is not None and of_server is not None
+    assert own["metadata"] == named
+    assert {name: own[name] for name in named} == named
+    assert "server_id" in of_server and not named.keys() & of_server.keys()
+    assert own["items"] == [of_server]
 
 
 @pytest.mark.asyncio
@@ -1808,3 +1847,38 @@ async def test_add_new_member_gives_a_new_user_the_default_budget_windows(new_me
         in (resets_before_call[window["budget_duration"]], resets_after_call[window["budget_duration"]])
         for window in windows
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_max_budget",
+    [{"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}, None],
+    ids=["model-keyed-dict", "none"],
+)
+async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
+    model_max_budget: Mapping[str, object] | None,
+) -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy.management_helpers.utils import _clone_team_default_budget_for_member
+
+    budget_table: Final = MagicMock()
+    budget_table.find_unique = AsyncMock(
+        return_value=LiteLLM_BudgetTable(budget_id="default", max_budget=5.0, model_max_budget=model_max_budget)
+    )
+    budget_table.create = AsyncMock(return_value=SimpleNamespace(budget_id="clone"))
+
+    budget_id: Final = await _clone_team_default_budget_for_member(
+        prisma_client=MagicMock(),
+        default_team_budget_id="default",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        litellm_proxy_admin_name="admin",
+        tx=SimpleNamespace(litellm_budgettable=budget_table),
+    )
+
+    assert budget_id == "clone"
+    written: Final = budget_table.create.await_args.kwargs["data"]
+    if model_max_budget is None:
+        assert "model_max_budget" not in written
+    else:
+        assert written["model_max_budget"] == json.dumps(model_max_budget)
+    assert written["max_budget"] == 5.0
