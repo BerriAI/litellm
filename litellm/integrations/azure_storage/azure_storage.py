@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import cache
 from itertools import chain, count
+from types import MethodType
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
@@ -577,13 +578,18 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._files_being_written.discard(file_path)
 
     def _uploads_with_the_stock_methods(self) -> bool:
-        kind: Final = type(self)
-        return (
-            kind.async_upload_payload_to_azure_blob_storage
-            is AzureBlobStorageLogger.async_upload_payload_to_azure_blob_storage
-            and kind.upload_to_azure_data_lake_with_azure_account_key
-            is AzureBlobStorageLogger.upload_to_azure_data_lake_with_azure_account_key
+        stock: Final = AzureBlobStorageLogger
+        uploads: Final = (
+            (self.async_upload_payload_to_azure_blob_storage, stock.async_upload_payload_to_azure_blob_storage),
+            (
+                self.upload_to_azure_data_lake_with_azure_account_key,
+                stock.upload_to_azure_data_lake_with_azure_account_key,
+            ),
+            (self._upload_bytes_with_account_key, stock._upload_bytes_with_account_key),
+            (self._create_file, stock._create_file),
+            (self._flush_data, stock._flush_data),
         )
+        return all(isinstance(mine, MethodType) and mine.__func__ is theirs for mine, theirs in uploads)
 
     def _forget_older_logs_of(self, newer: AzureStorageLogQueueItem) -> None:
         file_path: Final = self._file_path_of(newer)

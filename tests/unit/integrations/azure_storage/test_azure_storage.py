@@ -1336,6 +1336,41 @@ async def test_subclass_with_its_own_account_key_upload_drops_a_failed_log_as_be
     assert logger._held == []
 
 
+class _LoggerWithItsOwnAccountKeyWrite(AzureBlobStorageLogger):
+    async def _upload_bytes_with_account_key(self, file_path: str, content: bytes) -> None:
+        await super()._upload_bytes_with_account_key(file_path=file_path, content=content)
+
+
+def _logger_whose_upload_method_was_replaced_on_the_instance() -> AzureBlobStorageLogger:
+    logger: Final = AzureBlobStorageLogger()
+    stock: Final = logger.upload_to_azure_data_lake_with_azure_account_key
+
+    async def upload(
+        payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        await stock(payload, file_name, cold_storage_path)
+
+    vars(logger)["upload_to_azure_data_lake_with_azure_account_key"] = upload
+    return logger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+@pytest.mark.parametrize(
+    "make_logger", [_LoggerWithItsOwnAccountKeyWrite, _logger_whose_upload_method_was_replaced_on_the_instance]
+)
+async def test_logger_with_any_upload_step_of_its_own_drops_a_failed_log_as_before_and_uploads_the_rest(
+    data_lake, make_logger
+):
+    logger: Final = make_logger()
+    data_lake.busy_once.append("chatcmpl-2.json")
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+    assert logger._held == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
 async def test_log_queued_while_entra_signs_in_is_uploaded_once_by_the_flush_after(data_lake, monkeypatch):
