@@ -3,6 +3,7 @@ from typing import Final
 import pytest
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 
 
@@ -173,7 +174,7 @@ def test_custom_guardrail_with_mode_tag_value_list(monkeypatch):
         is True
     )
 
-    # Tag matches → logging_only should NOT fire (not in tag's list)
+    # Tag matches, its list has no logging_only, so the default still fires for logging_only
     assert (
         cg.should_run_guardrail(
             data={
@@ -182,7 +183,7 @@ def test_custom_guardrail_with_mode_tag_value_list(monkeypatch):
             },
             event_type=GuardrailEventHooks.logging_only,
         )
-        is False
+        is True
     )
 
     # No tag match → default fires for logging_only
@@ -250,7 +251,7 @@ def test_custom_guardrail_with_mode(monkeypatch):
             },
             event_type=GuardrailEventHooks.logging_only,
         )
-        is False
+        is True
     )
 
 
@@ -369,3 +370,242 @@ def test_server_listed_panw_tag_mode_follows_the_request_tags_on_mapped_mcp_even
     data: Final = {MCP_SERVER_GUARDRAILS_KEY: ["panw"], "metadata": {"tags": [tag]}}
 
     assert handler.should_run_guardrail(data, GuardrailEventHooks.pre_mcp_call) is runs
+
+
+def _logging_payload(**litellm_params: object) -> dict[str, object]:
+    return {"litellm_params": get_litellm_params(**litellm_params)}
+
+
+@pytest.mark.parametrize(
+    ("mode", "litellm_params", "runs"),
+    [
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}), {"metadata": {"tags": ["test_tag"]}}, True, id="tag_in_metadata"
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            {"litellm_metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_in_litellm_metadata",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            {"metadata": {"user_id": "caller"}, "litellm_metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_in_litellm_metadata_beside_caller_metadata",
+        ),
+        pytest.param(
+            Mode(tags={"User-Agent: test-agent": "logging_only"}),
+            {"proxy_server_request": {"headers": {"user-agent": "test-agent/1.0"}}},
+            True,
+            id="user_agent_tag",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}), {"metadata": {"tags": ["other_tag"]}}, False, id="other_tag"
+        ),
+        pytest.param(Mode(tags={"test_tag": "logging_only"}), {}, False, id="untagged_without_default"),
+        pytest.param(Mode(tags={"test_tag": "pre_call"}, default="logging_only"), {}, True, id="untagged_with_default"),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_pre_call_keeps_the_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "post_call"]}, default=["logging_only"]),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_without_logging_only_keeps_the_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}),
+            {"metadata": {"tags": ["test_tag"]}},
+            False,
+            id="tag_mapped_to_pre_call_without_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}, default="logging_only"),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}, default="pre_call"),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only_beside_a_pre_call_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only_without_default",
+        ),
+    ],
+)
+def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
+    monkeypatch: pytest.MonkeyPatch, mode: Mode, litellm_params: dict[str, object], runs: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[
+            GuardrailEventHooks.pre_call,
+            GuardrailEventHooks.post_call,
+            GuardrailEventHooks.logging_only,
+        ],
+        event_hook=mode,
+        default_on=True,
+    )
+    logged: Final = _logging_payload(**litellm_params)
+
+    assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
+
+
+@pytest.mark.parametrize(
+    ("mode", "tags", "runs"),
+    [
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"), [["x"]], True, id="list_tag_keeps_the_default"
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"),
+            [{"a": 1}],
+            True,
+            id="dict_tag_keeps_the_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}), [["test_tag"]], False, id="list_holding_a_mode_tag_selects_no_mode"
+        ),
+        pytest.param(
+            Mode(tags={"1": "logging_only", "True": "logging_only", "None": "logging_only"}),
+            [1, True, None],
+            False,
+            id="number_bool_and_null_tags_select_no_mode",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            [["x"], "test_tag"],
+            True,
+            id="string_tag_after_a_list_tag_selects_its_mode",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            ["test_tag", {"a": 1}],
+            True,
+            id="string_tag_before_a_dict_tag_selects_its_mode",
+        ),
+    ],
+)
+def test_logging_only_tag_mode_never_matches_a_logged_tag_that_is_not_a_string(
+    monkeypatch: pytest.MonkeyPatch, mode: Mode, tags: list[object], runs: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only],
+        event_hook=mode,
+        default_on=True,
+    )
+    logged: Final = _logging_payload(metadata={"tags": tags})
+
+    assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
+
+
+@pytest.mark.parametrize("sent_tags", [[], [["x"]]], ids=["no_other_tag", "beside_a_tag_that_is_not_a_string"])
+@pytest.mark.parametrize(
+    ("stamped_slot", "beside"),
+    [
+        pytest.param("metadata", {}, id="stamped_metadata"),
+        pytest.param("litellm_metadata", {}, id="stamped_litellm_metadata"),
+        pytest.param(
+            "metadata",
+            {"litellm_metadata": {"user_api_key_team_id": "team"}},
+            id="stamped_metadata_beside_unstamped_litellm_metadata",
+        ),
+        pytest.param(
+            "litellm_metadata",
+            {"metadata": {"user_id": "caller"}},
+            id="stamped_litellm_metadata_beside_caller_metadata",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("mode", "caller_tags", "runs_logging_only"),
+    [
+        pytest.param(Mode(tags={"test_tag": "logging_only"}), (), False, id="baggage_only_selects_no_mode"),
+        pytest.param(Mode(tags={"test_tag": "logging_only"}), ("test_tag",), True, id="caller_sent_selects_the_mode"),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"), (), True, id="baggage_only_keeps_the_default"
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"),
+            ("test_tag",),
+            True,
+            id="caller_sent_keeps_the_default",
+        ),
+    ],
+)
+def test_logging_only_tag_mode_ignores_logged_baggage_mapped_tags_the_caller_did_not_send(
+    monkeypatch: pytest.MonkeyPatch,
+    sent_tags: list[object],
+    stamped_slot: str,
+    beside: dict[str, object],
+    mode: Mode,
+    caller_tags: tuple[str, ...],
+    runs_logging_only: bool,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from fastapi import Request
+
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only],
+        event_hook=mode,
+        default_on=True,
+    )
+    request: Final = cast(Request, SimpleNamespace(state=SimpleNamespace(litellm_baggage_mapped_tags=("test_tag",))))
+    data: Final = {
+        "messages": [{"role": "user", "content": "test"}],
+        stamped_slot: {"tags": [*sent_tags], "caller_tags": caller_tags},
+    }
+    LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, data)
+    logged: Final = _logging_payload(**{**beside, stamped_slot: data[stamped_slot]})
+
+    assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs_logging_only
+
+
+@pytest.mark.parametrize(("tags", "runs"), [(["test_tag"], True), ([], False)], ids=["tagged", "untagged"])
+def test_logging_only_tag_mode_follows_the_logged_tags_when_default_on_is_false(
+    monkeypatch: pytest.MonkeyPatch, tags: list[str], runs: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.logging_only],
+        event_hook=Mode(tags={"test_tag": "logging_only"}),
+        default_on=False,
+    )
+    logged: Final = _logging_payload(metadata={"tags": tags})
+
+    assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
+
+
+def test_request_path_tag_mode_reads_the_request_tags_when_the_request_carries_litellm_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.pre_call],
+        event_hook=Mode(tags={"test_tag": "pre_call"}),
+        default_on=True,
+    )
+    data: Final = {"metadata": {"tags": ["test_tag"]}, **_logging_payload()}
+
+    assert cg.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is True
