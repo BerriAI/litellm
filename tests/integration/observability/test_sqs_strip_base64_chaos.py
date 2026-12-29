@@ -1,6 +1,6 @@
 """An SQS outage during a concurrent burst with `sqs_strip_base64_files` on: every request is answered,
-SQS is offered each one once and stripped, a second callback keeps every image, and delivery resumes
-once the queue is back."""
+every send to SQS is stripped, a second callback keeps every image, and once the queue is back it takes
+each request once, the ones it refused included."""
 
 import json
 import uuid
@@ -49,6 +49,10 @@ def _offers(rig: Rig, markers: tuple[str, ...]) -> list[int]:
     return [len(rig.queue_messages(marker)) for marker in markers]
 
 
+def _accepted(rig: Rig, markers: tuple[str, ...]) -> list[int]:
+    return [len(rig.accepted_messages(marker)) for marker in markers]
+
+
 def _relays(rig: Rig, markers: tuple[str, ...]) -> list[int]:
     return [len(rig.handed(marker)) for marker in markers]
 
@@ -64,20 +68,22 @@ def test_sqs_outage_burst_keeps_every_image_for_the_other_callback(rig: Rig) -> 
     rig.outage.down.set()
     try:
         refused: Final = _burst(rig, "outage")
-        eventually(lambda: _offers(rig, refused), lambda counts: counts == [1] * len(refused), seconds=120)
+        eventually(lambda: _offers(rig, refused), lambda counts: min(counts) >= 1, seconds=120)
         eventually(lambda: _relays(rig, refused), lambda counts: counts == [1] * len(refused), seconds=120)
+        assert _accepted(rig, refused) == [0] * len(refused)
     finally:
         rig.outage.down.clear()
 
     delivered: Final = _burst(rig, "recovered")
-    eventually(lambda: _offers(rig, delivered), lambda counts: counts == [1] * len(delivered), seconds=120)
+    every: Final = refused + delivered
+    eventually(lambda: _accepted(rig, every), lambda counts: counts == [1] * len(every), seconds=120)
     eventually(lambda: _relays(rig, delivered), lambda counts: counts == [1] * len(delivered), seconds=120)
 
-    every: Final = refused + delivered
     assert [attachments(rig.queue_messages(marker)) for marker in every] == [0] * len(every)
     assert [attachments(rig.handed(marker)[0]["current"]) for marker in every] == [1] * len(every)
-    assert _offers(rig, refused) == [1] * len(refused)
 
     settled: Final = len(rig.relays())
     held: Final = eventually(lambda: _held_since(rig, settled, every), bool, seconds=120)
     assert [attachments(payload) for payload in held] == [1] * len(held)
+    assert _accepted(rig, every) == [1] * len(every)
+    assert _relays(rig, every) == [1] * len(every)
