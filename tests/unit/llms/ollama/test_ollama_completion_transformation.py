@@ -1092,6 +1092,165 @@ def test_ollama_drop_params_keeps_a_hosted_mcp_tool_out_of_the_prompt(
     assert prompt_names_weather or prompt == "### User:\nweather in Paris?\n\n"
 
 
+_USER_TURN: Final = {"role": "user", "content": "weather in Paris and Rome?"}
+_CALL_TURN: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+    ],
+}
+_RESULT_TURN: Final = {"role": "tool", "tool_call_id": "call_1", "content": "22.50 degrees"}
+_NAMED_CHOICE: Final = {"type": "function", "function": {"name": "get_weather"}}
+
+
+@pytest.mark.parametrize(
+    ("messages", "tool_choice", "expected_format"),
+    [
+        ([_USER_TURN], None, "json"),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN], None, None),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN], "auto", None),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN], "none", None),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN], "required", "json"),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN], _NAMED_CHOICE, "json"),
+        ([_USER_TURN, _CALL_TURN, _RESULT_TURN, {"role": "user", "content": "be brief"}], None, None),
+        (
+            [
+                _USER_TURN,
+                _CALL_TURN,
+                _RESULT_TURN,
+                {"role": "assistant", "content": "It is 22.50 degrees."},
+                {"role": "user", "content": "thanks"},
+            ],
+            None,
+            None,
+        ),
+    ],
+    ids=[
+        "no_result_yet",
+        "result",
+        "result_auto",
+        "result_none",
+        "result_required",
+        "result_named_function",
+        "result_then_user_text",
+        "later_user_turn",
+    ],
+)
+def test_ollama_stops_forcing_json_once_the_model_has_a_tool_result_to_answer_from(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[dict[str, object]],
+    tool_choice: object,
+    expected_format: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    litellm.completion(
+        model="ollama/llama3.2",
+        messages=messages,
+        tools=[_WEATHER_TOOL],
+        tool_choice=tool_choice,
+        temperature=0.2,
+        api_base="http://ollama.test:11434",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body.get("format") == expected_format
+    assert body["options"] == {"temperature": 0.2}
+    assert "get_weather" in body["prompt"]
+
+
+def test_ollama_stops_forcing_json_after_a_legacy_function_result(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    route: Final = _ollama_generate_route(respx_mock)
+
+    litellm.completion(
+        model="ollama/llama3.2",
+        messages=[_USER_TURN, {"role": "function", "name": "get_weather", "content": "22.50 degrees"}],
+        functions=[_WEATHER_TOOL["function"]],
+        api_base="http://ollama.test:11434",
+    )
+
+    assert "format" not in json.loads(route.calls.last.request.content)
+
+
+def _reply_to_tool_result(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reply: str, **params: object
+) -> ModelResponse:
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        json={"model": "llama3.2", "response": reply, "done": True, "prompt_eval_count": 5, "eval_count": 3}
+    )
+    return litellm.completion(
+        model="ollama/llama3.2",
+        messages=[_USER_TURN, _CALL_TURN, _RESULT_TURN],
+        api_base="http://ollama.test:11434",
+        **params,
+    )
+
+
+@pytest.mark.parametrize(
+    ("reply", "reasoning"),
+    [
+        ('{"name": "get_weather", "arguments": {"city": "Rome"}}', None),
+        ('```json\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n```', None),
+        ('<think>Rome is left</think>{"name": "get_weather", "arguments": {"city": "Rome"}}', "Rome is left"),
+    ],
+    ids=["bare", "fenced", "after_inline_thinking"],
+)
+def test_ollama_second_call_after_a_tool_result_comes_back_as_a_tool_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reply: str, reasoning: str | None
+) -> None:
+    choice: Final = _reply_to_tool_result(respx_mock, monkeypatch, reply, tools=[_WEATHER_TOOL]).choices[0]
+
+    (tool_call,) = choice.message.tool_calls
+    assert (tool_call.function.name, json.loads(tool_call.function.arguments)) == ("get_weather", {"city": "Rome"})
+    assert tool_call.id
+    assert choice.finish_reason == "tool_calls"
+    assert choice.message.content is None
+    assert getattr(choice.message, "reasoning_content", None) == reasoning
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["It is 22.50 degrees in Paris.", "22.50", '{"city":"Paris"}', '{"name": "Paris"}', '["name", "arguments"]'],
+    ids=["sentence", "number", "json_object", "name_only", "json_list"],
+)
+def test_ollama_answer_to_a_tool_result_reaches_the_caller_verbatim(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    choice: Final = _reply_to_tool_result(respx_mock, monkeypatch, reply, tools=[_WEATHER_TOOL]).choices[0]
+
+    assert choice.message.content == reply
+    assert choice.message.tool_calls is None
+    assert choice.finish_reason == "stop"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {
+            "tools": [_WEATHER_TOOL],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}},
+        },
+    ],
+    ids=["no_tools_offered", "caller_asked_for_a_schema"],
+)
+def test_ollama_reply_shaped_like_a_call_stays_text_when_the_caller_did_not_ask_for_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, params: dict[str, object]
+) -> None:
+    reply: Final = '{"name": "get_weather", "arguments": {"city": "Rome"}}'
+    choice: Final = _reply_to_tool_result(respx_mock, monkeypatch, reply, **params).choices[0]
+
+    assert choice.message.content == reply
+    assert choice.message.tool_calls is None
+
+
 def _reasoning_effort_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(
         r.getMessage()

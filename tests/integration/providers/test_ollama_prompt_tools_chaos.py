@@ -208,7 +208,7 @@ def _assert_each_prompt_is_instructed_once(received: tuple[Request, ...], marker
     assert sorted(_marker_of(request) for request in generates) == sorted(markers)
     for request in generates:
         body: Final = _JSON_OBJECT.validate_json(request.body)
-        assert body["format"] == "json", sorted(body)
+        assert "format" not in body, sorted(body)
         prompt: Final = body["prompt"]
         assert isinstance(prompt, str)
         assert prompt.count(_INSTRUCTION) == 1, prompt

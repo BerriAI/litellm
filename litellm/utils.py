@@ -6440,6 +6440,15 @@ def remove_sensitive_keys_from_dict(d: Mapping[str, object]) -> dict[str, object
 
 
 _TOOL_LIST: Final = TypeAdapter(list[object])
+_TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
+
+
+def _prompted_tools_need_json_reply(messages: Sequence[AllMessageValues] | None, tool_choice: object) -> bool:
+    return (
+        tool_choice == "required"
+        or isinstance(tool_choice, Mapping)
+        or all(message.get("role") not in _TOOL_RESULT_ROLES for message in messages or ())
+    )
 
 
 def pre_process_optional_params(
@@ -6448,6 +6457,7 @@ def pre_process_optional_params(
     custom_llm_provider: str,
     model: str,
     drop_params: bool | None,
+    messages: Sequence[AllMessageValues] | None = None,
 ) -> dict[str, object]:
     """For .completion(), preprocess optional params"""
     optional_params: dict[str, object] = {}
@@ -6479,6 +6489,9 @@ def pre_process_optional_params(
     if "functions" in non_default_params or "function_call" in non_default_params or "tools" in non_default_params:
         if tools_go_into_prompt(custom_llm_provider):
             if custom_llm_provider == "ollama":
+                needs_json_reply: Final = _prompted_tools_need_json_reply(
+                    messages, non_default_params.get("tool_choice")
+                )
                 if "tools" in non_default_params:
                     sent_tools: Final = _TOOL_LIST.validate_python(non_default_params.pop("tools"))
                     non_default_params.pop("tool_choice", None)  # causes ollama requests to hang
@@ -6490,8 +6503,10 @@ def pre_process_optional_params(
                     optional_params["functions_unsupported_model"] = prompt_tools
                 elif "functions" in non_default_params:
                     optional_params["functions_unsupported_model"] = non_default_params.pop("functions")
-                # ollama actually supports json output
-                optional_params["format"] = "json"
+                if needs_json_reply:
+                    optional_params["format"] = "json"
+                else:
+                    optional_params["json_mode"] = True
                 litellm.add_function_to_prompt = True  # so that main.py adds the function call to the prompt
             elif litellm.add_function_to_prompt:  # if user opts to add it to prompt instead
                 optional_params["functions_unsupported_model"] = non_default_params.pop(
@@ -6789,6 +6804,7 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         model=model,
         drop_params=drop_params,
+        messages=messages,
     )
 
     def _check_valid_arg(supported_params: list[str]):

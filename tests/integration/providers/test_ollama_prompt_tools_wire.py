@@ -139,10 +139,11 @@ def _only_generate(wire: Wire) -> dict[str, JsonValue]:
 
 def _prompt_of(body: dict[str, JsonValue]) -> str:
     assert body["model"] == _BACKEND
-    assert body["format"] == "json"
     assert "tools" not in body and "messages" not in body, sorted(body)
     prompt: Final = body["prompt"]
     assert isinstance(prompt, str)
+    answers_tool_call: Final = f"### Assistant:\n{_CALL_JSON}\n\n" in prompt
+    assert body.get("format") == (None if answers_tool_call else "json"), sorted(body)
     return prompt
 
 

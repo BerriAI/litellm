@@ -112,7 +112,14 @@ class _OllamaGenerateResponse(TypedDict):
     eval_count: ReadOnly[NotRequired[int]]
 
 
+@with_config(ConfigDict(extra="ignore", strict=True))
+class _PromptedToolCall(TypedDict):
+    name: ReadOnly[str]
+    arguments: ReadOnly[object]
+
+
 _OLLAMA_GENERATE_RESPONSE: Final = TypeAdapter(_OllamaGenerateResponse)
+_PROMPTED_TOOL_CALL: Final = TypeAdapter(_PromptedToolCall)
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_CODE_FENCE: Final = re.compile(r"^```(?:json)?\s*(.*?)\s*(?:```)?$", re.DOTALL)
 _JSON_OBJECT_START: Final = re.compile(r"(?:```(?:json)?\s*)?\{")
@@ -122,6 +129,27 @@ _JSON_OBJECT_PARTIAL_START: Final = re.compile(r"`{0,3}|```(?:j|js|jso|json)?\s*
 def _strip_json_code_fence(text: str) -> str:
     fenced: Final = _JSON_CODE_FENCE.match(text.strip())
     return fenced.group(1) if fenced else text
+
+
+def _prompted_tool_call(reply: str | None) -> _PromptedToolCall | None:
+    try:
+        return _PROMPTED_TOOL_CALL.validate_json(_strip_json_code_fence(reply or ""))
+    except ValidationError:
+        return None
+
+
+def _tool_call_message(name: object, arguments: object, reasoning_content: str | None) -> litellm.Message:
+    return litellm.Message(
+        content=None,
+        reasoning_content=reasoning_content,
+        tool_calls=[
+            {
+                "id": f"call_{uuid.uuid4()}",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+                "type": "function",
+            }
+        ],
+    )
 
 
 class OllamaConfig(BaseConfig):
@@ -358,22 +386,9 @@ class OllamaConfig(BaseConfig):
                         and "arguments" in response_content
                     ):
                         # Handle as function call (original behavior)
-                        function_call: Final = response_content
-                        message = litellm.Message(
-                            content=None,
-                            reasoning_content=thinking,
-                            tool_calls=[
-                                {
-                                    "id": f"call_{uuid.uuid4()}",
-                                    "function": {
-                                        "name": function_call["name"],
-                                        "arguments": json.dumps(function_call["arguments"]),
-                                    },
-                                    "type": "function",
-                                }
-                            ],
+                        model_response.choices[0].message = _tool_call_message(
+                            response_content["name"], response_content["arguments"], thinking
                         )
-                        model_response.choices[0].message = message
                         model_response.choices[0].finish_reason = "tool_calls"
                     else:
                         # Handle as regular JSON (new behavior)
@@ -391,8 +406,15 @@ class OllamaConfig(BaseConfig):
                     model_response.choices[0].finish_reason = "stop"
         else:
             reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
-            model_response.choices[0].message.content = content
-            model_response.choices[0].message.reasoning_content = reasoning_content
+            tool_call: Final = _prompted_tool_call(content) if json_mode and "format" not in request_data else None
+            if tool_call is None:
+                model_response.choices[0].message.content = content
+                model_response.choices[0].message.reasoning_content = reasoning_content
+            else:
+                model_response.choices[0].message = _tool_call_message(
+                    tool_call["name"], tool_call["arguments"], reasoning_content
+                )
+                model_response.choices[0].finish_reason = "tool_calls"
         model_response.created = int(time.time())
         model_response.model = "ollama/" + model
         set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama/")
