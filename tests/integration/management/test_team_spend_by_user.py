@@ -175,8 +175,9 @@ def _answer(_request: Request) -> Reply:
     return chat_reply(f"chatcmpl-{uuid.uuid4().hex}", "gpt-4o-mini", "ok", stream=False)
 
 
-def _priced_model(scenario: Scenario, provider_url: str) -> str:
+def _priced_model(scenario: Scenario, provider_url: str, model: str = "openai/gpt-4o-mini") -> str:
     return scenario.model(
+        model=model,
         api_base=f"{provider_url}/v1",
         input_cost_per_token=INPUT_RATE,
         output_cost_per_token=OUTPUT_RATE,
@@ -585,7 +586,7 @@ def test_spend_of_a_key_is_reported_under_the_user_who_made_the_requests_until_a
 ) -> None:
     with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
         shared_model: Final = _priced_model(scenario, wire.url)
-        own_model: Final = _priced_model(scenario, wire.url)
+        own_model: Final = _priced_model(scenario, wire.url, "openai/gpt-4o")
         team: Final = scenario.team(models=[shared_model, own_model])
         owner: Final = _member(scenario, team)
         first: Final = _member(scenario, team)
@@ -639,7 +640,12 @@ def test_a_session_key_logged_before_the_user_was_stored_stays_with_its_user_who
     first, _ = _team_with_rollup_rows(scenario, 0)
     second, _ = _team_with_rollup_rows(scenario, 0)
     user: Final = f"integration-without-a-row-{uuid.uuid4().hex}"
-    with daily_rows(_requests_of_teams(f"jwt-session-{user}", {first: 2, second: 1})):
+    session_key: Final = f"jwt-session-{user}"
+    rows_of_key: Final = (
+        *_requests_of_teams(session_key, {first: 2, second: 1}),
+        *_requests_of_users(session_key, {user: 3}),
+    )
+    with daily_rows(rows_of_key):
         rows: Final = _reported(_spend_by_user(gateway, (first, second), DAY, DAY))
     assert rows == [pytest.approx(_seeded(first, user, None, 2)), pytest.approx(_seeded(second, user, None, 1))]
 
