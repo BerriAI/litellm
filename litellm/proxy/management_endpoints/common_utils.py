@@ -549,12 +549,18 @@ def strict_org_membership_enabled() -> bool:
     return general_settings_view().get("strict_organization_membership") is True
 
 
+# ON CONFLICT alone waits for whoever last updated a member's row. The spend ledger updates memberships before user
+# rows, which callers lock first, so waiting here deadlocks with it. Rows already there are left out instead.
 _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL: Final = """
 INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role, created_at, updated_at)
 SELECT u.user_id, t.organization_id, $3, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC'
 FROM "LiteLLM_TeamTable" t
 JOIN "LiteLLM_UserTable" u ON u.user_id = ANY($2::text[])
 WHERE t.team_id = $1 AND t.organization_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM "LiteLLM_OrganizationMembership" m
+    WHERE m.user_id = u.user_id AND m.organization_id = t.organization_id
+  )
 ON CONFLICT (user_id, organization_id) DO NOTHING
 """
 

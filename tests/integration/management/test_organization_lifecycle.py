@@ -962,6 +962,48 @@ def test_strict_team_move_brings_along_somebody_who_joined_after_it_was_checked(
         assert actors.newcomer in _org_member_ids(actors.org_b)
 
 
+def _sessions_waiting_for(blocker: int) -> bool:
+    return bool(
+        read_rows("SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))", (str(blocker),))
+    )
+
+
+@_STRICT_GROUP
+def test_strict_team_update_finishes_while_a_members_organization_spend_is_still_being_saved(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    """The spend ledger updates organization memberships before user rows, which the update has locked by the time it
+    adds memberships, so an update that waited here for a member's row would deadlock with it."""
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        member: Final = scenario.org_member(actors.org_a, "org_admin")
+        gateway.post(
+            "/team/member_add", {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_id": member}}
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as ledger:
+            _ = ledger.execute(
+                'UPDATE "LiteLLM_OrganizationMembership" SET spend = spend + 1 '
+                "WHERE user_id = %s AND organization_id = %s",
+                (member, actors.org_a),
+            )
+            update: Final = pool.submit(
+                strict_membership_gateway.request,
+                "POST",
+                "/team/update",
+                {"team_id": actors.team_in_org_a, "organization_id": actors.org_a},
+            )
+            _ = eventually(
+                lambda: update.done() or _sessions_waiting_for(ledger.info.backend_pid),
+                lambda settled: settled,
+                seconds=60,
+            )
+            finished_first: Final = update.done()
+            ledger.rollback()
+        assert finished_first, "the update waited for the member's organization spend"
+        assert update.result().status_code == 200, update.result().text
+        assert {"user_id": member, "user_role": "org_admin"} in _membership_rows(actors.org_a)
+
+
 @_STRICT_GROUP
 def test_strict_team_move_changes_nothing_when_a_member_cannot_join_the_new_organization(
     gateway: Gateway, strict_membership_gateway: Gateway
