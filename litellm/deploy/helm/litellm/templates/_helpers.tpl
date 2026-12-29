@@ -629,6 +629,15 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end }}
 {{- end -}}
 
+{{/* Helm loads YAML numbers as float64. Integer env parsers reject exponents like 1e+06. */}}
+{{- define "litellm.extraEnvValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+{{- printf "%.0f" . -}}
+{{- else -}}
+{{- toString . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "litellm.extraEnv" -}}
 {{- $envMap := .extraEnvMap | default dict -}}
 {{- $listEntries := list -}}
@@ -645,7 +654,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- $lines = append $lines (toYaml $listEntries) -}}
 {{- $listEntries = list -}}
 {{- end -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) (include "litellm.extraEnvValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -654,7 +663,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end -}}
 {{- range $name, $value := $envMap -}}
 {{- if and (ne $value nil) (not (hasKey $replaced $name)) -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) (include "litellm.extraEnvValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}

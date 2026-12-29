@@ -113,6 +113,26 @@ tests:
           value: {name: BAR, value: "false"}
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name == "UNSET")]
+  - it: keeps large integers in decimal form when overriding and adding env vars
+    set:
+      gateway.extraEnv:
+        - name: SPEND_LOG_QUEUE_MAX_BYTES
+          value: "500000"
+      gateway.extraEnvMap:
+        SPEND_LOG_QUEUE_MAX_BYTES: 1000000
+        SPEND_LOG_WRITE_BATCH_MAX_BYTES: 1048576
+        LITERAL: "1e+06"
+    template: gateway/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: SPEND_LOG_QUEUE_MAX_BYTES, value: "1000000"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: SPEND_LOG_WRITE_BATCH_MAX_BYTES, value: "1048576"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LITERAL, value: "1e+06"}
   - it: renders the migration map in control plane mode
     set:
       migrationJob.mode: control-plane
