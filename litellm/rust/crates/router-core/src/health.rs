@@ -654,7 +654,9 @@ impl<'a, C: RouterCache> Health<'a, C> {
     }
 
     /// Another pod can still serve the deployment: one not cooling that this minute either never
-    /// failed or answered more often than it failed.
+    /// failed or answered more often than it failed. Like the deployment's own rule, this reads
+    /// the outcomes this worker saw, so a pod counts against the deployment only once this worker
+    /// has watched it fail; a pod it never saw fail keeps the deployment in rotation.
     async fn has_live_sibling(&self, pod: Option<&FailedPod>) -> Result<bool, Error> {
         let Some(pod) = pod.filter(|pod| !pod.siblings.is_empty()) else {
             return Ok(false);
