@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import importlib
 import itertools
 import json
 import queue
@@ -39,6 +40,11 @@ from integration._support.tls import write_self_signed_cert
 from litellm.types.utils import ModelResponseStream, TextCompletionResponse
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
+
+
+@pytest.fixture(autouse=True)
+def _callback_registry_is_imported_before_any_first_output_deadline_starts() -> None:
+    _ = importlib.import_module("litellm.litellm_core_utils.custom_logger_registry")
 
 
 class _AttemptLog(CustomLogger):
