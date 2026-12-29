@@ -157,13 +157,18 @@ def test_a_span_carries_the_session_id_only_when_the_request_has_one(
 
 
 def _span_for_request(
-    logger: DataDogLLMObsLogger, metadata: dict[str, object], trace_id: object = "trace-1"
+    logger: DataDogLLMObsLogger,
+    metadata: dict[str, object],
+    trace_id: object = "trace-1",
+    litellm_trace_id: str | None = None,
+    call_type: str = "acompletion",
 ) -> dict[str, Any]:
     payload: Final = build_payload()
     kwargs: Final = {
         **payload,
-        "standard_logging_object": {**payload["standard_logging_object"], "trace_id": trace_id},
+        "standard_logging_object": {**payload["standard_logging_object"], "trace_id": trace_id, "call_type": call_type},
         "litellm_params": {"metadata": metadata},
+        **({"litellm_trace_id": litellm_trace_id} if litellm_trace_id is not None else {}),
     }
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
     return json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
@@ -256,6 +261,21 @@ def test_a_trace_id_datadog_would_refuse_is_replaced_with_a_minted_one_everywher
 
     assert _is_uuid(span["trace_id"])
     assert span["meta"]["metadata"]["trace_id"] == span["trace_id"]
+
+
+def test_a_trace_id_datadog_would_refuse_falls_back_to_the_requests_litellm_trace_id(
+    logger: DataDogLLMObsLogger,
+) -> None:
+    span: Final = _span_for_request(logger, {}, trace_id="\x00", litellm_trace_id="request-trace-7")
+
+    assert (span["trace_id"], span["meta"]["metadata"]["trace_id"]) == ("request-trace-7", "request-trace-7")
+
+
+@pytest.mark.parametrize(("parent_id", "kind"), [("\x00", "llm"), ("caller-span-7", "embedding")], ids=["nul-only", "text"])
+def test_an_embedding_span_is_an_embedding_child_only_under_a_parent_the_intake_takes(
+    logger: DataDogLLMObsLogger, parent_id: str, kind: str
+) -> None:
+    assert _span_for_request(logger, {"parent_id": parent_id}, call_type="aembedding")["meta"]["kind"] == kind
 
 
 def test_a_request_trace_id_reaches_the_span(logger: DataDogLLMObsLogger) -> None:

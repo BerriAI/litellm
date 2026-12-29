@@ -346,20 +346,19 @@ def _integer_text(value: int) -> str | None:
         return None
 
 
-def _caller_span_id(value: object) -> str | None:
-    """An integer span id (as ddtrace hands out) is sent as its digits, the way a parent id is, so parent and child link."""
+def _caller_id(key: str, value: object) -> str | None:
+    """An integer id (as ddtrace hands out) is sent as its digits, so a span id and a parent id naming it match."""
     if isinstance(value, int) and not isinstance(value, bool):
         digits: Final = _integer_text(value)
-        return _intake_text("span_id", value if digits is None else digits)
-    return _intake_text("span_id", value)
+        return _intake_text(key, value if digits is None else digits)
+    return _intake_text(key, value)
 
 
 def _caller_parent_id(value: object) -> str | None:
     if not value:
         return None
-    if isinstance(value, int) and not isinstance(value, bool):
-        return _intake_text("parent_id", _integer_text(value))
-    return _intake_text("parent_id", f"{value}")
+    is_integer: Final = isinstance(value, int) and not isinstance(value, bool)
+    return _caller_id("parent_id", value if is_integer else f"{value}")
 
 
 def _content_blocks(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
@@ -905,7 +904,11 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         error_info: Final = self._assemble_error_info(standard_logging_payload)
 
         metadata_parent_id: Final = _caller_parent_id(metadata.get("parent_id"))
-        trace_id: Final = _intake_text("trace_id", standard_logging_payload.get("trace_id")) or str(uuid.uuid4())
+        trace_id: Final = (
+            _intake_text("trace_id", standard_logging_payload.get("trace_id"))
+            or _intake_text("trace_id", kwargs.get("litellm_trace_id"))
+            or str(uuid.uuid4())
+        )
 
         tool_definitions: Final = (
             () if redact_payload else _to_dd_tool_definitions(standard_logging_payload.get("model_parameters"))
@@ -939,7 +942,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
             trace_id=trace_id,
-            span_id=_caller_span_id(metadata.get("span_id")) or str(uuid.uuid4()),
+            span_id=_caller_id("span_id", metadata.get("span_id")) or str(uuid.uuid4()),
             name=_intake_text("name", metadata.get("name")) or "litellm_llm_call",
             meta=meta,
             start_ns=int(start_time.timestamp() * 1e9),
