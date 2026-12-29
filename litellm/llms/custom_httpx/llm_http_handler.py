@@ -433,6 +433,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -2369,7 +2370,12 @@ class BaseLLMHTTPHandler:
         async_httpx_client: Final = (
             client
             if client is not None
-            else get_async_httpx_client(llm_provider=litellm.LlmProviders(custom_llm_provider))
+            else get_async_httpx_client(
+                llm_provider=next(
+                    (member for member in litellm.LlmProviders if member.value == custom_llm_provider),
+                    custom_llm_provider,
+                )
+            )
         )
         try:
             response: Final = await async_httpx_client.post(
@@ -7943,6 +7949,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        socket_model_check: "ResponsesWsModelCheck | None" = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8012,6 +8019,7 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
+                socket_model_check=socket_model_check,
                 **kwargs,
             )
             return await handler.run()

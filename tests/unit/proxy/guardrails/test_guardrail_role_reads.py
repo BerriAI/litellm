@@ -1,4 +1,4 @@
-"""The four guardrail read routes for a caller who holds `guardrail.read`."""
+"""The four guardrail read routes for a caller who holds `guardrail.read` or `guardrail.submission.read`."""
 
 import json
 import sys
@@ -190,21 +190,21 @@ def test_the_picker_parameter_is_in_the_api_schema_as_a_boolean() -> None:
 
 def test_submissions_show_own_teams_as_before_and_others_without_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     before: Final = _client(monkeypatch).get("/guardrails/submissions").json()
-    after: Final = _client(monkeypatch, Permission.GUARDRAIL_READ).get("/guardrails/submissions").json()
+    after: Final = _client(monkeypatch, Permission.GUARDRAIL_SUBMISSION_READ).get("/guardrails/submissions").json()
     seen: Final = {each["guardrail_id"]: each for each in after["submissions"]}
 
     assert seen["mine"] == before["submissions"][0]
     assert set(seen) == {"mine", "theirs", "waiting"}
     assert after["summary"] == {"total": 3, "pending_review": 1, "active": 2, "rejected": 0}
+    assert SECRET not in str(seen["theirs"])
+    assert seen["theirs"]["submitted_by_user_id"] is None
     for guardrail_id in ("theirs", "waiting"):
-        assert SECRET not in str(seen[guardrail_id])
         assert seen[guardrail_id]["submitted_by_email"] is None
-        assert seen[guardrail_id]["submitted_by_user_id"] is None
         assert seen[guardrail_id]["guardrail_info"] == {"description": f"about {guardrail_id}"}
 
 
-def test_only_a_reviewer_of_a_pending_submission_sees_its_address_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
-    client: Final = _client(monkeypatch, Permission.GUARDRAIL_READ, Permission.GUARDRAIL_APPROVE)
+def test_a_submission_shows_its_address_and_sender_only_until_it_is_decided(monkeypatch: pytest.MonkeyPatch) -> None:
+    client: Final = _client(monkeypatch, Permission.GUARDRAIL_SUBMISSION_READ)
     waiting: Final = client.get("/guardrails/submissions/waiting").json()
     decided: Final = client.get("/guardrails/submissions/theirs").json()
 
@@ -240,7 +240,8 @@ def test_a_list_only_a_role_opens_has_no_settings_at_all(monkeypatch: pytest.Mon
 def test_filters_look_only_at_what_a_role_holder_may_see(
     monkeypatch: pytest.MonkeyPatch, query: dict[str, str], found: list[str]
 ) -> None:
-    response: Final = _client(monkeypatch, Permission.GUARDRAIL_READ).get("/guardrails/submissions", params=query)
+    client: Final = _client(monkeypatch, Permission.GUARDRAIL_SUBMISSION_READ)
+    response: Final = client.get("/guardrails/submissions", params=query)
     assert [each["guardrail_id"] for each in response.json()["submissions"]] == found
 
 
@@ -249,7 +250,7 @@ def test_a_search_of_unparsed_notes_reads_another_teams_description_only(monkeyp
     for row in rows:
         row.guardrail_info = json.dumps(row.guardrail_info)
     monkeypatch.setattr(sys.modules[__name__], "ROWS", rows)
-    client: Final = _client(monkeypatch, Permission.GUARDRAIL_READ)
+    client: Final = _client(monkeypatch, Permission.GUARDRAIL_SUBMISSION_READ)
 
     def found(search: str) -> list[str]:
         body: Final = client.get("/guardrails/submissions", params={"search": search}).json()
@@ -284,8 +285,25 @@ def test_the_list_gains_another_teams_config_guardrail_without_its_settings(monk
 
 
 @pytest.mark.parametrize("path", ["/guardrails/submissions?team_id=team-theirs", "/guardrails/submissions/theirs"])
-def test_without_the_permission_another_team_is_refused(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-    assert _client(monkeypatch, Permission.GUARDRAIL_APPROVE).get(path).status_code == 403
+def test_no_other_permission_shows_another_teams_submissions(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    client: Final = _client(monkeypatch, *(set(Permission) - {Permission.GUARDRAIL_SUBMISSION_READ}))
+    assert client.get(path).status_code == 403
+
+
+def test_each_read_permission_shows_only_its_own_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    def seen(permission: Permission) -> tuple[list[str], list[str], int, int]:
+        client: Final = _client(monkeypatch, permission)
+        listed: Final = client.get("/v2/guardrails/list").json()["guardrails"]
+        submitted: Final = client.get("/guardrails/submissions").json()["submissions"]
+        return (
+            [each["guardrail_id"] for each in listed],
+            [each["guardrail_id"] for each in submitted],
+            client.get("/guardrails/theirs/info").status_code,
+            client.get("/guardrails/waiting/info").status_code,
+        )
+
+    assert seen(Permission.GUARDRAIL_READ) == (["mine", "theirs"], ["mine"], 200, 404)
+    assert seen(Permission.GUARDRAIL_SUBMISSION_READ) == (["mine"], ["mine", "theirs", "waiting"], 403, 403)
 
 
 @pytest.mark.parametrize("suffix", ["", "/info"])

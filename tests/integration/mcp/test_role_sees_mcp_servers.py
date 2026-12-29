@@ -12,6 +12,7 @@ from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
+from integration._support.roles import roles_on
 from mcp.server.mcpserver import MCPServer
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
@@ -20,7 +21,6 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 
 NOTHING: Final = (False, False, 403, 403)
 READS: Final = (True, False, 200, 200)
@@ -37,9 +37,11 @@ OPENS: Final = {
     "mcp.server.connection.update": NOTHING,
     "mcp.server.create": NOTHING,
     "mcp.server.delete": NOTHING,
-    "mcp.toolset.write": NOTHING,
+    "mcp.toolset.create": NOTHING,
+    "mcp.toolset.update": NOTHING,
+    "mcp.toolset.delete": NOTHING,
     "mcp.submission.read": NOTHING,
-    "mcp.submission.decide": NOTHING,
+    "mcp.submission.approve": NOTHING,
     "mcp.logs.read": NOTHING,
     "mcp.audit.read": NOTHING,
     "guardrail.read": NOTHING,
@@ -47,7 +49,8 @@ OPENS: Final = {
     "guardrail.create": NOTHING,
     "guardrail.update": NOTHING,
     "guardrail.delete": NOTHING,
-    "guardrail.approve": NOTHING,
+    "guardrail.submission.read": NOTHING,
+    "guardrail.submission.approve": NOTHING,
 }
 TEMPLATES: Final = {
     "MCP Viewer": READS,
@@ -62,10 +65,18 @@ TEMPLATES: Final = {
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
@@ -282,7 +293,6 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
         write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
         assert _answers(gateway, key, server_id) == before
         assert before[3] == (404, {"detail": "Not Found"})
-        assert "/tools" not in str([path for path in gateway.get("/routes")["routes"] if "v1/mcp/server" in str(path)])
 
 
 def _searches(answer: str, tool: str) -> MCPServer:

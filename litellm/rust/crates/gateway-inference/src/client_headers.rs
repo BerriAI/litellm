@@ -31,6 +31,8 @@ pub enum SpecialHeader {
     AzureApimAuthorization,
     #[strum(serialize = "x-litellm-api-key")]
     CustomLitellmApiKey,
+    #[strum(serialize = "x-litellm-claude-connection-token")]
+    ClaudeConnection,
     #[strum(serialize = "x-mcp-auth")]
     McpAuth,
     #[strum(serialize = "x-mcp-servers")]

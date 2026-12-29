@@ -12,7 +12,7 @@ DELETE /fallback/{model} - Delete fallbacks for a specific model
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -25,13 +25,13 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.utils import invalidate_config_param
 
 if TYPE_CHECKING:
-    from fastapi import APIRouter, Depends, HTTPException, status
+    from fastapi import APIRouter, Depends, HTTPException, Path, status
 
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router import Router
 else:
     try:
-        from fastapi import APIRouter, Depends, HTTPException, status
+        from fastapi import APIRouter, Depends, HTTPException, Path, status
     except ImportError:
         # fastapi is only required for proxy, not for SDK usage
         pass
@@ -336,13 +336,13 @@ def _fallback_chain_for(rules: Sequence[object], model: str) -> object:
 
 
 @router.get(
-    "/fallback/{model}",
+    "/fallback/{model:path}",
     tags=["Fallback Management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=FallbackGetResponse,
 )
 async def get_fallback(
-    model: str,
+    model: Annotated[str, Path(min_length=1)],
     fallback_type: Literal["general", "context_window", "content_policy"] = "general",
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     *,
@@ -401,13 +401,13 @@ async def get_fallback(
 
 
 @router.delete(
-    "/fallback/{model}",
+    "/fallback/{model:path}",
     tags=["Fallback Management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=FallbackDeleteResponse,
 )
 async def delete_fallback(
-    model: str,
+    model: Annotated[str, Path(min_length=1)],
     fallback_type: Literal["general", "context_window", "content_policy"] = "general",
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     *,

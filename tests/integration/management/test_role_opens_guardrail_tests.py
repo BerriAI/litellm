@@ -11,6 +11,7 @@ from integration._support.database import write_rows
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
+from integration._support.roles import roles_on
 from pydantic import JsonValue
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
@@ -19,19 +20,18 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 CODE: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()"
 TEST_CODE: Final[dict[str, JsonValue]] = {"custom_code": CODE, "test_input": {"texts": ["hello"]}}
 
 
 def _proxy(
-    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, environment: dict[str, str]
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, roles: bool
 ) -> AbstractContextManager[Gateway]:
     return owned_proxy(
         session_gateway,
         tmp_path_factory.mktemp("proxy"),
-        environment,
-        config=_config_that_may_call_a_local_vendor(tmp_path_factory.mktemp("config")),
+        {},
+        config=_vendor_config(tmp_path_factory.mktemp("config"), roles),
         state=OwnedState.SHARED_WITH_WORKER,
     )
 
@@ -39,16 +39,21 @@ def _proxy(
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
-        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as first,
-        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as second,
+        _proxy(session_gateway, tmp_path_factory, True) as first,
+        _proxy(session_gateway, tmp_path_factory, True) as second,
     ):
         yield first, second
 
 
 @pytest.fixture(scope="module")
 def roles_off(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
-    with _proxy(session_gateway, tmp_path_factory, {}) as proxy:
+    with _proxy(session_gateway, tmp_path_factory, False) as proxy:
         yield proxy
+
+
+def _vendor_config(directory: Path, roles: bool) -> Path:
+    config: Final = _config_that_may_call_a_local_vendor(directory)
+    return roles_on(directory, config) if roles else config
 
 
 def _config_that_may_call_a_local_vendor(directory: Path) -> Path:

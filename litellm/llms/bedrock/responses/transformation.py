@@ -35,8 +35,13 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 """
 
 import asyncio
+import hashlib
+import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from itertools import accumulate
 from types import MappingProxyType
 from typing import Final
 
@@ -45,7 +50,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -310,6 +315,102 @@ def _without_web_search_the_region_rejects(
     )
 
 
+_TRACKED_REQUESTS: Final = 20_000
+_TRACKED_PROMPTS_PER_REQUEST: Final = 8
+
+# For the conversation up to some message, each system prompt it was sent with and whether that prompt had changed.
+_seen_requests: Final[OrderedDict[bytes, Mapping[bytes, bool]]] = OrderedDict()  # mutable-ok: lock-guarded
+_seen_requests_lock: Final = threading.Lock()
+
+
+def _digest(value: object) -> bytes:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).digest()
+
+
+def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    """Whether the earlier request this one continues was sent with a different leading system prompt.
+
+    Bedrock Runtime caches ``input`` as a prefix and never caches ``instructions``, so a stable system prompt
+    is cached only at the start of ``input``, where one that changes every call stops the history after it
+    from being read. The earlier request is the longest one this process has seen whose conversation is the
+    start of this one. Chats with different stable prompts can share such a start, so every prompt a start was
+    sent with is remembered and only a prompt it never had counts as a change. Many chats open with the same
+    first message, so a start with no assistant reply counts only while it has had a single prompt, and a
+    second prompt marks it as shared. The same request transformed again gets the same answer.
+    """
+    leading_system_count: Final = next(
+        (index for index, message in enumerate(messages) if message.get("role") != "system"),
+        len(messages),
+    )
+    turns: Final = messages[leading_system_count:]
+    if leading_system_count == 0 or not turns:
+        return False
+    first_reply: Final = next(
+        (index for index, turn in enumerate(turns) if turn.get("role") == "assistant"), len(turns)
+    )
+    system_prompt: Final = _digest(
+        [_content_without_cache_marks(message.get("content")) for message in messages[:leading_system_count]]
+    )
+    prefixes: Final = tuple(
+        accumulate(
+            (_digest(_turn_without_cache_marks(turn)) for turn in turns),
+            lambda so_far, turn: _digest_pair(so_far, turn),
+        )
+    )
+    request: Final = prefixes[-1]
+    with _seen_requests_lock:
+        seen: Final = _seen_requests.pop(request, None) or {}
+        earlier: Final = next(
+            (index for index in reversed(range(len(prefixes) - 1)) if prefixes[index] in _seen_requests), None
+        )
+        changed: Final = seen.get(
+            system_prompt,
+            earlier is not None and _is_new_to(prefixes[earlier], system_prompt, has_reply=earlier >= first_reply),
+        )
+        _seen_requests[request] = _with_prompt(seen, system_prompt, changed)
+        if len(_seen_requests) > _TRACKED_REQUESTS:
+            _seen_requests.popitem(last=False)
+    return changed
+
+
+def _content_without_cache_marks(content: object) -> object:
+    """``content`` without ``cache_control``, which callers move between turns and Bedrock Runtime never receives."""
+    if (blocks := _as_object_sequence(content)) is None:
+        return _without_key(mapping, "cache_control") if (mapping := as_str_mapping(content)) is not None else content
+    return [
+        block if (fields := as_str_mapping(block)) is None else _without_key(fields, "cache_control")
+        for block in blocks
+    ]
+
+
+def _turn_without_cache_marks(turn: Mapping[str, object]) -> Mapping[str, object]:
+    """The turn without the marks on it, its content blocks, its tool calls and its thinking blocks."""
+    return {key: _content_without_cache_marks(value) for key, value in _without_key(turn, "cache_control").items()}
+
+
+def _without_key(mapping: Mapping[str, object], dropped: str) -> Mapping[str, object]:
+    return {key: value for key, value in mapping.items() if key != dropped}
+
+
+def _is_new_to(earlier: bytes, prompt: bytes, *, has_reply: bool) -> bool:
+    """Whether ``prompt`` counts as a change from the prompts ``earlier`` was sent with. Holds the lock."""
+    prompts: Final = _seen_requests[earlier]
+    if prompt in prompts:
+        return False
+    if has_reply:
+        return True
+    _seen_requests[earlier] = _with_prompt(prompts, prompt, False)
+    return len(prompts) == 1
+
+
+def _with_prompt(prompts: Mapping[bytes, bool], prompt: bytes, changed: bool) -> Mapping[bytes, bool]:
+    return dict(tuple({**prompts, prompt: changed}.items())[-_TRACKED_PROMPTS_PER_REQUEST:])
+
+
+def _digest_pair(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(left + right).digest()
+
+
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     """Responses API config for the OpenAI models on the bedrock-runtime endpoint."""
 
@@ -327,6 +428,10 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     @staticmethod
     def supports_model(model: str) -> bool:
         return bedrock_supports_openai_responses(_without_chat_completions_route(model), litellm.model_cost)
+
+    @staticmethod
+    def system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+        return _system_prompt_changed_since_last_turn(messages)
 
     @classmethod
     def for_model(cls, model: str | None) -> "BedrockOpenAIResponsesConfig | None":
