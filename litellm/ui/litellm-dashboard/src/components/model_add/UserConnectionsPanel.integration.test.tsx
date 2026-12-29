@@ -92,7 +92,10 @@ it("turns gateway access on with no token to copy and off again on Disconnect", 
   renderPanel();
   await user.click(await screen.findByRole("button", { name: "Connect" }));
   expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
-  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText(/x-litellm-claude-connection-token/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/x-litellm-claude-connection-token/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/claude auth login/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Disconnect" }));
   expect(await screen.findByText("Not connected")).toBeInTheDocument();
   expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "personal");
