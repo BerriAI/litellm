@@ -936,9 +936,12 @@ impl<H: RouterHost> Call<'_, H> {
             .cooling(&ids, !skip_batch_only)
             .await
             .unwrap_or_default();
-        let remaining = ids
-            .iter()
-            .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
+        let remaining = ids.iter().any(|id| {
+            !excluded.contains(id)
+                && !cooling
+                    .iter()
+                    .any(|(cooled, value)| cooled == id && !value.is_probe_hold())
+        });
         Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
     }
 
@@ -1370,8 +1373,12 @@ impl<H: RouterHost> Call<'_, H> {
         if !snapshot.settings.enable_pre_call_checks {
             return 0;
         }
+        let counting = SelectInputs {
+            keep_probed: true,
+            ..inputs.clone()
+        };
         let candidates = match self
-            .select_candidates(snapshot, op, request, group, inputs)
+            .select_candidates(snapshot, op, request, group, &counting)
             .await
         {
             Ok(c) if !c.kind.is_single() => c,
@@ -1384,6 +1391,9 @@ impl<H: RouterHost> Call<'_, H> {
             .iter()
             .filter(|d| !serving.contains(&d.id))
             .count();
+        if !serving.iter().any(|id| id == refused) {
+            inputs.refused_ids.push(refused.to_owned());
+        }
         inputs.refused_ids.extend(serving);
         untried
     }

@@ -22,6 +22,9 @@ _T = TypeVar("_T")
 _PROBE_CLAIMS: Final[ContextVar[ProbeClaims | None]] = ContextVar("cooldown_probe_claims", default=None)
 
 
+PROBE_HOLD: Final = "probe_hold"  # read by `CooldownValue::is_probe_hold` in router-core
+
+
 def half_open_id(model_id: str) -> str:
     return f"{model_id}:half_open"
 
@@ -72,7 +75,14 @@ class ProbeClaims:
         if not half_open or all(model_id in cooling or model_id in half_open for model_id in model_ids):
             return cooling
         refused: Final = {
-            model_id: window for model_id, window in half_open.items() if not await self._claim(model_id, window)
+            model_id: CooldownCacheValue(
+                exception_received=window["exception_received"],
+                status_code=PROBE_HOLD,
+                timestamp=window["timestamp"],
+                cooldown_time=window["cooldown_time"],
+            )
+            for model_id, window in half_open.items()
+            if not await self._claim(model_id, window)
         }
         return {**cooling, **refused}
 

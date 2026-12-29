@@ -9,7 +9,7 @@ import litellm
 from litellm import Router
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import CooldownCacheValue, RouterCooldownStore
-from litellm.router_utils.cooldown_cache import CooldownCache, ProbeClaims, half_open_id
+from litellm.router_utils.cooldown_cache import PROBE_HOLD, CooldownCache, ProbeClaims, half_open_id
 
 
 @pytest.mark.parametrize("message", ("Short error", "Rate limit " + "secret" * 100))
@@ -183,6 +183,102 @@ async def test_a_half_open_deployment_takes_every_request_while_its_peer_cools_d
     assert await _burst(router, 5) == ["bad"] * 5
 
 
+@pytest.mark.parametrize(
+    ("bad", "good", "settings", "request_fields"),
+    (
+        pytest.param({}, {"model_info": {"id": "good", "blocked": True}}, {}, {}, id="paused"),
+        pytest.param(
+            {"tags": ["x"]},
+            {"tags": ["y"]},
+            {"enable_tag_filtering": True},
+            {"metadata": {"tags": ["x"]}},
+            id="other-tag",
+        ),
+        pytest.param(
+            {},
+            {"model_info": {"id": "good", "max_input_tokens": 5}},
+            {"enable_pre_call_checks": True},
+            {},
+            id="prompt-too-long",
+        ),
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_request_only_the_probed_deployment_can_serve_is_not_refused(
+    bad: dict[str, object], good: dict[str, object], settings: dict[str, bool], request_fields: dict[str, object]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "g",
+                "litellm_params": {"model": "openai/m", "mock_response": "bad", "mock_delay": 0.5, **bad},
+                "model_info": {"id": "bad"},
+            },
+            {
+                "model_name": "g",
+                "litellm_params": {
+                    "model": "openai/m-good",
+                    "mock_response": "good",
+                    **{key: value for key, value in good.items() if key != "model_info"},
+                },
+                "model_info": good.get("model_info", {"id": "good"}),
+            },
+        ],
+        num_retries=0,
+        **settings,
+    )
+    _end_cooldown_now(router)
+
+    async def served() -> str:
+        response: Final = await router.acompletion(
+            model="g", messages=[{"role": "user", "content": "word " * 50}], **request_fields
+        )
+        return str(response.choices[0].message.content)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]  # a mocked ModelResponse
+
+    assert await asyncio.gather(*(served() for _ in range(3))) == ["bad"] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_first_choice_deployment_under_probe_gives_way_to_the_second_choice() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "g",
+                "litellm_params": {"model": "openai/m", "mock_response": name, "mock_delay": 0.2, "order": order},
+                "model_info": {"id": name},
+            }
+            for order, name in ((1, "bad"), (2, "good"))
+        ],
+        num_retries=0,
+    )
+    _end_cooldown_now(router)
+
+    assert sorted(await _burst(router, 5)) == ["bad", "good", "good", "good", "good"]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_the_peer_refuses_reaches_the_deployment_under_probe() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "g",
+                "litellm_params": {"model": model, "mock_response": reply, "mock_delay": delay, "weight": weight},
+                "model_info": {"id": name},
+            }
+            for name, model, reply, delay, weight in (
+                ("bad", "openai/m", "bad", 1.0, 999),
+                ("good", "openai/m-small", "litellm.ContextWindowExceededError", 0.05, 1),
+            )
+        ],
+        num_retries=1,
+        retry_after=0,
+        enable_pre_call_checks=True,
+    )
+    _end_cooldown_now(router)
+
+    assert await _burst(router, 3) == ["bad"] * 3
+
+
 @pytest.mark.asyncio
 async def test_a_cancelled_probe_hands_its_claim_back() -> None:
     router: Final = _probe_router("bad", bad_delay=0.5)
@@ -229,7 +325,7 @@ async def test_two_workers_that_each_wrote_their_own_cooldown_claim_one_probe() 
         for window in windows
     ]
 
-    assert seen == [{}, {"bad": windows[1]}]
+    assert seen == [{}, {"bad": {**windows[1], "status_code": PROBE_HOLD}}]
 
 
 class _DownRedis(RouterCooldownStore):

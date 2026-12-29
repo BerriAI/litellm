@@ -133,6 +133,9 @@ pub(crate) struct SelectInputs {
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
     /// deployments, which `_async_get_healthy_deployments` counts when deciding whether to retry.
     pub count_only: bool,
+    /// Leave the deployments under probe among the candidates, to count what a refused request has
+    /// left to try.
+    pub keep_probed: bool,
     /// The level's name, which an endpoint refusal reads (`endpoint_selection(model=...)`): the
     /// name before pre-routing replaced it.
     pub requested: Option<String>,
@@ -482,6 +485,10 @@ impl<H: RouterHost> Call<'_, H> {
             let ids: Vec<String> = all.iter().map(|d| d.id.clone()).collect();
             self.health().cooling(&ids, !skip_batch_only).await?
         };
+        let (held, cooling): (Vec<_>, Vec<_>) = cooling
+            .into_iter()
+            .partition(|(_, value)| value.is_probe_hold());
+        let is_held = |d: &Deployment| held.iter().any(|(id, _)| *id == d.id);
         // Health-check filtering runs before the cooldown filter, except for a deployment named
         // by its id and the healthy count a retry decision reads.
         let checked = if resolution.kind.is_single() || inputs.count_only {
@@ -616,6 +623,9 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 PreCallFacts::default()
             };
+            if healthy.iter().any(|d| !is_held(d)) {
+                healthy.retain(|d| !is_held(d));
+            }
             // Only a priority group narrows a listed pass-through pick by order.
             let priority = resolution.kind == ResolveKind::RoutingGroup
                 && registry.routing_groups().iter().any(|g| {
@@ -772,6 +782,23 @@ impl<H: RouterHost> Call<'_, H> {
 
         if !resolution.kind.is_single() {
             healthy = without_deployments_that_cannot_batch(request, &all, healthy);
+        }
+
+        // A deployment under probe is skipped here, past the filters, so a request only it can
+        // serve still reaches it.
+        let explicit_order = inputs.target_order.or(request_order);
+        let has_other = healthy.iter().any(|d| {
+            !is_held(d)
+                && !request.excluded_ids.contains(&d.id)
+                && !inputs.excluded_ids.contains(&d.id)
+                && !inputs.refused_ids.contains(&d.id)
+                && !inputs.skipped_ids.contains(&d.id)
+                && !request.retry_skipped_ids.contains(&d.id)
+                && explicit_order.is_none_or(|order| d.order() == Some(order))
+                && (request.pass_through != Some(PassThrough::Healthy) || uses_pass_through(d))
+        });
+        if has_other && !inputs.keep_probed {
+            healthy.retain(|d| !is_held(d));
         }
 
         if let Some(pinned) = [
