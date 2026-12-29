@@ -160,8 +160,10 @@ def attempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        _raise_upstream(error, context)
-    return RustHandled(adapt(value))
+        failure: Final = _upstream_failure(error, context)
+    else:
+        return RustHandled(adapt(value))
+    raise failure
 
 
 async def aattempt(
@@ -177,8 +179,10 @@ async def aattempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        _raise_upstream(error, context)
-    return RustHandled(adapt(value))
+        failure: Final = _upstream_failure(error, context)
+    else:
+        return RustHandled(adapt(value))
+    raise failure
 
 
 def _decline_reason(error: BaseException) -> str:
@@ -201,15 +205,15 @@ def _required_reason(result: RustDeclined | RustUnavailable) -> str:
             return f"declined the request: {reason}"
 
 
-def _raise_upstream(error: BaseException, context: BridgeErrorContext) -> NoReturn:
+def _upstream_failure(error: BaseException, context: BridgeErrorContext) -> APIError:
     args: Final[tuple[object, ...]] = error.args
     status_value: Final = args[0] if args else 0
     message_value: Final = args[1] if len(args) > 1 else str(error)
     status: Final = status_value if isinstance(status_value, int) else 0
     message: Final = message_value if isinstance(message_value, str) else str(message_value)
-    raise APIError(
+    return APIError(
         status_code=status or 500,
         message=f"litellm rust {context.route}: {redact_aws_sigv4_echoes(message)}",
         llm_provider=context.provider,
         model=context.model,
-    ) from error
+    )

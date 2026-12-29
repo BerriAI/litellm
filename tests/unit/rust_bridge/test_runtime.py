@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import traceback
 from collections.abc import Callable, Generator
 from typing import Final, Protocol
 
@@ -358,7 +359,9 @@ def test_upstream_error_maps_to_api_error_without_fallback() -> None:
     assert calls.calls == (RUST,)
 
 
-def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_signing_details() -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True))
+async def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_signing_details(asynchronous: bool) -> None:
     session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
     canonical_request: Final = (
         "'POST\\n/model/m/invoke\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261225T000000Z"
@@ -370,13 +373,29 @@ def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_signing_de
     )
     calls: Final = recorder(RustUpstreamError(403, echoed))
 
-    with pytest.raises(APIError) as caught:
-        run(Rollout.RUST_OPT_OUT, calls)
+    async def native(fn: NativeFn) -> str:
+        return fn()
 
+    async def python() -> str:
+        return calls.python()
+
+    async def call() -> str:
+        if asynchronous:
+            return await runtime.arun(
+                CONTEXT, binding=binding(calls.rust), native=native, python=python, rules=rules(Rollout.RUST_OPT_OUT)
+            )
+        return run(Rollout.RUST_OPT_OUT, calls)
+
+    with pytest.raises(APIError) as caught:
+        await call()
+
+    logged_traceback: Final = "".join(traceback.format_exception(caught.value))
     assert caught.value.status_code == 403
     assert "The request signature we calculated does not match" in caught.value.message
     assert session_token not in str(caught.value)
     assert canonical_request not in str(caught.value)
+    assert session_token not in logged_traceback
+    assert "x-amz-security-token" not in logged_traceback
 
 
 def test_other_native_errors_propagate_without_fallback() -> None:
