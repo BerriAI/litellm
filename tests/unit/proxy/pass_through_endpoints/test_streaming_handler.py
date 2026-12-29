@@ -8,8 +8,10 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from starlette.requests import Request
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
@@ -24,6 +26,12 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    HttpPassThroughEndpointHelpers,
+    _build_passthrough_failure_request_payload,
+    _relay_reporting_failures,
+    create_pass_through_route,
+)
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamContext,
     PassThroughStreamingHandler,
@@ -31,10 +39,14 @@ from litellm.proxy.pass_through_endpoints.streaming_handler import (
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
+from litellm.proxy import proxy_server
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.proxy._types import SpendLogsPayload
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import ClaudeSubscriptionUsage
+from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    EndpointType,
+    PassthroughStandardLoggingPayload,
+)
+from litellm.types.utils import ClaudeSubscriptionUsage, StandardLoggingPayload
 
 MODEL = "gemini-stream-pricing-probe"
 PROMPT_TOKENS = 1000
@@ -427,6 +439,148 @@ async def test_interrupted_vertex_stream_bills_the_deployment_custom_price(monke
     await GLOBAL_LOGGING_WORKER.flush()
 
     assert recorded == pytest.approx(PROMPT_TOKENS * 2e-09 + COMPLETION_TOKENS * 3e-09)
+
+
+GEMINI_STREAM_URL: Final = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:streamGenerateContent?alt=sse"
+)
+
+
+class _CutAfterFirstEvent(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield f"{_chunks()[0]}\n\n".encode()
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+class _FailureHookPayloads:
+    def __init__(self) -> None:
+        self.payloads: tuple[StandardLoggingPayload | None, ...] = ()
+
+    async def post_call_failure_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        original_exception: Exception,
+        request_data: Mapping[str, object],
+        traceback_str: str | None = None,
+    ) -> None:
+        logging_obj: Final = request_data["litellm_logging_obj"]
+        assert isinstance(logging_obj, LiteLLMLoggingObj)
+        self.payloads = (*self.payloads, logging_obj.model_call_details.get("standard_logging_object"))
+
+
+class _FailureCallbackPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: tuple[object, ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.payloads = (*self.payloads, kwargs.get("standard_logging_object"))
+
+
+def _pass_through_request(path: str, configured: bool) -> Request:
+    endpoint: Final = create_pass_through_route(endpoint=path, target=GEMINI_STREAM_URL, custom_headers={})
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": b"alt=sse",
+            **({"endpoint": endpoint} if configured else {}),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, custom_llm_provider, expected_model_group",
+    [
+        (f"/gemini/v1beta/models/{MODEL}:streamGenerateContent", "gemini", MODEL),
+        ("/cut-generic", None, ""),
+    ],
+    ids=["built_in_gemini_route", "configured_route"],
+)
+async def test_a_cut_pass_through_stream_hands_the_failure_hook_the_server_attribution_without_the_logging_worker(
+    monkeypatch: pytest.MonkeyPatch, path: str, custom_llm_provider: str | None, expected_model_group: str
+) -> None:
+    configured: Final = custom_llm_provider is None
+    hook: Final = _FailureHookPayloads()
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", hook)
+    callbacks: Final = _FailureCallbackPayloads()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 12, 28),
+        litellm_call_id="cut-stream",
+        function_id="cut-stream",
+        dynamic_async_failure_callbacks=[callbacks],
+    )
+    body: Final[dict[str, object]] = {
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "metadata": {"model_group": "client-picked-group"},
+    }
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=_pass_through_request(path, configured),
+        user_api_key_dict=UserAPIKeyAuth(token="hashed-key"),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url=GEMINI_STREAM_URL, request_body=body, request_method="POST"
+        ),
+        logging_obj=logging_obj,
+        _parsed_body=body,
+        litellm_call_id="cut-stream",
+    )
+    if custom_llm_provider is not None:
+        logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
+    logging_obj.update_environment_variables(
+        model="unknown",
+        user="unknown",
+        optional_params={},
+        litellm_params=kwargs["litellm_params"],
+        call_type="pass_through_endpoint",
+    )
+    upstream: Final = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_CutAfterFirstEvent(),
+        request=httpx.Request("POST", GEMINI_STREAM_URL),
+    )
+    relay: Final = _relay_reporting_failures(
+        stream=PassThroughStreamingHandler.chunk_processor(
+            response=upstream,
+            request_body=body,
+            litellm_logging_obj=logging_obj,
+            endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(GEMINI_STREAM_URL, custom_llm_provider),
+            start_time=datetime(2026, 12, 28),
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=GEMINI_STREAM_URL,
+        ),
+        upstream_status=200,
+        user_api_key_dict=UserAPIKeyAuth(token="hashed-key"),
+        request_payload=_build_passthrough_failure_request_payload(
+            parsed_body=body,
+            kwargs=kwargs,
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+            url=httpx.URL(GEMINI_STREAM_URL),
+            builtin_provider_route=not configured,
+        ),
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        async for _ in relay:
+            pass
+    attribution_seen_by_hook: Final = [
+        None if payload is None else (payload["model_group"], payload["model"], payload["status"])
+        for payload in hook.payloads
+    ]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert attribution_seen_by_hook == [(expected_model_group, MODEL, "failure")]
+    assert callbacks.payloads == hook.payloads
 
 
 RESPONSES_URL: Final = "https://api.openai.com/v1/responses"

@@ -283,6 +283,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
         and key not in PROXY_STAMPED_AGENT_METADATA_KEYS
         and key
         not in (
+            "model_group",
             "used_client_oauth_token",
             "claude_subscription_usage",
             "routing_decision",

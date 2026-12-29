@@ -21811,3 +21811,39 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_already_logged", [False, True], ids=["first_failure", "failure_already_logged"])
+async def test_building_an_attempt_failure_payload_first_publishes_only_what_its_queued_dispatch_would(
+    failure_already_logged: bool,
+) -> None:
+    logging_obj: Final = Logging(
+        model="cut-stream-model",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime_unit_test(2026, 12, 28),
+        litellm_call_id="cut-stream",
+        function_id="cut-stream",
+    )
+    logging_obj.update_environment_variables(
+        model="cut-stream-model",
+        user="",
+        optional_params={},
+        litellm_params={"metadata": {"model_group": "server-group"}},
+        call_type="pass_through_endpoint",
+    )
+    if failure_already_logged:
+        logging_obj.model_call_details["has_logged_async_failure"] = True
+    failure: Final = RuntimeError("upstream cut the stream")
+
+    dispatch: Final = logging_obj.dispatch_attempt_failure_handlers(failure, "", build_payload_first=True)
+    published_before_dispatch: Final = logging_obj.model_call_details.get("standard_logging_object")
+    await dispatch
+    published_after_dispatch: Final = logging_obj.model_call_details.get("standard_logging_object")
+
+    assert published_before_dispatch is published_after_dispatch
+    assert (
+        None if published_after_dispatch is None else published_after_dispatch["model_group"]
+    ) == (None if failure_already_logged else "server-group")

@@ -12579,7 +12579,7 @@ async def test_user_defined_passthrough_is_neither_tracked_nor_enforced(metadata
     assert logging_obj.model_call_details["response_cost"] == 0.25
     assert await limiter.is_team_within_model_budget("shared-team", budget, None, "managed-model")
     metadata: Final = kwargs["litellm_params"]["metadata"]
-    assert (metadata["model_group"], metadata["customer_label"]) == ("managed-model", "retained")
+    assert (metadata.get("model_group"), metadata["customer_label"]) == (None, "retained")
     assert metadata.keys().isdisjoint(
         {
             "user_api_key_model_max_budget",
@@ -12591,14 +12591,25 @@ async def test_user_defined_passthrough_is_neither_tracked_nor_enforced(metadata
 
 
 @pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
-def test_builtin_passthrough_pins_model_group_to_the_resolved_model(metadata_slot: str) -> None:
+@pytest.mark.parametrize(
+    "path, configured, expected_model_group",
+    [
+        ("/gemini/v1beta/models/gemini-2.5-flash:generateContent", False, "gemini-2.5-flash"),
+        ("/custom-gemini-route", True, None),
+    ],
+    ids=["built_in_route", "configured_route"],
+)
+def test_passthrough_logging_metadata_carries_only_the_model_group_the_proxy_resolved(
+    metadata_slot: str, path: str, configured: bool, expected_model_group: str | None
+) -> None:
     request: Final = Request(
         {
             "type": "http",
             "method": "POST",
-            "path": "/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+            "path": path,
             "headers": [],
             "query_string": b"",
+            **({"endpoint": _marked_pass_through_endpoint()} if configured else {}),
         }
     )
     kwargs: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
@@ -12606,9 +12617,13 @@ def test_builtin_passthrough_pins_model_group_to_the_resolved_model(metadata_slo
         user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
         passthrough_logging_payload=MagicMock(),
         logging_obj=MagicMock(),
-        _parsed_body={"contents": [], metadata_slot: {"model_group": "unbounded-client-choice"}},
+        _parsed_body={
+            "contents": [],
+            metadata_slot: {"model_group": "unbounded-client-choice", "customer_label": "kept"},
+        },
     )
-    assert kwargs["litellm_params"]["metadata"]["model_group"] == "gemini-2.5-flash"
+    metadata: Final = kwargs["litellm_params"]["metadata"]
+    assert (metadata.get("model_group"), metadata["customer_label"]) == (expected_model_group, "kept")
 
 
 @pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])

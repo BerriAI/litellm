@@ -4342,7 +4342,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return scoped
 
     def dispatch_attempt_failure_handlers(
-        self, exception: Exception, traceback_exception: str
+        self, exception: Exception, traceback_exception: str, *, build_payload_first: bool = False
     ) -> Coroutine[None, None, None]:
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
@@ -4359,6 +4359,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["standard_logging_object"] = attempt_payload
 
         attempt._on_failure_payload_built = publish
+        if (
+            build_payload_first
+            and attempt.baseline_cache_context is None
+            and attempt.should_run_logging(event_type="async_failure")
+        ):
+            with attempt._failure_logging_context():
+                _ = attempt._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
+            publish()
 
         async def dispatch() -> None:
             await attempt.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)

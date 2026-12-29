@@ -1,3 +1,4 @@
+import functools
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -123,19 +124,41 @@ class PassThroughStreamingHandler:
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
-        await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
-            litellm_logging_obj=litellm_logging_obj,
-            endpoint_type=endpoint_type,
-            request_body=request_body,
-            raw_bytes=raw_bytes,
-            stream_context=stream_context,
+        dispatch: Final = await asyncify(PassThroughStreamingHandler._failure_dispatch_after)(
+            functools.partial(
+                PassThroughStreamingHandler._record_partial_usage_for_failure,
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                request_body=request_body,
+                raw_bytes=raw_bytes,
+                stream_context=stream_context,
+            ),
+            litellm_logging_obj,
+            exception,
+            traceback.format_exc(),
         )
+        if dispatch is None:
+            return
         try:
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                async_coroutine=litellm_logging_obj.dispatch_attempt_failure_handlers(exception, traceback.format_exc())
-            )
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=dispatch)
         except Exception as e:
             verbose_proxy_logger.error("Error scheduling stream failure logging: %s", e)
+
+    @staticmethod
+    def _failure_dispatch_after(
+        record_partial_usage: Callable[[], None],
+        litellm_logging_obj: LiteLLMLoggingObj,
+        exception: Exception,
+        traceback_text: str,
+    ) -> Coroutine[None, None, None] | None:
+        record_partial_usage()
+        try:
+            return litellm_logging_obj.dispatch_attempt_failure_handlers(
+                exception, traceback_text, build_payload_first=True
+            )
+        except Exception as e:  # noqa: BLE001  # the stream's failure scheduling logs and drops its own failure
+            verbose_proxy_logger.error("Error scheduling stream failure logging: %s", e)
+            return None
 
     @staticmethod
     async def _schedule_stream_end_logging(
