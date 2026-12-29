@@ -3180,6 +3180,38 @@ async def test_native_artifact_tool_call_gives_the_response_headers_callback_the
 
 
 @pytest.mark.asyncio
+async def test_native_memory_tool_call_gives_the_response_headers_callback_the_memory_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
+
+    callback: Final = _ReturnsHeaders({"x-custom-header": "custom-value"})
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    holder: Final = MCPCallbackResponseHeaders()
+    token: Final = active_mcp_request_ctx_var.set(_scope_holding(holder))
+    try:
+        result: Final = await GatewayOperations().execute(
+            CallToolRequest(
+                params=CallToolRequestParams(
+                    name="search_knowledge", arguments={"litellm_tool_target": "litellm_memory"}
+                )
+            ),
+            prepare_context(UserAPIKeyAuth(user_id="owner")),
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    assert isinstance(result, CallToolResult) and result.is_error is True
+    assert result.content == [TextContent(type="text", text=json.dumps("Memory unavailable."))]
+    assert callback.calls == ((("arguments", "model", "name"), result),)
+    assert dict(holder.headers()) == {"x-custom-header": "custom-value"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("granted", "expected"),
     [

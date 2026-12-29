@@ -1186,6 +1186,30 @@ def test_native_artifact_tool_call_carries_callback_response_headers_and_the_cal
     assert (_texts(seen["content"]), seen["is_error"]) == ([ARTIFACTS_UNAVAILABLE], True), saw
 
 
+MEMORY_UNAVAILABLE: Final = json.dumps("Memory unavailable.")
+
+
+def test_native_memory_tool_call_carries_callback_response_headers_and_the_callback_sees_the_memory_result(
+    hooks_rig: HooksRig,
+) -> None:
+    trace: Final = "memory-" + uuid.uuid4().hex
+    with scripted_peer(_lookup_tool()) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        hooks_rig.sunk()
+        peer.drain()
+        called: Final = McpCaller(
+            hooks_rig.sibling, server.key, "mcp", server.alias, {"x-integration-trace": trace}
+        ).rpc("tools/call", {"name": "search_knowledge", "arguments": {"litellm_tool_target": "litellm_memory"}})
+        sunk: Final = hooks_rig.sunk()
+        assert tool_calls(peer.drain()) == (), "the memory tool call reached the peer"
+    assert _lookup_outcome(called) == (200, MEMORY_UNAVAILABLE, True), called.text
+    assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
+    saw: Final = _only(_traced(sunk, trace))
+    assert (saw["model"], saw["data_keys"]) == ("MCP: search_knowledge", ["arguments", "model", "name"]), saw
+    seen: Final = object_value(saw["response"])
+    assert (_texts(seen["content"]), seen["is_error"]) == ([MEMORY_UNAVAILABLE], True), saw
+
+
 @dataclass(frozen=True, slots=True)
 class TimedCall:
     seconds_to_headers: float
