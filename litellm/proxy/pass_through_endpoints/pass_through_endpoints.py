@@ -5526,6 +5526,7 @@ async def initialize_pass_through_endpoints(
                 registered_routes[endpoint_key], served_methods
             )
     _put_routes_in_order(combined_pass_through_endpoints)
+    _put_app_routes_in_registry_order(app)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
@@ -5549,6 +5550,31 @@ def _put_routes_in_order(ordered: Sequence[Mapping[str, object] | PassThroughGen
     in_order: Final = tuple(item for _, item in sorted(zip(places, current), key=lambda pair: pair[0]))
     _registered_pass_through_routes.clear()
     _registered_pass_through_routes.update(in_order)
+
+
+def _put_app_routes_in_registry_order(app: FastAPI) -> None:
+    starlette_paths: Final = tuple(
+        route["path"] if route["type"] == "exact" else f"{route['path']}/{{subpath:path}}"
+        for route in _registered_pass_through_routes.values()
+    )
+    rank: Final = MappingProxyType({path: index for index, path in reversed(tuple(enumerate(starlette_paths)))})
+    routes: Final = tuple(app.router.routes)
+    positions: Final = tuple(index for index, route in enumerate(routes) if _is_pass_through_route(route))
+    in_order: Final = sorted(
+        (routes[position] for position in positions), key=lambda route: rank.get(_route_path(route), len(rank))
+    )
+    placed: Final = MappingProxyType(dict(zip(positions, in_order)))
+    app.router.routes[:] = [  # rebind-ok: the app owns its route table
+        placed.get(index, route) for index, route in enumerate(routes)
+    ]
+
+
+def _is_pass_through_route(route: BaseRoute) -> bool:
+    return isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def _route_path(route: BaseRoute) -> str:
+    return route.path if isinstance(route, Route) else ""
 
 
 def _own_or_previous_place(previous: int, own: int | None) -> int:
