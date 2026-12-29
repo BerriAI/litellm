@@ -832,6 +832,24 @@ async def test_caller_half_pair_never_mixes_with_a_stored_pair(
 
 @responses.activate
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", None])
+async def test_blank_caller_pair_keeps_the_configured_pair(blank: str | None, respx_mock: respx.MockRouter) -> None:
+    _token_endpoint_accepting(("configured-id", "configured-secret"))
+    respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router(dict(_CONFIGURED_PAIR))
+
+    response: Final = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        databricks_client_id=blank,
+        databricks_client_secret=blank,
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+
+
+@responses.activate
+@pytest.mark.asyncio
 async def test_configured_oauth_pair_rejection_cools_down_the_deployment(respx_mock: respx.MockRouter) -> None:
     _token_endpoint_accepting(("configured-id", "rotated-secret"))
     respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)

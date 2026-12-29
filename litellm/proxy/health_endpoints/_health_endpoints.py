@@ -284,6 +284,24 @@ def _without_configured_databricks_auth(
     return {key: value for key, value in configured.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS}
 
 
+def _without_a_stored_databricks_pair_at_a_probe_endpoint(
+    probe_params: Mapping[str, object], request_params: Mapping[str, object], config_base: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: the probe params the health check is built from
+    """A probe that chose its own endpoint never loads a stored credential holding a Databricks pair, whoever named
+    it, since the stored pair would be sent to that endpoint's token URL."""
+    chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
+    name: Final = probe_params.get("litellm_credential_name")
+    provider: Final = next(
+        (provider for provider in map(_declared_provider, (config_base, probe_params)) if provider is not None), None
+    )
+    if not chose_endpoint or provider not in _DATABRICKS_PROVIDERS or not isinstance(name, str):
+        return dict(probe_params)
+    stored: Final = CredentialAccessor.get_credential_values(name) if name else {}
+    if not any(stored.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
+        return dict(probe_params)
+    return {key: value for key, value in probe_params.items() if key != "litellm_credential_name"}
+
+
 def _declared_provider(params: Mapping[str, object]) -> str | None:
     provider: Final = params.get("custom_llm_provider")
     if isinstance(provider, str):
@@ -2833,10 +2851,14 @@ async def test_model_connection(
             for key in DATABRICKS_OAUTH_KWARGS_KEYS
             if key in request_params and is_blank_credential(request_params[key])
         )
-        litellm_params = {
-            **config_base,
-            **{key: value for key, value in request_params.items() if key not in blank_credentials},
-        }
+        litellm_params = _without_a_stored_databricks_pair_at_a_probe_endpoint(
+            {
+                **config_base,
+                **{key: value for key, value in request_params.items() if key not in blank_credentials},
+            },
+            request_params,
+            config_base,
+        )
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info
         probe_model_info: Final = _model_info_for_mode_resolution(

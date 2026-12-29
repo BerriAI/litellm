@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
@@ -589,6 +590,18 @@ def _configured_databricks_auth_a_caller_overrides(
     return MappingProxyType({**kept, **dict.fromkeys(blanked, ""), "litellm_credential_name": ""})
 
 
+def _blank_databricks_pair_over_configured(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> tuple[str, ...]:
+    return tuple(
+        key
+        for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
+        if key in kwargs
+        and is_blank_credential(kwargs[key])
+        and configures_credential(key, kwargs, deployment_params, defaults)
+    )
+
+
 def _named_credential_values(
     deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -903,6 +916,8 @@ def update_kwargs_with_deployment(
             llm_provider="",
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
+        kwargs.pop(key)
+    for key in _blank_databricks_pair_over_configured(deployment_params, defaults, kwargs):
         kwargs.pop(key)
     kwargs.update(_configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs))
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)

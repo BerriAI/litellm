@@ -600,6 +600,28 @@ async def test_test_model_connection_never_sends_a_configured_pair_to_a_probe_en
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allow_client_side_credentials", [False, True])
+@pytest.mark.parametrize("model", ["dbx", "databricks/databricks-claude-sonnet-5-5"])
+async def test_test_model_connection_never_loads_a_named_stored_pair_at_a_probe_endpoint(
+    allow_client_side_credentials: bool, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: Final = await _probed_databricks_params(
+        {},
+        dict(_DBX_PAIR),
+        {
+            "model": model,
+            "litellm_credential_name": "dbx-stored",
+            "api_base": "https://probe.example/serving-endpoints",
+        },
+        monkeypatch,
+        general_settings={"allow_client_side_credentials": allow_client_side_credentials},
+    )
+
+    assert probed["api_base"] == "https://probe.example/serving-endpoints"
+    assert not {"databricks_client_id", "databricks_client_secret", "litellm_credential_name"} & probed.keys()
+
+
+@pytest.mark.asyncio
 async def test_test_model_connection_keeps_the_configured_pair_under_a_blank_probe_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
