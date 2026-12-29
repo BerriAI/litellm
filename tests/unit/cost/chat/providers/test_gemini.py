@@ -457,3 +457,46 @@ def test_an_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monke
     cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="gemini")
 
     assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), model
+
+
+def _vertex_interactions_rows_priced_per_song() -> list[str]:
+    return [
+        model
+        for model, row in litellm.get_model_cost_map(url="").items()
+        if row.get("litellm_provider") == "vertex_ai"
+        and "/v1beta/interactions" in (row.get("supported_endpoints") or ())
+        and "audio" in (row.get("supported_output_modalities") or ())
+        and row.get("output_cost_per_image")
+    ]
+
+
+_SONG_BLOCK = {"type": "audio", "mime_type": "audio/mpeg", "data": "c29uZw=="}
+_LYRICS_BLOCK = {"type": "text", "text": "lyrics"}
+
+
+@pytest.mark.parametrize("model", _vertex_interactions_rows_priced_per_song())
+@pytest.mark.parametrize(
+    "body,songs",
+    [
+        ({"outputs": [_LYRICS_BLOCK, _SONG_BLOCK]}, 1),
+        ({"outputs": [_LYRICS_BLOCK, _SONG_BLOCK, _SONG_BLOCK]}, 2),
+        ({"outputs": [_LYRICS_BLOCK]}, 0),
+        ({"steps": [{"type": "model_output", "content": [_LYRICS_BLOCK, _SONG_BLOCK]}]}, 1),
+        (
+            {
+                "steps": [{"type": "model_output", "content": [_SONG_BLOCK]}],
+                "usage": {"total_input_tokens": 11, "total_output_tokens": 533, "total_tokens": 544},
+            },
+            1,
+        ),
+        ({}, 0),
+    ],
+)
+def test_a_vertex_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monkeypatch, model, body, songs):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    interaction = InteractionsAPIResponse(model=model.removeprefix("vertex_ai/"), status="completed", **body)
+
+    cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="vertex_ai")
+
+    assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), (model, body)

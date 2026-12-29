@@ -597,7 +597,10 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
         case "vertex_ai":
-            return _vertex_ai_cost(call)
+            prompt_cost, completion_cost = _vertex_ai_cost(call)
+            return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(
+                call.response, _cost_map_row(call.model)
+            )
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return anthropic_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
@@ -648,6 +651,13 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             )
         case _:
             return _cost_map_row_cost(call)
+
+
+def _cost_map_row(key: str) -> ModelInfo:
+    return cast(  # cast-ok: a cost map row carries the ModelInfo fields a song is priced from
+        ModelInfo,
+        litellm.model_cost.get(key, {}),  # pyright: ignore[reportUnknownMemberType]  # model cost map is dynamically loaded
+    )
 
 
 def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
