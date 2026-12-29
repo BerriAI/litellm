@@ -12,7 +12,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import normalize_duration
 from litellm.models.team import BudgetLimitEntry
 from litellm.models.verification_token import LiteLLM_VerificationToken
-from litellm.proxy._types import UpdateKeyRequest
+from litellm.proxy._types import RegenerateKeyRequest, UpdateKeyRequest
+from litellm.proxy.management_helpers.utils import PlainBudget, windows_following_budget_edit
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,12 +139,28 @@ def stored_budget_windows(existing: LiteLLM_VerificationToken) -> tuple[BudgetLi
         return ()
 
 
+def windows_following_key_budget(
+    data: UpdateKeyRequest | RegenerateKeyRequest, existing: LiteLLM_VerificationToken
+) -> tuple[BudgetLimitEntry, ...] | None:
+    if data.model_fields_set.isdisjoint(("max_budget", "budget_duration")):
+        return None
+    return windows_following_budget_edit(
+        data,
+        old=PlainBudget(limit=existing.max_budget, duration=existing.budget_duration),
+        stored=stored_budget_windows(existing),
+    )
+
+
 def effective_key_budget(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> EffectiveKeyBudget:
     """The budget the key would carry after the update, with omitted fields keeping their stored values."""
     max_budget: Final = data.max_budget if "max_budget" in data.model_fields_set else existing.max_budget
     if "budget_limits" in data.model_fields_set:
         return EffectiveKeyBudget(max_budget=max_budget, budget_limits=tuple(data.budget_limits or ()))
-    return EffectiveKeyBudget(max_budget=max_budget, budget_limits=stored_budget_windows(existing))
+    followed: Final = windows_following_key_budget(data, existing)
+    return EffectiveKeyBudget(
+        max_budget=max_budget,
+        budget_limits=stored_budget_windows(existing) if followed is None else followed,
+    )
 
 
 def classify_key_budget_change(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> KeyBudgetChange:

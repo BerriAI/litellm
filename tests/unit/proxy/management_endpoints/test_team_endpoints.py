@@ -13816,6 +13816,53 @@ def test_set_budget_reset_at_keeps_existing_reset_when_the_duration_is_resent(
     assert ("budget_reset_at" in updated_kv) is moves_reset
 
 
+@pytest.mark.parametrize(
+    ("edit", "expected_windows"),
+    (
+        ({"max_budget": 5.0}, (("7d", 5.0, True),)),
+        ({"max_budget": 0.02}, (("7d", 0.02, True),)),
+        ({"max_budget": 5.0, "budget_duration": "30d"}, (("30d", 5.0, False),)),
+        ({"max_budget": None}, ()),
+        ({"team_alias": "renamed"}, None),
+        ({"max_budget": 0.03, "budget_duration": "7d"}, None),
+        ({"max_budget": 5.0, "budget_limits": []}, None),
+        ({"max_budget": 5.0, "budget_limits": None}, None),
+        ({"max_budget": 5.0, "budget_limits": [{"budget_duration": "7d", "max_budget": 1.0}]}, (("7d", 1.0, True),)),
+    ),
+)
+def test_window_equal_to_the_plain_team_budget_follows_its_edit(
+    edit: dict[str, object], expected_windows: tuple[tuple[str, float, bool], ...] | None
+) -> None:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import _set_budget_reset_at
+
+    stored_reset: Final = "2099-07-16T00:00:00+00:00"
+    updated_kv: Final[dict[str, object]] = {}
+
+    _set_budget_reset_at(
+        UpdateTeamRequest.model_validate({"team_id": "test-team", **edit}),
+        updated_kv,
+        LiteLLM_TeamTable.model_validate(
+            {
+                "team_id": "test-team",
+                "max_budget": 0.03,
+                "budget_duration": "7d",
+                "budget_limits": [{"budget_duration": "7d", "max_budget": 0.03, "reset_at": stored_reset}],
+            }
+        ),
+    )
+
+    written: Final = updated_kv.get("budget_limits")
+    assert (
+        None
+        if written is None
+        else tuple(
+            (window["budget_duration"], window["max_budget"], window["reset_at"] == stored_reset)
+            for window in json.loads(str(written)) or ()
+        )
+    ) == expected_windows
+
+
 @pytest.mark.asyncio
 async def test_clear_team_member_budget_duration_calls_update_budget():
     """

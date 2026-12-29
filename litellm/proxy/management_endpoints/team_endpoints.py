@@ -255,9 +255,11 @@ from litellm.proxy.management_helpers.team_secret_manager_settings import (
 )
 from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
+    PlainBudget,
     add_new_member,
     budget_windows_json,
     management_endpoint_wrapper,
+    windows_following_budget_edit,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
@@ -3509,8 +3511,13 @@ def _set_budget_reset_at(
     elif "budget_duration" in updated_kv and updated_kv["budget_duration"] is None:
         updated_kv["budget_reset_at"] = None
 
-    if data.budget_limits is not None and len(data.budget_limits) > 0:
-        updated_kv["budget_limits"] = budget_windows_json(data.budget_limits, existing_team.budget_limits)
+    windows: Final = data.budget_limits or windows_following_budget_edit(
+        data,
+        old=PlainBudget(limit=existing_team.max_budget, duration=existing_team.budget_duration),
+        stored=existing_team.budget_limits,
+    )
+    if windows is not None:
+        updated_kv["budget_limits"] = budget_windows_json(windows, existing_team.budget_limits)
 
 
 async def handle_update_object_permission(

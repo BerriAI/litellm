@@ -25,6 +25,7 @@ from litellm.proxy.management_endpoints.key_budget_change import (
     KeyBudgetTightened,
     KeyBudgetUnchanged,
     classify_key_budget_change,
+    effective_key_budget,
     resolve_self_serve_budget_policy,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import _validate_update_key_data
@@ -510,6 +511,32 @@ async def test_ceiling_checks_the_retained_max_budget_when_only_windows_change(
             caller=_caller(max_budget=20.0),
         )
     assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("max_budget", "expected"),
+    [(20.0, (("7d", 20.0),)), (None, ())],
+)
+def test_effective_budget_includes_the_window_that_follows_the_plain_budget(
+    max_budget: float | None, expected: tuple[tuple[str, float], ...]
+) -> None:
+    effective: Final = effective_key_budget(
+        data=UpdateKeyRequest(key="sk-1", max_budget=max_budget),
+        existing=_key(max_budget=50.0, budget_duration="7d", budget_limits=[_WEEKLY]),
+    )
+    assert tuple((window.budget_duration, window.max_budget) for window in effective.budget_limits) == expected
+
+
+@pytest.mark.asyncio
+async def test_ceiling_judges_the_window_that_follows_the_plain_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    denial: Final = await _denial(
+        monkeypatch,
+        policy="ceiling",
+        data=UpdateKeyRequest(key="sk-1", max_budget=10.0, budget_duration="1d"),
+        existing=_key(max_budget=50.0, budget_duration="7d", budget_limits=[_WEEKLY]),
+        caller=_caller(max_budget=20.0),
+    )
+    assert denial is None
 
 
 @pytest.mark.asyncio

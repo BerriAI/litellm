@@ -172,6 +172,7 @@ from litellm.proxy.management_endpoints.key_budget_change import (
     effective_key_budget,
     resolve_self_serve_budget_policy,
     stored_budget_windows,
+    windows_following_key_budget,
 )
 from litellm.proxy.management_endpoints.model_management_endpoints import (  # noqa: F401  # legacy module exports
     _add_model_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -222,7 +223,11 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
-from litellm.proxy.management_helpers.utils import management_endpoint_wrapper, validate_scalar_budget_attachment
+from litellm.proxy.management_helpers.utils import (
+    budget_windows_json,
+    management_endpoint_wrapper,
+    validate_scalar_budget_attachment,
+)
 from litellm.proxy.mcp_server.db import (
     rotate_mcp_server_credentials_master_key,
     rotate_mcp_user_credentials_master_key,
@@ -3798,6 +3803,12 @@ async def prepare_key_update_data(
             # [] / None clears the field; prisma-client-py has no DbNull
             # sentinel for Json? columns, so store the JSON literal null
             non_default_values["budget_limits"] = json.dumps(None)
+    else:
+        followed_windows: Final = windows_following_key_budget(data, existing_key_row)
+        if followed_windows is not None:
+            non_default_values["budget_limits"] = budget_windows_json(
+                followed_windows, stored_budget_windows(existing_key_row)
+            )
 
     _metadata: Final = existing_key_row.metadata or {}
 

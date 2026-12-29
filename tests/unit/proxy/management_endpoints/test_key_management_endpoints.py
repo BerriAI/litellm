@@ -2355,6 +2355,93 @@ async def test_key_cap_edit_retains_an_existing_elapsed_schedule() -> None:
     assert "budget_reset_at" not in updated
 
 
+_FOLLOWING_WINDOW_RESET: Final = "2099-07-16T00:00:00+00:00"
+
+
+def _key_with_window_equal_to_its_plain_budget() -> LiteLLM_VerificationToken:
+    return LiteLLM_VerificationToken(
+        token="hashed",
+        max_budget=0.03,
+        budget_duration="7d",
+        budget_limits=[
+            {"budget_duration": "7d", "max_budget": 0.03, "reset_at": _FOLLOWING_WINDOW_RESET},
+            {"budget_duration": "1d", "max_budget": 0.01, "reset_at": _FOLLOWING_WINDOW_RESET},
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", (UpdateKeyRequest, RegenerateKeyRequest))
+@pytest.mark.parametrize(
+    ("edit", "expected_windows"),
+    (
+        ({"max_budget": 5.0}, (("7d", 5.0, True), ("1d", 0.01, True))),
+        ({"max_budget": 0.02}, (("7d", 0.02, True), ("1d", 0.01, True))),
+        ({"max_budget": 5.0, "budget_duration": "30d"}, (("30d", 5.0, False), ("1d", 0.01, True))),
+        ({"budget_duration": "30d"}, (("30d", 0.03, False), ("1d", 0.01, True))),
+        ({"max_budget": None}, (("1d", 0.01, True),)),
+    ),
+)
+async def test_window_equal_to_the_plain_key_budget_follows_its_edit(
+    request_type: type[UpdateKeyRequest] | type[RegenerateKeyRequest],
+    edit: dict[str, object],
+    expected_windows: tuple[tuple[str, float, bool], ...],
+) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=request_type.model_validate({"key": "sk-1", **edit}),
+        existing_key_row=_key_with_window_equal_to_its_plain_budget(),
+    )
+
+    written: Final = json.loads(updated.get("budget_limits", "[]"))
+    assert (
+        tuple(
+            (window["budget_duration"], window["max_budget"], window["reset_at"] == _FOLLOWING_WINDOW_RESET)
+            for window in written
+        )
+        == expected_windows
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit",
+    (
+        {"key_alias": "renamed"},
+        {"max_budget": 0.03},
+        {"max_budget": 0.03, "budget_duration": "7d"},
+        {"max_budget": 0.03, "budget_duration": ""},
+    ),
+)
+async def test_edit_that_keeps_the_plain_key_budget_does_not_write_windows(edit: dict[str, object]) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=UpdateKeyRequest.model_validate({"key": "sk-1", **edit}),
+        existing_key_row=_key_with_window_equal_to_its_plain_budget(),
+    )
+
+    assert "budget_limits" not in updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_limits", "expected"),
+    (
+        ([{"budget_duration": "7d", "max_budget": 1.0}], (("7d", 1.0),)),
+        ([], ()),
+        (None, ()),
+    ),
+)
+async def test_explicit_key_windows_win_over_the_plain_budget_edit(
+    budget_limits: list[dict[str, object]] | None, expected: tuple[tuple[str, float], ...]
+) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=UpdateKeyRequest.model_validate({"key": "sk-1", "max_budget": 5.0, "budget_limits": budget_limits}),
+        existing_key_row=_key_with_window_equal_to_its_plain_budget(),
+    )
+
+    written: Final = json.loads(updated["budget_limits"]) or []
+    assert tuple((window["budget_duration"], window["max_budget"]) for window in written) == expected
+
+
 @pytest.mark.asyncio
 async def test_update_key_clears_end_user_budget_id_with_empty_string():
     """Sending an empty end_user_budget_id detaches the key default without touching any budget row,
