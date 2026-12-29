@@ -7808,6 +7808,39 @@ async def test_router_default_params_never_reach_an_openai_body(method: str, res
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+async def test_dynamic_prompt_management_params_never_reach_an_openai_body(
+    through_router: bool, method: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target, connection = _native_caller(through_router)
+    prompt_management_params: Final = {
+        "vector_store_ids": ["vs_refund_policies"],
+        "knowledge_bases": ["kb_refunds"],
+        "cache_control_injection_points": [{"location": "message", "role": "system"}],
+    }
+
+    await _decide(
+        target,
+        method,
+        **connection,
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        **prompt_management_params,
+        **_UNKNOWN_FIELD,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+        **_UNKNOWN_FIELD,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
 @pytest.mark.parametrize("method", ("decisions", "adecisions"))
 @pytest.mark.parametrize(
     "defaults",

@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.router_attempt import ROUTING_KEYS
 from litellm.types.decisions import MAX_DECISION_QUESTIONS, OpenAIDecisionQuestion, OpenAIDecisionRequestBody
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import is_litellm_owned_kwarg
+from litellm.types.utils import DynamicPromptManagementParamLiteral, is_litellm_owned_kwarg
 
 _LITELLM_ONLY_FIELDS: Final = frozenset(
     (
@@ -25,6 +25,7 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
         *ROUTING_KEYS,
         *ROUTER_ONLY_CALL_KWARGS,
         *SUPPLEMENTAL_KWARGS_KEYS,
+        *DynamicPromptManagementParamLiteral.list_all_params(),
         "additional_drop_params",
         "base_url",
         "callbacks",
