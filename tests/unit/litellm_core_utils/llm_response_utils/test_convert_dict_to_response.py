@@ -3651,11 +3651,11 @@ def test_cited_content_list_becomes_text_and_keeps_its_references() -> None:
     ]
 
 
-def test_content_list_thinking_becomes_reasoning_content() -> None:
+def test_content_list_thinking_text_becomes_reasoning_content() -> None:
     message: Final = _message_from_provider(
         {
             "content": [
-                {"type": "thinking", "thinking": [{"type": "text", "text": "Check "}, {"type": "text", "text": "the sky."}]},
+                {"type": "thinking", "thinking": "Check the sky."},
                 {"type": "thinking", "thinking": "Then answer."},
                 {"type": "text", "text": "Sunny."},
             ]
@@ -3665,6 +3665,20 @@ def test_content_list_thinking_becomes_reasoning_content() -> None:
     assert message.reasoning_content == "Check the sky.\nThen answer."
     assert message.content == "Sunny."
     assert "references" not in (message.provider_specific_fields or {})
+
+
+def test_mistral_think_chunks_stay_out_of_reasoning_content() -> None:
+    message: Final = _message_from_provider(
+        {
+            "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Check "}, {"type": "text", "text": "the sky."}]},
+                {"type": "text", "text": "Sunny."},
+            ]
+        }
+    )
+
+    assert getattr(message, "reasoning_content", None) is None
+    assert message.content == "Sunny."
 
 
 def test_reasoning_the_provider_sent_beside_thinking_parts_wins() -> None:

@@ -119,7 +119,13 @@ def _part_type_name(item: object) -> str:
     return str(part.get("type")) if part is not None else type(item).__name__
 
 
+def _is_mistral_think_chunk(part: Mapping[str, object]) -> bool:
+    return part.get("type") == "thinking" and as_object_list(part.get("thinking")) is not None
+
+
 def _readable_part_reasoning(part: Mapping[str, object]) -> str:
+    if _is_mistral_think_chunk(part):
+        return ""
     if part.get("type") != "reasoning":
         return _readable_thinking_text(part)
     summaries: Final = as_object_list(part.get("summary")) or ()
