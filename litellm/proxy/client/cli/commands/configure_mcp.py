@@ -48,7 +48,6 @@ from .codex_settings import (
     installed_codex_version,
     land_codex_settings,
     read_codex_section,
-    require_safe_codex,
     stage_codex_settings,
     with_codex_tables,
 )
@@ -61,7 +60,9 @@ _CLAUDE_SERVERS_KEY: Final = "mcpServers"
 _CODEX_SERVERS_KEY: Final = "mcp_servers"
 _CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
 _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
+_CODEX_HEADER_TABLES: Final = ("http_headers", "env_http_headers")
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
+_STATIC_KEY_MIN_CODEX: Final = (0, 149, 0)
 _WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
 _MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
 _MISROUTED_CHARACTERS: Final = frozenset(",?#")
@@ -102,7 +103,6 @@ _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
     )
 )
 _GATEWAY_PAGE_NAMES: Final = frozenset(("_next", "scalar", "swagger", "ui"))
-_STATIC_KEY_HEADERS: Final = frozenset((MCP_API_KEY_HEADER, "authorization"))
 _LITE_EXECUTABLES: Final = frozenset(("lite", "lite.exe"))
 _LITE_HELPER_ARGS: Final = ("auth", "print-token", MCP_HEADERS_FLAG)
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
@@ -144,6 +144,7 @@ class McpSync:
     refreshed: tuple[str, ...]
     kept: tuple[str, ...]
     kept_static: tuple[str, ...]
+    kept_authorization: tuple[str, ...]
     kept_helper: tuple[str, ...]
     elsewhere: tuple[tuple[str, str], ...]
 
@@ -311,18 +312,27 @@ def _existing_url(entry: object) -> str | None:
         return None
 
 
-def _names_a_key(headers: object) -> bool:
-    return any(name.lower() in _STATIC_KEY_HEADERS for name in _table_fields(headers))
+def _has_header(headers: object, wanted: str) -> bool:
+    return any(name.lower() == wanted for name in _table_fields(headers))
 
 
 def _claude_holds_key(entry: object) -> bool:
-    return _names_a_key(_table_fields(entry).get("headers"))
+    return _has_header(_table_fields(entry).get("headers"), MCP_API_KEY_HEADER)
 
 
 def _codex_holds_key(entry: object) -> bool:
     fields: Final = _table_fields(entry)
+    return any(_has_header(fields.get(table), MCP_API_KEY_HEADER) for table in _CODEX_HEADER_TABLES)
+
+
+def _claude_sends_authorization(entry: object) -> bool:
+    return _has_header(_table_fields(entry).get("headers"), "authorization")
+
+
+def _codex_sends_authorization(entry: object) -> bool:
+    fields: Final = _table_fields(entry)
     return "bearer_token_env_var" in fields or any(
-        _names_a_key(fields.get(table)) for table in ("http_headers", "env_http_headers")
+        _has_header(fields.get(table), "authorization") for table in _CODEX_HEADER_TABLES
     )
 
 
@@ -362,22 +372,31 @@ def _sync(
     existing: Mapping[str, object],
     owners: Mapping[str, object],
     holds_static_key: Callable[[object], bool],
+    sends_authorization: Callable[[object], bool],
     runs_other_helper: Callable[[object], bool],
 ) -> McpSync:
     """An entry is ours to refresh only while it points at the URL this run writes, runs no headers helper but the
-    one `lite` writes and holds no static key this run must keep, and then only its url and credential are. Every
-    other entry, field and header stays the user's."""
+    one `lite` writes, sends no `Authorization` of its own and holds no static key this run must keep, and then only
+    its url and credential are. Every other entry, field and header stays the user's. The gateway takes a key header
+    as the caller's credential and passes an `Authorization` beside it on to the MCP server, so a key header never
+    joins an `Authorization` that may itself be a gateway key."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
     owner_of_url: Final = {_existing_url(entry): name for name, entry in owners.items()}
     missing: Final = tuple(name for name in urls if name not in current)
     at_url: Final = tuple(name for name, url in urls.items() if name in current and current[name] == url)
     own_helper: Final = tuple(name for name in at_url if runs_other_helper(existing[name]))
-    static_key: Final = tuple(name for name in at_url if name not in own_helper and holds_static_key(existing[name]))
+    credentialed: Final = tuple(name for name in at_url if name not in own_helper)
+    authorization: Final = tuple(name for name in credentialed if sends_authorization(existing[name]))
+    static_key: Final = tuple(
+        name for name in credentialed if name not in authorization and holds_static_key(existing[name])
+    )
+    theirs: Final = frozenset((*own_helper, *authorization, *static_key))
     return McpSync(
         added=tuple(name for name in missing if urls[name] not in owner_of_url),
-        refreshed=tuple(name for name in at_url if name not in own_helper and name not in static_key),
+        refreshed=tuple(name for name in at_url if name not in theirs),
         kept=tuple(name for name, url in urls.items() if name in current and current[name] != url),
         kept_static=static_key,
+        kept_authorization=authorization,
         kept_helper=own_helper,
         elsewhere=tuple((name, owner_of_url[urls[name]]) for name in missing if urls[name] in owner_of_url),
     )
@@ -418,6 +437,7 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
         servers,
         servers,
         _claude_holds_key if isinstance(credential, ApiKeyHelper) else _holds_nothing,
+        _claude_sends_authorization,
         partial(_runs_other_helper, helper_field="headersHelper"),
     )
     if sync.written and not _writes_back_as_json(settings):
@@ -445,6 +465,7 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
         servers,
         loaded,
         _codex_holds_key if isinstance(credential, ApiKeyHelper) else _holds_nothing,
+        _codex_sends_authorization,
         partial(_runs_other_helper, helper_field="http_headers_helper"),
     )
     tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
@@ -491,10 +512,12 @@ def _codex_refusal(
                 )
             return codex_login()
         case StaticToken():
-            try:
-                require_safe_codex(version=codex_version)
-            except CodexSettingsError as error:
-                return str(error)
+            if not codex_is_at_least(_STATIC_KEY_MIN_CODEX, version=codex_version):
+                return (
+                    "Codex 0.149.0 or newer (stable) must be installed for an MCP entry that holds a virtual key, "
+                    "since older versions also send the entry's headers to the sign-in service of a server that "
+                    "signs you in with OAuth. Update Codex and check `codex --version`."
+                )
             return None
 
 
@@ -557,6 +580,11 @@ def _report(plan: _Plan) -> None:
         click.echo(
             f"  kept as it is, since your entry holds a static key: {', '.join(plan.sync.kept_static)}. "
             "Remove the entry, or rerun with --api-key, to change it."
+        )
+    if plan.sync.kept_authorization:
+        click.echo(
+            "  kept as it is, since your entry sends an Authorization of its own: "
+            f"{', '.join(plan.sync.kept_authorization)}. Remove the entry to change it."
         )
     if plan.sync.kept_helper:
         click.echo(

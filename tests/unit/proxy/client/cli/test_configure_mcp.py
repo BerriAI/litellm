@@ -75,9 +75,9 @@ class _Tools:
 
 @pytest.fixture
 def tools(tmp_path: Path, fake_codex_version: Callable[[str | None, int], Path]) -> _Tools:
-    """Claude Code known by its config directory and Codex by a `codex` on PATH new enough for helper entries."""
+    """Claude Code known by its config directory and Codex by a `codex` on PATH new enough for every entry."""
     (tmp_path / ".claude").mkdir()
-    fake_codex_version("codex-cli 0.148.0\n", 0)
+    fake_codex_version("codex-cli 0.149.0\n", 0)
     return _Tools(tmp_path / ".claude" / ".claude.json", tmp_path / ".codex" / "config.toml")
 
 
@@ -96,7 +96,7 @@ def _logged_in(gateway: str = GATEWAY) -> FakeSecretVault:
 
 
 def _codex_with_helpers() -> str | None:
-    return "codex-cli 0.148.0\n"
+    return "codex-cli 0.149.0\n"
 
 
 def _codex_with_wide_names() -> str | None:
@@ -308,9 +308,7 @@ def test_a_login_refresh_keeps_the_users_own_settings_and_headers_and_replaces_o
     ("claude_headers", "codex_credential"),
     [
         ({HEADER: f"Bearer {VIRTUAL_KEY}"}, f'http_headers = {{ {HEADER} = "Bearer {VIRTUAL_KEY}" }}'),
-        ({"Authorization": f"Bearer {VIRTUAL_KEY}"}, f'http_headers = {{ Authorization = "Bearer {VIRTUAL_KEY}" }}'),
         ({"X-LiteLLM-API-Key": "Bearer ${GATEWAY_KEY}"}, 'env_http_headers = { "X-LiteLLM-API-Key" = "GATEWAY_KEY" }'),
-        ({"authorization": "Bearer ${GATEWAY_KEY}"}, 'bearer_token_env_var = "GATEWAY_KEY"'),
     ],
 )
 def test_a_login_rerun_keeps_an_entry_holding_a_static_key_and_says_how_to_change_it(
@@ -388,6 +386,45 @@ def test_an_entry_running_a_headers_helper_lite_did_not_write_is_kept_on_every_r
     assert set(tools.claude_servers()) == set(tools.codex_servers()) == {"github", "jira"}
     output: Final = capsys.readouterr().out
     assert output.count("since your entry runs its own headers helper: github. Remove the entry to change it") == 2
+    assert "refreshed" not in output
+
+
+@pytest.mark.parametrize("credential", ["login", "key"])
+@pytest.mark.parametrize(
+    ("claude_headers", "codex_credential"),
+    [
+        ({"Authorization": f"Bearer {ROTATED_KEY}"}, f'http_headers = {{ Authorization = "Bearer {ROTATED_KEY}" }}'),
+        ({"authorization": "Bearer ${GATEWAY_KEY}"}, 'env_http_headers = { authorization = "GATEWAY_KEY" }'),
+        ({"AUTHORIZATION": "Bearer ${GATEWAY_KEY}"}, 'bearer_token_env_var = "GATEWAY_KEY"'),
+        (
+            {HEADER: f"Bearer {ROTATED_KEY}", "Authorization": f"Bearer {ROTATED_KEY}"},
+            f'http_headers = {{ {HEADER} = "Bearer {ROTATED_KEY}", Authorization = "Bearer {ROTATED_KEY}" }}',
+        ),
+    ],
+)
+def test_an_entry_sending_its_own_authorization_is_kept_on_every_run_so_no_other_key_joins_it(
+    tools: _Tools,
+    capsys: pytest.CaptureFixture[str],
+    credential: str,
+    claude_headers: dict[str, str],
+    codex_credential: str,
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    claude_entry: Final = {"type": "http", "url": url, "headers": {**claude_headers, **_BYOK}}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    codex_entry: Final = f'[mcp_servers.github]\nurl = "{url}"\n{codex_credential}\n'
+    tools.codex.write_text(codex_entry)
+
+    _run(tools, credential, "github", "jira")
+
+    assert tools.claude_servers()["github"] == claude_entry
+    assert tools.codex.read_text().startswith(codex_entry)
+    assert tools.codex_servers()["github"] == tomlkit.parse(codex_entry).unwrap()["mcp_servers"]["github"]
+    assert set(tools.claude_servers()) == set(tools.codex_servers()) == {"github", "jira"}
+    output: Final = capsys.readouterr().out
+    kept: Final = "since your entry sends an Authorization of its own: github. Remove the entry to change it"
+    assert output.count(kept) == 2, output
     assert "refreshed" not in output
 
 
@@ -1264,7 +1301,7 @@ def test_codex_that_is_not_installed_is_skipped_without_creating_its_config(
     ("config_dirs", "skip_note"),
     [
         ((".claude",), "Codex is not installed."),
-        ((".claude", ".codex"), "Codex 0.129.0 or newer (stable) must be installed"),
+        ((".claude", ".codex"), "Codex 0.149.0 or newer (stable) must be installed"),
     ],
 )
 def test_a_codex_planted_in_the_current_directory_is_neither_detected_nor_run(
@@ -1298,7 +1335,7 @@ def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_dir
     tmp_path: Path, fake_codex_version: Callable[[str | None, int], Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
-    claude: Final = fake_codex_version("codex-cli 0.148.0\n", 0).with_name("claude")
+    claude: Final = fake_codex_version("codex-cli 0.149.0\n", 0).with_name("claude")
     claude.write_text("#!/bin/sh\n")
     claude.chmod(0o700)
 
@@ -1313,13 +1350,17 @@ def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_dir
     assert json.loads((tmp_path / ".claude.json").read_text())["mcpServers"] == {"github": _static("github")}
 
 
+# Codex fact, read 2026-12-29 in codex-rs `rmcp-client/src/oauth_http_client.rs`: at rust-v0.148.0 an OAuth sign-in
+# sends the entry's `http_headers` to every endpoint it calls, and from rust-v0.149.0 only to the MCP server's own
+# origin (https://github.com/openai/codex/releases/tag/rust-v0.149.0). `http_headers_helper` output is kept to that
+# origin from 0.148.0 on (`rmcp-client/src/http_headers.rs`).
 @pytest.mark.parametrize(
     "version,connection,written",
     [
         ("codex-cli 0.148.0\n", {"base_url_explicit": False}, True),
         ("codex-cli 0.147.0\n", {"base_url_explicit": False}, False),
-        ("codex-cli 0.147.0\n", {"api_key": VIRTUAL_KEY}, True),
-        ("codex-cli 0.128.0\n", {"api_key": VIRTUAL_KEY}, False),
+        ("codex-cli 0.149.0\n", {"api_key": VIRTUAL_KEY}, True),
+        ("codex-cli 0.148.0\n", {"api_key": VIRTUAL_KEY}, False),
         ("codex-cli 0.150.0-alpha.1\n", {"base_url_explicit": False}, False),
     ],
 )
