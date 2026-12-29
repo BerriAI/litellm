@@ -141,6 +141,7 @@ _SPEND_COLUMNS: Final = (
     "guardrail_spend",
     "customer_margin_spend",
 )
+_USAGE_COLUMNS: Final = ("prompt_tokens", "completion_tokens", "api_requests", "spend")
 
 _CASTS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -196,7 +197,7 @@ def _recorded_user_id(row: SpendRow) -> str | None:
     user_id: Final = row.get("user_id")
     if user_id is not None:
         return _as_text(user_id)
-    has_usage: Final = _as_int(row.get("api_requests")) > 0 or _as_float(row.get("spend")) > 0
+    has_usage: Final = any(_as_float(row.get(column)) > 0 for column in _USAGE_COLUMNS)
     return "" if has_usage else None
 
 
@@ -319,9 +320,10 @@ def build_bulk_upsert(
     )
     stored_user: Final = f'{quoted_table}."{table.user_id_column}"'
     new_user: Final = f'EXCLUDED."{table.user_id_column}"'
+    stored_usage: Final = " OR ".join(f'{quoted_table}."{column}" > 0' for column in _USAGE_COLUMNS)
     user_id_update: Final = (
         f', "{table.user_id_column}" = CASE WHEN {new_user} IS NULL THEN {stored_user} '
-        f'WHEN {stored_user} IS NULL AND ({quoted_table}."api_requests" > 0 OR {quoted_table}."spend" > 0) THEN \'\' '
+        f"WHEN {stored_user} IS NULL AND ({stored_usage}) THEN '' "
         f"WHEN COALESCE({stored_user}, {new_user}) = {new_user} THEN {new_user} ELSE '' END"
         if table.carries_user_id
         else ""

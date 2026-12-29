@@ -17,9 +17,9 @@ NO_USER: Final[Mapping[str, object]] = {"user_id": "", "api_requests": 1}
 STORED: Final = 'SELECT sole_user_id, api_requests FROM "LiteLLM_DailyTeamSpend" WHERE team_id = $1'
 WRITTEN_BY_AN_OLDER_RELEASE: Final = """
     INSERT INTO "LiteLLM_DailyTeamSpend"
-        (id, team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, spend,
-         api_requests, updated_at)
-    VALUES (gen_random_uuid()::text, $1, '2026-12-28', 'one-key', '', '', '', '', 100, 1, now())
+        (id, team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, prompt_tokens,
+         completion_tokens, api_requests, spend, updated_at)
+    VALUES (gen_random_uuid()::text, $1, '2026-12-28', 'one-key', '', '', '', '', $2, $3, $4, $5, now())
 """
 
 
@@ -68,9 +68,16 @@ def test_a_stored_row_names_a_user_only_while_all_of_its_usage_is_theirs(
     ]
 
 
-def test_a_user_never_takes_over_the_usage_an_older_release_stored(database: psycopg.Connection) -> None:
+@pytest.mark.parametrize(
+    ("prompt_tokens", "completion_tokens", "requests", "spend"),
+    [(5, 0, 0, 0.0), (0, 5, 0, 0.0), (0, 0, 5, 0.0), (0, 0, 0, 0.25)],
+    ids=["prompt_tokens_only", "completion_tokens_only", "requests_only", "spend_only"],
+)
+def test_a_user_never_takes_over_the_usage_an_older_release_stored(
+    database: psycopg.Connection, prompt_tokens: int, completion_tokens: int, requests: int, spend: float
+) -> None:
     team: Final = f"team-{uuid4().hex}"
-    database.execute(WRITTEN_BY_AN_OLDER_RELEASE, (team,))
+    database.execute(WRITTEN_BY_AN_OLDER_RELEASE, (team, prompt_tokens, completion_tokens, requests, spend))
     _flush(database, _row(team, ALICE))
 
-    assert database.execute(STORED, (team,)).fetchall() == [("", 2)]
+    assert database.execute(STORED, (team,)).fetchall() == [("", requests + 1)]
