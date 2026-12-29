@@ -4,6 +4,7 @@ Tests for the Content Filter Guardrail
 
 import json
 import os
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Final
 from unittest.mock import MagicMock
@@ -705,6 +706,32 @@ class TestContentFilterGuardrail:
                 inputs={"texts": ["card 4111[noise]1111 1111 1111 ok"]}, request_data={}, input_type="request"
             )
         assert exc_info.value.detail["pattern"] == "credit_card"
+
+    @pytest.mark.asyncio
+    async def test_checksum_pattern_cost_follows_its_matches_not_the_text_length(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-checksum-cost",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="credit_card", action=ContentFilterAction.MASK)
+            ],
+        )
+        digit_run: Final = "4" * 300_000
+
+        async def seconds_to_filter(text: str) -> float:
+            started: Final = time.perf_counter()
+            await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+            return time.perf_counter() - started
+
+        card_free_seconds: Final = min([await seconds_to_filter(digit_run) for _ in range(3)])
+        with_card_seconds: Final = min(
+            [await seconds_to_filter(digit_run + " card 4532 0151 1283 0366") for _ in range(3)]
+        )
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [digit_run + " card 4532 0151 1283 0366"]}, request_data={}, input_type="request"
+        )
+
+        assert guardrailed_inputs.get("texts") == [digit_run + " card [CREDIT_CARD_REDACTED]"]
+        assert with_card_seconds < 5 * card_free_seconds + 0.05
 
     @pytest.mark.asyncio
     async def test_checksum_pattern_masks_a_valid_card_that_an_earlier_mask_completes(self):

@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -57,6 +58,16 @@ from litellm.types.utils import (
     TextChoices,
     TextCompletionResponse,
 )
+
+if TYPE_CHECKING:
+    import sre_constants
+    import sre_parse
+elif sys.version_info >= (3, 11):
+    from re import _constants as sre_constants
+    from re import _parser as sre_parse
+else:
+    import sre_constants
+    import sre_parse
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -120,6 +131,12 @@ WORD_NUMBER_TOKEN_FINDER: Final = re.compile(rf"(?:{WORD_NUMBER_TOKEN_REGEX})", 
 @functools.cache
 def _checksum_window_regex(regex: Pattern[str]) -> Pattern[str]:
     return re.compile("(?=(" + regex.pattern.replace(r"\b", "") + "))", regex.flags)
+
+
+@functools.cache
+def _longest_match_chars(regex: Pattern[str]) -> int | None:
+    widest: Final = sre_parse.parse(regex.pattern, regex.flags).getwidth()[1]
+    return None if widest >= sre_constants.MAXREPEAT else widest
 
 
 _logging_only_scan_guardrail: Final[contextvars.ContextVar["ContentFilterGuardrail | None"]] = contextvars.ContextVar(
@@ -1178,19 +1195,31 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return self._merge_spans(match_spans)
 
-    def _checksum_windows(self, text: str) -> _SortedSpans:
-        return _SortedSpans.of(
-            itertools.chain.from_iterable(self._valid_checksum_windows(text, entry) for entry in self.compiled_patterns)
+    def _overlaps_valid_checksum(self, text: str, span: tuple[int, int]) -> bool:
+        return self._overlaps_valid_checksum_of(self.compiled_patterns, text, span)
+
+    @classmethod
+    def _overlaps_valid_checksum_of(
+        cls, pattern_entries: Iterable[CompiledPatternEntry], text: str, span: tuple[int, int]
+    ) -> bool:
+        windows: Final = itertools.chain.from_iterable(
+            cls._valid_checksum_windows_near(text, span, entry) for entry in pattern_entries
         )
+        return any(window_start < span[1] and window_end > span[0] for window_start, window_end in windows)
 
     @staticmethod
-    def _valid_checksum_windows(text: str, pattern_entry: CompiledPatternEntry) -> tuple[tuple[int, int], ...]:
+    def _valid_checksum_windows_near(
+        text: str, span: tuple[int, int], pattern_entry: CompiledPatternEntry
+    ) -> tuple[tuple[int, int], ...]:
         validator: Final = pattern_entry["validator"]
         if validator is None:
             return ()
+        widest: Final = _longest_match_chars(pattern_entry["regex"])
+        scan_start: Final = 0 if widest is None else max(0, span[0] - widest)
+        scan_end: Final = len(text) if widest is None else min(len(text), span[1] + widest)
         return tuple(
             candidate.span(1)
-            for candidate in _checksum_window_regex(pattern_entry["regex"]).finditer(text)
+            for candidate in _checksum_window_regex(pattern_entry["regex"]).finditer(text, scan_start, scan_end)
             if validator(candidate.group(1))
         )
 
@@ -1198,13 +1227,9 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _fails_checksum(
         span: tuple[int, int],
         pattern_entry: CompiledPatternEntry,
-        checksum_windows: Callable[[], _SortedSpans] | None,
+        passes_checksum: Callable[[tuple[int, int]], bool] | None,
     ) -> bool:
-        return (
-            checksum_windows is not None
-            and pattern_entry["validator"] is not None
-            and not checksum_windows().overlap(span)
-        )
+        return passes_checksum is not None and pattern_entry["validator"] is not None and not passes_checksum(span)
 
     def _match_near_keyword(
         self,
@@ -1680,7 +1705,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         self,
         text: str,
         detections: list[ContentFilterDetection] | None,
-        checksum_windows: Callable[[], _SortedSpans] | None,
+        passes_checksum: Callable[[tuple[int, int]], bool] | None,
         earlier: _PatternScan,
         indexed_entry: tuple[int, CompiledPatternEntry],
     ) -> _PatternScan:
@@ -1699,10 +1724,10 @@ class ContentFilterGuardrail(CustomGuardrail):
                 span
                 for span in spans
                 if (span.start, span.end) in passed_where_found
-                or not self._fails_checksum((span.start, span.end), pattern_entry, checksum_windows)
+                or not self._fails_checksum((span.start, span.end), pattern_entry, passes_checksum)
             )
 
-        validates_checksums: Final = checksum_windows is not None
+        validates_checksums: Final = passes_checksum is not None
         masked_text_matches: Final = self._redacted_text_matches(
             text, earlier.masked, pattern_entry, validates_checksums
         )
@@ -1779,14 +1804,12 @@ class ContentFilterGuardrail(CustomGuardrail):
         tags: Final = _SortedSpans.of(
             (tag_start, tag_start + len(tag)) for tag_start, tag in zip(redacted.tag_starts, redacted.tags)
         )
-        rendered_windows: Final = _SortedSpans.of(
-            self._valid_checksum_windows(rendered, pattern_entry)
-            if validates_checksums and any(map(tags.overlap, matches))
-            else ()
-        )
         return tuple(
             _MaskedTextMatch(
-                (redacted.original_start(start), redacted.original_end(end)), rendered_windows.overlap((start, end))
+                (redacted.original_start(start), redacted.original_end(end)),
+                validates_checksums
+                and tags.overlap((start, end))
+                and self._overlaps_valid_checksum_of((pattern_entry,), rendered, (start, end)),
             )
             for start, end in matches
         )
@@ -1905,11 +1928,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
-        checksum_windows: Final = (
-            functools.cache(functools.partial(self._checksum_windows, text)) if validates_checksums else None
+        passes_checksum: Final = (
+            functools.cache(functools.partial(self._overlaps_valid_checksum, text)) if validates_checksums else None
         )
         scan: Final = functools.reduce(
-            functools.partial(self._apply_pattern, text, detections, checksum_windows),
+            functools.partial(self._apply_pattern, text, detections, passes_checksum),
             enumerate(self.compiled_patterns),
             _PatternScan(),
         )
