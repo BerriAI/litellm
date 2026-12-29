@@ -514,12 +514,13 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
         """A failed try may have reached storage, and an older log of the same file sent after it would write over
         it, so the worker goes on trying only the newer one. A retry is only safe as a conditional write, which a
-        subclass's own upload method may not make, so its failed log is dropped as before"""
+        subclass's own upload method may not make, so its failed log is dropped as before. A log held untried is
+        sent later than its flush, so like a retry it only creates a missing file and is given up on after an hour"""
         if not self._uploads_with_the_stock_methods():
             return
         if tried:
             self._forget_older_logs_of(log)
-        self._held.append(log)
+        self._held.append(log if tried else replace(log, first_failed_at=self._clock()))
         self._dropped_over_the_limit += len(self._held[:-_MAX_LOGS_HELD_FOR_RETRY])
         del self._held[:-_MAX_LOGS_HELD_FOR_RETRY]
         if self._retries is None or self._retries.done():

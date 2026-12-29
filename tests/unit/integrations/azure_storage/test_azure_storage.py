@@ -1476,6 +1476,37 @@ async def test_log_held_untried_in_an_outage_is_not_written_over_the_newer_log_a
 
 
 @pytest.mark.asyncio
+async def test_log_held_untried_in_an_outage_never_replaces_the_newer_log_another_worker_stored(data_lake):
+    """The main branch dropped the untried log, so the file kept the newer one"""
+    worker: Final = _logger_holding_a_token()
+    other_worker: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    worker._hold(older, tried=False)
+    other_worker.log_queue.append(newer)
+
+    await other_worker.flush_queue()
+    await worker.retry_held_logs()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert _waiting(worker) == []
+
+
+@pytest.mark.asyncio
+async def test_log_held_untried_in_an_outage_is_given_up_on_after_an_hour(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json"] * 2)
+    logger._hold(_queued_log(*_chat_events("chatcmpl-1")[0]), tried=False)
+
+    now[0] += 3_700
+    await logger.retry_held_logs()
+
+    assert _waiting(logger) == []
+    assert data_lake.files == {}
+
+
+@pytest.mark.asyncio
 async def test_retry_pass_skips_a_held_log_whose_newer_log_a_flush_stored_while_the_pass_was_running(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
