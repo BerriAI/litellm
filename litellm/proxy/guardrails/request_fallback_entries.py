@@ -461,7 +461,8 @@ class _ScanState:
         if not (_carries_own_content(target) or _renders_inherited_template(target, inherited)):
             return self.with_entry(target, target)
         overlay: Final = {**inherited, **{key: value for key, value in target.items() if _overlaid(key)}}
-        result: Final = await _scan_once(self.request, overlay, scanner, renderer=self.renderer)
+        renderer: Final = self.renderer if _sets_template_fields(target) else None
+        result: Final = await _scan_once(self.request, overlay, scanner, renderer=renderer)
         rebuilt: Final = (
             _entry_after_scan(target, result.scanned)
             if result.rendered is None
@@ -529,6 +530,18 @@ def _malformed_messages() -> HTTPException:
     )
 
 
+def _has_malformed_prompt_variables(target: Mapping[str, object]) -> bool:
+    variables: Final = target.get("prompt_variables")
+    return variables is not None and not isinstance(variables, Mapping)
+
+
+def _malformed_prompt_variables() -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={"error": "Rejected Request: a fallbacks entry's prompt_variables must be an object."},
+    )
+
+
 async def scan_request_fallback_entries(
     request: dict[str, object],  # mutable-ok: the proxy request payload, returned as-is or replaced
     scanner: EntryScanner,
@@ -543,6 +556,8 @@ async def scan_request_fallback_entries(
         raise _too_many_entries(len(targets))
     if any(not isinstance(messages, list) for messages in _entry_messages(targets)):
         raise _malformed_messages()
+    if any(map(_has_malformed_prompt_variables, targets)):
+        raise _malformed_prompt_variables()
     state: _ScanState = _ScanState(request, MappingProxyType({}), renderer)  # rebind-ok: each chain adds its entries
     for chain in _request_fallback_chains(request):
         state = await state.after_chain(chain, scanner)

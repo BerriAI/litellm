@@ -8,7 +8,10 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import in_fallback_entry_scan
-from litellm.proxy.guardrails.request_fallback_entries import MAX_SCANNED_FALLBACK_ENTRIES, scan_request_fallback_entries
+from litellm.proxy.guardrails.request_fallback_entries import (
+    MAX_SCANNED_FALLBACK_ENTRIES,
+    scan_request_fallback_entries,
+)
 
 BLOCKED_WORD: Final = "pineapple"
 MASK: Final = "[MASKED]"
@@ -121,7 +124,14 @@ async def test_a_rerouted_model_lands_in_the_entry() -> None:
         ["backup-a", "backup-b"],
         [{"model": "backup"}],
         [{"model": "backup", "temperature": 0.1, "max_tokens": 5, "stream": True, "num_retries": 2}],
-        [{"model": "backup", "reasoning_effort": "high", "user": "caller-1", "response_format": {"type": "json_object"}}],
+        [
+            {
+                "model": "backup",
+                "reasoning_effort": "high",
+                "user": "caller-1",
+                "response_format": {"type": "json_object"},
+            }
+        ],
         [{"primary": ["backup-a"]}],
         [{"model": "backup", "metadata": {"tags": ["a"]}, "guardrails": [], "stream": False}],
         [{"model": "backup", "fallbacks": ["backup-b"]}],
@@ -179,14 +189,20 @@ async def test_an_entry_cannot_switch_its_own_scan_off() -> None:
         "tags": ["skip-scans"],
         "stream": True,
     }
-    request: Final = _request(metadata=copy.deepcopy(request_metadata), guardrails=["content-filter"], fallbacks=[entry])
+    request: Final = _request(
+        metadata=copy.deepcopy(request_metadata), guardrails=["content-filter"], fallbacks=[entry]
+    )
     rebuilt: Final = await scan_request_fallback_entries(request, scanner)
     (scan_input,) = scanner.inputs
     assert scan_input["metadata"] == request_metadata
     assert scan_input["guardrails"] == ["content-filter"]
-    assert {"litellm_metadata", "disable_global_guardrails", "opted_out_global_guardrails", "tags", "stream"}.isdisjoint(
-        scan_input
-    )
+    assert {
+        "litellm_metadata",
+        "disable_global_guardrails",
+        "opted_out_global_guardrails",
+        "tags",
+        "stream",
+    }.isdisjoint(scan_input)
     assert scan_input["messages"] == list(BLOCKED_MESSAGES)
     assert rebuilt["fallbacks"] == [{**entry, "messages": MASKED_MESSAGES}]
     assert {key: request["metadata"][key] for key in request_metadata} == request_metadata
@@ -392,7 +408,9 @@ async def test_a_later_entry_is_scanned_over_the_fields_the_entries_before_it_la
         _request(fallbacks=fallbacks, context_window_fallbacks=[{"primary": [{"model": "other", "system": "x"}]}]),
         scanner,
     )
-    assert [(scan_input["model"], scan_input.get("system"), scan_input["messages"]) for scan_input in scanner.inputs] == [
+    assert [
+        (scan_input["model"], scan_input.get("system"), scan_input["messages"]) for scan_input in scanner.inputs
+    ] == [
         ("first", None, list(BLOCKED_MESSAGES)),
         ("second", "be terse", MASKED_MESSAGES),
         ("other", "x", list(CLEAN_MESSAGES)),
@@ -505,8 +523,32 @@ async def test_a_guardrail_change_to_rendered_template_text_refuses_and_a_clean_
         {"model": "backup-3", "prompt_variables": {"topic": "cats"}},
     ]
     with pytest.raises(HTTPException) as refused:
-        await scan_request_fallback_entries(_request(fallbacks=masked_later), _RecordingScanner(), _render_topic_template)
+        await scan_request_fallback_entries(
+            _request(fallbacks=masked_later), _RecordingScanner(), _render_topic_template
+        )
     assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_an_entry_with_its_own_messages_after_a_template_entry_is_masked_and_keeps_the_template() -> None:
+    template: Final = {"model": "backup", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "mango"}}
+    own_messages: Final = {"model": "backup-2", "messages": _messages(BLOCKED_MESSAGES)}
+    rebuilt: Final = await scan_request_fallback_entries(
+        _request(fallbacks=[template, own_messages]), _RecordingScanner(), _render_topic_template
+    )
+    assert rebuilt["fallbacks"] == [template, {"model": "backup-2", "messages": MASKED_MESSAGES}]
+
+
+@pytest.mark.parametrize("prompt_variables", ["topic=mango", ["mango"]], ids=("string", "list"))
+@pytest.mark.asyncio
+async def test_template_variables_that_are_not_an_object_get_a_400_before_any_scan(prompt_variables: object) -> None:
+    scanner: Final = _RecordingScanner()
+    entry: Final = {"model": "backup", "prompt_id": "topic_prompt", "prompt_variables": prompt_variables}
+    with pytest.raises(HTTPException) as refused:
+        await scan_request_fallback_entries(_request(fallbacks=[entry]), scanner, _render_topic_template)
+    assert refused.value.status_code == 400
+    assert "prompt_variables must be an object" in str(refused.value.detail)
+    assert scanner.inputs == []
 
 
 class _LoggingObj:
@@ -599,7 +641,9 @@ async def test_a_blocking_entry_scan_leaves_its_guardrail_record_on_the_request(
 @pytest.mark.asyncio
 async def test_a_blocking_entry_scan_reaches_the_requests_logger() -> None:
     logging_obj: Final = _LoggingObj()
-    request: Final = _request(litellm_logging_obj=logging_obj, metadata={}, fallbacks=[_entry("backup", BLOCKED_MESSAGES)])
+    request: Final = _request(
+        litellm_logging_obj=logging_obj, metadata={}, fallbacks=[_entry("backup", BLOCKED_MESSAGES)]
+    )
     with pytest.raises(ValueError, match="blocked by the fake guardrail"):
         await scan_request_fallback_entries(request, _BlockingLoggingScanner())
     assert logging_obj.litellm_params["metadata"] == {

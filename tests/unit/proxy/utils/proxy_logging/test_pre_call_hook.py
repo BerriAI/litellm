@@ -1329,6 +1329,26 @@ async def test_a_fallbacks_entry_template_a_guardrail_would_mask_refuses_the_req
     assert "prompt template" in str(refused.value.detail)
 
 
+@pytest.mark.asyncio
+async def test_a_messages_entry_after_a_template_entry_is_masked_rather_than_refused(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    _register_topic_template(monkeypatch, "backup-chat")
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    own_messages: Final = {"model": "backup-chat", "messages": [{"role": "user", "content": "I like pineapple"}]}
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data={**_request_with_fallback_entry("unused"), "fallbacks": [_template_entry("mangoes"), own_messages]},
+        call_type="acompletion",
+    )
+    assert out["fallbacks"] == [
+        _template_entry("mangoes"),
+        {"model": "backup-chat", "messages": [{"role": "user", "content": "I like [KEYWORD_REDACTED]"}]},
+    ]
+
+
 @pytest.mark.parametrize("model_line", ["backup-chat", "openai/some-other-model"])
 @pytest.mark.asyncio
 async def test_a_template_entry_no_guardrail_changes_is_left_for_the_fallback_to_render(
