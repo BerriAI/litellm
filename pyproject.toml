@@ -422,6 +422,8 @@ override-dependencies = [
     "packaging>=24.0",
     "cryptography>=50.0.0,<51.0",
     "mcp>=2.3.0,<3",
+    # semantic-router still caps openai<3; openai 3 is needed for httpx2 clients.
+    "openai>=3.0.0,<4.0.0",
 ]
 default-groups = ["dev"]
 required-version = ">=0.10.9"
