@@ -1072,6 +1072,45 @@ async def test_add_litellm_data_to_request_proxy_server_request_body_is_post_str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "recorded"),
+    (
+        ("acompletion", None),
+        ("aresponses", None),
+        ("anthropic_messages", None),
+        (None, None),
+        ("asystemone", None),
+        ("adecisions", ("model", "input", "context")),
+    ),
+)
+async def test_only_a_decisions_request_records_the_callers_field_names(
+    route_type: str | None, recorded: tuple[str, ...] | None
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/decisions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "decider", "input": "review", "context": "refund desk", "user": None},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type=route_type,
+    )
+
+    assert updated["proxy_server_request"].get("caller_fields") == recorded
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_body_snapshot_excludes_secret_fields():
     """Security: proxy_server_request['body'] must never contain secret_fields
     because that dict holds raw HTTP headers including Authorization Bearer

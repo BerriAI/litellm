@@ -41,6 +41,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DECISIONS_HANDLERS,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
@@ -3883,8 +3884,10 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
-    _caller_fields: Final = tuple(
-        name for name, value in _REQUEST_FIELDS.validate_python(data).items() if value is not None
+    _caller_fields: Final = (
+        {PROXY_CALLER_FIELDS_KEY: tuple(name for name, value in _body.items() if value is not None)}
+        if route_type in DECISIONS_HANDLERS
+        else {}
     )
 
     if forward_llm_auth and "x-api-key" in _headers:
@@ -3922,7 +3925,7 @@ async def add_litellm_data_to_request(
                 if name in sent_fields and not is_blank_configurable_credential(name, sent_fields[name])
             )
         ),
-        PROXY_CALLER_FIELDS_KEY: _caller_fields,
+        **_caller_fields,
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 
