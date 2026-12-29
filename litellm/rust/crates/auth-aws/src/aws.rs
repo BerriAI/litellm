@@ -38,6 +38,8 @@ const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
 /// before they expire, so asking on every request in that window only adds load.
 const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
 const LONG_TERM_ACCESS_KEY_ID_PREFIX: &str = "AKIA";
+/// How far a chain of `source_profile`s is followed, since one can loop.
+const MAX_SOURCE_PROFILES: usize = 8;
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -445,19 +447,14 @@ impl AwsAuthService {
         {
             return Err(Error::WebIdentityTokenReference);
         }
-        match (self.fresh_credentials(&resolved, &flow).await, &flow) {
-            (
-                Err(Error::Credentials {
-                    flow: CredentialFlow::Profile,
-                    ..
-                }),
-                AwsAuthFlow::Profile { name },
-            ) if !profile_defined(name, &Fs::real(), &Env::real()).await => {
-                Err(Error::ProfileNotFound {
-                    profile: name.clone(),
-                })
+        match self.fresh_credentials(&resolved, &flow).await {
+            Ok(credentials) => Ok(credentials),
+            Err(failure) => {
+                Err(
+                    named_profile_failure(failure, &flow, env_lookup, &Fs::real(), &Env::real())
+                        .await,
+                )
             }
-            (credentials, _) => credentials,
         }
     }
 
@@ -506,6 +503,8 @@ impl AwsAuthService {
         Err(Error::ExpiredCredentials)
     }
 
+    /// A provider that fails is dropped, since the AWS SDK's profile provider reads its files and names
+    /// its reason only once, so the next call sees an edited file and the same reason.
     async fn cached_credentials(
         &self,
         resolved: &AwsAuthConfig,
@@ -523,10 +522,11 @@ impl AwsAuthService {
                     )
                     .await
                     .map_err(|error| (*error).clone())?;
-                provider
-                    .provide_credentials()
-                    .await
-                    .map_err(Error::credentials(flow.credential_flow()))
+                let provided = provider.provide_credentials().await;
+                if provided.is_err() {
+                    self.providers.invalidate(resolved).await;
+                }
+                provided.map_err(Error::credentials(flow.credential_flow()))
             })
             .await
             .map_err(|error| (*error).clone())?;
@@ -535,17 +535,99 @@ impl AwsAuthService {
     }
 }
 
-/// Whether the AWS config or credentials file names the profile. A file that does not parse
-/// counts as naming it, so its own failure stands.
-async fn profile_defined(name: &str, fs: &Fs, env: &Env) -> bool {
-    aws_config::profile::load(
+/// `failure` as the AWS config and credentials files explain it: they lack the profile, or it signs
+/// in through AWS SSO and has to log in again. Files that do not parse leave the failure as it is.
+async fn named_profile_failure(
+    failure: Error,
+    flow: &AwsAuthFlow,
+    env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+    fs: &Fs,
+    env: &Env,
+) -> Error {
+    if !failure.has_failed_source() {
+        return failure;
+    }
+    let Ok(profiles) = aws_config::profile::load(
         fs,
         env,
         &aws_runtime::env_config::file::EnvConfigFiles::default(),
         None,
     )
     .await
-    .map_or(true, |profiles| profiles.get_profile(name).is_some())
+    else {
+        return failure;
+    };
+    let profile = match flow {
+        AwsAuthFlow::Profile { name } => name.clone(),
+        _ => env_lookup("AWS_PROFILE").unwrap_or_else(|| "default".to_owned()),
+    };
+    if matches!(flow, AwsAuthFlow::Profile { .. }) && profiles.get_profile(&profile).is_none() {
+        return Error::ProfileNotFound { profile };
+    }
+    if failure.found_no_credentials()
+        && let Some(profile) = absent_source_profile(&profiles, &profile)
+    {
+        return Error::ProfileNotFound { profile };
+    }
+    if failure.has_invalid_source() {
+        return unusable_profile(&profiles, &profile).unwrap_or(failure);
+    }
+    let logs_in = failure.needs_sso_login() && signs_in_through_sso(&profiles, &profile);
+    match failure {
+        Error::Credentials { source, .. } if logs_in => Error::SsoLogin { profile, source },
+        failure => failure,
+    }
+}
+
+/// The profile `name` and the profiles it assumes its role from, each the source of the one before.
+fn source_chain<'a>(
+    profiles: &'a aws_config::profile::ProfileSet,
+    name: &str,
+) -> impl Iterator<Item = &'a aws_config::profile::Profile> {
+    std::iter::successors(profiles.get_profile(name), |profile| {
+        profiles.get_profile(profile.get("source_profile")?)
+    })
+    .take(MAX_SOURCE_PROFILES)
+}
+
+/// Why the AWS SDK cannot use `name` or a profile it assumes its role from, when signing in or
+/// completing the profile fixes it.
+fn unusable_profile(profiles: &aws_config::profile::ProfileSet, name: &str) -> Option<Error> {
+    source_chain(profiles, name).find_map(|profile| {
+        let has = |setting: &str| profile.get(setting).is_some();
+        let missing = match (has("aws_access_key_id"), has("aws_secret_access_key")) {
+            (true, false) => Some("aws_secret_access_key"),
+            (false, true) => Some("aws_access_key_id"),
+            _ if has("role_arn")
+                && !has("source_profile")
+                && !has("credential_source")
+                && !has("web_identity_token_file") =>
+            {
+                Some("source_profile or credential_source")
+            }
+            _ => None,
+        };
+        let profile = profile.name().to_owned();
+        match missing {
+            Some(missing) => Some(Error::IncompleteProfile { profile, missing }),
+            None => has("login_session").then_some(Error::LoginSession { profile }),
+        }
+    })
+}
+
+/// The profile that `name`, or a profile it assumes its role from, names as its source but no file has.
+fn absent_source_profile(profiles: &aws_config::profile::ProfileSet, name: &str) -> Option<String> {
+    source_chain(profiles, name)
+        .filter_map(|profile| profile.get("source_profile"))
+        .find(|source| profiles.get_profile(source).is_none())
+        .map(str::to_owned)
+}
+
+/// Whether `name`, or a profile it assumes its role from, gets its credentials from AWS SSO.
+fn signs_in_through_sso(profiles: &aws_config::profile::ProfileSet, name: &str) -> bool {
+    source_chain(profiles, name).any(|profile| {
+        profile.get("sso_start_url").is_some() || profile.get("sso_session").is_some()
+    })
 }
 
 fn names_the_environment(
@@ -1464,25 +1546,91 @@ mod tests {
         None
     }
 
+    fn no_cached_login() -> CredentialsError {
+        CredentialsError::provider_error(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+
     #[rstest::rstest]
-    #[case::config_profile("present", true)]
-    #[case::credentials_profile("keys", true)]
-    #[case::absent("absent", false)]
-    #[case::absent_default("default", false)]
+    #[case::config_profile(Some("present"), no_cached_login(), None)]
+    #[case::credentials_profile(Some("keys"), no_cached_login(), None)]
+    #[case::absent(Some("absent"), no_cached_login(), Some("not found: absent"))]
+    #[case::absent_default(Some("default"), no_cached_login(), Some("not found: default"))]
+    #[case::sso_profile(Some("sso"), no_cached_login(), Some("login: sso"))]
+    #[case::role_from_an_sso_profile(Some("role"), no_cached_login(), Some("login: role"))]
+    #[case::sso_profile_in_the_environment(None, no_cached_login(), Some("login: sso"))]
+    #[case::role_from_an_absent_profile(
+        Some("orphan"),
+        CredentialsError::not_loaded("no such profile"),
+        Some("not found: gone")
+    )]
+    #[case::profile_without_credentials(
+        Some("present"),
+        CredentialsError::not_loaded("no credentials"),
+        None
+    )]
+    #[case::access_key_without_its_secret(
+        Some("keys"),
+        CredentialsError::invalid_configuration("no secret"),
+        Some("incomplete: keys has no aws_secret_access_key")
+    )]
+    #[case::role_without_a_source(
+        Some("sourceless"),
+        CredentialsError::invalid_configuration("no source"),
+        Some("incomplete: sourceless has no source_profile or credential_source")
+    )]
+    #[case::role_from_an_incomplete_profile(
+        Some("role-of-sourceless"),
+        CredentialsError::invalid_configuration("no source"),
+        Some("incomplete: sourceless has no source_profile or credential_source")
+    )]
+    #[case::aws_login_profile(
+        Some("console"),
+        CredentialsError::invalid_configuration("feature not enabled"),
+        Some("aws login: console")
+    )]
+    #[case::sso_profile_with_an_invalid_config(
+        Some("sso"),
+        CredentialsError::invalid_configuration("no sso_region"),
+        None
+    )]
     #[tokio::test]
-    async fn a_profile_is_defined_only_when_a_profile_file_names_it(
-        #[case] name: &str,
-        #[case] defined: bool,
+    async fn a_failed_profile_is_named_by_what_the_profile_files_say(
+        #[case] name: Option<&str>,
+        #[case] cause: CredentialsError,
+        #[case] expected: Option<&str>,
     ) {
         let env = Env::from_slice(&[
             ("AWS_CONFIG_FILE", "/aws/config"),
             ("AWS_SHARED_CREDENTIALS_FILE", "/aws/credentials"),
         ]);
         let fs = Fs::from_slice(&[
-            ("/aws/config", "[profile present]\nregion = us-west-2\n"),
+            (
+                "/aws/config",
+                "[profile present]\nregion = us-west-2\n[profile sso]\nsso_session = dev\n[profile role]\nsource_profile = sso\n[profile orphan]\nsource_profile = gone\n[profile sourceless]\nrole_arn = arn\n[profile role-of-sourceless]\nrole_arn = arn\nsource_profile = sourceless\n[profile console]\nlogin_session = arn\n",
+            ),
             ("/aws/credentials", "[keys]\naws_access_key_id = a\n"),
         ]);
-        assert_eq!(profile_defined(name, &fs, &env).await, defined);
+        let flow = name.map_or(AwsAuthFlow::DefaultChain, |name| AwsAuthFlow::Profile {
+            name: name.to_owned(),
+        });
+        let named = named_profile_failure(
+            Error::credentials(flow.credential_flow())(cause),
+            &flow,
+            &|key| (key == "AWS_PROFILE").then(|| "sso".to_owned()),
+            &fs,
+            &env,
+        )
+        .await;
+        let summary = match named {
+            Error::ProfileNotFound { profile } => Some(format!("not found: {profile}")),
+            Error::SsoLogin { profile, .. } => Some(format!("login: {profile}")),
+            Error::IncompleteProfile { profile, missing } => {
+                Some(format!("incomplete: {profile} has no {missing}"))
+            }
+            Error::LoginSession { profile } => Some(format!("aws login: {profile}")),
+            _ => None,
+        };
+        assert_eq!(summary.as_deref(), expected);
     }
 
     #[tokio::test]
@@ -1840,6 +1988,58 @@ mod tests {
                 ))
             })
         }
+    }
+
+    /// Loads a provider that keeps failing first, and one that works from then on, like a profile
+    /// file the operator corrects between two calls.
+    #[derive(Default)]
+    struct CorrectedLoader {
+        loads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct Broken;
+
+    impl ProvideCredentials for Broken {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::ready(Err(
+                CredentialsError::invalid_configuration("bad profile"),
+            ))
+        }
+    }
+
+    impl ProviderLoader for CorrectedLoader {
+        fn load(&self, _: AwsAuthConfig, _: AwsAuthFlow) -> ProviderFuture<'_> {
+            let load = self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(if load == 0 {
+                    SharedCredentialsProvider::new(Broken)
+                } else {
+                    SharedCredentialsProvider::new(Credentials::new(
+                        "ak",
+                        "sk",
+                        None,
+                        None,
+                        "corrected",
+                    ))
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_failed_is_built_again_for_the_next_call() {
+        let auth = AwsAuthService::new(Arc::new(CorrectedLoader::default()));
+        auth.default_chain_credentials("us-east-1")
+            .await
+            .unwrap_err();
+        let credentials = auth.default_chain_credentials("us-east-1").await.unwrap();
+        assert_eq!(credentials.access_key_id(), "ak");
     }
 
     #[derive(Default)]
@@ -2393,6 +2593,24 @@ mod tests {
     }
 
     fn sts_service(sts: &Sts, tokens: Option<Arc<dyn WebIdentityTokenSource>>) -> AwsAuthService {
+        sts_service_from(
+            sts,
+            tokens,
+            SharedCredentialsProvider::new(Credentials::new(
+                "ambient-access",
+                "ambient-secret",
+                None,
+                None,
+                "ambient",
+            )),
+        )
+    }
+
+    fn sts_service_from(
+        sts: &Sts,
+        tokens: Option<Arc<dyn WebIdentityTokenSource>>,
+        ambient: SharedCredentialsProvider,
+    ) -> AwsAuthService {
         use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
         let connector = sts.clone();
         AwsAuthService::new(Arc::new(NativeProviderLoader {
@@ -2401,14 +2619,131 @@ mod tests {
             http_client: Some(SharedHttpClient::new(http_client_fn(move |_, _| {
                 SharedHttpConnector::new(connector.clone())
             }))),
-            ambient: Some(SharedCredentialsProvider::new(Credentials::new(
-                "ambient-access",
-                "ambient-secret",
-                None,
-                None,
-                "ambient",
-            ))),
+            ambient: Some(ambient),
         }))
+    }
+
+    #[derive(Debug)]
+    struct FailedSource(fn() -> CredentialsError);
+
+    impl ProvideCredentials for FailedSource {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::ready(Err(self.0()))
+        }
+    }
+
+    fn unreachable_container_endpoint() -> CredentialsError {
+        CredentialsError::provider_error(
+            aws_smithy_runtime_api::client::result::ConnectorError::io(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            ),
+        )
+    }
+
+    fn assume_target_role() -> AwsCredentialSource {
+        AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            ..AwsAuthConfig::default()
+        }))
+    }
+
+    #[rstest::rstest]
+    #[case::nothing_configured(|| CredentialsError::not_loaded("no providers in chain"), true)]
+    #[case::unreachable_container_endpoint(unreachable_container_endpoint, false)]
+    #[tokio::test]
+    async fn a_role_without_credentials_to_assume_it_fails_as_its_source_does(
+        #[case] source_failure: fn() -> CredentialsError,
+        #[case] found_none: bool,
+    ) {
+        let sts = Sts::default();
+        let error = assume_target_role()
+            .resolve(
+                &sts_service_from(
+                    &sts,
+                    None,
+                    SharedCredentialsProvider::new(FailedSource(source_failure)),
+                ),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .unwrap_err();
+
+        let error = litellm_error::find::<Error>(&error).unwrap();
+        assert_eq!(error.found_no_credentials(), found_none);
+        assert_eq!(error.sts_failure(), None);
+        assert!(sts.sent().iter().all(|sent| sent.action() != "AssumeRole"));
+    }
+
+    #[tokio::test]
+    async fn an_assume_role_call_that_cannot_reach_sts_says_so() {
+        let sts = Sts {
+            unreachable: true,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![None; 16])),
+            ..Sts::default()
+        };
+        let error = assume_target_role()
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .unwrap_err();
+
+        let error = litellm_error::find::<Error>(&error).unwrap();
+        assert_eq!(error.sts_failure(), Some(StsFailure::Unreachable));
+        assert!(!error.found_no_credentials());
+    }
+
+    #[derive(Debug)]
+    struct FailingMetadataService(u16);
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for FailingMetadataService {
+        fn call(
+            &self,
+            _: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::ready(Ok(
+                aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
+                    self.0.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                ),
+            ))
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::refused(403)]
+    #[case::absent(404)]
+    #[case::failed(500)]
+    #[tokio::test]
+    async fn an_instance_metadata_service_that_fails_has_no_credentials(#[case] status: u16) {
+        use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
+        let config = aws_config::provider_config::ProviderConfig::without_region()
+            .with_http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(FailingMetadataService(status))
+            }));
+        let provider = aws_config::imds::credentials::ImdsCredentialsProvider::builder()
+            .imds_client(
+                aws_config::imds::Client::builder()
+                    .configure(&config)
+                    .max_attempts(1)
+                    .build(),
+            )
+            .configure(&config)
+            .build();
+
+        let failure = provider.provide_credentials().await.unwrap_err();
+
+        assert!(Error::credentials(CredentialFlow::DefaultChain)(failure).found_no_credentials(),);
     }
 
     fn lookup(
@@ -2819,12 +3154,7 @@ mod tests {
             caller_arns: Arc::new(std::sync::Mutex::new(vec![None, None])),
             ..Sts::default()
         };
-        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
-            role_name: Some(TARGET_ROLE.into()),
-            ..AwsAuthConfig::default()
-        }));
-
-        let error = source
+        let error = assume_target_role()
             .resolve(
                 &sts_service(&sts, None),
                 "us-east-1",

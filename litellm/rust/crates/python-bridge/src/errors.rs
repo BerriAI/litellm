@@ -66,9 +66,8 @@ const MESSAGES_STS_FAILURE: &str = "messages_sts_failure";
 const MESSAGES_CONNECT_ORIGIN: &str = "messages_connect_origin";
 /// The provider replied with a body litellm refuses to read, which Python raises as `APIError` 500.
 const MESSAGES_REFUSED_REPLY: &str = "messages_refused_reply";
-/// Which failure Python's AWS signing raises for a credential Rust could not acquire, or `replay`
-/// when the Bedrock invoke host runs Python's signing again for its exception. The Mantle routes
-/// turn `replay` into `unavailable`, which maps from a fixed class list.
+/// Which failure kept Rust from the AWS credentials of a call, `unavailable` for a source that failed
+/// in a way litellm has no class of its own for.
 const MESSAGES_CREDENTIAL_FAILURE: &str = "messages_credential_failure";
 /// `(class, text)` of the exception Python's Vertex AI login raises for a login Rust could not
 /// complete, which the route raises in its place.
@@ -76,6 +75,9 @@ const MESSAGES_GOOGLE_LOGIN_FAILURE: &str = "messages_google_login_failure";
 /// The AWS profile no config or credentials file defines, for the `profile_not_found` credential
 /// failure that botocore raises as `ProfileNotFound`.
 const MESSAGES_MISSING_PROFILE: &str = "messages_missing_profile";
+/// The setting an AWS profile lacks, for the `incomplete_profile` credential failure that botocore
+/// raises as `PartialCredentialsError`.
+const MESSAGES_MISSING_PROFILE_SETTING: &str = "messages_missing_profile_setting";
 
 struct ProviderRejection {
     text: String,
@@ -87,9 +89,9 @@ fn credential_failure(error: &Error) -> Option<&'static str> {
         return None;
     };
     match auth {
-        litellm_auth::Error::Provider(_) => Some(aws_credential_failure(auth)),
+        litellm_auth::Error::Provider(_) => aws_credential_failure(auth),
         litellm_auth::Error::CredentialAcquisition(_)
-        | litellm_auth::Error::CredentialChain { .. } => Some("replay"),
+        | litellm_auth::Error::CredentialChain { .. } => Some("unavailable"),
         litellm_auth::Error::InvalidConfiguration(_)
         | litellm_auth::Error::EmptyCallerCredential { .. }
         | litellm_auth::Error::MissingApiKey { .. }
@@ -128,6 +130,16 @@ fn missing_profile(error: &Error) -> Option<&str> {
     };
     match innermost_aws_error(auth)? {
         litellm_auth_aws::Error::ProfileNotFound { profile } => Some(profile),
+        _ => None,
+    }
+}
+
+fn missing_profile_setting(error: &Error) -> Option<&'static str> {
+    let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
+        return None;
+    };
+    match innermost_aws_error(auth)? {
+        litellm_auth_aws::Error::IncompleteProfile { missing, .. } => Some(missing),
         _ => None,
     }
 }
@@ -191,14 +203,26 @@ fn sts_failure(error: &Error) -> Option<StsFailure> {
     })
 }
 
-fn aws_credential_failure(error: &(dyn StdError + 'static)) -> &'static str {
-    match innermost_aws_error(error) {
-        Some(litellm_auth_aws::Error::WebIdentityTokenReference) => "web_identity_reference",
-        Some(litellm_auth_aws::Error::MissingWebIdentityToken) => "missing_web_identity_token",
-        Some(litellm_auth_aws::Error::ProfileNotFound { .. }) => "profile_not_found",
-        Some(failure) if failure.is_empty_default_chain() => "no_credentials",
-        _ => "replay",
-    }
+fn aws_credential_failure(error: &(dyn StdError + 'static)) -> Option<&'static str> {
+    Some(match innermost_aws_error(error)? {
+        litellm_auth_aws::Error::WebIdentityTokenReference => "web_identity_reference",
+        litellm_auth_aws::Error::MissingWebIdentityToken => "missing_web_identity_token",
+        litellm_auth_aws::Error::ProfileNotFound { .. } => "profile_not_found",
+        failure if failure.sso_refused_the_login() => "sso_login_refused",
+        litellm_auth_aws::Error::SsoLogin { .. } => "sso_login",
+        litellm_auth_aws::Error::IncompleteProfile { .. } => "incomplete_profile",
+        litellm_auth_aws::Error::LoginSession { .. } => "login_session",
+        failure if failure.found_no_credentials() => "no_credentials",
+        litellm_auth_aws::Error::Credentials { .. }
+        | litellm_auth_aws::Error::ExpiredCredentials
+        | litellm_auth_aws::Error::WebIdentityToken(_)
+        | litellm_auth_aws::Error::MissingWebIdentityCredentials
+        | litellm_auth_aws::Error::WebIdentityExpiration(_) => "unavailable",
+        litellm_auth_aws::Error::NonAsciiHeader { .. }
+        | litellm_auth_aws::Error::Signing { .. } => {
+            return None;
+        }
+    })
 }
 
 fn provider_rejection(rejection: &(dyn StdError + 'static)) -> Option<ProviderRejection> {
@@ -438,6 +462,9 @@ pub(crate) fn route_failure(
             }
             if let Some(profile) = missing_profile(&error) {
                 value.setattr(MESSAGES_MISSING_PROFILE, profile)?;
+            }
+            if let Some(setting) = missing_profile_setting(&error) {
+                value.setattr(MESSAGES_MISSING_PROFILE_SETTING, setting)?;
             }
             rust
         }
@@ -748,11 +775,11 @@ mod tests {
         web_identity_failure(litellm_auth_aws::Error::WebIdentityToken(Source::new(
             std::io::Error::other("secret source unavailable"),
         ))),
-        "replay"
+        "unavailable"
     )]
     #[case::sts_rejection(
         web_identity_failure(litellm_auth_aws::Error::MissingWebIdentityCredentials),
-        "replay"
+        "unavailable"
     )]
     #[case::assume_role(
         litellm_auth_aws::Error::Credentials {
@@ -761,23 +788,41 @@ mod tests {
                 std::io::Error::other("AccessDenied"),
             )),
         },
-        "replay"
+        "unavailable"
     )]
     #[case::empty_profile(
         litellm_auth_aws::Error::Credentials {
             flow: litellm_auth_aws::CredentialFlow::Profile,
             source: Source::new(aws_credential_types::provider::error::CredentialsError::not_loaded(
-                "profile not found",
+                "the profile has no credentials",
             )),
         },
-        "replay"
+        "no_credentials"
+    )]
+    #[case::sso_login(
+        litellm_auth_aws::Error::SsoLogin {
+            profile: "work".into(),
+            source: Source::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        },
+        "sso_login"
     )]
     #[case::missing_profile(
         litellm_auth_aws::Error::ProfileNotFound { profile: "absent".into() },
         "profile_not_found"
     )]
-    #[case::expired(litellm_auth_aws::Error::ExpiredCredentials, "replay")]
-    fn an_aws_credential_failure_names_what_python_signing_raises(
+    #[case::incomplete_profile(
+        litellm_auth_aws::Error::IncompleteProfile {
+            profile: "half".into(),
+            missing: "aws_secret_access_key",
+        },
+        "incomplete_profile"
+    )]
+    #[case::login_session(
+        litellm_auth_aws::Error::LoginSession { profile: "console".into() },
+        "login_session"
+    )]
+    #[case::expired(litellm_auth_aws::Error::ExpiredCredentials, "unavailable")]
+    fn an_aws_credential_failure_is_named(
         #[case] failure: litellm_auth_aws::Error,
         #[case] expected: &str,
         #[values(false, true)] through_llm: bool,
@@ -807,6 +852,15 @@ mod tests {
                 profile.as_deref(),
                 (expected == "profile_not_found").then_some("absent")
             );
+            let setting = rust
+                .value(py)
+                .getattr_opt(MESSAGES_MISSING_PROFILE_SETTING)
+                .unwrap()
+                .map(|value| value.extract::<String>().unwrap());
+            assert_eq!(
+                setting.as_deref(),
+                (expected == "incomplete_profile").then_some("aws_secret_access_key")
+            );
         });
     }
 
@@ -815,7 +869,7 @@ mod tests {
         litellm_auth::Error::CredentialAcquisition(litellm_auth::ErrorDetail::Empty {
             subject: "token"
         }),
-        Some("replay")
+        Some("unavailable")
     )]
     #[case::chain(
         litellm_auth::Error::CredentialChain {
@@ -824,7 +878,7 @@ mod tests {
             )),
             earlier: Vec::new(),
         },
-        Some("replay")
+        Some("unavailable")
     )]
     #[case::missing_key(
         litellm_auth::Error::MissingApiKey {
