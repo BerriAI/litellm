@@ -427,15 +427,15 @@ def autorouter_savings_for_request(
     baseline_provenance: Literal["observed_initial", "modeled"] | None = None,
 ) -> float | None:
     """Return net savings for established usage, or None when the estimate is unavailable."""
-    usage: Final = _usage_from_spend_log(usage_object)
-    if usage is None or not model:
-        return None
     decision: Final[Mapping[str, object]] = routing_decision if isinstance(routing_decision, Mapping) else {}
     recorded: Final = decision.get("savings_baseline_model")
     recorded_id: Final = decision.get("savings_baseline_deployment_id")
     baseline_model: Final = recorded if isinstance(recorded, str) else None
     baseline_id: Final = recorded_id if isinstance(recorded_id, str) else None
-    if not decision or not baseline_model:
+    if not model or not baseline_model:
+        return None
+    usage: Final = _usage_from_spend_log(usage_object)
+    if usage is None:
         return None
     router_instance: Final = llm_router() if llm_router else None
     gross: Final = compute_autorouter_savings(

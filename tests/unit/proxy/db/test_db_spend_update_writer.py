@@ -6937,3 +6937,73 @@ async def test_update_database_conforms_post_logging_payload_overrides() -> None
     assert queued_row["spend"] == 0
     assert queued_row["team_id"] is None
     assert queued_row["organization_id"] is None
+
+
+async def _daily_rows(writer: DBSpendUpdateWriter) -> dict[str, object]:
+    queues: Final = {
+        "user": writer.daily_spend_update_queue,
+        "team": writer.daily_team_spend_update_queue,
+        "org": writer.daily_org_spend_update_queue,
+        "end_user": writer.daily_end_user_spend_update_queue,
+        "agent": writer.daily_agent_spend_update_queue,
+        "customer_member": writer.daily_customer_member_spend_update_queue,
+        "tag": writer.daily_tag_spend_update_queue,
+    }
+    return {
+        name: await queue.flush_and_get_aggregated_daily_spend_update_transactions() for name, queue in queues.items()
+    }
+
+
+@pytest.mark.asyncio
+async def test_one_request_is_worked_out_once_and_writes_the_same_row_to_every_daily_table() -> None:
+    payload: Final = {
+        **_response_time_payload(
+            250,
+            {
+                "usage_object": {"prompt_tokens": 100, "completion_tokens": 10, "cache_read_input_tokens": 40},
+                "cost_breakdown": {"input_cost": 0.04, "output_cost": 0.01},
+            },
+        ),
+        "request_id": "req-shared-1",
+        "team_id": "team-1",
+        "organization_id": "org-1",
+        "end_user": "end-user-1",
+        "agent_id": "agent-1",
+        "model_id": "deployment-1",
+        "request_tags": json.dumps(["tag-1", "tag-2"]),
+    }
+    hierarchy: Final = CustomerHierarchyIds(
+        customer_org_id="c-org", customer_team_id="c-team", customer_member_id="c-1"
+    )
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+
+    alone: Final = DBSpendUpdateWriter()
+    await alone.add_spend_log_transaction_to_daily_user_transaction(payload, prisma)
+    await alone.add_spend_log_transaction_to_daily_team_transaction(payload, prisma)
+    await alone.add_spend_log_transaction_to_daily_org_transaction(payload, prisma, "org-1")
+    await alone.add_spend_log_transaction_to_daily_end_user_transaction(payload, prisma)
+    await alone.add_spend_log_transaction_to_daily_agent_transaction(payload, prisma)
+    await alone.add_spend_log_transaction_to_daily_customer_member_transaction(payload, hierarchy, prisma)
+    await alone.add_spend_log_transaction_to_daily_tag_transaction(payload, prisma)
+    expected: Final = await _daily_rows(alone)
+    assert all(expected.values()), expected
+    assert prisma.get_request_status.call_count == 7
+
+    prisma.get_request_status.reset_mock()
+    together: Final = DBSpendUpdateWriter()
+    await together._batch_database_updates(
+        response_cost=0.05,
+        user_id="test-user",
+        hashed_token="test-key",
+        team_id="team-1",
+        org_id="org-1",
+        end_user_id="end-user-1",
+        prisma_client=prisma,
+        litellm_proxy_budget_name=None,
+        payload=payload,
+        customer_hierarchy=hierarchy,
+    )
+
+    assert await _daily_rows(together) == expected
+    assert prisma.get_request_status.call_count == 1

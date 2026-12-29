@@ -215,6 +215,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.plain_copy import copy_plain
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -4196,8 +4197,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 **payload,
                 "response": None,
                 "messages": None,
-                "model_map_information": copy.deepcopy(payload["model_map_information"]),
-                "cost_breakdown": copy.deepcopy(payload["cost_breakdown"]),
+                "model_map_information": copy_plain(payload["model_map_information"]),
+                "cost_breakdown": copy_plain(payload["cost_breakdown"]),
             },
             usage,
             price_known=self._response_price_is_known(prepared[2], raw_cost, payload),

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -8577,6 +8577,68 @@ async def test_raise_if_over_limit_before_body_skips_limits_that_need_the_model(
     await handler.async_pre_call_hook(auth, cache, {"model": "gpt-5.6", "messages": []}, "acompletion")
 
     assert await raise_if_over_limit_before_body(handler, auth) is None
+
+
+@pytest.mark.asyncio
+async def test_raise_if_over_limit_before_body_builds_nothing_for_a_key_without_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks import parallel_request_limiter_v3
+
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    scoped: Final = AsyncMock(side_effect=AssertionError("an unlimited key reached the limiter"))
+    monkeypatch.setattr(parallel_request_limiter_v3, "run_scoped", scoped)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-unlimited"),
+        user_id="user",
+        team_id="team",
+        org_id="org",
+        metadata={"model_rpm_limit": {"gpt-5.6": 1}, "tag_rpm_limit": {"batch": 1}},
+    )
+
+    assert await raise_if_over_limit_before_body(handler, auth) is None
+    scoped.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limit",
+    [
+        {"rpm_limit": 0},
+        {"tpm_limit": 0},
+        {"max_parallel_requests": 0},
+        {"user_rpm_limit": 0},
+        {"user_tpm_limit": 0},
+        {"user_max_parallel_requests": 1},
+        {"team_rpm_limit": 0},
+        {"team_tpm_limit": 0},
+        {"team_member_rpm_limit": 0},
+        {"team_member_tpm_limit": 0},
+        {"end_user_rpm_limit": 0},
+        {"end_user_tpm_limit": 0},
+        {"organization_rpm_limit": 0},
+        {"organization_tpm_limit": 0},
+        {"agent_id": "agent"},
+        {"invoked_agent_id": "agent"},
+    ],
+    ids=lambda limit: next(iter(limit)),
+)
+async def test_raise_if_over_limit_before_body_still_checks_every_limit_that_needs_no_model(
+    monkeypatch: pytest.MonkeyPatch, limit: Mapping[str, object]
+) -> None:
+    from litellm.proxy.hooks import parallel_request_limiter_v3
+
+    class Reached(Exception):
+        pass
+
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(parallel_request_limiter_v3, "run_scoped", AsyncMock(side_effect=Reached))
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-limited"))
+    for name, value in limit.items():
+        setattr(auth, name, value)
+
+    with pytest.raises(Reached):
+        await raise_if_over_limit_before_body(handler, auth)
 
 
 async def _admit_responses_websocket(

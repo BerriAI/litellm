@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mappi
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from functools import reduce
+from functools import cached_property, reduce
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 from urllib.parse import quote, unquote
@@ -628,6 +628,13 @@ def _is_billed_retry_attempt(metadata: SpendLogsMetadata) -> bool:
     return BILLED_RETRY_ATTEMPT_METADATA_KEY in metadata and metadata[BILLED_RETRY_ATTEMPT_METADATA_KEY] is True
 
 
+def _start_date(payload: Mapping[str, object]) -> str | None:
+    started: Final = payload["startTime"]
+    if isinstance(started, datetime):
+        return started.isoformat().split("T")[0]
+    return started.split("T")[0] if isinstance(started, str) else None
+
+
 def _timed_request_duration_ms(
     payload: Mapping[str, object],
     request_status: Literal["success", "failure"],
@@ -914,6 +921,128 @@ def _tag_creation_times_reader(prisma_client: PrismaClient) -> ReadTagCreationTi
         return {row.tag_name: row.created_at for row in rows}
 
     return read
+
+
+class DailyRollup:
+    """What one spend payload adds to every daily table, worked out once however many tables it lands in.
+
+    The payload must not change while this is in use. Only the entity columns differ between the tables, and
+    those are added by the caller."""
+
+    def __init__(self, payload: SpendLogsPayload, prisma_client: PrismaClient) -> None:
+        self._payload: Final = payload
+        self._prisma_client: Final = prisma_client
+
+    @cached_property
+    def metadata(self) -> SpendLogsMetadata:
+        return _parse_spend_log_metadata(self._payload)
+
+    @cached_property
+    def request_status(self) -> Literal["success", "failure"]:
+        return self._prisma_client.get_request_status(self._payload)
+
+    @cached_property
+    def transaction(self) -> BaseDailySpendTransaction | None:
+        payload: Final = self._payload
+        expected_keys: Final = ("startTime", "api_key")
+        if not all(key in payload for key in expected_keys):
+            verbose_db_logger.debug(
+                "Missing expected keys: %s, in payload, skipping from daily_user_spend_transactions", expected_keys
+            )
+            return None
+
+        any_expected_keys: Final = ["model", "mcp_namespaced_tool_name"]
+        if not any(key in payload for key in any_expected_keys):
+            verbose_db_logger.debug(
+                "Missing any expected keys: %s, in payload, skipping from daily_user_spend_transactions",
+                any_expected_keys,
+            )
+            return None
+        elif "mcp_namespaced_tool_name" in payload:
+            pass
+        elif "model" in payload and ("custom_llm_provider" not in payload or "model_group" not in payload):
+            verbose_db_logger.debug(
+                "Missing custom_llm_provider or model_group in payload, skipping from daily_user_spend_transactions"
+            )
+            return None
+
+        # TODO: remove the successful_requests/failed_requests counters below once the
+        # admin UI has fully migrated to LiteLLM_DailyGatewayRequests, which is now the
+        # source of truth for SGR. This path derives the counts from spend-log metadata
+        # rather than from what the gateway answered, so the two intentionally disagree
+        # (see litellm/proxy/middleware/billable_request_metrics_middleware.py). The
+        # spend, token and per-entity columns written here stay either way.
+        request_status: Final = self.request_status
+        verbose_db_logger.debug("Logged request status: %s", request_status)
+        _metadata: Final = self.metadata
+        usage_obj: Final = _metadata.get("usage_object", {}) or {}
+        date: Final = _start_date(payload)
+        if date is None:
+            verbose_db_logger.debug(
+                "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
+            )
+            return None
+        call_type: Final = payload.get("call_type", None)
+        endpoint: Final = spend_endpoint(call_type, _metadata) if call_type else None
+
+        is_internal_call: Final = bool(_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))
+        caller_request: Final = not is_internal_call and not _is_billed_retry_attempt(_metadata)
+        cache_read_input_tokens: Final = extract_cache_read_tokens(usage_obj)
+        compression_saved_tokens: Final = extract_compression_saved_tokens(_metadata)
+        cost_breakdown: Final = _metadata.get("cost_breakdown")
+        savings_spend: Final = compute_savings_spend(
+            model=payload.get("model", None),
+            custom_llm_provider=payload.get("custom_llm_provider", None),
+            compression_saved_tokens=compression_saved_tokens,
+            gateway_injected_cache=marks_gateway_injection(_metadata, payload.get("model_id")),
+            routing_decision=_metadata.get("routing_decision"),
+            model_id=payload.get("model_id"),
+            llm_router=get_llm_router,
+            usage_object=usage_obj,
+            cost_breakdown=cost_breakdown,
+            recorded_autorouter_savings=_metadata.get("autorouter_savings"),
+            recorded_autorouter_savings_estimate=_metadata.get("autorouter_savings_estimate"),
+            billed_at=payload.get("endTime"),
+        )
+        timed_duration_ms: Final = _timed_request_duration_ms(payload, request_status, is_internal_call)
+
+        return BaseDailySpendTransaction(
+            date=date,
+            api_key=payload["api_key"],
+            model=payload.get("model", None),
+            model_group=payload.get("model_group", None),
+            mcp_namespaced_tool_name=payload.get("mcp_namespaced_tool_name", None),
+            custom_llm_provider=payload.get("custom_llm_provider", None),
+            endpoint=endpoint,
+            prompt_tokens=payload["prompt_tokens"],
+            completion_tokens=payload["completion_tokens"],
+            spend=payload["spend"],
+            # Internal sub-calls (auto-router classifier, shadow eval's shadow and
+            # judge) bill real spend and tokens to the key, but they are not
+            # requests the caller made: counting them inflates request-volume
+            # readers, and an auto-router savings figure computed on a shadow
+            # duplicate credits savings for traffic no user sent.
+            api_requests=1 if caller_request else 0,
+            successful_requests=1 if caller_request and request_status == "success" else 0,
+            failed_requests=1 if caller_request and request_status != "success" else 0,
+            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=extract_cache_creation_tokens(usage_obj),
+            compression_saved_tokens=compression_saved_tokens,
+            compression_savings_spend=savings_spend.compression,
+            prompt_caching_savings_spend=savings_spend.prompt_caching,
+            gateway_injected_caching_savings_spend=savings_spend.gateway_injected_caching,
+            autorouter_savings_spend=0.0 if is_internal_call else savings_spend.autorouter,
+            guardrail_spend=guardrail_share_of_spend(
+                _metadata,
+                payload["spend"],
+            ),
+            customer_margin_spend=customer_margin_share_of_spend(
+                _metadata,
+                payload["spend"],
+            ),
+            total_response_time_ms=timed_duration_ms or 0,
+            timed_requests=0 if timed_duration_ms is None else 1,
+        )
 
 
 class DBSpendUpdateWriter:
@@ -1502,6 +1631,7 @@ class DBSpendUpdateWriter:
         from litellm.proxy.db.baseline_accounting import DailyBaselineAttribution, DailyBaselineTarget
 
         normalized: Final = cast(SpendLogsPayload, MappingProxyType({**payload, "end_user_id": payload["end_user"]}))
+        rollup: Final = DailyRollup(normalized, prisma_client)
         bases: Final = tuple(
             zip(
                 DAILY_SPEND_TABLES,
@@ -1511,6 +1641,7 @@ class DBSpendUpdateWriter:
                             normalized,
                             prisma_client,
                             "request_tags" if entity == "tag" else entity,
+                            rollup,
                         )
                         for entity in DAILY_SPEND_TABLES
                     )
@@ -1648,6 +1779,7 @@ class DBSpendUpdateWriter:
         isolates the daily spend helpers' payload from the spend-log queue entry and the caller.
         """
         payload_copy: Final = copy.deepcopy(payload)
+        rollup: Final = None if prisma_client is None else DailyRollup(payload_copy, prisma_client)
         request_tags: Final = payload_copy.get("request_tags")
         await self._run_spend_update_step(
             "_update_user_db",
@@ -1711,7 +1843,7 @@ class DBSpendUpdateWriter:
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_customer_member_transaction",
             self.add_spend_log_transaction_to_daily_customer_member_transaction(
-                payload_copy, customer_hierarchy, prisma_client
+                payload_copy, customer_hierarchy, prisma_client, rollup
             ),
             payload=payload_copy,
         )
@@ -1724,39 +1856,45 @@ class DBSpendUpdateWriter:
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_user_transaction",
-            self.add_spend_log_transaction_to_daily_user_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_user_transaction(
+                payload=payload_copy, prisma_client=prisma_client, rollup=rollup
+            ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_end_user_transaction",
             self.add_spend_log_transaction_to_daily_end_user_transaction(
-                payload=payload_copy, prisma_client=prisma_client
+                payload=payload_copy, prisma_client=prisma_client, rollup=rollup
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_agent_transaction",
             self.add_spend_log_transaction_to_daily_agent_transaction(
-                payload=payload_copy, prisma_client=prisma_client
+                payload=payload_copy, prisma_client=prisma_client, rollup=rollup
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_team_transaction",
-            self.add_spend_log_transaction_to_daily_team_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_team_transaction(
+                payload=payload_copy, prisma_client=prisma_client, rollup=rollup
+            ),
             payload=payload_copy,
         )
-        self._record_request_error_safely(payload=payload_copy, prisma_client=prisma_client)
+        self._record_request_error_safely(payload=payload_copy, prisma_client=prisma_client, rollup=rollup)
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_org_transaction",
             self.add_spend_log_transaction_to_daily_org_transaction(
-                payload=payload_copy, org_id=org_id, prisma_client=prisma_client
+                payload=payload_copy, org_id=org_id, prisma_client=prisma_client, rollup=rollup
             ),
             payload=payload_copy,
         )
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_tag_transaction",
-            self.add_spend_log_transaction_to_daily_tag_transaction(payload=payload_copy, prisma_client=prisma_client),
+            self.add_spend_log_transaction_to_daily_tag_transaction(
+                payload=payload_copy, prisma_client=prisma_client, rollup=rollup
+            ),
             payload=payload_copy,
         )
         await self._enqueue_model_usage_transaction(payload=payload_copy, prisma_client=prisma_client)
@@ -3611,25 +3749,30 @@ class DBSpendUpdateWriter:
             entity_id_field="tag",
         )
 
-    def _record_request_error_safely(self, *, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
+    def _record_request_error_safely(
+        self, *, payload: SpendLogsPayload, prisma_client: PrismaClient | None, rollup: DailyRollup | None = None
+    ) -> None:
         try:
-            self._record_request_error(payload=payload, prisma_client=prisma_client)
+            self._record_request_error(payload=payload, prisma_client=prisma_client, rollup=rollup)
         except Exception as error:  # noqa: BLE001  # error rollup failure must not skip sibling writes
             _report_spend_update_step_failure("_record_request_error", payload=payload, exc=error)
 
     @staticmethod
-    def _record_request_error(*, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
+    def _record_request_error(
+        *, payload: SpendLogsPayload, prisma_client: PrismaClient | None, rollup: DailyRollup | None = None
+    ) -> None:
         if prisma_client is None:
             return
         start_time: Final = payload["startTime"]
         date: Final = start_time.isoformat() if isinstance(start_time, datetime) else str(start_time or "")
         if not date:
             return
-        metadata: Final = _parse_spend_log_metadata(payload)
+        shared: Final = rollup or DailyRollup(payload, prisma_client)
+        metadata: Final = shared.metadata
         internal_origin: Final = bool(metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))  # pyright: ignore[reportUnknownMemberType]  # TypedDict.get overloads carry Any defaults
         request_error_accumulator.record(
             payload=payload,
-            request_status=prisma_client.get_request_status(payload),  # pyright: ignore[reportUnknownMemberType]  # legacy payload union; this caller supplies a typed spend payload
+            request_status=shared.request_status,
             date=date.split("T")[0],
             is_internal_call=internal_origin or _is_billed_retry_attempt(metadata),
         )
@@ -3639,6 +3782,7 @@ class DBSpendUpdateWriter:
         payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient,
         type: Literal["user", "team", "org", "request_tags", "end_user", "agent", "customer_member"] = "user",
+        rollup: DailyRollup | None = None,
     ) -> BaseDailySpendTransaction | None:
         entity: Final = "tag" if type == "request_tags" else type
         identity_payload: Final = (
@@ -3646,125 +3790,25 @@ class DBSpendUpdateWriter:
         )
         if not daily_spend_entity_ids(identity_payload, entity):
             return None
-        expected_keys: Final = ("startTime", "api_key")
-        if not all(key in payload for key in expected_keys):
-            verbose_db_logger.debug(
-                "Missing expected keys: %s, in payload, skipping from daily_user_spend_transactions", expected_keys
-            )
-            return None
-
-        any_expected_keys: Final = ["model", "mcp_namespaced_tool_name"]
-        if not any(key in payload for key in any_expected_keys):
-            verbose_db_logger.debug(
-                "Missing any expected keys: %s, in payload, skipping from daily_user_spend_transactions",
-                any_expected_keys,
-            )
-            return None
-        elif "mcp_namespaced_tool_name" in payload:
-            pass
-        elif "model" in payload and ("custom_llm_provider" not in payload or "model_group" not in payload):
-            verbose_db_logger.debug(
-                "Missing custom_llm_provider or model_group in payload, skipping from daily_user_spend_transactions"
-            )
-            return None
-
-        # TODO: remove the successful_requests/failed_requests counters below once the
-        # admin UI has fully migrated to LiteLLM_DailyGatewayRequests, which is now the
-        # source of truth for SGR. This path derives the counts from spend-log metadata
-        # rather than from what the gateway answered, so the two intentionally disagree
-        # (see litellm/proxy/middleware/billable_request_metrics_middleware.py). The
-        # spend, token and per-entity columns written here stay either way.
-        request_status: Final = prisma_client.get_request_status(payload)
-        verbose_db_logger.debug("Logged request status: %s", request_status)
-        _metadata: Final = _parse_spend_log_metadata(payload)
-        usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        if isinstance(payload["startTime"], datetime):
-            start_time: Final = payload["startTime"].isoformat()
-            date = start_time.split("T")[0]
-        elif isinstance(payload["startTime"], str):
-            date = payload["startTime"].split("T")[0]
-        else:
-            verbose_db_logger.debug(
-                "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
-            )
-            return None
-        try:
-            call_type: Final = payload.get("call_type", None)
-            endpoint: Final = spend_endpoint(call_type, _metadata) if call_type else None
-
-            is_internal_call: Final = bool(_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))
-            caller_request: Final = not is_internal_call and not _is_billed_retry_attempt(_metadata)
-            cache_read_input_tokens: Final = extract_cache_read_tokens(usage_obj)
-            compression_saved_tokens: Final = extract_compression_saved_tokens(_metadata)
-            cost_breakdown: Final = _metadata.get("cost_breakdown")
-            savings_spend: Final = compute_savings_spend(
-                model=payload.get("model", None),
-                custom_llm_provider=payload.get("custom_llm_provider", None),
-                compression_saved_tokens=compression_saved_tokens,
-                gateway_injected_cache=marks_gateway_injection(_metadata, payload.get("model_id")),
-                routing_decision=_metadata.get("routing_decision"),
-                model_id=payload.get("model_id"),
-                llm_router=get_llm_router,
-                usage_object=usage_obj,
-                cost_breakdown=cost_breakdown,
-                recorded_autorouter_savings=_metadata.get("autorouter_savings"),
-                recorded_autorouter_savings_estimate=_metadata.get("autorouter_savings_estimate"),
-                billed_at=payload.get("endTime"),
-            )
-            timed_duration_ms: Final = _timed_request_duration_ms(payload, request_status, is_internal_call)
-
-            daily_transaction: Final = BaseDailySpendTransaction(
-                date=date,
-                api_key=payload["api_key"],
-                model=payload.get("model", None),
-                model_group=payload.get("model_group", None),
-                mcp_namespaced_tool_name=payload.get("mcp_namespaced_tool_name", None),
-                custom_llm_provider=payload.get("custom_llm_provider", None),
-                endpoint=endpoint,
-                prompt_tokens=payload["prompt_tokens"],
-                completion_tokens=payload["completion_tokens"],
-                spend=payload["spend"],
-                # Internal sub-calls (auto-router classifier, shadow eval's shadow and
-                # judge) bill real spend and tokens to the key, but they are not
-                # requests the caller made: counting them inflates request-volume
-                # readers, and an auto-router savings figure computed on a shadow
-                # duplicate credits savings for traffic no user sent.
-                api_requests=1 if caller_request else 0,
-                successful_requests=1 if caller_request and request_status == "success" else 0,
-                failed_requests=1 if caller_request and request_status != "success" else 0,
-                cache_read_input_tokens=cache_read_input_tokens,
-                cache_creation_input_tokens=extract_cache_creation_tokens(usage_obj),
-                compression_saved_tokens=compression_saved_tokens,
-                compression_savings_spend=savings_spend.compression,
-                prompt_caching_savings_spend=savings_spend.prompt_caching,
-                gateway_injected_caching_savings_spend=savings_spend.gateway_injected_caching,
-                autorouter_savings_spend=0.0 if is_internal_call else savings_spend.autorouter,
-                guardrail_spend=guardrail_share_of_spend(
-                    _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                ),
-                customer_margin_spend=customer_margin_share_of_spend(
-                    _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                ),
-                total_response_time_ms=timed_duration_ms or 0,
-                timed_requests=0 if timed_duration_ms is None else 1,
-            )
-            if type != "customer_member":
-                return daily_transaction
-            cache_cost, priced_cache_tokens = recorded_customer_cache_cost(
-                cost_breakdown,
-                daily_transaction["cache_read_input_tokens"],
-                daily_transaction["cache_creation_input_tokens"],
-            )
-            return {**daily_transaction, "cache_cost": cache_cost, "priced_cache_tokens": priced_cache_tokens}
-        except Exception as e:
-            raise e
+        shared: Final = rollup or DailyRollup(
+            cast(SpendLogsPayload, payload),  # cast-ok: legacy callers pass the same keys in a plain dict
+            prisma_client,
+        )
+        base: Final = shared.transaction
+        if base is None or type != "customer_member":
+            return base
+        cache_cost, priced_cache_tokens = recorded_customer_cache_cost(
+            shared.metadata.get("cost_breakdown"),  # pyright: ignore[reportUnknownMemberType]  # TypedDict.get overloads carry Any defaults
+            base["cache_read_input_tokens"],
+            base["cache_creation_input_tokens"],
+        )
+        return {**base, "cache_cost": cache_cost, "priced_cache_tokens": priced_cache_tokens}
 
     async def add_spend_log_transaction_to_daily_user_transaction(
         self,
         payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ):
         """
         Add a spend log transaction to the `daily_spend_update_queue`
@@ -3778,7 +3822,7 @@ class DBSpendUpdateWriter:
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "user"
+            payload, prisma_client, "user", rollup
         )
         if base_daily_transaction is None:
             return
@@ -3792,13 +3836,14 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "team"
+            payload, prisma_client, "team", rollup
         )
         if base_daily_transaction is None:
             return
@@ -3826,6 +3871,7 @@ class DBSpendUpdateWriter:
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
         org_id: str | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3844,7 +3890,7 @@ class DBSpendUpdateWriter:
         )
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_org, prisma_client, "org"
+            payload_with_org, prisma_client, "org", rollup
         )
         if base_daily_transaction is None:
             return
@@ -3857,6 +3903,7 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3876,7 +3923,7 @@ class DBSpendUpdateWriter:
         )
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_end_user_id, prisma_client, "end_user"
+            payload_with_end_user_id, prisma_client, "end_user", rollup
         )
         if base_daily_transaction is None:
             return
@@ -3890,6 +3937,7 @@ class DBSpendUpdateWriter:
         payload: SpendLogsPayload,
         customer_hierarchy: CustomerHierarchyIds | None,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None or customer_hierarchy is None or customer_hierarchy.customer_org_id is None:
             return
@@ -3900,6 +3948,7 @@ class DBSpendUpdateWriter:
             {**payload, "customer_member_id": member_id, "customer_team_id": team_id, "customer_org_id": org_id},
             prisma_client,
             "customer_member",
+            rollup,
         )
         if base is None:
             return
@@ -3925,6 +3974,7 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
@@ -3939,7 +3989,7 @@ class DBSpendUpdateWriter:
             },
         )
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload_with_agent_id, prisma_client, "agent"
+            payload_with_agent_id, prisma_client, "agent", rollup
         )
         if base_daily_transaction is None:
             return
@@ -3951,13 +4001,14 @@ class DBSpendUpdateWriter:
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
+        rollup: DailyRollup | None = None,
     ) -> None:
         if prisma_client is None:
             verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            payload, prisma_client, "request_tags"
+            payload, prisma_client, "request_tags", rollup
         )
         if base_daily_transaction is None:
             return

@@ -22,6 +22,7 @@ IGNORE_FUNCTIONS = [
     "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_level_holds_large_str",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
+    "_copied",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values go to copy.deepcopy.
     "_compact_actor_value",
     "_handlers_reached",  # walks a logger's parent chain, as deep as the dots in its name.
     "detached",  # router_config: copies only the plain containers of the router's own constructor arguments, once per build or changeset

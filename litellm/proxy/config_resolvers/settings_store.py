@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, MutableMapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -48,6 +49,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         self._managed_db_keys: Final = managed_db_keys
         self._yaml_values: Mapping[str, JsonValue] = _EMPTY_VALUES
         self._database_rows: Mapping[DbRow, Mapping[str, JsonValue]] = _EMPTY_ROWS
+        self._stored_keys: frozenset[str] = frozenset()
         self._unmanaged_db_keys: frozenset[str] = frozenset()
         self._runtime_values: Mapping[str, JsonValue] = _EMPTY_VALUES
         self._deleted_runtime_keys: frozenset[str] = frozenset()
@@ -57,6 +59,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         if self._section == "litellm_settings":
             apply_best_effort_alias(values)
         self._yaml_values = MappingProxyType(values)
+        self._refresh_stored_keys()
         self._runtime_values = MappingProxyType(
             {key: value for key, value in self._runtime_values.items() if is_resource_list(self._section, key)}
         )
@@ -89,6 +92,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             if previous_row.get(key, ABSENT) != applied_row.get(key, ABSENT)  # pyright: ignore[reportUnknownArgumentType]  # JsonValue vs Absent compare
         )
         self._database_rows = MappingProxyType({**self._database_rows, row: applied_row})
+        self._refresh_stored_keys()
         if row == self._section:
             self._unmanaged_db_keys = frozenset(key for key in db_row if key not in applied_row)
         self._clear_runtime_keys(changed)
@@ -114,6 +118,8 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             raise KeyError(key)
         if key in self._runtime_values:
             return self._runtime_values[key]
+        if key not in self._stored_keys:
+            raise KeyError(key)
         resolved: Final = self._resolution_for(key)
         if isinstance(resolved.value, Absent):
             raise KeyError(key)
@@ -163,6 +169,9 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             {key: value for key, value in self._runtime_values.items() if key not in stale}
         )
         self._deleted_runtime_keys = self._deleted_runtime_keys - stale
+
+    def _refresh_stored_keys(self) -> None:
+        self._stored_keys = frozenset((*self._yaml_values, *chain.from_iterable(self._database_rows.values())))
 
     def _keys(self) -> tuple[str, ...]:
         return tuple(

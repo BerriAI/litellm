@@ -511,3 +511,18 @@ def test_yaml_best_effort_owns_drop_params_over_the_database() -> None:
 
     assert store["drop_params"] is False
     assert store.owned_by_config("drop_params")
+
+
+def test_a_key_becomes_readable_and_unreadable_as_its_source_changes() -> None:
+    store: Final = SettingsStore("general_settings")
+    assert store.get("max_parallel_requests") is None
+
+    store.apply_db_row("general_settings", {"max_parallel_requests": 5})
+    assert store["max_parallel_requests"] == 5
+    store.apply_db_row("general_settings", {})
+    assert "max_parallel_requests" not in store
+
+    store.load_yaml({"max_parallel_requests": 7})
+    assert store["max_parallel_requests"] == 7
+    store.load_yaml({})
+    assert "max_parallel_requests" not in store

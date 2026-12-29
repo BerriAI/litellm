@@ -52,6 +52,7 @@ from litellm.google_genai.adapters.transformation import (
     google_genai_request_config,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2.derivations import limited_without_a_model
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     ensure_response_additional_headers,
     response_has_hidden_params,
@@ -2587,6 +2588,8 @@ async def raise_if_over_limit_before_body(
     Counters are only read, never incremented, so an admitted request is still charged by
     ``async_pre_call_hook`` after its body is parsed. Limits that need the model are not checked here.
     """
+    if not limited_without_a_model(user_api_key_dict):
+        return
     scoped: Final = await run_scoped(
         limiter,
         user_api_key_dict,
