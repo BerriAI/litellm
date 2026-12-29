@@ -190,15 +190,12 @@ def _with_stream_prompt_fields(
     return chunk.model_copy(update=dict(prompt_fields))
 
 
-def _rebuilt_chunk(source: object, choices: Sequence[StreamingChoices]) -> ModelResponseStream:
-    rebuilt: Final = ModelResponseStream(
-        id=getattr(source, "id", None),
-        created=getattr(source, "created", None),
-        model=getattr(source, "model", None),
-        choices=list(choices),
-    )
-    set_hidden_params(rebuilt, {**(get_hidden_params(source) or {})})
-    return rebuilt
+def _in_place_of(source: object, rebuilt: ModelResponseStream, *, keeps_hidden_params: bool) -> ModelResponseStream:
+    if not keeps_hidden_params:
+        return rebuilt
+    kept: Final = rebuilt.model_copy()
+    set_hidden_params(kept, {**(get_hidden_params(source) or {})})
+    return kept
 
 
 _FIELDS_OF_ANY_CHUNK: Final = frozenset(
@@ -921,7 +918,12 @@ class UnifiedLLMGuardrails(CustomLogger):
         if not mutated_text_per_choice:
             if not finish_only_choices:
                 return None
-            return _rebuilt_chunk(reference_chunk, finish_only_choices)
+            return ModelResponseStream(
+                id=getattr(reference_chunk, "id", None),
+                created=getattr(reference_chunk, "created", None),
+                model=getattr(reference_chunk, "model", None),
+                choices=list(finish_only_choices),
+            )
 
         deltas: Final[dict[int, str]] = {}
         for choice_idx, text in mutated_text_per_choice.items():
@@ -978,7 +980,12 @@ class UnifiedLLMGuardrails(CustomLogger):
                 choice_idx, ""
             )
 
-        return _rebuilt_chunk(reference_chunk, (*synthetic_choices, *finish_only_choices))
+        return ModelResponseStream(
+            id=getattr(reference_chunk, "id", None),
+            created=getattr(reference_chunk, "created", None),
+            model=getattr(reference_chunk, "model", None),
+            choices=[*synthetic_choices, *finish_only_choices],
+        )
 
     async def _emit_transform_round(
         self,
@@ -996,6 +1003,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         held_chars_per_choice: dict[int, int],
         is_final: bool,
         terminated: asyncio.Event,
+        keeps_hidden_params: bool,
     ) -> AsyncGenerator[object, None]:
         """Run one guardrail processing round and emit the resulting diff chunk.
 
@@ -1053,7 +1061,8 @@ class UnifiedLLMGuardrails(CustomLogger):
             raise _StreamTerminated()
 
         if synthetic is not None:
-            emitted: Final = _with_stream_prompt_fields(synthetic, responses_so_far, responses_yielded)
+            rebuilt: Final = _in_place_of(reference_chunk, synthetic, keeps_hidden_params=keeps_hidden_params)
+            emitted: Final = _with_stream_prompt_fields(rebuilt, responses_so_far, responses_yielded)
             responses_yielded.append(emitted)
             yield emitted
 
@@ -1104,6 +1113,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 held_chars_per_choice=held_chars_per_choice,
                 is_final=is_final,
                 terminated=terminated,
+                keeps_hidden_params=rewrites_tool_calls,
             )
 
         saw_tool_calls = False
@@ -1154,7 +1164,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                         held_choices=_held_choices(held_chars_per_choice),
                     )
                     if hold_tool_calls or rewrites_tool_calls:
-                        held_tool_call_chunks.append(tool_only)
+                        held_tool_call_chunks.append(
+                            _in_place_of(item, tool_only, keeps_hidden_params=rewrites_tool_calls)
+                        )
                         continue
                     released = _with_stream_prompt_fields(tool_only, responses_so_far, responses_yielded)
                     responses_yielded.append(released)
@@ -1467,7 +1479,12 @@ class UnifiedLLMGuardrails(CustomLogger):
                     finish_reason=passthrough_finish,
                 )
             )
-        return _rebuilt_chunk(item, synthetic_choices)
+        return ModelResponseStream(
+            id=getattr(item, "id", None),
+            created=getattr(item, "created", None),
+            model=getattr(item, "model", None),
+            choices=synthetic_choices,
+        )
 
     @staticmethod
     def _record_finish_reasons(item: object, finish_reason_per_choice: dict[int, str | None]) -> None:
