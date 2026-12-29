@@ -62,10 +62,7 @@
     "base_url": "https://api.zerogpu.ai/v1",
     "api_key_env": "ZEROGPU_API_KEY",
     "api_base_env": "ZEROGPU_API_BASE",
-    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
-    "special_handling": {
-      "rejects_native_responses_websocket": true
-    }
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
   },
   "chutes": {
     "base_url": "https://llm.chutes.ai/v1/",
@@ -327,9 +324,6 @@
     ],
     "extra_supported_params": ["user"],
     "responses_unsupported_params": ["previous_response_id"],
-    "special_handling": {
-      "rejects_native_responses_websocket": true
-    },
     "model_special_handling": {
       "perplexity/auto": {
         "reads_prompt_cache_breakpoint": true

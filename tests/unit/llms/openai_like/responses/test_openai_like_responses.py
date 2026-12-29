@@ -544,8 +544,6 @@ class TestResponsesWebSocketSession:
         [
             ("cysuo", "glm-5.3"),
             ("pareto", "z-ai/glm-5.3-flash"),
-            ("perplexity_orchestrator", "perplexity/auto"),
-            ("zerogpu", "glm-5.3-flash"),
         ],
     )
     async def test_a_websocket_turn_to_a_provider_that_refuses_native_sockets_is_served_by_litellm(
