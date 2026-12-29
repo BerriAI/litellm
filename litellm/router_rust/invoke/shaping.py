@@ -822,6 +822,7 @@ def update_kwargs_with_deployment(
     if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
         _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
+    kwargs.pop(REQUEST_CHOSE_API_BASE_FIELD, None)
     kwargs.pop("tpm_counts_cached_tokens", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)

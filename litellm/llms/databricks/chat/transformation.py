@@ -84,7 +84,12 @@ from ...anthropic.chat.transformation import (
 )
 from ...openai.chat.gpt_transformation import names_claude
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
-from ..common_utils import DATABRICKS_HOSTED_MODEL_PREFIXES, DatabricksBase, DatabricksException
+from ..common_utils import (
+    DATABRICKS_HOSTED_MODEL_PREFIXES,
+    DatabricksBase,
+    DatabricksException,
+    refuses_env_credentials,
+)
 
 _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of get_json_schema_from_pydantic_object
     Final[TypeAdapter[dict[str, object] | None]]
@@ -630,7 +635,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             custom_endpoint=False,
             headers=headers,
             custom_user_agent=custom_user_agent,
-            client_chose_api_base=client_chose_api_base(_LITELLM_PARAMS.validate_python(litellm_params)),
+            client_chose_api_base=refuses_env_credentials(
+                client_chose_api_base(_LITELLM_PARAMS.validate_python(litellm_params)), api_base
+            ),
         )
         # Ensure Content-Type header is set
         headers["Content-Type"] = "application/json"
@@ -1243,10 +1250,13 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         )
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base: Final = self.resolve_api_base(target.api_base)
         return replace(
             target,
-            api_base=self.resolve_api_base(target.api_base),
-            api_key=self.resolve_api_key(target.api_key, client_chose_api_base(target.litellm_params)),
+            api_base=api_base,
+            api_key=self.resolve_api_key(
+                target.api_key, refuses_env_credentials(client_chose_api_base(target.litellm_params), api_base)
+            ),
             headers=target.headers or litellm.headers,
         )
 

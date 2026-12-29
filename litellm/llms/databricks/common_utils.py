@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.clientside_credential_handler import same_endpoint
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -44,14 +45,24 @@ class DatabricksException(BaseLLMException):
     pass
 
 
-_CLIENT_API_BASE_MESSAGE: Final = (
+CLIENT_API_BASE_MESSAGE: Final = (
     "This request chose its own api_base, so LiteLLM won't send the proxy's Databricks OAuth M2M or SDK "
     "credentials there. Send your own Databricks token as api_key."
 )
 
 
 def client_api_base_needs_own_key() -> DatabricksException:
-    return DatabricksException(status_code=401, message=_CLIENT_API_BASE_MESSAGE)
+    return DatabricksException(status_code=400, message=CLIENT_API_BASE_MESSAGE)
+
+
+def refuses_env_credentials(chose_api_base: bool, api_base: str | None) -> bool:
+    return chose_api_base and not _is_admin_workspace(api_base)
+
+
+def _is_admin_workspace(api_base: str | None) -> bool:
+    return api_base is None or any(
+        same_endpoint(api_base, admin_base) for admin_base in (litellm.api_base, os.getenv("DATABRICKS_API_BASE"))
+    )
 
 
 DATABRICKS_ANTHROPIC_MESSAGES_PATH: Final = "/anthropic/v1/messages"

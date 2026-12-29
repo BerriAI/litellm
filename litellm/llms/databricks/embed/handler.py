@@ -11,7 +11,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.utils import EmbeddingResponse
 
 from ...openai_like.embedding.handler import CallLogger, OpenAILikeEmbeddingHandler
-from ..common_utils import DatabricksBase
+from ..common_utils import DatabricksBase, refuses_env_credentials
 
 
 class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
@@ -42,7 +42,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
             or os.getenv("DATABRICKS_USER_AGENT")
         )
 
-        chose_api_base: Final = client_chose_api_base(litellm_params)
+        chose_api_base: Final = refuses_env_credentials(client_chose_api_base(litellm_params), api_base)
         resolved_api_key: Final = self.resolve_api_key(api_key, chose_api_base)
         api_base, headers = self.databricks_validate_environment(
             api_base=api_base,

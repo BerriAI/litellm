@@ -345,7 +345,7 @@ async def test_a_request_api_base_never_gets_the_proxys_databricks_oauth_credent
 ) -> None:
     caller: Final = respx_mock.route(host="caller.example").respond(json={})
 
-    with pytest.raises(litellm.AuthenticationError):
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
         await _ROUTES[route](_router(), {"api_base": _CALLER_BASE})
 
     assert [call.request.url for call in _env_oauth_m2m.calls] == []
@@ -359,7 +359,7 @@ async def test_a_request_api_base_never_gets_the_databricks_sdk_credentials(
 ) -> None:
     caller: Final = respx_mock.route(host="caller.example").respond(json=_CHAT_RESPONSE)
 
-    with pytest.raises(litellm.AuthenticationError, match="chose its own api_base"):
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
         await _ROUTES["chat"](_router(), {"api_base": _CALLER_BASE})
 
     assert not caller.called
@@ -459,7 +459,7 @@ async def test_a_request_api_base_never_gets_the_proxys_env_databricks_token(
 ) -> None:
     caller: Final = respx_mock.route(host="caller.example").respond(json={})
 
-    with pytest.raises(litellm.AuthenticationError):
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
         await _ROUTES[route](_router(), {"api_base": _CALLER_BASE})
 
     assert not caller.called
@@ -498,7 +498,7 @@ async def test_an_authorization_header_never_stands_in_for_a_key_on_a_request_ap
     )
     request_headers: Final = {"extra_headers": _ADMIN_HEADER} if set_by == "request" else {}
 
-    with pytest.raises(litellm.AuthenticationError):
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
         await _ROUTES[route](router, {"api_base": _CALLER_BASE, **request_headers})
 
     assert [call.request.url for call in _env_oauth_m2m.calls] == []
@@ -529,4 +529,42 @@ def test_a_request_api_base_equal_to_the_deployments_own_still_runs_on_the_env_o
     router.completion(model="chat", messages=_MESSAGES, api_base=sent_base)
 
     assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "body", "sent"),
+    [
+        ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE, {"litellm_request_chose_api_base": True}),
+        ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE, {"api_base": f"{_ADMIN_WORKSPACE}/serving-endpoints"}),
+        ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE, {"api_base": "https://ADMIN-WORKSPACE.example/serving-endpoints/"}),
+        ("embedding", "/serving-endpoints/embeddings", _EMBEDDING_RESPONSE, {"base_url": _CALLER_BASE}),
+    ],
+)
+def test_a_request_that_ends_up_on_the_admins_workspace_still_runs_on_the_env_oauth_token(
+    route: str,
+    path: str,
+    body: dict[str, object],
+    sent: dict[str, object],
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_call: Final = respx_mock.post(f"{_ADMIN_WORKSPACE}{path}").respond(json=body)
+
+    _SYNC_ROUTES[route](_router(), sent)
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
+    assert [call.request.url for call in _env_oauth_m2m.calls] == [f"{_ADMIN_WORKSPACE}/oidc/v1/token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_repeated_refusal_answers_the_same_refusal_and_never_a_cooldown(
+    _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.route(host="caller.example").respond(json={})
+    router: Final = _router()
+
+    for _ in range(3):
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await _ROUTES["chat"](router, {"api_base": _CALLER_BASE})
 

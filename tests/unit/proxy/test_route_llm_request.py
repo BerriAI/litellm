@@ -18,6 +18,7 @@ import responses
 import respx
 from fakeredis import TcpFakeServer
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.caching import DualCache
@@ -1369,11 +1370,72 @@ async def test_a_user_config_deployment_on_the_callers_api_base_never_gets_the_p
         caller: Final = respx_mock.route(host="user-config-caller.example").mock(
             return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
         )
-        with pytest.raises(litellm.AuthenticationError, match="chose its own api_base"):
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
             await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
     assert not caller.called
+
+
+@pytest.mark.parametrize(
+    ("sent", "status"),
+    [
+        pytest.param({"api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"}, 400, id="request-api-base"),
+        pytest.param({"litellm_request_chose_api_base": True}, 200, id="body-sets-the-flag"),
+    ],
+)
+def test_the_proxy_keeps_its_databricks_oauth_credentials_off_a_request_chosen_api_base(
+    sent: dict[str, object],
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dbx",
+                "litellm_params": {
+                    "model": _USER_CONFIG_DATABRICKS_MODEL,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    cache: Final = UserApiKeyCache()
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+        ("proxy_config", ProxyConfig()),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("user_api_key_cache", cache),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.post(f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        response: Final = admin_proxy_client.post(
+            "/v1/chat/completions", json={"model": "dbx", "messages": list(_HELLO_MESSAGES), **sent}
+        )
+
+    assert response.status_code == status, response.text
+    assert not caller.called
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == (
+        [] if status == 400 else [f"{_USER_CONFIG_ADMIN_WORKSPACE}/oidc/v1/token"]
+    )
 
 
 @pytest.mark.asyncio

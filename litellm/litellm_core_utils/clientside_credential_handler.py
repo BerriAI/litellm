@@ -14,6 +14,7 @@ Ensures cooldowns are applied correctly.
 from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
+from urllib.parse import urlsplit, urlunsplit
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
@@ -111,7 +112,18 @@ def is_whitespace_only(value: object) -> bool:
 
 
 def _endpoint(value: object) -> str | None:
-    return value.strip().rstrip("/") if isinstance(value, str) else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parts: Final = urlsplit(value.strip())
+    except ValueError:
+        return value.strip()
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+
+def same_endpoint(sent: object, configured: object) -> bool:
+    endpoint: Final = _endpoint(sent)
+    return endpoint is not None and endpoint == _endpoint(configured)
 
 
 def redirects_api_base(request_kwargs: Mapping[str, object], configured: Mapping[str, object] | None = None) -> bool:

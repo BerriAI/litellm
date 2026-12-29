@@ -24,7 +24,12 @@ from litellm.llms.databricks.agent.responses_output import (
     DatabricksAgentResponsesIterator,
     output_text,
 )
-from litellm.llms.databricks.common_utils import DatabricksBase, DatabricksException, client_api_base_needs_own_key
+from litellm.llms.databricks.common_utils import (
+    DatabricksBase,
+    DatabricksException,
+    client_api_base_needs_own_key,
+    refuses_env_credentials,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -300,7 +305,7 @@ class DatabricksAgentConfig(BaseConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
-        chose_api_base: Final = client_chose_api_base(litellm_params)
+        chose_api_base: Final = refuses_env_credentials(client_chose_api_base(litellm_params), api_base)
         bearer: Final = api_key or (
             None if chose_api_base else _env_oauth_m2m_token(api_base) or get_secret_str("DATABRICKS_API_KEY")
         )

@@ -240,3 +240,15 @@ async def test_a_request_api_base_equal_to_the_deployments_own_leaves_the_attemp
     (call,) = host.calls_to("acompletion")
     assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
 
+
+@pytest.mark.parametrize("sent", [True, "true", False])
+@pytest.mark.asyncio
+async def test_a_caller_sent_chose_api_base_flag_never_reaches_the_attempt(sent: object) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
+
+    await complete(core, **{REQUEST_CHOSE_API_BASE_FIELD: sent})
+
+    (call,) = host.calls_to("acompletion")
+    assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
+
