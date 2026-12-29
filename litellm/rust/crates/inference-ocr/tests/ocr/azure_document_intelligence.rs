@@ -15,6 +15,7 @@ const MODEL: &str = "azure_ai/doc-intelligence/prebuilt-read";
 const LAYOUT_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-layout";
 const INVOICE_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-invoice";
 const RECEIPT_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-receipt";
+const CONTRACT_MODEL: &str = "azure_ai/doc-intelligence/prebuilt-contract";
 
 fn read_request(base: &str, options: Value) -> LiteLLMOcrRequest {
     ocr_request(MODEL, base, options)
@@ -577,6 +578,14 @@ async fn usage_counts_the_pages_each_paid_add_on_bills(
 #[case::each_document(RECEIPT_MODEL, "", 3, 3, json!({"features": ["queryFields"], "queryFields": ["Total"]}), Some(3))]
 #[case::no_document_found(INVOICE_MODEL, "", 1, 0, json!({"features": ["queryFields"], "queryFields": ["Total"]}), None)]
 #[case::no_field_list(RECEIPT_MODEL, "", 3, 3, json!({"features": ["queryFields"]}), None)]
+#[case::contract_runs_no_query_fields(
+    CONTRACT_MODEL,
+    "",
+    2,
+    1,
+    json!({"features": ["queryFields"], "queryFields": ["Total"]}),
+    None
+)]
 #[case::field_list_in_api_base(INVOICE_MODEL, "/?queryFields=Total", 2, 2, json!({"features": ["queryFields"]}), Some(2))]
 #[tokio::test]
 async fn query_fields_off_layout_count_the_documents_found(

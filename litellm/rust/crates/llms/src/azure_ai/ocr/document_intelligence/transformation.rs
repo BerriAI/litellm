@@ -49,6 +49,7 @@ const OUTPUT_PARAM: &str = "output";
 const EXTRA_BODY_PARAM: &str = "extra_body";
 const STRING_INDEX_TYPE_FIELD: &str = "stringIndexType";
 const LAYOUT_MODEL_ID: &str = "prebuilt-layout";
+const CONTRACT_MODEL_ID: &str = "prebuilt-contract";
 const UNRETURNABLE_OUTPUT_REASON: &str =
     "LiteLLM does not return the analyze result id that Azure serves figures and PDFs from";
 const UNSLICEABLE_INDEX_TYPE_REASON: &str = "LiteLLM splits prebuilt-layout markdown into pages only with unicodeCodePoint or utf16CodeUnit offsets";
@@ -752,14 +753,11 @@ fn usage_info(
         .ok()
         .and_then(|add_ons| pages_processed.checked_mul(add_ons))
         .ok_or(Error::NumericRange("pages"))?;
-    let query_fields_pages = match (
-        query.requests(QUERY_FIELDS_FEATURE),
-        model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID),
-    ) {
-        (false, _) => 0,
-        (true, true) => pages_processed,
-        (true, false) if query.sends_query_fields => documents,
-        (true, false) => 0,
+    let query_fields_pages = match (query.requests(QUERY_FIELDS_FEATURE), model_id(model)) {
+        (false, _) | (true, Ok(CONTRACT_MODEL_ID)) => 0,
+        (true, Ok(LAYOUT_MODEL_ID)) => pages_processed,
+        (true, _) if query.sends_query_fields => documents,
+        (true, _) => 0,
     };
     Ok(OcrUsageInfo {
         pages_processed: Some(pages_processed),
