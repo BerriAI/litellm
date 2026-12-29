@@ -27,6 +27,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
 )
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.router import RouterErrors, RouterRateLimitError
 
 
@@ -431,6 +432,30 @@ def test_a_database_outage_answers_503_so_callers_retry_instead_of_fixing_their_
     )
 
     assert (wrapped.code, wrapped.type) == ("503", "no_db_connection")
+
+
+def _rust_database_failure(kind: str, *, unavailable: bool) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
+    failure.kind = kind
+    failure.unavailable = unavailable
+    return failure
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (_rust_database_failure("unreachable", unavailable=True), ("503", "no_db_connection")),
+        (_rust_database_failure("read_only", unavailable=False), ("503", "no_db_connection")),
+        (_rust_database_failure("other", unavailable=False), ("400", "invalid_request_error")),
+    ],
+    ids=["unreachable", "read_only_after_a_failover", "rejected_query"],
+)
+def test_the_rust_database_being_out_answers_503_like_prisma(
+    failure: RustDatabaseFailure, expected: tuple[str, str]
+) -> None:
+    wrapped: Final = proxy_exception_for(failure, default_status_code=400)
+
+    assert (wrapped.code, wrapped.type) == expected
 
 
 @pytest.mark.parametrize(

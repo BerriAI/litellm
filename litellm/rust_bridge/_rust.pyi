@@ -2409,6 +2409,31 @@ class RustBudgetRepository:
     def find_team_member_default_budget(self, budget_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
+class RustCredentialRepository:
+    def __new__(cls, database: RustDatabase) -> RustCredentialRepository: ...
+    def find_all(self) -> Future[list[str]]: ...
+    def find_by_name(self, credential_name: str, *, use_writer: bool = False) -> Future[str | None]: ...
+    def insert(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def update(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def delete(self, credential_name: str) -> Future[bool]: ...
+
+@final
 class RustEndUserRepository:
     def __new__(cls, database: RustDatabase) -> RustEndUserRepository: ...
     def find_with_budget_and_object_permission(self, end_user_id: str) -> Future[str | None]: ...
@@ -2885,6 +2910,7 @@ __all__ = [
     "RustCallContext",
     "RustClaimIdentity",
     "RustClickHouseSpendStorage",
+    "RustCredentialRepository",
     "RustDatabase",
     "RustDatabaseFailure",
     "RustDenial",

@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT credential_name,\n       display_name,\n       credential_values AS \"credential_values: RawJson\",\n       credential_info AS \"credential_info: RawJson\"\nFROM \"LiteLLM_CredentialsTable\"\nWHERE credential_name = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "credential_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CredentialsTable\"",
+            "name": "credential_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CredentialsTable\"",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "credential_values: RawJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CredentialsTable\"",
+            "name": "credential_values"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "credential_info: RawJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CredentialsTable\"",
+            "name": "credential_info"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "9528ef3bb9769e4399602b52e4b9d577ce8f5bd3f44a1fa1f3fceeb4d7b9d515"
+}

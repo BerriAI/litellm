@@ -117,6 +117,7 @@ pub(crate) fn model(name: &str, litellm_params: &str) -> ProxyModel {
 pub(crate) fn credential(name: &str, values: &str) -> Credential {
     Credential {
         credential_name: name.into(),
+        display_name: None,
         credential_values: json(values),
         credential_info: None,
     }

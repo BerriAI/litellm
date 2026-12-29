@@ -14,7 +14,7 @@ from tests.integration._support.database_relay import held_statement_relay, plai
 from tests.integration._support.process import owned_proxy
 
 RELOAD_INTERVAL_SECONDS: Final = 6
-CREDENTIAL_SNAPSHOT: Final = b'FROM "public"."LiteLLM_CredentialsTable"'
+CREDENTIAL_SNAPSHOT: Final = b'FROM "LiteLLM_CredentialsTable"'
 CONFIG_ROW_READ: Final = b"environment_variables"
 CredentialWrite = Literal["create", "update", "delete"]
 
