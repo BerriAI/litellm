@@ -7685,9 +7685,7 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
 
 
 @pytest.mark.asyncio
-async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(
-    _converse_route: respx.Route, local_beta_headers_config: None
-) -> None:
+async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(_converse_route: respx.Route) -> None:
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
         max_tokens=2000,
@@ -7700,6 +7698,20 @@ async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_u
     sent: Final = _sent_converse_fields(_converse_route)
     assert sent["output_config"] == {"effort": "low", "task_budget": _TASK_BUDGET}
     assert sent["anthropic_beta"] == ["task-budgets-2026-03-13"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(_converse_route: respx.Route) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low"},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+    )
+
+    assert "task-budgets-2026-03-13" not in _sent_converse_fields(_converse_route).get("anthropic_beta", [])
 
 
 @pytest.mark.asyncio

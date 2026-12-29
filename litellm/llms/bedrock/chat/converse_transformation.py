@@ -190,6 +190,7 @@ from ..common_utils import (
     get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
     normalize_bedrock_opus_output_config_effort,
+    task_budget_betas,
 )
 
 if TYPE_CHECKING:
@@ -2871,15 +2872,14 @@ class AmazonConverseConfig(BaseConfig):
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         header_beta_list: Final = get_anthropic_beta_from_headers(headers or {})
-        client_beta_list: Final = header_beta_list or filter_and_transform_beta_headers(
-            sorted(
-                active_beta_values(
-                    {},
-                    additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
-                )
-            ),
-            provider="bedrock_converse",
+        body_beta_values: Final = active_beta_values(
+            {},
+            additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        client_beta_list: Final = header_beta_list or [
+            *filter_and_transform_beta_headers(sorted(body_beta_values), provider="bedrock_converse"),
+            *sorted(body_beta_values & task_budget_betas(additional_request_params.get("output_config"))),  # pyright: ignore[reportUnknownMemberType]  # same bare dict
+        ]
         eager_beta: Final = (
             (ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,)
             if base_model.startswith("anthropic")
