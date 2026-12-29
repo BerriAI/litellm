@@ -367,6 +367,7 @@ impl Sent {
 #[case::encrypted_content_affinity("encrypted_content_affinity")]
 #[case::callers("callers")]
 #[case::virtual_key_models("virtual_key_models")]
+#[case::virtual_key_routes("virtual_key_routes")]
 #[case::user_api_key_cache_settings("user_api_key_cache_settings")]
 #[case::virtual_key_token_limits("virtual_key_token_limits")]
 #[case::dynamic_rate_limiter("dynamic_rate_limiter")]

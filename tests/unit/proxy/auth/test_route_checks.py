@@ -6251,3 +6251,39 @@ async def test_the_pass_through_entry_that_forwards_decides_when_entries_overlap
 
     assert outcome == expected
 
+
+@pytest.mark.parametrize(
+    ("route", "groups"),
+    [("/v1/messages", {"anthropic_routes", "llm_api_routes", "llm_api_routes_without_mcp"})],
+)
+def test_the_groups_granting_a_route_the_gateway_serves_are_the_ones_it_lists(route: str, groups: set[str]) -> None:
+    granting: Final = {
+        group.name
+        for group in LiteLLMRoutes
+        if RouteChecks.key_allowed_routes_grant(route=route, valid_token=UserAPIKeyAuth(allowed_routes=[group.name]))
+    }
+
+    assert granting == groups, "update GROUPS in litellm/rust/crates/gateway/src/host/auth/route_grants.rs to match"
+
+
+@pytest.mark.parametrize(
+    ("allowed_route", "granted"),
+    [
+        ("/v1/messages", True),
+        ("/v1", True),
+        ("/v1/*", True),
+        ("/v1/mess*", True),
+        ("*", True),
+        ("", True),
+        ("/v1/messages/count_tokens", False),
+        ("/v1/mess", False),
+        ("/v1/", False),
+        ("/V1/messages", False),
+        ("messages", False),
+        ("anthropic_*", False),
+    ],
+)
+def test_a_messages_call_is_granted_by_the_entries_the_gateway_grants_it_by(allowed_route: str, granted: bool) -> None:
+    valid_token: Final = UserAPIKeyAuth(allowed_routes=[allowed_route])
+
+    assert RouteChecks.key_allowed_routes_grant(route="/v1/messages", valid_token=valid_token) is granted

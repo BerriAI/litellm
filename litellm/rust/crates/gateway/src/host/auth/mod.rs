@@ -15,6 +15,7 @@ mod jwt_io;
 mod key;
 mod metadata;
 mod models;
+mod route_grants;
 mod sign_in;
 mod store;
 
@@ -1094,6 +1095,9 @@ mod tests {
     #[rstest]
     #[case::as_generated(json!({}), None, &[])]
     #[case::no_key_type(json!({"key_type": null}), None, &[])]
+    #[case::another_key_type(json!({"key_type": "management"}), None, &[])]
+    #[case::with_a_route_list(json!({"allowed_routes": ["anthropic_routes"]}), None, &[])]
+    #[case::a_label_in_its_metadata(json!({"metadata": {"service_account_id": "ci"}}), None, &[])]
     #[case::unblocked(json!({"blocked": false}), None, &[])]
     #[case::expiring(json!({"expires": FAR_FUTURE}), Some("2100-01-01T00:00:00Z"), &[])]
     #[case::with_a_model_list(json!({"models": ["claude", "haiku"]}), None, &["claude", "haiku"])]
@@ -1131,7 +1135,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::key_type(json!({"key_type": "management"}))]
     #[case::soft_budget_cooldown(json!({"soft_budget_cooldown": true}))]
     #[case::a_model_pattern(json!({"models": ["claude", "anthropic/*"]}))]
     #[case::the_team_models(json!({"models": ["all-team-models"]}))]
@@ -1156,7 +1159,6 @@ mod tests {
     #[case::budget_id(json!({"budget_id": "budget"}))]
     #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}))]
     #[case::allowed_cache_controls(json!({"allowed_cache_controls": ["no-cache"]}))]
-    #[case::allowed_routes(json!({"allowed_routes": ["/v1/messages"]}))]
     #[case::access_group_ids(json!({"access_group_ids": ["group"]}))]
     #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
     #[tokio::test(flavor = "multi_thread")]
