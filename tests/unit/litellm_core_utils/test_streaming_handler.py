@@ -2097,7 +2097,11 @@ async def test_in_body_error_frame_without_a_message_keeps_the_raw_error_object_
     route: str, logging_obj: Logging, caplog: pytest.LogCaptureFixture
 ) -> None:
     response: Final = _error_frame_stream_wrapper(
-        route, "Partial answer", {"code": 503, "trace": "worker-7 KVCacheFull"}, True, logging_obj
+        route,
+        "Partial answer",
+        {"code": 503, "trace": "worker-7 KVCacheFull", "input": "USER-PROMPT-ECHO"},
+        True,
+        logging_obj,
     )
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(MidStreamFallbackError):
@@ -2105,6 +2109,7 @@ async def test_in_body_error_frame_without_a_message_keeps_the_raw_error_object_
 
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert any("worker-7 KVCacheFull" in message for message in warnings)
+    assert not any("USER-PROMPT-ECHO" in message for message in warnings)
 
 
 @pytest.mark.parametrize("async_stream", [False, True])

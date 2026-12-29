@@ -11,6 +11,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
@@ -195,7 +196,10 @@ def _frame_message(error_object: Mapping[str, object]) -> str:
     message: Final = error_object.get("message")
     if isinstance(message, str) and message.strip():
         return message
-    verbose_logger.warning("The provider streamed an error event without a message: %s", dict(error_object))
+    verbose_logger.warning(
+        "The provider streamed an error event without a message: %s",
+        redact_prompt_fields_from_provider_error(error_object),
+    )
     return UPSTREAM_ERROR_WITHOUT_MESSAGE
 
 
