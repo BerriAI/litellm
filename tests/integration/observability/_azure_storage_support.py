@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from email.utils import formatdate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -93,8 +94,8 @@ class RecordingDataLakeSink:
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
     held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
     token instead of SharedKey. Each step named in `throttled` (`file`, `append` or `flush`) is answered 429 once,
-    which neither the SDK nor the REST path retries by itself, and `file-made-then-500` makes one file and then
-    answers 500, as the service does when it times out after the create. A file that was made and not flushed yet reads as empty."""
+    which neither the SDK nor the REST path retries by itself, and a file that was made and not flushed yet reads as empty. A
+    file's reads carry the time it was last made or flushed."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
@@ -111,6 +112,7 @@ class RecordingDataLakeSink:
     )  # mutable-ok: targets whose SharedKey signature did not verify
     downloads: list[str] = field(default_factory=list)  # mutable-ok: file paths a reader asked for, hit or miss
     etags: dict[str, str] = field(default_factory=dict)  # mutable-ok: a create or flush gives the file a new ETag
+    written_at: dict[str, float] = field(default_factory=dict)  # mutable-ok: when each file was made or flushed
     appends_released: threading.Event | None = None
     held: list[str] = field(default_factory=list)  # mutable-ok: file paths whose append waits for appends_released
     in_flight: int = 0
@@ -157,6 +159,13 @@ class RecordingDataLakeSink:
             with self.lock:
                 self.in_flight -= 1
 
+    def _file_stamp(self, path: str) -> dict[str, str]:
+        return {
+            "etag": self.etags.get(path, '"0x1"'),
+            "date": formatdate(usegmt=True),
+            "last-modified": formatdate(self.written_at.get(path, time.time()), usegmt=True),
+        }
+
     def _apply(self, request: Request, path: str, query: Mapping[str, str]) -> Reply:
         stamp: Final = {"etag": '"0x1"', "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT", "x-ms-request-id": "sink"}
         empty: Final = "text/plain"
@@ -171,15 +180,15 @@ class RecordingDataLakeSink:
                 return Reply(headers={**stamp, "x-ms-meta-hdi_isfolder": "true"}, body=b"", content_type=empty)
             if path in self.pending or path in self.files:
                 size: Final = b"" if path in self.pending else self.files[path]
-                return Reply(headers={**stamp, "etag": self.etags.get(path, '"0x1"')}, body=size, content_type=empty)
+                return Reply(headers={**stamp, **self._file_stamp(path)}, body=size, content_type=empty)
             return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
         if request.method == "GET":
             self.downloads.append(path)
             if path in self.pending:
-                return Reply(headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
+                return Reply(headers={**stamp, **self._file_stamp(path)}, body=b"", content_type=empty)
             if path not in self.files:
                 return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
-            return _download_reply(request, self.files[path], stamp)
+            return _download_reply(request, self.files[path], {**stamp, **self._file_stamp(path)})
         if request.method == "PUT":
             if query.get("resource") == "directory":
                 self.directories.add(path)
@@ -200,13 +209,7 @@ class RecordingDataLakeSink:
                 )
             self.pending[path] = bytearray()
             self.etags[path] = f'"0x{self.attempt_count:X}"'
-            if "file-made-then-500" in self.throttled:
-                self.throttled.remove("file-made-then-500")
-                return Reply(
-                    status=500,
-                    headers={"x-ms-error-code": "OperationTimedOut"},
-                    body=b'{"error":{"code":"OperationTimedOut","message":"Operation could not be completed in time."}}',
-                )
+            self.written_at[path] = time.time()
             return Reply(status=201, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
         assert request.method == "PATCH", request.method
         if query.get("action") == "append":
@@ -221,6 +224,7 @@ class RecordingDataLakeSink:
         self.files[path] = bytes(self.pending.pop(path))
         self.flush_count[path] = self.flush_count.get(path, 0) + 1
         self.etags[path] = f'"0x{self.attempt_count:X}"'
+        self.written_at[path] = time.time()
         return Reply(status=200, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
 
     def attempts(self) -> int:

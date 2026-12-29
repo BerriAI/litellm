@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import cache
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
@@ -69,7 +70,7 @@ _MAX_LOGS_HELD_FOR_RETRY: Final = 1_000
 _MAX_RETRY_AGE_SECONDS: Final = 3600.0
 _MAX_FAILED_UPLOADS_IN_A_ROW: Final = 3
 _MAX_RETRY_WAIT_SECONDS: Final = 300.0
-_RETRY_TIME_LIMIT_SECONDS: Final = 5.0
+_EMPTY_FILE_IS_ABANDONED_AFTER_SECONDS: Final = 300.0
 _cold_storage_sign_in_wait_left: Final[ContextVar[float | None]] = ContextVar(
     "azure_storage_cold_storage_sign_in_wait_left"
 )
@@ -115,6 +116,9 @@ class _DataLakeFileProperties(Protocol):
 
     @property
     def size(self) -> int: ...
+
+    @property
+    def last_modified(self) -> datetime: ...
 
 
 class _DataLakeFileClient(Protocol):
@@ -189,8 +193,8 @@ _file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
 
 @dataclass(slots=True)
 class _UploadReport:
-    """What one upload tells the batch. A retry runs under a time limit, so in a task of its own, and a context
-    variable set there would not reach the batch, while this object does"""
+    """What one upload tells the code that started it: the ETag of the file it created, and the error the account
+    key upload method logged without raising"""
 
     created_etag: str | None = None
     account_key_error: Exception | None = None
@@ -237,6 +241,11 @@ def _another_log_was_written_since(error: Exception) -> bool:
     except ImportError:
         return False
     return isinstance(error, (ResourceExistsError, ResourceModifiedError))
+
+
+def _storage_is_failing(results: Sequence[AzureStorageLogQueueItem | None]) -> bool:
+    last: Final = results[-_MAX_FAILED_UPLOADS_IN_A_ROW:]
+    return len(last) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last
 
 
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
@@ -316,6 +325,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self.flush_lock = asyncio.Lock()
             self._token_refresh: asyncio.Task[None] | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
+            self._held: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: logs waiting for a retry
+            self._retries: asyncio.Task[None] | None = None
+            self._retry_lock: Final = asyncio.Lock()
+            self._files_being_written: Final[set[str]] = set()  # mutable-ok: paths with an upload in flight
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
             verbose_logger.exception(
@@ -459,12 +472,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         await self._flush_data(async_client, base_url, len(payload_bytes))
 
     async def async_send_batch(self):
-        """Uploads every queued log. The ones whose upload failed stay at the front of the queue, and raising makes
-        `CustomBatchLogger.flush_queue` keep them for the next flush. A flush stops after a few failed uploads in a
-        row and a failed log waits twice as long before each retry, up to five minutes, so an outage costs a few
-        requests per flush. New logs are tried before retried ones, and the queue keeps the order the logs arrived
-        in, so the limit on held logs drops the oldest. With an account key every log was always tried once in its
-        first flush, so there only retries are held back"""
+        """Tries every queued log once, as before. A log whose upload failed leaves the queue for the held logs,
+        which `retry_held_logs` uploads outside the flush, so a retry never holds back new logs. With Entra ID a
+        flush used to end at its first failed upload. Now it stops trying after a few failed uploads in a row and
+        holds the rest untried"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
             return
@@ -474,99 +485,93 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             len(self.log_queue),
         )
 
-        batch: Final = tuple(self.log_queue)
-        now: Final = self._clock()
-        due: Final = sorted(
-            (item for item in batch if item.retry_at <= now), key=lambda item: item.first_failed_at is not None
-        )
-        arrival: Final = {id(item): position for position, item in enumerate(batch)}
-        dated: Final[dict[int, AzureStorageLogQueueItem]] = {}  # mutable-ok: each log with the folder of its try
-        newest_upload: Final[dict[str, int]] = {}  # mutable-ok: filled as each upload of this flush lands
-        tried: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: uploads stop early, one at a time
-        attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: same, one result per tried log
-        for item in due:
-            if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], item):
-                break
-            dated[id(item)] = replace(item, date_folder=item.date_folder or _date_folder())
-            if arrival[id(item)] < newest_upload.get(self._file_path_of(dated[id(item)]), -1):
+        results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
+        for item in tuple(self.log_queue):
+            if not self.azure_storage_account_key and _storage_is_failing(results):
+                results.append(item)
                 continue
-            tried.append(item)
-            attempts.append(await self._upload_or_keep(dated[id(item)]))
-            if attempts[-1] is None:
-                newest_upload[self._file_path_of(dated[id(item)])] = arrival[id(item)]
-        failed: Final = tuple(item for item in attempts if item is not None)
-        kept_after_its_try: Final = {
-            id(item): result if result is not None and result.retry_at >= now else None
-            for item, result in zip(tried, attempts, strict=True)
-        }
-        still_wanted: Final = tuple(
-            item
-            for item in batch
-            if arrival[id(item)] >= newest_upload.get(self._file_path_of(dated.get(id(item), item)), -1)
-        )
-        if not failed:
-            self.log_queue[len(batch) : len(batch)] = (item for item in still_wanted if item.retry_at > now)
-            return
-        given_up: Final = len(failed) - sum(kept is not None for kept in kept_after_its_try.values())
-        if given_up:
-            verbose_logger.warning(
-                "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads", given_up
-            )
-        held: Final = tuple(
-            kept for item in still_wanted if (kept := kept_after_its_try.get(id(item), item)) is not None
-        )
-        self._hold(len(batch), held)
-        raise RuntimeError(f"{len(failed)} uploads failed, {len(held)} logs stay queued")
+            results.append(await self._upload_or_keep(item))
+        self._hold(tuple(item for item in results if item is not None))
 
-    def _flush_stops(
-        self, last_attempts: Sequence[AzureStorageLogQueueItem | None], item: AzureStorageLogQueueItem
-    ) -> bool:
-        storage_is_failing: Final = len(last_attempts) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last_attempts
-        was_tried_before: Final = item.first_failed_at is not None
-        return storage_is_failing and (was_tried_before or not self.azure_storage_account_key)
+    def _hold(self, logs: Sequence[AzureStorageLogQueueItem]) -> None:
+        if not logs:
+            return
+        dropped: Final = max(len(self._held) + len(logs) - _MAX_LOGS_HELD_FOR_RETRY, 0)
+        self._held[:] = (*self._held, *logs)[dropped:]
+        verbose_logger.warning(
+            "AzureBlobStorageLogger - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
+            len(logs),
+            len(self._held),
+            dropped,
+        )
+        if self._retries is None or self._retries.done():
+            self._retries = asyncio.create_task(self._retry_until_no_log_is_held())
+
+    async def _retry_until_no_log_is_held(self) -> None:
+        while self._held:
+            await asyncio.sleep(self.flush_interval)
+            await self.retry_held_logs()
+
+    async def retry_held_logs(self) -> None:
+        """One pass over the held logs that are due, never two passes at once. A failed log waits twice as long
+        before each retry, up to five minutes, and a pass stops after a few failed uploads in a row, so an outage
+        costs a few requests per pass. A log that still fails an hour after its first failure is given up on"""
+        async with self._retry_lock:
+            now: Final = self._clock()
+            results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
+            for item in tuple(held for held in self._held if held.retry_at <= now):
+                if _storage_is_failing(results):
+                    break
+                results.append(await self._upload_or_keep(item))
+                self._held[:] = (
+                    results[-1] if held is item else held
+                    for held in self._held
+                    if held is not item or (results[-1] is not None and results[-1].retry_at >= now)
+                )
+            given_up: Final = sum(result is not None and result.retry_at < now for result in results)
+            if given_up:
+                verbose_logger.warning(
+                    "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads", given_up
+                )
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
-        """Two logs with one path are two writes of one file, as with a failed call and its fallback that share a
-        call id. Once this worker writes the newer one it drops the older one"""
         with _writing_to(item.date_folder):
             return item.cold_storage_path or self._log_file_path(item.payload, item.file_name)
 
-    def _hold(self, batch_size: int, held: Sequence[AzureStorageLogQueueItem]) -> None:
-        self.log_queue[:batch_size] = held[-_MAX_LOGS_HELD_FOR_RETRY:]
-        if len(held) > _MAX_LOGS_HELD_FOR_RETRY:
-            verbose_logger.warning(
-                "AzureBlobStorageLogger - dropped the %s oldest logs waiting for upload",
-                len(held) - _MAX_LOGS_HELD_FOR_RETRY,
-            )
+    async def _upload_or_keep(self, log: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+        """None once the log is uploaded, or once a retry finds another log in its file. A log whose upload failed
+        comes back holding the date folder it was sent to, so a retry on a later day writes the same file again,
+        and the time of its next retry, which is in the past once the log has failed for an hour. A flush and a
+        retry run side by side, and a log whose file the other one is writing right now comes back untried"""
+        attempt: Final = replace(log, date_folder=log.date_folder or _date_folder())
+        file_path: Final = self._file_path_of(attempt)
+        if file_path in self._files_being_written:
+            return replace(log, retry_at=self._clock())
+        self._files_being_written.add(file_path)
+        try:
+            return await self._uploaded_or_kept(attempt)
+        finally:
+            self._files_being_written.discard(file_path)
 
-    async def _upload_or_keep(self, attempt: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
-        """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
-        to, so a retry on a later day writes the same file again, and the time of its next retry, which is in the
-        past once the log has failed for an hour. A retry is cut off after a few seconds, and a first try that took
-        longer than that to fail waits as long as it took, so a file that fails slowly does not keep holding back
-        the logs queued behind it"""
+    async def _uploaded_or_kept(self, attempt: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
         may_replace: Final = None if attempt.first_failed_at is None else attempt.created_etag or _ANY_FILE
         report: Final = _UploadReport()
-        started: Final = self._clock()
         error: Final = await self._upload_error(attempt, may_replace, report)
         if error is None:
             return None
         refused: Final = may_replace is not None and _another_log_was_written_since(error)
-        left_empty: Final = await self._etag_of_the_file_if_empty(attempt) if refused else None
-        if refused and left_empty is None:
+        left_empty: Final = await self._etag_of_the_file_if_left_empty(attempt) if refused else ""
+        if left_empty is None:
             return None
         now: Final = self._clock()
         first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
-        slow_try: Final = now - started if now - started > _RETRY_TIME_LIMIT_SECONDS else 0.0
-        retry_at: Final = min(
-            now + max(now - first_failed_at, slow_try),
-            now + _MAX_RETRY_WAIT_SECONDS,
-            first_failed_at + _MAX_RETRY_AGE_SECONDS,
-        )
         return replace(
             attempt,
             first_failed_at=first_failed_at,
-            retry_at=retry_at,
+            retry_at=min(
+                now if left_empty else now + min(now - first_failed_at, _MAX_RETRY_WAIT_SECONDS),
+                first_failed_at + _MAX_RETRY_AGE_SECONDS,
+            ),
             created_etag=left_empty or report.created_etag or attempt.created_etag,
         )
 
@@ -575,28 +580,31 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     ) -> Exception | None:
         try:
             with _writing_to(attempt.date_folder, may_replace, report):
-                upload: Final = self.async_upload_payload_to_azure_blob_storage(
+                await self.async_upload_payload_to_azure_blob_storage(
                     payload=attempt.payload, file_name=attempt.file_name, cold_storage_path=attempt.cold_storage_path
                 )
-                await (upload if may_replace is None else asyncio.wait_for(upload, _RETRY_TIME_LIMIT_SECONDS))
-        except Exception as error:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
+        except Exception as error:  # noqa: BLE001  # whatever failed the upload, the log is held for a retry
             return error
         return report.account_key_error
 
-    async def _etag_of_the_file_if_empty(self, attempt: AzureStorageLogQueueItem) -> str | None:
-        """Storage refused a retry because the file is not what the failed try left. A create whose reply was lost
-        leaves an empty file, and the next retry may replace exactly that one. A file that holds a log, or that
-        cannot be read within the time a retry gets, is left alone and the retry is dropped"""
+    async def _etag_of_the_file_if_left_empty(self, attempt: AzureStorageLogQueueItem) -> str | None:
+        """Storage refused a retry because the file is not what the failed try left. None when the file holds a
+        log or cannot be read, so the retry is dropped and the file is left alone. An empty file is what a create
+        leaves when its reply was lost, and also what another worker's upload looks like until it is flushed, so
+        the retry may replace it only once it has stayed empty for minutes, and is told to wait until then"""
         file_path: Final = self._file_path_of(attempt)
         try:
-            return await asyncio.wait_for(
-                self._etag_if_empty(file_path, attempt.cold_storage_path), _RETRY_TIME_LIMIT_SECONDS
+            size, etag, seconds_unchanged = await asyncio.wait_for(
+                self._read_file_state(file_path, attempt.cold_storage_path), _COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
         except Exception as e:  # noqa: BLE001  # an unreadable file is treated as one that holds another log
             verbose_logger.warning("AzureBlobStorageLogger: could not read %s before a retry: %r", file_path, e)
             return None
+        if size:
+            return None
+        return etag if seconds_unchanged >= _EMPTY_FILE_IS_ABANDONED_AFTER_SECONDS else ""
 
-    async def _etag_if_empty(self, file_path: str, cold_storage_path: str | None) -> str | None:
+    async def _read_file_state(self, file_path: str, cold_storage_path: str | None) -> tuple[int, str, float]:
         if self.azure_storage_account_key:
             service_client: Final = await self.get_service_client()
             properties: Final = await (
@@ -604,14 +612,16 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 .get_file_client(file_path)
                 .get_file_properties()
             )
-            return properties.etag if properties.size == 0 else None
+            return properties.size, properties.etag, self._clock() - properties.last_modified.timestamp()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
             self._upload_url(file_path, cold_storage_path),
             headers={"x-ms-version": AZURE_STORAGE_MSFT_VERSION, "Authorization": f"Bearer {self.azure_auth_token}"},
         )
         _ = response.raise_for_status()
-        return None if response.content else dict(response.headers).get("etag")
+        headers: Final = dict(response.headers)
+        read_at, last_modified = parsedate_to_datetime(headers["date"]), parsedate_to_datetime(headers["last-modified"])
+        return len(response.content), headers["etag"], (read_at - last_modified).total_seconds()
 
     def _upload_url(self, file_path: str, cold_storage_path: str | None) -> str:
         if cold_storage_path or self.use_team_prefix or self.use_key_prefix:
