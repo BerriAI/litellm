@@ -1546,7 +1546,7 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertNotIn("gen_ai.usage.cache_creation.input_tokens", keys)
         self.assertNotIn("gen_ai.usage.cache_read.input_tokens", keys)
 
-    def _set_attributes_keys(self, h, provider="openai"):
+    def _set_attributes_keys(self, h: OpenTelemetry, provider: str | None = "openai") -> dict[str, object]:
         """Run set_attributes with a minimal chat payload; return {key: value}."""
         span = MagicMock()
         kwargs = {
@@ -1573,7 +1573,7 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertEqual(keys.get("gen_ai.provider.name"), "openai")
         self.assertNotIn("gen_ai.system", keys)
 
-    def test_a_request_with_no_resolved_provider_is_labelled_unknown(self):
+    def test_a_request_with_no_resolved_provider_is_labelled_unknown(self) -> None:
         self.assertEqual(self._set_attributes_keys(self._make(), provider=None).get("gen_ai.system"), "Unknown")
         span: Final = MagicMock()
         self._make().set_raw_request_attributes(

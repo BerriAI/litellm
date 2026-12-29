@@ -185,7 +185,7 @@ def test_arize_set_attributes():
     span.set_attribute.assert_any_call(SpanAttributes.LLM_TOKEN_COUNT_PROMPT, 40)
 
 
-def test_arize_labels_a_request_with_no_resolved_provider_unknown():
+def test_arize_labels_a_request_with_no_resolved_provider_unknown() -> None:
     from unittest.mock import MagicMock
 
     span: Final = MagicMock()
