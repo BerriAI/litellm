@@ -15,6 +15,8 @@ CONFIG_GROUP: Final = "config-group"
 MIXED_GROUP: Final = "mixed-group"
 FIRST_MODEL: Final = "config-model-a"
 SECOND_MODEL: Final = "config-model-b"
+TWIN_MODEL: Final = "config-twin"
+TWIN_GROUPS: Final = ("twin-group-a", "twin-group-b")
 EXPAND: Final = {"scope": "expand"}
 CONFIG_GROUP_ENTRY: Final = {
     "access_group": CONFIG_GROUP,
@@ -50,6 +52,7 @@ def config_groups(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFac
                 "model_list": [
                     _config_deployment(FIRST_MODEL, (CONFIG_GROUP, MIXED_GROUP), session_gateway.upstream_url),
                     _config_deployment(SECOND_MODEL, (CONFIG_GROUP,), session_gateway.upstream_url),
+                    *(_config_deployment(TWIN_MODEL, (group,), session_gateway.upstream_url) for group in TWIN_GROUPS),
                 ],
             }
         )
@@ -58,10 +61,10 @@ def config_groups(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFac
         yield proxy
 
 
-def _assert_proxy_serves_both_config_groups(proxy: Gateway) -> None:
+def _assert_proxy_serves_every_config_group(proxy: Gateway) -> None:
     served: Final = proxy.get("/models", {"include_model_access_groups": "true", "only_model_access_groups": "true"})
     names: Final = {string_value(object_value(entry)["id"]) for entry in list_value(served["data"])}
-    assert names == {CONFIG_GROUP, MIXED_GROUP}, served
+    assert names == {CONFIG_GROUP, MIXED_GROUP, *TWIN_GROUPS}, served
 
 
 def _listed(
@@ -98,27 +101,43 @@ def _assert_reads_only_stored_membership(
 
 
 def test_default_reads_leave_config_membership_out(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
         _assert_reads_only_stored_membership(config_groups, _stored_member_of_mixed_group(scenario), None, None)
 
 
 def test_expanded_list_shows_a_group_that_only_the_config_file_defines(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     listed: Final = _listed(config_groups)
     assert listed.get(CONFIG_GROUP) == CONFIG_GROUP_ENTRY, listed
 
 
 def test_expanded_lookup_of_a_config_only_group_matches_its_list_entry(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     info: Final = _info(config_groups, CONFIG_GROUP)
     assert info.status_code == 200, info.text
     assert info.json() == CONFIG_GROUP_ENTRY
     assert info.json() == _listed(config_groups)[CONFIG_GROUP]
 
 
+def test_expanded_reads_show_every_group_of_config_deployments_that_differ_only_in_their_groups(
+    config_groups: Gateway,
+) -> None:
+    _assert_proxy_serves_every_config_group(config_groups)
+    listed: Final = _listed(config_groups)
+    twins: Final = {name: listed.get(name) for name in TWIN_GROUPS}
+    assert twins == {
+        name: {**CONFIG_GROUP_ENTRY, "access_group": name, "model_names": [TWIN_MODEL], "deployment_count": 1}
+        for name in TWIN_GROUPS
+    }, listed
+    for name, entry in twins.items():
+        info: Final = _info(config_groups, name)
+        assert info.status_code == 200, info.text
+        assert info.json() == entry
+
+
 def test_expanded_reads_count_each_deployment_of_a_mixed_group_once(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
         stored: Final = _stored_member_of_mixed_group(scenario)
         listed: Final = _listed(config_groups)
@@ -130,13 +149,14 @@ def test_expanded_reads_count_each_deployment_of_a_mixed_group_once(config_group
 
 
 def test_budget_writable_says_which_groups_accept_a_budget(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
         _stored_member_of_mixed_group(scenario)
         listed: Final = _listed(config_groups)
         assert {name: group.get("budget_writable") for name, group in listed.items()} == {
             CONFIG_GROUP: False,
             MIXED_GROUP: True,
+            **dict.fromkeys(TWIN_GROUPS, False),
         }, listed
         scenario.cleanups.callback(config_groups.request, "DELETE", f"/access_group/{MIXED_GROUP}/budget")
         statuses: Final = {
@@ -147,7 +167,7 @@ def test_budget_writable_says_which_groups_accept_a_budget(config_groups: Gatewa
 
 
 def test_view_only_admin_reads_the_same_expanded_membership_as_the_admin(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
         _stored_member_of_mixed_group(scenario)
         viewer: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
@@ -161,7 +181,7 @@ def test_view_only_admin_reads_the_same_expanded_membership_as_the_admin(config_
 
 
 def test_key_without_an_admin_role_reads_only_stored_membership_in_expanded_scope(config_groups: Gateway) -> None:
-    _assert_proxy_serves_both_config_groups(config_groups)
+    _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
         stored: Final = _stored_member_of_mixed_group(scenario)
         key: Final = scenario.key(allowed_routes=["/access_group/*"])

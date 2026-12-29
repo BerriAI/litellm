@@ -804,8 +804,8 @@ async def _access_groups_in_scope(
         return await get_all_access_groups_from_db(prisma_client)
     stored: Final = await ModelRepository(prisma_client).table.find_many()
     stored_ids: Final = frozenset(row.model_id for row in stored)
-    config: Final = {row.model_id: row for row in _config_memberships(router) if row.model_id not in stored_ids}
-    return _access_groups_of_deployments((*stored, *config.values()), stored_ids=stored_ids)
+    config: Final = tuple(row for row in _config_memberships(router) if row.model_id not in stored_ids)
+    return _access_groups_of_deployments((*stored, *config), stored_ids=stored_ids)
 
 
 def _access_groups_of_deployments(

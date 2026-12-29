@@ -1390,7 +1390,36 @@ async def test_config_membership_stays_out_without_both_expanded_scope_and_an_ad
     assert [(group.access_group, group.model_names) for group in listing.access_groups] == [("mixed", ["db-model"])]
     assert mixed == listing.access_groups[0]
     assert mixed.budget_writable is True
+    assert mixed.deployment_count == 2
     assert config_only.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_expanded_scope_shows_every_group_of_config_deployments_that_differ_only_in_their_groups():
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "twin",
+                "litellm_params": {"model": "openai/test"},
+                "model_info": {"access_groups": [group]},
+            }
+            for group in ("twin-a", "twin-b")
+        ]
+    )
+    with _proxy(_FakePrismaClient([], deployments=[]), router):
+        listing = await list_access_groups(user_api_key_dict=_admin(), scope="expand")
+        lookups = [
+            await get_access_group_info(access_group=name, user_api_key_dict=_admin(), scope="expand")
+            for name in ("twin-a", "twin-b")
+        ]
+
+    assert _membership(listing.access_groups) == [("twin-a", ["twin"], 1, False), ("twin-b", ["twin"], 1, False)]
+    assert lookups == listing.access_groups
 
 
 @pytest.mark.asyncio
