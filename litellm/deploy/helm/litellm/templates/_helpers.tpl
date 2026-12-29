@@ -632,7 +632,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- define "litellm.envValue" -}}
 {{- $rendered := toString . -}}
 {{- if kindIs "float64" . -}}
-{{- if eq . (floor .) -}}
+{{- if and (eq . (floor .)) (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
 {{- $rendered = printf "%.0f" . -}}
 {{- end -}}
 {{- end -}}

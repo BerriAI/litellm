@@ -123,6 +123,7 @@ tests:
         SPEND_LOG_QUEUE_MAX_BYTES: 1000000
         NEGATIVE: -1000000
         FRACTION: 0.25
+        ROUNDED_BY_HELM: 9007199254740993
         LITERAL: "1e+06"
     template: gateway/deployment.yaml
     asserts:
@@ -138,6 +139,9 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].env[?(@.name == "FRACTION")].value
           value: "0.25"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "ROUNDED_BY_HELM")].value
+          value: "9.007199254740992e+15"
       - equal:
           path: spec.template.spec.containers[0].env[?(@.name == "LITERAL")].value
           value: "1e+06"
