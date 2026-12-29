@@ -113,7 +113,7 @@ it("keeps a value typed before the page's own field list arrives", async () => {
 });
 
 const openSavedJudgeGuardrail = async (
-  criterion: { name: string; weight: number | string; description: string },
+  criterion: { name: string; weight: number | string; description: string } | object[],
   overallThreshold: number | string = 80,
 ) => {
   const providerParams = { llm_as_a_judge: { ui_friendly_name: "LiteLLM LLM as a Judge" } };
@@ -128,7 +128,7 @@ const openSavedJudgeGuardrail = async (
     judge_model: "judge-stored",
     overall_threshold: overallThreshold,
     on_failure: "block",
-    criteria: [criterion],
+    criteria: Array.isArray(criterion) ? criterion : [criterion],
   };
   vi.mocked(networking.getGuardrailInfo).mockResolvedValue({ ...stored({}), litellm_params: judgeParams });
   const user = userEvent.setup({ delay: null });
@@ -184,5 +184,33 @@ it("keeps a minimum score saved as text and recounts the weight total as the adm
   await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
   expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
     litellm_params: { criteria: [{ name: "Politeness", weight: 100, description: "Kind." }] },
+  });
+});
+
+it("renames a judge guardrail whose saved criterion has no name", async () => {
+  const user = await openSavedJudgeGuardrail({ name: "", weight: 100, description: "Polite." });
+
+  fireEvent.change(screen.getByDisplayValue("Test Guardrail"), { target: { value: "renamed-guardrail" } });
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({ guardrail_name: "renamed-guardrail" });
+});
+
+it("saves a criterion edit, keeping extra saved keys, when the saved weights total 99.99", async () => {
+  const thirds = ["Tone", "Accuracy", "Clarity"].map((name) => ({
+    name,
+    weight: 33.33,
+    description: `${name} check`,
+    examples: [name],
+  }));
+  const user = await openSavedJudgeGuardrail(thirds);
+
+  fireEvent.change(screen.getByDisplayValue("Tone check"), { target: { value: "Kind." } });
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { criteria: [{ ...thirds[0], description: "Kind." }, thirds[1], thirds[2]] },
   });
 });

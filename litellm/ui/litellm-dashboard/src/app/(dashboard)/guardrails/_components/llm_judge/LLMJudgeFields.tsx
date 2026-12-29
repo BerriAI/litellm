@@ -27,6 +27,7 @@ import {
   type GuardrailFieldControlProps,
   type GuardrailFormControl,
 } from "../GuardrailFormField";
+import { llmJudgeWeightsAddUp } from "../guardrailFormValidation";
 
 interface LLMJudgeFieldsProps {
   availableModels: string[];
@@ -63,6 +64,7 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
         id={id}
         name={name}
         type="number"
+        step="any"
         min={min}
         max={max}
         placeholder={placeholder}
@@ -87,7 +89,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
   const setCriteria = field.onChange;
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);
-  const weightOk = weightTotal === 100;
+  const weightOk = llmJudgeWeightsAddUp(weightTotal);
   const onFailureItems = ON_FAILURE_ITEMS.map(({ labelKey, value }) => ({ label: t(labelKey), value }));
 
   return (

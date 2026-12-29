@@ -91,15 +91,15 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const storedJudgeModel = asText(guardrailData?.litellm_params?.judge_model);
   const judgeModels = [...new Set([storedJudgeModel, ...availableModels].filter(Boolean))];
-  const schema = useMemo(
-    () =>
-      createGuardrailInfoSchema({
-        guardrailProvider,
-        providerParams: guardrailProviderSpecificParams,
-        t,
-      }),
-    [guardrailProvider, guardrailProviderSpecificParams, t],
-  );
+  const schema = useMemo(() => {
+    const schemaOptions = {
+      guardrailProvider,
+      providerParams: guardrailProviderSpecificParams,
+      storedParams: guardrailData?.litellm_params,
+      t,
+    };
+    return createGuardrailInfoSchema(schemaOptions);
+  }, [guardrailProvider, guardrailProviderSpecificParams, guardrailData?.litellm_params, t]);
   const form = useZodForm(schema, { defaultValues: {} });
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
   const [selectedPiiActions, setSelectedPiiActions] = useState<{ [key: string]: string }>({});
