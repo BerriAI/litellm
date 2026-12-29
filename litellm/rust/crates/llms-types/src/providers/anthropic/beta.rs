@@ -345,7 +345,6 @@ impl AnthropicBeta {
             | Self::RedactThinking20260212
             | Self::SpendLimitReads20260926
             | Self::StructuredOutputs20251215
-            | Self::TaskBudgets20260313
             | Self::TelemetryDestinations20260811
             | Self::ThinkingTokenCount20260513
             | Self::TokenCounting20241101
@@ -353,6 +352,11 @@ impl AnthropicBeta {
             | Self::UserProfiles20260818
             | Self::UserProfiles20260904 => &[
                 BetaProvider::BedrockConverse,
+                BetaProvider::Bedrock,
+                BetaProvider::BedrockMantle,
+                BetaProvider::Databricks,
+            ],
+            Self::TaskBudgets20260313 => &[
                 BetaProvider::Bedrock,
                 BetaProvider::BedrockMantle,
                 BetaProvider::Databricks,

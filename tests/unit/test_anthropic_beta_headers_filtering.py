@@ -583,6 +583,14 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["thinking-display-titles-2026-12-01"]
 
+    def test_task_budgets_beta_reaches_bedrock_converse(self) -> None:
+        """Bedrock Converse answers 400 to `output_config.task_budget` without this beta. Live results from
+        2026-12: https://github.com/BerriAI/litellm/issues/62216"""
+        assert filter_and_transform_beta_headers(
+            beta_headers=["task-budgets-2026-03-13"],
+            provider="bedrock_converse",
+        ) == ["task-budgets-2026-03-13"]
+
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:
         """Live probes on 2026-10-28 found all three platforms accept task-budgets-2026-03-13. On 2026-10-31 Vertex
