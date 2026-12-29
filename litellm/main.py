@@ -918,9 +918,7 @@ async def acompletion(
     )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))  # cast-ok: read from untyped kwargs
-    model_routes_through_a_prompt_manager: Final = routes_through_a_prompt_manager(
-        model, caller_kwargs.get("custom_llm_provider")
-    )
+    model_routes_through_a_prompt_manager: Final = routes_through_a_prompt_manager(model)
     each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not model_routes_through_a_prompt_manager
     prompt_management_logger: Final = (
         litellm_logging_obj.get_custom_logger_for_prompt_management(
@@ -930,7 +928,6 @@ async def acompletion(
             prompt_id=prompt_id,
             dynamic_callback_params=litellm_logging_obj.standard_callback_dynamic_params,
             template_applied=prompt_template_applied(caller_kwargs),
-            custom_llm_provider=caller_kwargs.get("custom_llm_provider"),
         )
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not each_fallback_applies_its_own_prompt
@@ -5213,7 +5210,6 @@ def completion(
             prompt_version=cast(int | None, kwargs.get("prompt_version", None)),  # cast-ok: read from untyped kwargs
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
-            custom_llm_provider=custom_llm_provider,
         )
         if prompt_logging is not None
         and prompt_logging.should_run_prompt_management_hooks(
