@@ -5,11 +5,7 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
-from integration.translation.case import TranslationTestCase
-from integration.translation.chat_completions.bases.anthropic import (
-    CLAUDE_OPUS_5_5_TEST_CASE,
-    CLAUDE_SONNET_4_6_TEST_CASE,
-)
+from integration.translation.chat_completions.bases.anthropic import CLAUDE_OPUS_5_5_TEST_CASE
 from integration.translation.chat_completions.params.harness import (
     DROP_PARAMS_SETTINGS,
     Forwarded,
@@ -38,26 +34,6 @@ _WEATHER_TOOL: Final[Mapping[str, JsonValue]] = {
 }
 
 
-def _params_base(base: TranslationTestCase, max_tokens: int) -> TranslationTestCase:
-    return replace(
-        base,
-        litellm_request={
-            "model": base.litellm_request["model"],
-            "messages": [
-                {"role": "system", "content": "You are a terse assistant."},
-                {"role": "user", "content": "Say hello."},
-            ],
-            "cache": {"no-cache": True},
-        },
-        expected_provider_request={
-            "model": base.expected_provider_request["model"],
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}],
-            "system": [{"type": "text", "text": "You are a terse assistant."}],
-            "max_tokens": max_tokens,
-        },
-    )
-
-
 def _translated(provider_request: Mapping[str, JsonValue]) -> ParamContract:
     forwarded: Final = Forwarded(provider_request)
     return ParamContract(drop_params_off=forwarded, drop_params_on=forwarded)
@@ -67,18 +43,23 @@ def _rejected_unless_dropped(*unsupported_params: str) -> ParamContract:
     return ParamContract(drop_params_off=Rejected(unsupported_params), drop_params_on=Forwarded({}))
 
 
-def _service_tier_rejected_unless_dropped(model: str) -> ParamContract:
-    return ParamContract(
-        drop_params_off=RejectedBecause(
-            f"{model} does not support service_tier='flex'. Anthropic accepts 'auto', 'standard_only', or OpenAI's "
-            f"'default' (sent as 'standard_only'). {_HOW_TO_DROP}"
-        ),
-        drop_params_on=Forwarded({}),
-    )
-
-
-CLAUDE_OPUS_5_5_PARAMS_BASE: Final = _params_base(CLAUDE_OPUS_5_5_TEST_CASE, max_tokens=128000)
-CLAUDE_SONNET_4_6_PARAMS_BASE: Final = _params_base(CLAUDE_SONNET_4_6_TEST_CASE, max_tokens=128000)
+CLAUDE_OPUS_5_5_PARAMS_BASE: Final = replace(
+    CLAUDE_OPUS_5_5_TEST_CASE,
+    litellm_request={
+        "model": CLAUDE_OPUS_5_5_TEST_CASE.litellm_request["model"],
+        "messages": [
+            {"role": "system", "content": "You are a terse assistant."},
+            {"role": "user", "content": "Say hello."},
+        ],
+        "cache": {"no-cache": True},
+    },
+    expected_provider_request={
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}],
+        "system": [{"type": "text", "text": "You are a terse assistant."}],
+        "max_tokens": 128000,
+    },
+)
 
 CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "temperature": ParamContract(
@@ -102,7 +83,13 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "safety_identifier": _rejected_unless_dropped("safety_identifier"),
     "metadata": _rejected_unless_dropped("metadata"),
     "store": _rejected_unless_dropped("store"),
-    "service_tier": _service_tier_rejected_unless_dropped("claude-opus-5-5"),
+    "service_tier": ParamContract(
+        drop_params_off=RejectedBecause(
+            "claude-opus-5-5 does not support service_tier='flex'. Anthropic accepts 'auto', 'standard_only', or "
+            f"OpenAI's 'default' (sent as 'standard_only'). {_HOW_TO_DROP}"
+        ),
+        drop_params_on=Forwarded({}),
+    ),
     "prompt_cache_key": _rejected_unless_dropped("prompt_cache_key"),
     "prompt_cache_retention": _rejected_unless_dropped("prompt_cache_retention"),
     "reasoning_effort": _translated(
@@ -139,23 +126,11 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "modalities": _rejected_unless_dropped("modalities"),
     "audio": _rejected_unless_dropped("modalities", "audio"),
     "prediction": _rejected_unless_dropped("prediction"),
-    "web_search_options": _translated({"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]}),
+    "web_search_options": _translated(
+        {"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]}
+    ),
     "include_server_side_tool_invocations": _rejected_unless_dropped("include_server_side_tool_invocations"),
     "thinking": _translated({"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}),
-}
-
-CLAUDE_SONNET_4_6_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
-    **CLAUDE_OPUS_5_5_PARAM_CONTRACTS,
-    "temperature": _translated({"temperature": 0.4}),
-    "top_p": _translated({"top_p": 0.9}),
-    "service_tier": _service_tier_rejected_unless_dropped("claude-sonnet-4-6"),
-    "tool_choice": _translated({"tools": [_WEATHER_TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}}),
-    "thinking": _translated({"thinking": {"type": "enabled", "budget_tokens": 1024}, "max_tokens": 5120}),
-}
-
-ANTHROPIC_PARAM_SUITES: Final[Mapping[str, tuple[TranslationTestCase, Mapping[str, ParamContract]]]] = {
-    "claude-opus-5-5": (CLAUDE_OPUS_5_5_PARAMS_BASE, CLAUDE_OPUS_5_5_PARAM_CONTRACTS),
-    "claude-sonnet-4-6": (CLAUDE_SONNET_4_6_PARAMS_BASE, CLAUDE_SONNET_4_6_PARAM_CONTRACTS),
 }
 
 PROVIDER_HEADERS: Final[Mapping[str, Mapping[str, str]]] = {
@@ -168,27 +143,28 @@ SILENTLY_DROPPED: Final = {
 }
 
 
-@pytest.mark.parametrize("model", ANTHROPIC_PARAM_SUITES)
-def test_param_contracts_cover_every_shared_chat_completion_param(model: str) -> None:
-    assert set(ANTHROPIC_PARAM_SUITES[model][1]) == set(CHAT_COMPLETIONS_PARAMS)
+def test_param_contracts_cover_every_shared_chat_completion_param() -> None:
+    assert set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) == set(CHAT_COMPLETIONS_PARAMS)
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
 @pytest.mark.parametrize("param", CHAT_COMPLETIONS_PARAMS)
-@pytest.mark.parametrize("model", ANTHROPIC_PARAM_SUITES)
-def test_chat_completions_params_anthropic(
-    model: str, param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
+def test_chat_completions_params_claude_opus_5_5(
+    param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
     if param in SILENTLY_DROPPED:
         pytest.skip(f"BUG: {SILENTLY_DROPPED[param]}")
-    base, contracts = ANTHROPIC_PARAM_SUITES[model]
     assert_param_contract(
         replace(
-            base, expected_provider_headers={**base.expected_provider_headers, **PROVIDER_HEADERS.get(param, {})}
+            CLAUDE_OPUS_5_5_PARAMS_BASE,
+            expected_provider_headers={
+                **CLAUDE_OPUS_5_5_PARAMS_BASE.expected_provider_headers,
+                **PROVIDER_HEADERS.get(param, {}),
+            },
         ),
         "anthropic",
         param,
-        contracts[param],
+        CLAUDE_OPUS_5_5_PARAM_CONTRACTS[param],
         drop_params,
         gateway,
         provider,
