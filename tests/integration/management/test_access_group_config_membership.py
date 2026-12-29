@@ -166,6 +166,39 @@ def test_budget_writable_says_which_groups_accept_a_budget(config_groups: Gatewa
         assert statuses == {CONFIG_GROUP: 404, MIXED_GROUP: 200}
 
 
+def _clear_budget(proxy: Gateway, group: str) -> None:
+    with proxy.scenario() as scenario:
+        scenario.model(model_info={"access_groups": [group]})
+        cleared: Final = proxy.request("DELETE", f"/access_group/{group}/budget")
+        assert cleared.status_code == 200, cleared.text
+
+
+def test_expanded_reads_still_show_a_budget_after_the_last_stored_model_leaves_the_group(
+    config_groups: Gateway,
+) -> None:
+    _assert_proxy_serves_every_config_group(config_groups)
+    budget_path: Final = f"/access_group/{MIXED_GROUP}/budget"
+    with config_groups.scenario() as scenario:
+        with config_groups.scenario() as membership:
+            _stored_member_of_mixed_group(membership)
+            saved: Final = config_groups.request("PUT", budget_path, {"max_budget": 12.5})
+            assert saved.status_code == 200, saved.text
+            scenario.cleanups.callback(_clear_budget, config_groups, MIXED_GROUP)
+        listed: Final = _listed(config_groups)
+        assert MIXED_GROUP in listed, listed
+        entry: Final = listed[MIXED_GROUP]
+        assert (entry["model_names"], entry["deployment_count"], entry["budget_writable"]) == (
+            [FIRST_MODEL],
+            1,
+            False,
+        ), entry
+        assert object_value(entry["budget"])["max_budget"] == 12.5, entry
+        info: Final = _info(config_groups, MIXED_GROUP)
+        assert info.status_code == 200, info.text
+        assert info.json() == entry
+        assert config_groups.request("PUT", budget_path, {"max_budget": 1.0}).status_code == 404
+
+
 def test_view_only_admin_reads_the_same_expanded_membership_as_the_admin(config_groups: Gateway) -> None:
     _assert_proxy_serves_every_config_group(config_groups)
     with config_groups.scenario() as scenario:
