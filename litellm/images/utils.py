@@ -262,6 +262,22 @@ class ImageEditRequestUtils:
             return FILE_MIME_TYPES[FileType.PNG]
 
 
+class _ReadsWhole(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _Rewinds(Protocol):
+    def seekable(self) -> bool: ...
+
+    def seek(self, offset: int, /) -> object: ...
+
+
+def read_upload_from_start(upload: _ReadsWhole) -> bytes:
+    if has_attributes(upload, _Rewinds, "seekable", "seek") and upload.seekable():
+        upload.seek(0)
+    return upload.read()
+
+
 @runtime_checkable
 class _SeekableBinaryReader(Protocol):
     def tell(self) -> int: ...

@@ -1,3 +1,4 @@
+import base64
 import io
 import re
 from datetime import datetime
@@ -30,6 +31,42 @@ def test_transform_image_edit_request_returns_the_json_body_and_no_files():
     )
 
     assert request == ({"output_format": "png", "prompt": "add a red hat", "image": "iVBORy1ieXRlcw=="}, {})
+
+
+class _OneWayStream(io.BytesIO):
+    def seekable(self) -> bool:
+        return False
+
+    def seek(self, offset: int, whence: int = 0, /) -> int:
+        raise io.UnsupportedOperation("seek")
+
+
+def _sent_images(image: io.BytesIO, mask: io.BytesIO) -> tuple[object, object]:
+    body, _ = BedrockStabilityImageEditConfig().transform_image_edit_request(
+        model=INPAINT_MODEL,
+        prompt="add a red hat",
+        image=image,
+        image_edit_optional_request_params={"mask": mask},
+        litellm_params={},
+        headers={},
+    )
+    return body["image"], body["mask"]
+
+
+def test_transform_image_edit_request_sends_the_whole_image_and_mask_again_on_a_retry():
+    image: Final = io.BytesIO(b"image-bytes")
+    mask: Final = io.BytesIO(b"mask-bytes")
+    expected: Final = (base64.b64encode(b"image-bytes").decode(), base64.b64encode(b"mask-bytes").decode())
+
+    assert _sent_images(image, mask) == expected
+    assert _sent_images(image, mask) == expected
+
+
+def test_transform_image_edit_request_reads_a_stream_that_cannot_be_rewound():
+    assert _sent_images(_OneWayStream(b"image-bytes"), _OneWayStream(b"mask-bytes")) == (
+        base64.b64encode(b"image-bytes").decode(),
+        base64.b64encode(b"mask-bytes").decode(),
+    )
 
 
 def _edit_response(body: object) -> ImageResponse:
