@@ -3979,21 +3979,33 @@ def _anthropic_model_that_calls_echo_once(request: httpx.Request) -> httpx.Respo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "anthropic/claude-haiku-5-5", "allowed_openai_params": ["reasoning_effort"]},
+        {
+            "model": "azure_ai/claude-house-sonnet",
+            "api_base": "https://foundry.test/anthropic",
+            "base_model": "azure_ai/claude-sonnet-4-6",
+            "allowed_openai_params": ["reasoning_effort"],
+        },
+    ],
+    ids=["named_model", "base_model"],
+)
 async def test_a_gateway_mcp_round_never_sends_an_allowed_param_the_provider_already_maps(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, deployment: dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+    route: Final = respx_mock.post(url__regex=r"https://(api\.anthropic\.com|foundry\.test/anthropic)/v1/messages").mock(
         side_effect=_anthropic_model_that_calls_echo_once
     )
     request: Final = {
-        "model": "anthropic/claude-haiku-5-5",
+        **deployment,
         "input": "Call echo with PING",
         "tools": [dict(_ECHO_MCP_TOOL)],
         "api_key": "<API_KEY>",
         "reasoning": {"effort": "medium"},
-        "allowed_openai_params": ["reasoning_effort"],
     }
 
     with _echo_tool_served("PING"):

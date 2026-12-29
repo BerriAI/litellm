@@ -1907,13 +1907,15 @@ def _apply_managed_file_id_mapping(
 
 
 def _allowed_params_the_provider_cannot_map(
-    allowed_openai_params: list[str] | None, model: str, custom_llm_provider: str | None
+    allowed_openai_params: list[str] | None, model: str, custom_llm_provider: str | None, base_model: str | None
 ) -> Mapping[str, object]:
     supported_params: Final[list[str] | None] = get_supported_openai_params(
-        model=model, custom_llm_provider=custom_llm_provider
+        model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
     )
     supported: Final = frozenset(supported_params or ())
-    unmapped: Final = tuple(param for param in allowed_openai_params or () if param not in supported)
+    unmapped: Final = tuple(
+        param for param in allowed_openai_param_names(allowed_openai_params) if param not in supported
+    )
     return MappingProxyType({"allowed_openai_params": list(unmapped)} if unmapped else {})
 
 
@@ -1945,6 +1947,7 @@ def _responses_try_dispatch_mcp_gateway(
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
     allowed_openai_params: list[str] | None,
+    base_model: str | None,
     kwargs: dict[str, object],
     _is_async: bool,
     skip_mcp_handler: bool,
@@ -1979,7 +1982,7 @@ def _responses_try_dispatch_mcp_gateway(
         "extra_query": extra_query,
         "extra_body": extra_body,
         "custom_llm_provider": custom_llm_provider,
-        **_allowed_params_the_provider_cannot_map(allowed_openai_params, model, custom_llm_provider),
+        **_allowed_params_the_provider_cannot_map(allowed_openai_params, model, custom_llm_provider, base_model),
         **kwargs,
     }
     if _is_async:
@@ -2308,6 +2311,7 @@ def responses(
             timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
             allowed_openai_params=allowed_openai_params,
+            base_model=_deployment_base_model(request_kwargs, deployment_model_info),
             kwargs=tool_round_kwargs,
             _is_async=_is_async,
             skip_mcp_handler=bool(skip_mcp_handler),
