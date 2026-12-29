@@ -12771,7 +12771,7 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
         await asyncio.wait_for(slow_started.wait(), timeout=5)
         waiting, sent, upload = post(call(request_id, "x" * argument_size))
         async with asyncio.timeout(5):
-            while len(mcp_server._waiting_requests._waiting[session_id]) < 2:
+            while mcp_server._waiting_requests._sessions[session_id].requests < 2:
                 await asyncio.sleep(0)
         cancel, _, _ = post({"method": "notifications/cancelled", "params": {"requestId": cancelled_id}})
         await asyncio.wait_for(cancel, timeout=5)
@@ -12780,7 +12780,7 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
         await asyncio.wait_for(asyncio.gather(slow, waiting), timeout=5)
         later, _, _ = post(call(request_id))
         await asyncio.wait_for(later, timeout=5)
-        assert mcp_server._waiting_requests._waiting == {}
+        assert mcp_server._waiting_requests._sessions == {}
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
 
@@ -12793,6 +12793,23 @@ async def test_cancelled_request_waiting_for_its_session_never_runs(
             "id": request_id,
             "error": {"code": -32800, "message": "Request cancelled"},
         }
+
+
+def test_cancellations_of_a_busy_session_are_kept_once_and_up_to_a_limit() -> None:
+    from litellm.proxy.mcp_server.scope_challenge import WaitingRequests
+
+    waiting_requests: Final = WaitingRequests()
+    waiting_requests.cancel("busy", "nothing is waiting")
+    with waiting_requests.track("busy") as first, waiting_requests.track("other") as other:
+        waiting_requests.cancel("busy", "before the second")
+        with waiting_requests.track("busy") as second:
+            assert (first.cancelled_ids, second.cancelled_ids) == ({"before the second"}, frozenset())
+            for request_id in range(5000):
+                waiting_requests.cancel("busy", request_id)
+            assert first.session is second.session
+            assert first.cancelled_ids == second.cancelled_ids == set(range(4000, 5000))
+        assert other.cancelled_ids == frozenset()
+    assert waiting_requests._sessions == {}
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _HEADER_TIMEOUT: Final = 30.0
+_MAX_CANCELLED_IDS: Final = 1000
 SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
@@ -138,36 +140,52 @@ async def session_turn(
 
 
 @dataclass(eq=False, slots=True)
+class _SessionCancellations:
+    requests: int = 0
+    total: int = 0
+    # Only the latest, so a client that keeps cancelling can't fill the memory.
+    latest_ids: deque[str | int] = field(  # mutable-ok: filled while requests wait
+        default_factory=lambda: deque(maxlen=_MAX_CANCELLED_IDS)
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class WaitingRequest:
-    """Which request ids its session's client cancelled since it started waiting.
+    session: _SessionCancellations
+    cancellations_before: int
 
-    Its own id may still be on the wire, so it is compared only once its turn comes.
-    """
+    @property
+    def cancelled_ids(self) -> frozenset[str | int]:
+        """The ids its session's client cancelled since it started waiting.
 
-    cancelled_ids: set[str | int] = field(default_factory=set)  # mutable-ok: filled while the request waits
+        Its own id may still be on the wire, so it is compared only once its turn comes.
+        """
+        since: Final = self.session.total - self.cancellations_before
+        return frozenset(tuple(self.session.latest_ids)[-since:]) if since else frozenset()
 
 
 class WaitingRequests:
     """Requests waiting for their session's turn, so that one its client cancels meanwhile does not run."""
 
     def __init__(self) -> None:
-        self._waiting: dict[str, set[WaitingRequest]] = {}  # mutable-ok: only requests in progress
+        self._sessions: dict[str, _SessionCancellations] = {}  # mutable-ok: only sessions with a request in progress
 
     @contextlib.contextmanager
     def track(self, session_id: str) -> Generator[WaitingRequest]:
-        request: Final = WaitingRequest()
-        session: Final = self._waiting.setdefault(session_id, set())
-        session.add(request)
+        session: Final = self._sessions.setdefault(session_id, _SessionCancellations())
+        session.requests += 1
         try:
-            yield request
+            yield WaitingRequest(session, session.total)
         finally:
-            session.discard(request)
-            if not session:
-                self._waiting.pop(session_id, None)
+            session.requests -= 1
+            if not session.requests:
+                self._sessions.pop(session_id, None)
 
     def cancel(self, session_id: str, request_id: str | int) -> None:
-        for request in self._waiting.get(session_id, ()):
-            request.cancelled_ids.add(request_id)
+        session: Final = self._sessions.get(session_id)
+        if session is not None:
+            session.latest_ids.append(request_id)
+            session.total += 1
 
 
 def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
