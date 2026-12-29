@@ -2608,14 +2608,6 @@ async def _auto_add_team_members_to_organization(
             )
 
 
-async def _is_organization_member(prisma_client: PrismaClient, user_id: str, organization_id: str) -> bool:
-    """Whether the writer already holds this organization membership, so a lost insert race counts as done."""
-    membership: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_unique(
-        where={"user_id_organization_id": {"user_id": user_id, "organization_id": organization_id}}
-    )
-    return membership is not None
-
-
 async def _ensure_organization_membership(
     member: Member,
     organization_id: str,
@@ -2623,10 +2615,10 @@ async def _ensure_organization_membership(
     prisma_client: PrismaClient,
     attempts_left: int = 2,
 ) -> None:
-    """Add the member to the organization, treating an insert lost to a concurrent add of the same user as done.
+    """Add the member to the organization, or leave them as they are when they are already in it.
 
-    The loser of a race on a user that did not exist yet tries once more, since the winner may have written the
-    user and not yet the membership.
+    The loser of a race on a user that did not exist yet tries once more, since the winner has written the user
+    and maybe not yet the membership.
     """
     try:
         await add_member_to_organization(
@@ -2641,11 +2633,7 @@ async def _ensure_organization_membership(
             caller_org_admin_scope=scope,
         )
     except ValueError:
-        if member.user_id is None:
-            raise
-        if await _is_organization_member(prisma_client, member.user_id, organization_id):
-            return
-        if attempts_left <= 1:
+        if member.user_id is None or attempts_left <= 1:
             raise
         await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
 
