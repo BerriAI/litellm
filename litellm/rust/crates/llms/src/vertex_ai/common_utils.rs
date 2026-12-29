@@ -62,7 +62,7 @@ fn strip_trailing_slashes_keeping_the_scheme(api_base: &str) -> String {
 }
 
 /// Python's `join_api_base`.
-pub(crate) fn join_api_base(api_base: &str, route: &str) -> String {
+pub fn join_api_base(api_base: &str, route: &str) -> String {
     format!(
         "{}/{}",
         strip_trailing_slashes_keeping_the_scheme(api_base),
