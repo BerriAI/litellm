@@ -4,6 +4,7 @@ from hashlib import sha256
 from typing import Final
 
 import httpx
+import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
 from pydantic import JsonValue
@@ -88,6 +89,99 @@ def test_member_role_update_and_removal_persist_and_read_back(gateway: Gateway) 
         assert removed.status_code == 200, removed.text
         assert _membership_rows(organization_id) == []
         assert _listed(gateway, organization_id)["members"] == []
+
+
+def _add_members(
+    gateway: Gateway, organization_id: str, member: JsonValue, max_budget: float | None = None
+) -> httpx.Response:
+    budget: Final = {} if max_budget is None else {"max_budget_in_organization": max_budget}
+    return gateway.request(
+        "POST", "/organization/member_add", {"organization_id": organization_id, "member": member, **budget}
+    )
+
+
+def _membership_details(organization_id: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        "SELECT m.user_id, m.user_role, m.budget_id, b.max_budget "
+        'FROM "LiteLLM_OrganizationMembership" m LEFT JOIN "LiteLLM_BudgetTable" b ON b.budget_id = m.budget_id '
+        "WHERE m.organization_id = %s ORDER BY m.user_id",
+        (organization_id,),
+    )
+
+
+def _assert_already_member(response: httpx.Response) -> None:
+    assert response.status_code == 400, response.text
+    error: Final = object_value(response.json()["error"])
+    assert (error["type"], error["param"], error["code"]) == (
+        "organization_member_already_in_organization",
+        "member",
+        "400",
+    )
+
+
+@pytest.mark.parametrize("max_budget", (None, 5.0), ids=("without a budget", "with a budget"))
+def test_adding_an_existing_member_is_a_400_that_leaves_the_membership_alone(
+    gateway: Gateway, max_budget: float | None
+) -> None:
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        user_id: Final = scenario.user(user_role="internal_user")
+        added: Final = _add_members(gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget)
+        assert added.status_code == 200, added.text
+        before: Final = _membership_details(organization_id)
+        for row in before:
+            if row["budget_id"] is not None:
+                scenario.cleanups.callback(scenario.delete_budget, string_value(row["budget_id"]))
+        assert [(row["user_id"], row["user_role"], row["max_budget"]) for row in before] == [
+            (user_id, "internal_user", max_budget)
+        ]
+
+        repeated: Final = _add_members(
+            gateway,
+            organization_id,
+            {"user_id": user_id, "role": "org_admin"},
+            None if max_budget is None else max_budget * 2,
+        )
+
+        _assert_already_member(repeated)
+        assert _membership_details(organization_id) == before
+
+
+def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_them(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        existing: Final = scenario.org_member(organization_id, role="internal_user")
+        before: Final = scenario.user(user_role="internal_user")
+        after: Final = scenario.user(user_role="internal_user")
+
+        response: Final = _add_members(
+            gateway,
+            organization_id,
+            [{"user_id": user_id, "role": "org_admin"} for user_id in (before, existing, after)],
+        )
+
+        _assert_already_member(response)
+        assert existing in string_value(object_value(response.json()["error"])["message"])
+        roles: Final = {row["user_id"]: row["user_role"] for row in _membership_rows(organization_id)}
+        assert roles == {existing: "internal_user", before: "org_admin"}
+
+
+def test_concurrent_adds_of_one_user_create_one_membership_and_refuse_the_rest(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        user_id: Final = scenario.user(user_role="internal_user")
+
+        def add(_: int) -> httpx.Response:
+            return _add_members(gateway, organization_id, {"user_id": user_id, "role": "internal_user"})
+
+        with ThreadPoolExecutor(max_workers=CONCURRENT_CREATES) as pool:
+            responses: Final = tuple(pool.map(add, range(CONCURRENT_CREATES)))
+
+        refused: Final = tuple(response for response in responses if response.status_code != 200)
+        assert len(refused) == CONCURRENT_CREATES - 1, [response.text for response in responses]
+        for response in refused:
+            _assert_already_member(response)
+        assert _membership_rows(organization_id) == [{"user_id": user_id, "user_role": "internal_user"}]
 
 
 def _observed(upstream: httpx.Client) -> list[dict[str, JsonValue]]:

@@ -96,6 +96,14 @@ NON_GPT5_MODELS = [
     "o3-mini",
 ]
 
+GATEWAY_PREFIXED_NON_GPT5_MODELS: Final = [
+    "gpt-5-gateway/claude-3-5-sonnet",
+    "gpt-5-team/llama-3.3-70b",
+    "gpt-6-proxy/mistral-large",
+    "my-gpt-5-org/gemini-2.0-flash",
+    "openai/gpt-5-gateway/claude-3-5-sonnet",
+]
+
 
 # ---------------------------------------------------------------------------
 # OpenAIGPT5Config
@@ -115,6 +123,12 @@ class TestOpenAIGPT5ConfigIsModelGpt5Model:
         assert not OpenAIGPT5Config.is_model_gpt_5_model(
             model
         ), f"Expected '{model}' NOT to be classified as a GPT-5 model"
+
+    @pytest.mark.parametrize("model", GATEWAY_PREFIXED_NON_GPT5_MODELS)
+    def test_gateway_path_naming_gpt5_does_not_classify_another_model_as_gpt5(self, model: str):
+        assert not OpenAIGPT5Config.is_model_gpt_5_model(
+            model
+        ), f"Expected '{model}' NOT to be classified as a GPT-5 model because of its gateway path"
 
     def test_versioned_chat_models_are_not_excluded_by_prefix(self):
         """Core regression guard: gpt-5-chat prefix must not match versioned models."""
@@ -266,6 +280,12 @@ class TestAzureOpenAIGPT5ConfigIsModelGpt5Model:
         assert not AzureOpenAIGPT5Config.is_model_gpt_5_model(
             model
         ), f"Expected Azure '{model}' NOT to be classified as a GPT-5 model"
+
+    @pytest.mark.parametrize("model", GATEWAY_PREFIXED_NON_GPT5_MODELS)
+    def test_gateway_path_naming_gpt5_does_not_classify_another_model_as_gpt5(self, model: str):
+        assert not AzureOpenAIGPT5Config.is_model_gpt_5_model(
+            model
+        ), f"Expected Azure '{model}' NOT to be classified as a GPT-5 model because of its gateway path"
 
     def test_versioned_chat_models_are_not_excluded_by_prefix(self):
         """Core regression guard: gpt-5-chat prefix must not match versioned models."""

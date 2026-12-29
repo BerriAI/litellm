@@ -2,13 +2,14 @@ use std::{sync::Arc, time::Duration};
 
 use litellm_cache_redis::RedisCache;
 use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
 use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
 use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
 use litellm_python_compat::{
-    flags::{lower_is_true, str_to_bool_or_truthy},
+    flags::{coerces_to_true, lower_is_true, redis_str_to_bool},
     number::seconds,
 };
 use litellm_redis_client::{RedisClient, RedisEvents};
@@ -19,7 +20,7 @@ use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
 use serde::Deserialize;
 
-use crate::{Error, Resources};
+use crate::{Error, Resources, services::RedisCalls};
 
 const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
@@ -73,7 +74,10 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
             (None, false) => optional_environment(secrets).await.map(Target::Environment),
         },
     };
-    let transaction_buffer_fallback = match (&coordination, use_transaction_buffer(config)) {
+    let transaction_buffer_fallback = match (
+        &coordination,
+        config.general_settings.use_redis_transaction_buffer == Some(true),
+    ) {
         (Some(Target::Configured(_)), _) | (_, false) => None,
         (Some(Target::Environment(_)) | None, true) => {
             resolve(Surface::Environment, secrets).await?
@@ -87,16 +91,32 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
     })
 }
 
-pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<RedisClients, Error> {
+/// The Redis clients `config` names, whose calls are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    resources: &Resources,
+    services: Option<Arc<Services>>,
+) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
+    if asks_for_password_refresh(config, environment) {
+        tracing::warn!(
+            "password_refresh is on, but the Rust gateway's Redis clients read the Redis password once at startup, so a rotated password needs a restart while LITELLM_RUST_FIRST is on"
+        );
+    }
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(TracingEvents::new(environment));
+    let hosts = RedisHosts::default();
+    let calls = Arc::new(RedisCalls {
+        logged: Arc::new(TracingEvents::new(environment)),
+        services,
+        breakers: hosts.breaker_registry(),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
         .core
         .pool
         .client(&resources.http, ClientVariant::Provider)?;
-    let hosts = RedisHosts::default();
     let client = |params: Params| -> Result<RedisClient, Error> {
         Ok(hosts.client(
             params,
@@ -132,6 +152,7 @@ pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<Re
         Some(params) => Some(client(params)?),
         None => coordination.clone(),
     };
+    calls.record_breaker_phases();
     Ok(RedisClients {
         coordination,
         transaction_buffer,
@@ -189,6 +210,50 @@ pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<
     })
 }
 
+/// `password_refresh_enabled` in `litellm/_redis.py` for one `password_refresh` value: an `os.environ/` reference is
+/// read first, then `_coerces_to_true` decides.
+fn setting_asks(value: Option<litellm_python_compat::Value>, environment: &dyn Lookup) -> bool {
+    match value {
+        Some(litellm_python_compat::Value::Str(text)) => match text.strip_prefix("os.environ/") {
+            Some(name) => environment
+                .get(name)
+                .is_some_and(|value| redis_str_to_bool(&value)),
+            None => redis_str_to_bool(&text),
+        },
+        Some(other) => coerces_to_true(&other),
+        None => false,
+    }
+}
+
+/// Whether the config or the environment turns on `password_refresh`, which the Python proxy reads to re-read a
+/// rotated Redis password and the gateway's own Redis clients do not support.
+fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool {
+    let block_asks = |settings: Option<&RedisSettings>| {
+        setting_asks(
+            settings
+                .and_then(|settings| settings.fields().get("password_refresh"))
+                .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+            environment,
+        )
+    };
+    let router_asks = setting_asks(
+        config
+            .router_settings
+            .redis
+            .cache_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("password_refresh"))
+            .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+        environment,
+    );
+    block_asks(redis_cache_params(config))
+        || block_asks(config.general_settings.coordination_redis.as_ref())
+        || router_asks
+        || environment
+            .get("REDIS_PASSWORD_REFRESH")
+            .is_some_and(|text| redis_str_to_bool(&text))
+}
+
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {
     let settings = &config.litellm_settings;
     let params = settings.cache_params.as_ref()?;
@@ -218,15 +283,6 @@ async fn optional_environment(secrets: &SecretResolver) -> Option<Params> {
             None
         }
     }
-}
-
-fn use_transaction_buffer(config: &Config) -> bool {
-    config
-        .general_settings
-        .additional_fields
-        .get("use_redis_transaction_buffer")
-        .and_then(|value| litellm_python_compat::Value::deserialize(value).ok())
-        .is_some_and(|value| str_to_bool_or_truthy(&value))
 }
 
 async fn reachable(client: RedisClient) -> Option<RedisClient> {
@@ -306,14 +362,14 @@ mod tests {
     use std::{collections::HashMap, sync::Arc, time::Duration};
 
     use litellm_config::{Config, Environment};
-    use litellm_redis_client::{Standalone, StaticAuth, commands};
-    use litellm_redis_store::RouterTiers;
+    use litellm_redis_client::{Namespace, Standalone, StaticAuth, commands};
+    use litellm_redis_store::{RouterTiers, cache_invalidation, config_sync};
     use litellm_redis_testing::RedisServer;
     use litellm_redis_types::{Auth, HealthCheck};
     use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, plan, use_transaction_buffer};
+    use super::{Params, Plan, Target, asks_for_password_refresh, plan};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -332,7 +388,7 @@ mod tests {
         config: &Config,
         environment: &[(&str, &str)],
     ) -> Result<super::RedisClients, Error> {
-        super::connect(config, &resources(config, environment)).await
+        super::connect(config, &resources(config, environment), None).await
     }
 
     fn standalone(name: &str, port: u16, db: i64) -> litellm_redis_client::Target {
@@ -355,6 +411,52 @@ mod tests {
             keepalive: true,
             ignored: Vec::new(),
         }
+    }
+
+    #[rstest]
+    #[case::cache_params(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::coordination_redis(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: \"True\"",
+        &[],
+        true
+    )]
+    #[case::router_cache_kwargs(
+        "router_settings:\n  redis_host: redis\n  redis_port: 6379\n  cache_kwargs:\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::environment("model_list: []", &[("REDIS_PASSWORD_REFRESH", "yes")], true)]
+    #[case::reference(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: os.environ/REFRESH_FLAG",
+        &[("REFRESH_FLAG", "true")],
+        true
+    )]
+    #[case::number(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: 1",
+        &[],
+        true
+    )]
+    #[case::off(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: false",
+        &[("REDIS_PASSWORD_REFRESH", "false")],
+        false
+    )]
+    fn password_refresh_is_noticed_wherever_the_python_proxy_reads_it(
+        #[case] yaml: &str,
+        #[case] environment: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        let config = Config::from_yaml(yaml).unwrap();
+        let resources = resources(&config, environment);
+
+        assert_eq!(
+            asks_for_password_refresh(&config, resources.environment.as_ref()),
+            expected
+        );
     }
 
     async fn resolved(yaml: &str, environment: &[(&str, &str)]) -> Result<Plan, Error> {
@@ -418,28 +520,31 @@ mod tests {
         assert_eq!(resolved(yaml, environment).await.unwrap(), expected);
     }
 
-    /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
-    /// how `get_transaction_buffer_redis_cache` and `should_commit_spend_updates_to_redis` read the setting.
     #[rstest]
-    #[case::text_true("\"true\"", true)]
-    #[case::padded_text("\" True \"", true)]
-    #[case::text_false("\"false\"", false)]
-    #[case::yes_is_not_true("\"yes\"", false)]
-    #[case::on_is_not_true("\"on\"", false)]
-    #[case::text_one_is_not_true("\"1\"", false)]
-    #[case::number_one("1", true)]
-    #[case::number_zero("0", false)]
-    #[case::boolean("true", true)]
-    #[case::null("null", false)]
-    fn the_transaction_buffer_flag_reads_like_str_to_bool(
-        #[case] value: &str,
-        #[case] expected: bool,
+    #[case::omitted("", None)]
+    #[case::null("namespace: null", None)]
+    #[case::empty("namespace: ''", Some(""))]
+    #[case::named("namespace: app", Some("app"))]
+    #[tokio::test]
+    async fn coordination_channels_match_the_proxy(
+        #[case] setting: &str,
+        #[case] proxy: Option<&str>,
     ) {
-        let config = Config::from_yaml(&format!(
-            "general_settings:\n  use_redis_transaction_buffer: {value}"
-        ))
-        .unwrap();
-        assert_eq!(use_transaction_buffer(&config), expected);
+        let yaml =
+            format!("general_settings:\n  coordination_redis:\n    host: redis\n    {setting}");
+        let Some(Target::Configured(params)) = resolved(&yaml, &[]).await.unwrap().coordination
+        else {
+            panic!("expected configured coordination Redis");
+        };
+        let namespace = params.namespace.map(Namespace::new).unwrap_or_default();
+        assert_eq!(
+            cache_invalidation::channel(namespace.as_str()),
+            cache_invalidation::channel(proxy)
+        );
+        assert_eq!(
+            config_sync::channel(namespace.as_str()),
+            config_sync::channel(proxy)
+        );
     }
 
     #[rstest]
@@ -652,7 +757,7 @@ mod tests {
         ))
         .unwrap();
         let resources = resources(&config, &[]);
-        let clients = super::connect(&config, &resources).await.unwrap();
+        let clients = super::connect(&config, &resources, None).await.unwrap();
         let routing = super::routing(&clients, &Environment::default());
 
         routing

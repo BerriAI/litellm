@@ -171,8 +171,7 @@ pub(crate) type Held = Vec<(String, SpendCounter)>;
 
 /// What the reconcile left: the Redis keys of the counters the reservation still holds, which the
 /// charge skips, and the adjustments still to be written. Both are empty when the reconcile
-/// failed. The charge compares keys, as the Python step does, because a key such as
-/// `spend:team_member:alice:org:engineering` parses back to other ids than the planned counter.
+/// failed. The charge compares keys, as the Python step does.
 #[derive(Default)]
 struct Reconciled {
     reserved: HashSet<String>,
@@ -485,7 +484,7 @@ impl Run<'_> {
                         let label = entity_label(&window.entity_type);
                         push(Unit::Window {
                             counter: window.counter_key.clone(),
-                            strict: label.starts_with("customer_") || label == "scope",
+                            strict: label.starts_with("customer_"),
                             label,
                             entity_id: window.entity_id.clone(),
                             duration: window.window_duration.clone(),
