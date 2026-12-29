@@ -457,6 +457,31 @@ impl<H: RouterHost> Call<'_, H> {
                 all = capable;
             }
         }
+        if !request.requested_capabilities.is_empty()
+            && !resolution.kind.is_single()
+            && !all.is_empty()
+        {
+            let ctx = self.context(
+                snapshot,
+                op,
+                request,
+                &resolution.group,
+                name,
+                StrategyScope::Default,
+            );
+            let stage = SelectStage::LacksCapabilities {
+                capabilities: request.requested_capabilities.clone(),
+            };
+            let lacking = self.host.select(&stage, &ctx, all.clone()).await?;
+            let capable: Vec<Arc<Deployment>> = all
+                .iter()
+                .filter(|d| !lacking.iter().any(|l| l.id == d.id))
+                .cloned()
+                .collect();
+            if !capable.is_empty() {
+                all = capable;
+            }
+        }
         if listed {
             all.retain(|d| uses_pass_through(d));
             if all.is_empty() {

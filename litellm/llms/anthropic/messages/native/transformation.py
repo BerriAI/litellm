@@ -15,6 +15,7 @@ from litellm.anthropic_beta_gated_fields import (
     unstripped_native_request,
 )
 from litellm.anthropic_beta_headers_manager import (
+    filter_and_transform_beta_headers,
     get_unsupported_headers,
     has_beta_headers_config,
     is_beta_header_supported_by_bundled_config,
@@ -218,6 +219,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
     def should_filter_anthropic_beta_headers(self) -> bool:
         return self._beta_headers_provider != "anthropic"
+
+    def forwards_anthropic_beta(self, beta: str, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return (
+            not self.should_filter_anthropic_beta_headers()
+            or beta in self.model_specific_anthropic_betas(model, litellm_params)
+            or bool(filter_and_transform_beta_headers([beta], provider=self._beta_headers_provider))
+        )
 
     def supports_message_threads(self) -> bool:
         return is_beta_header_supported_by_bundled_config(

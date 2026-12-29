@@ -138,6 +138,11 @@ class AmazonAnthropicClaudeMessagesConfig(
             if model_supports_beta(model, model_info)
         )
 
+    def forwards_anthropic_beta(self, beta: str, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return beta in self.model_specific_anthropic_betas(model, litellm_params) or bool(
+            filter_and_transform_beta_headers([beta], provider=self.beta_headers_provider)
+        )
+
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
     def get_error_class(

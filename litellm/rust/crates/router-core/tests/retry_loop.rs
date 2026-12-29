@@ -29,6 +29,8 @@ struct SleepingHost {
     pre_routes: Option<(&'static str, PreRouted)>,
     /// The retry-skipped ids each pre-routing step was handed, in order.
     pre_route_skips: Mutex<Vec<Vec<String>>>,
+    /// The deployments that declare a requested capability false.
+    lacking_ids: &'static [&'static str],
 }
 
 impl SleepingHost {
@@ -60,10 +62,16 @@ impl RouterHost for SleepingHost {
 
     async fn select(
         &self,
-        _stage: &SelectStage,
+        stage: &SelectStage,
         _ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
     ) -> Result<Vec<Arc<Deployment>>, Error> {
+        if matches!(stage, SelectStage::LacksCapabilities { .. }) {
+            return Ok(candidates
+                .into_iter()
+                .filter(|deployment| self.lacking_ids.contains(&deployment.id.as_str()))
+                .collect());
+        }
         Ok(candidates)
     }
 
@@ -170,6 +178,38 @@ async fn a_lone_deployments_retry_waits_at_least_the_routers_retry_after() {
         .unwrap();
     assert_eq!(response.attempted_retries, 1);
     assert_eq!(*host.sleeps.lock(), [Duration::from_secs(3) + HALF_JITTER]);
+}
+
+/// The retry count leaves out a deployment the request cannot use, so the lone capable one waits
+/// before its retry instead of retrying at once as a group of two would.
+#[rstest]
+#[case::without_a_capability(Vec::new(), Duration::ZERO)]
+#[case::with_a_capability(vec!["supports_persistent_reasoning".to_owned()], Duration::from_millis(500) + HALF_JITTER)]
+#[tokio::test]
+async fn the_retry_count_leaves_out_the_deployments_that_lack_a_requested_capability(
+    #[case] requested_capabilities: Vec<String>,
+    #[case] slept: Duration,
+) {
+    let config = serde_json::from_value(json!({"model_list": [
+        {"model_name": "pair", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "p1"}},
+        {"model_name": "pair", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "p2"}},
+    ]}))
+    .unwrap();
+    let host = SleepingHost {
+        lacking_ids: &["p1"],
+        ..SleepingHost::failing("pair", vec![server_error()])
+    };
+    let router = router(config, json!({"num_retries": 1}), Arc::default());
+    let request = RouterRequest {
+        requested_capabilities,
+        ..request_for("pair")
+    };
+    let response = router
+        .call(&host, Op::from("aresponses"), request)
+        .await
+        .unwrap();
+    assert_eq!(response.attempted_retries, 1);
+    assert_eq!(*host.sleeps.lock(), [slept]);
 }
 
 #[tokio::test]

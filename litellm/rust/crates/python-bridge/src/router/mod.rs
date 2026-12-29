@@ -1894,6 +1894,10 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
                     dict.set_item("handler", handler)?;
                     ("route_incapable", None)
                 }
+                Stage::LacksCapabilities { capabilities } => {
+                    dict.set_item("capabilities", capabilities)?;
+                    ("lacks_capabilities", None)
+                }
                 Stage::MediaRefusing => ("media_refusing", None),
                 Stage::EmbeddingBatch => ("embedding_batch", None),
                 Stage::OverrideCheck(strategy) => ("override_check", Some(strategy)),

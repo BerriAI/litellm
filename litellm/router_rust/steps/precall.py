@@ -358,7 +358,7 @@ def _declared_param_allowlist(params: Mapping[str, object]) -> frozenset[str]:
     return frozenset(allowed_openai_param_names(params.get("allowed_openai_params")))
 
 
-def _capability_model_and_provider(deployment_params: Mapping[str, object], group: str) -> tuple[str, str]:
+def capability_model_and_provider(deployment_params: Mapping[str, object], group: str) -> tuple[str, str]:
     model_label: Final = str(deployment_params.get("model") or group)
     custom_llm_provider: Final = deployment_params.get("custom_llm_provider")
     authenticating_provider: Final = declared_authenticating_provider(
@@ -385,7 +385,7 @@ def _supports_param(deployment: Mapping[str, object], group: str, param: str) ->
         deployment_model_info.get("base_model") if deployment_model_info else None
     ) or deployment_params.get("base_model")
     try:
-        model, custom_llm_provider = _capability_model_and_provider(deployment_params, group)
+        model, custom_llm_provider = capability_model_and_provider(deployment_params, group)
         supported: Final = python_host.invoke("get_supported_openai_params")(  # pyright: ignore[reportUnknownMemberType]  # see count_tokens
             model=model,
             custom_llm_provider=custom_llm_provider,
@@ -905,7 +905,7 @@ def _bills_pdfs_like_gemini(deployment: Mapping[str, object], group: str) -> boo
     if not params:
         return False
     try:
-        model, provider = _capability_model_and_provider(params, group)
+        model, provider = capability_model_and_provider(params, group)
     except Exception as e:  # noqa: BLE001  # best-effort: an unresolvable deployment keeps its count
         verbose_router_logger.debug("litellm.router.py::_pre_call_checks: no provider for deployment. Got - %s", e)
         return False
@@ -932,13 +932,13 @@ def request_carries_image(messages: object, request: Mapping[str, object]) -> bo
     return request_contains_image_content(messages or request.get("messages") or request.get("input"))
 
 
-def declares_no_vision(deployment: Mapping[str, object], group: str) -> bool:
-    """``_deployment_declares_no_vision``: ``model_info.supports_vision`` is ``False``, or, when it
-    is unset, the cost map says the model has vision explicitly disabled."""
+def declares_no_support(deployment: Mapping[str, object], group: str, capability: str) -> bool:
+    """``model_info`` sets the ``capability`` flag to ``False``, or, when it is unset, the cost map
+    does for the deployment's model."""
     from litellm import utils as litellm_utils
 
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    declared: Final = model_info.get("supports_vision")
+    declared: Final = model_info.get(capability)
     if declared is not None:
         return declared is False
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
@@ -946,13 +946,16 @@ def declares_no_vision(deployment: Mapping[str, object], group: str) -> bool:
         return False
     base_model: Final = model_info.get("base_model") or params.get("base_model")
     try:
-        model, custom_llm_provider = _capability_model_and_provider(params, group)
-        return litellm_utils.is_vision_explicitly_disabled(
-            base_model if isinstance(base_model, str) else model, custom_llm_provider
+        model, custom_llm_provider = capability_model_and_provider(params, group)
+        return litellm_utils.is_explicitly_disabled_factory(
+            base_model if isinstance(base_model, str) else model, custom_llm_provider, capability
         )
     except Exception as e:  # noqa: BLE001  # best-effort filter: an unresolvable provider must not narrow the request
         verbose_router_logger.debug(
-            "litellm.router.py::_deployment_declares_no_vision: keeping deployment for model=%s. Got - %s", group, e
+            "litellm.router.py::declares_no_support: keeping deployment for model=%s capability=%s. Got - %s",
+            group,
+            capability,
+            e,
         )
         return False
 
@@ -961,8 +964,9 @@ __all__ = [
     "STAND_IN_OVERCOUNT_MARGIN",
     "PreCallFacts",
     "PreCallRegistry",
+    "capability_model_and_provider",
     "count_tokens",
-    "declares_no_vision",
+    "declares_no_support",
     "pre_call_checks",
     "request_carries_image",
     "stand_in_tokenizer",
@@ -1000,7 +1004,7 @@ def cannot_serve_route(deployment: Mapping[str, object], group: str, handler: st
     if resolver is None or params is None:
         return False
     try:
-        model, provider_name = _capability_model_and_provider(params, group)
+        model, provider_name = capability_model_and_provider(params, group)
         provider: Final = next((member for member in LlmProviders if member.value == provider_name), None)
         if provider is None:
             return ProviderConfigManager.get_custom_provider_decisions_config(model, provider_name) is None
@@ -1062,7 +1066,7 @@ def refuses_decisions_media(
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     try:
-        model, custom_llm_provider = _capability_model_and_provider(params, group)
+        model, custom_llm_provider = capability_model_and_provider(params, group)
         return deployment_refuses_media(
             model,
             custom_llm_provider,

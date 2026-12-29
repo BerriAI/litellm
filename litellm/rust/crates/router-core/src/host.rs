@@ -110,6 +110,10 @@ pub struct RouterRequest {
     /// The request carries an image (`_request_carries_image`), so deployments that declare no
     /// vision are skipped while any other remains.
     pub has_image: bool,
+    /// The capabilities the request needs, as the host names them (`requested_capabilities`). A
+    /// group's deployments that lack one of them are skipped while any other remains, on its picks
+    /// and on its retry count.
+    pub requested_capabilities: Vec<String>,
     /// An async pick: the host's pre-routing step runs before each pick resolves its name.
     pub pre_routes: bool,
     /// Which of the router's outcome callbacks run for this request.
@@ -459,6 +463,8 @@ pub enum SelectStage {
     /// `_deployment_serves_route`: return the candidates whose provider cannot serve the call
     /// `handler` names (a Decisions call on a provider with no Decisions config).
     RouteIncapable { handler: String },
+    /// `lacks_capability`: return the candidates that lack one of `capabilities`.
+    LacksCapabilities { capabilities: Vec<String> },
     /// `_decisions_deployment_refuses_media`: return the candidates that refuse the audio or
     /// videos a Decisions call carries.
     MediaRefusing,
