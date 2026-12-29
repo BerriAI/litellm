@@ -1,0 +1,55 @@
+# What `model_info` tells the model list, the admin UI and `/health` about a deployment decides
+# nothing on a call, so its group stays in Rust. A key a call may read still sends it to Python.
+config:
+  model_list:
+    - model_name: described
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        display_name: Claude Haiku
+        description: Small and fast
+        discoverable: false
+        created_at: 2026-01-01T00:00:00Z
+        created_by: admin
+        updated_at: 2026-01-02T00:00:00Z
+        updated_by: admin
+        direct_access: true
+        access_via_team_ids: [team-1]
+    - model_name: probed
+      litellm_params:
+        model: bedrock/us.anthropic.claude-opus-5-5
+        aws_region_name: us-west-2
+      model_info:
+        disable_background_health_check: true
+        health_check_model: bedrock/us.anthropic.claude-haiku-5-5
+        health_check_timeout: 10
+        health_check_max_tokens: 5
+        health_check_params: {temperature: 0}
+    - model_name: limited
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        description: Office hours only
+        access_windows: [{start: "09:00", end: "17:00", timezone: UTC, team_ids: [team-1]}]
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a deployment the model list describes
+    headers: {authorization: Bearer gateway-key}
+    body: {model: described, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment with its own health probe
+    headers: {authorization: Bearer gateway-key}
+    body: {model: probed, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment only some teams reach at some hours
+    headers: {authorization: Bearer gateway-key}
+    body: {model: limited, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.model_info.access_windows
