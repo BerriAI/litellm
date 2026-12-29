@@ -193,14 +193,22 @@ pub fn complete_anthropic_url(
     ensure_api_route(&api_base, MESSAGES_PATH)
 }
 
-/// Python's `urlsplit(url).path`, for the URLs an `api_base` holds.
-fn url_path(url: &str) -> &str {
+/// The Messages URL Python builds from an `api_base` as the caller wrote it, surrounding
+/// whitespace included.
+pub fn untrimmed_messages_url(api_base: &str) -> String {
+    ensure_api_route(api_base, MESSAGES_PATH)
+}
+
+/// Python's `urlsplit(url).path`, for the URLs an `api_base` holds. It drops tabs and newlines.
+fn url_path(url: &str) -> String {
+    let url = url.replace(['\t', '\r', '\n'], "");
     let before_fragment = url.split('#').next().unwrap_or_default();
     let before_query = before_fragment.split('?').next().unwrap_or_default();
     match before_query.split_once("://") {
         Some((_, rest)) => rest.find('/').map_or("", |slash| &rest[slash..]),
         None => before_query,
     }
+    .to_string()
 }
 
 /// Python's `_strip_trailing_slashes_keeping_the_scheme`.
@@ -3907,6 +3915,15 @@ mod tests {
     #[case::scheme_only("https://", "https:///v1/messages")]
     fn the_messages_url_follows_python_ensure_api_route(#[case] api_base: &str, #[case] url: &str) {
         assert_eq!(complete_anthropic_url(Some(api_base), &|_| None), url);
+    }
+
+    #[rstest]
+    #[case::surrounding_spaces(" https://h ", " https://h /v1/messages")]
+    #[case::route_before_a_newline("https://h/v1/messages\n", "https://h/v1/messages\n")]
+    #[case::route_before_a_space("https://h/v1/messages ", "https://h/v1/messages /v1/messages")]
+    #[case::blank(" ", " /v1/messages")]
+    fn an_untrimmed_base_keeps_its_whitespace(#[case] api_base: &str, #[case] url: &str) {
+        assert_eq!(untrimmed_messages_url(api_base), url);
     }
 
     fn shared_cases(table: &str) -> Vec<(String, String, bool)> {

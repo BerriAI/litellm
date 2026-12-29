@@ -1,5 +1,9 @@
 //! `urllib.parse.quote` over the UTF-8 bytes of a text, and `urllib.parse.urlsplit`.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use crate::{Value, repr::repr};
+
 /// `urllib.parse.quote(text, safe=safe)`: ASCII letters, digits and `_.-~` are never quoted,
 /// the ASCII characters in `safe` are kept, and every other byte becomes `%XX`.
 pub fn quote(text: &str, safe: &str) -> String {
@@ -62,6 +66,76 @@ pub fn urlsplit(url: &str) -> SplitUrl<'_> {
     }
 }
 
+/// The characters whose NFKC form holds one of `/?#@:`, in Unicode 16.
+const NFKC_DELIMITERS: [char; 19] = [
+    '\u{2047}', '\u{2048}', '\u{2049}', '\u{2100}', '\u{2101}', '\u{2105}', '\u{2106}', '\u{2a74}',
+    '\u{fe13}', '\u{fe16}', '\u{fe55}', '\u{fe56}', '\u{fe5f}', '\u{fe6b}', '\u{ff03}', '\u{ff0f}',
+    '\u{ff1a}', '\u{ff1f}', '\u{ff20}',
+];
+
+/// The text of the `ValueError` `urllib.parse.urlsplit(url)` raises, or `None` for a URL it splits.
+pub fn urlsplit_fault(url: &str) -> Option<String> {
+    let url = url
+        .trim_start_matches(|character| character <= ' ')
+        .replace(['\t', '\r', '\n'], "");
+    let after_scheme = match url.split_once(':') {
+        Some((scheme, rest)) if is_scheme(scheme) => rest,
+        _ => url.as_str(),
+    };
+    let rest = after_scheme.strip_prefix("//")?;
+    let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if netloc.contains('[') || netloc.contains(']') {
+        let authority = netloc.rsplit_once('@').map_or(netloc, |(_, host)| host);
+        if let Some(fault) = bracketed_host_fault(netloc, authority) {
+            return Some(fault);
+        }
+    }
+    netloc
+        .contains(NFKC_DELIMITERS)
+        .then(|| format!("netloc '{netloc}' contains invalid characters under NFKC normalization"))
+}
+
+fn bracketed_host_fault(netloc: &str, authority: &str) -> Option<String> {
+    const INVALID: &str = "Invalid IPv6 URL";
+    if !(netloc.contains('[') && netloc.contains(']')) {
+        return Some(INVALID.into());
+    }
+    let host = match authority.split_once('[') {
+        Some((before, bracketed)) => {
+            let (host, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            if !before.is_empty() || !(port.is_empty() || port.starts_with(':')) {
+                return Some(INVALID.into());
+            }
+            host
+        }
+        None => authority
+            .split_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    if let Some(future) = host.strip_prefix(['v', 'V']) {
+        let valid = future.split_once('.').is_some_and(|(version, address)| {
+            !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !address.is_empty()
+        });
+        return (!valid).then(|| "IPvFuture address is invalid".into());
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Some("An IPv4 address cannot be in brackets".into());
+    }
+    let (address, scope) = host
+        .split_once('%')
+        .map_or((host, None), |(address, scope)| (address, Some(scope)));
+    let valid = address.parse::<Ipv6Addr>().is_ok()
+        && scope.is_none_or(|scope| !scope.is_empty() && !scope.contains('%'));
+    (!valid).then(|| {
+        format!(
+            "{} does not appear to be an IPv4 or IPv6 address",
+            repr(&Value::Str(host.into()))
+        )
+    })
+}
+
 impl SplitUrl<'_> {
     /// `urlunsplit` with `path` and `query` in place of the URL's own: its scheme lowercased
     /// and an empty query or fragment dropped.
@@ -110,6 +184,48 @@ mod tests {
     #[case::not_a_scheme("1http://h/p", SplitUrl { origin: "", scheme: "", netloc: "", path: "1http://h/p", query: "", fragment: "" })]
     fn urlsplit_splits_as_python_does(#[case] url: &str, #[case] expected: SplitUrl<'_>) {
         assert_eq!(urlsplit(url), expected);
+    }
+
+    // Expected values are the text of CPython 3.13's ValueError
+    #[rstest]
+    #[case::open_bracket("http://[bad", "Invalid IPv6 URL")]
+    #[case::close_bracket("http://bad]", "Invalid IPv6 URL")]
+    #[case::text_before_a_bracket("http://a[::1]/", "Invalid IPv6 URL")]
+    #[case::text_after_a_bracket("http://[::1]x/", "Invalid IPv6 URL")]
+    #[case::blank_and_newline(" http://[b\nad?x", "Invalid IPv6 URL")]
+    #[case::no_scheme("//[bad", "Invalid IPv6 URL")]
+    #[case::not_an_address(
+        "http://[z'z]:80/x",
+        "\"z'z\" does not appear to be an IPv4 or IPv6 address"
+    )]
+    #[case::empty_scope(
+        "http://[::1%]/",
+        "'::1%' does not appear to be an IPv4 or IPv6 address"
+    )]
+    #[case::brackets_in_the_user(
+        "http://[]@h/",
+        "'h' does not appear to be an IPv4 or IPv6 address"
+    )]
+    #[case::ipv4("http://[1.2.3.4]/", "An IPv4 address cannot be in brackets")]
+    #[case::ip_future("http://[v1]/", "IPvFuture address is invalid")]
+    #[case::normalized_delimiter(
+        "http://\u{2100}.com/p",
+        "netloc '\u{2100}.com' contains invalid characters under NFKC normalization"
+    )]
+    fn urlsplit_refuses_what_python_refuses(#[case] url: &str, #[case] fault: &str) {
+        assert_eq!(urlsplit_fault(url).as_deref(), Some(fault));
+    }
+
+    #[rstest]
+    #[case::ipv6("http://u@[::1]:99x/")]
+    #[case::scoped_ipv6("http://[fe80::1%eth0]/")]
+    #[case::ip_future("http://[v1f.x]/")]
+    #[case::bracket_in_the_path("http://h/[bad")]
+    #[case::bracket_without_an_authority("h!t://[bad")]
+    #[case::accented_host("http://caf\u{e9}.test")]
+    #[case::normalized_delimiter_in_the_path("http://h/\u{ff0f}")]
+    fn urlsplit_takes_what_python_takes(#[case] url: &str) {
+        assert_eq!(urlsplit_fault(url), None);
     }
 
     #[rstest]
