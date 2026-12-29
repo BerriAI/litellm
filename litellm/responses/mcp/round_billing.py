@@ -8,6 +8,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from litellm.cost.shared.response_usage import served_service_tier
+from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
@@ -176,8 +177,30 @@ def billed_for_every_round(
         else None
     )
     billed: Final = final.model_copy(update=MappingProxyType({"usage": _usage_of_both_rounds(first, final)}))
-    set_hidden_params(billed, {**(get_hidden_params(final) or {}), "response_cost": total_cost})
+    set_hidden_params(
+        billed,
+        {
+            **(get_hidden_params(final) or {}),
+            "response_cost": total_cost,
+            **_upstream_cost_of_both_rounds(first, final),
+        },
+    )
     return billed
+
+
+def _upstream_cost_of_both_rounds(first: _Round, final: _Round) -> Mapping[str, object]:
+    first_hidden: Final = get_hidden_params(first) or {}
+    final_hidden: Final = get_hidden_params(final) or {}
+    if UPSTREAM_USAGE_COST not in first_hidden and UPSTREAM_USAGE_COST not in final_hidden:
+        return MappingProxyType({})
+    first_cost: Final = _known_cost(first_hidden.get(UPSTREAM_USAGE_COST))
+    final_cost: Final = _known_cost(final_hidden.get(UPSTREAM_USAGE_COST))
+    both: Final = first_cost + final_cost if first_cost is not None and final_cost is not None else None
+    return MappingProxyType({UPSTREAM_USAGE_COST: both})
+
+
+def _known_cost(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 @contextmanager
