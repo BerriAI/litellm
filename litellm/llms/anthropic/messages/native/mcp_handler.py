@@ -7,7 +7,7 @@ tool through a ``tool_use`` content block, and results are fed back as
 ``tool_result`` blocks in a user message.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
@@ -48,6 +48,24 @@ def _get_stop_reason(response: AnthropicMessagesResponse) -> str | None:
 
 def _requests_stream(kwargs: Mapping[str, object]) -> bool:
     return bool(kwargs.get("stream", False))
+
+
+def _follow_up_call_args(
+    call_args: Mapping[str, object], gateway_tool_names: Collection[str], *, has_caller_tools: bool
+) -> Mapping[str, object]:
+    tool_choice: Final = call_args.get("tool_choice")
+    match tool_choice:
+        case {"type": "any"} if not has_caller_tools:
+            pass
+        case {"type": "tool", "name": str() as name} if name in gateway_tool_names:
+            pass
+        case _:
+            return call_args
+    match tool_choice:
+        case {"disable_parallel_tool_use": bool() as disabled}:
+            return {**call_args, "tool_choice": {"type": "auto", "disable_parallel_tool_use": disabled}}
+        case _:
+            return {**call_args, "tool_choice": {"type": "auto"}}
 
 
 def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> AnthropicMessagesUserMessageParam:
@@ -149,6 +167,9 @@ async def anthropic_messages_with_mcp(
         if classified_here
         else base_call_args
     )
+    follow_up_call_args: Final = _follow_up_call_args(
+        loop_call_args, tool_server_map, has_caller_tools=bool(other_tools)
+    )
     working_messages: Sequence[Mapping[str, object]] = tuple(messages)
     response: AnthropicMessagesResponse = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
         messages=list(working_messages), stream=False, **loop_call_args
@@ -189,7 +210,7 @@ async def anthropic_messages_with_mcp(
             _build_tool_result_message(tool_results),
         )
         response = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
-            messages=list(working_messages), stream=False, **loop_call_args
+            messages=list(working_messages), stream=False, **follow_up_call_args
         )
     else:
         verbose_logger.warning(

@@ -1,3 +1,4 @@
+import json
 from importlib import import_module
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -373,6 +374,103 @@ async def test_anthropic_messages_with_mcp_stops_when_every_tool_call_is_skipped
         "With no tool results there is nothing to send back, so the loop must not call the model again"
     )
     assert result == tool_use_response
+
+
+FINAL_ANSWER_TOOL: Final = {"name": "final_answer", "input_schema": {"type": "object"}}
+
+
+async def _model_that_obeys_tool_choice(*, messages, tools, tool_choice, **_):
+    names: Final = [tool["name"] for tool in tools]
+    unforced: Final = "final_answer" if len(messages) > 1 and "final_answer" in names else names[0]
+    if tool_choice["type"] == "auto":
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+    return {
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": f"toolu_{len(messages)}",
+                "name": tool_choice.get("name", unforced),
+                "input": {},
+            }
+        ],
+    }
+
+
+async def _run_with_tool_choice(tool_choice, caller_tools, stream):
+    from mcp.types import Tool
+
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    served: Final = [Tool(name="read_wiki", description="Read a wiki", inputSchema={"type": "object"})]
+    executed: Final[list[str]] = []
+
+    async def execute(tool_calls, **_):
+        executed.extend(call["name"] for call in tool_calls)
+        return [
+            {
+                "tool_call_id": call["id"],
+                "result": "ok" if call["name"] == "read_wiki" else "Error: unknown tool",
+                "name": call["name"],
+            }
+            for call in tool_calls
+        ]
+
+    model: Final = AsyncMock(side_effect=_model_that_obeys_tool_choice)
+    with (
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=(served, {"read_wiki": "deepwiki"})),
+        ),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", new=execute),
+        patch("litellm.anthropic_messages", new=model),
+    ):
+        response: Final = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=[{"role": "user", "content": "hi"}],
+            model="claude-opus-5",
+            tools=[MCP_REFERENCE, *caller_tools],
+            tool_choice=tool_choice,
+            stream=stream,
+        )
+        answer: Final = "".join([str(chunk) async for chunk in response]) if stream else json.dumps(response)
+    return [call.kwargs["tool_choice"] for call in model.await_args_list], executed, answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "tool_choice, caller_tools, follow_up_choice",
+    [
+        ({"type": "any"}, [], {"type": "auto"}),
+        ({"type": "tool", "name": "read_wiki"}, [], {"type": "auto"}),
+        ({"type": "tool", "name": "read_wiki"}, [FINAL_ANSWER_TOOL], {"type": "auto"}),
+        (
+            {"type": "any", "disable_parallel_tool_use": True},
+            [],
+            {"type": "auto", "disable_parallel_tool_use": True},
+        ),
+    ],
+)
+async def test_anthropic_messages_with_mcp_forces_a_gateway_tool_only_once(
+    tool_choice, caller_tools, follow_up_choice, stream
+):
+    sent, executed, answer = await _run_with_tool_choice(tool_choice, caller_tools, stream)
+
+    assert sent == [tool_choice, follow_up_choice]
+    assert executed == ["read_wiki"]
+    assert "done" in answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "tool", "name": "final_answer"}])
+async def test_anthropic_messages_with_mcp_still_answers_with_the_callers_own_forced_tool(tool_choice):
+    sent, _, answer = await _run_with_tool_choice(tool_choice, [FINAL_ANSWER_TOOL], False)
+
+    assert all(choice == tool_choice for choice in sent)
+    assert '"name": "final_answer"' in answer
 
 
 @pytest.mark.asyncio
