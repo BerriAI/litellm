@@ -17,6 +17,9 @@ import litellm
 from litellm._internal_context import resent_on
 from litellm.exceptions import RateLimitError, RateLimitErrorCategory
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.exception_mapping_utils import (
+    _get_response_headers,  # pyright: ignore[reportPrivateUsage]  # the shared read of a mapped error's vendor headers
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 
@@ -67,8 +70,9 @@ class SubscriptionPauses:
 
     def pause(self, key: str, limited: RateLimitError) -> None:
         now: Final = self._clock()
+        headers: Final = _get_response_headers(limited) or httpx.Headers()
         resumes: Final = next(
-            (moment for moment in _resume_times(limited.response.headers, now) if moment > now),
+            (moment for moment in _resume_times(headers, now) if moment > now),
             now + _DEFAULT_PAUSE_SECONDS,
         )
         self._until[key] = max(resumes, self._until.get(key, 0.0))

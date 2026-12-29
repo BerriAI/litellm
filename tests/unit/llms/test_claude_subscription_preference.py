@@ -1,7 +1,9 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
+from functools import partial
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -240,6 +242,57 @@ def test_subscription_resumes_when_its_limit_resets(
     now[0] = 1000.0 + paused_seconds + 1
     assert send() == "subscription"
     assert upstream.used == ["subscription", "api_key", "api_key", "subscription"]
+
+
+SENDS: Final[Mapping[str, Callable[..., object]]] = MappingProxyType(
+    {
+        "completion": litellm.completion,
+        "acompletion": litellm.acompletion,
+        "amessages": litellm.anthropic.messages.acreate,
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", SENDS)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("headers", "paused_seconds"),
+    [({"retry-after": "10"}, 10), ({"retry-after": "3600"}, 3600), ({"anthropic-ratelimit-unified-reset": "1300"}, 300)],
+)
+async def test_a_429_from_the_provider_pauses_the_subscription_for_as_long_as_it_asks(
+    entry: str,
+    stream: bool,
+    headers: Mapping[str, str],
+    paused_seconds: int,
+    subscription: str,
+    transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    mocked, client = transport
+    ok: Final = streaming_response if stream else message_response
+    upstream: Final = mocked.post(MESSAGES_URL).mock(side_effect=[limited_response(headers), ok(), ok(), ok()])
+    now: Final = [1000.0]
+    model: Final = f"anthropic/{MODEL}"
+    plan: Final = subscription_with_api_key(
+        {"api_key": API_KEY, "litellm_credential_name": subscription},
+        model,
+        SubscriptionPauses(clock=lambda: now[0]),
+    )
+    assert plan is not None
+
+    async def send() -> None:
+        call: Final = partial(SENDS[entry], model=model, messages=MESSAGES, max_tokens=16, stream=stream)
+        if entry.startswith("a"):
+            await plan.arun(lambda request: call(client=client, **request))
+        else:
+            plan.run(lambda request: call(**request))
+
+    await send()
+    now[0] = 1000.0 + paused_seconds - 1
+    await send()
+    now[0] = 1000.0 + paused_seconds + 1
+    await send()
+    assert used_credentials(upstream) == ["subscription", "api_key", "api_key", "subscription"]
 
 
 def test_a_litellm_rate_limit_does_not_spend_the_api_key(subscription: str) -> None:
