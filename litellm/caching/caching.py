@@ -83,8 +83,24 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
 )
 _EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 _UNKEYED_EMBEDDING_KWARGS: Final = frozenset(
-    {*GenericLiteLLMParams.model_fields, "litellm_params", "extra_headers", "extra_body"}
+    {
+        *GenericLiteLLMParams.model_fields,
+        "litellm_params",
+        "extra_headers",
+        "extra_body",
+        "model_id",
+        "project_id",
+        "space_id",
+        "apikey",
+        "token",
+        "zen_api_key",
+        "url",
+        "base_url",
+        "user_agent",
+        "use_psc_endpoint_format",
+    }
 )
+_DEPLOYMENT_SETTING_PREFIXES: Final = ("vertex_", "aws_", "azure_", "oci_", "watsonx_", "wx_", "databricks_")
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -108,7 +124,9 @@ def _keys_provider_param(param: str, value: object, embedding_call: bool) -> boo
         return False
     if litellm.enable_caching_on_provider_specific_optional_params is True:
         return True
-    return embedding_call and param not in _UNKEYED_EMBEDDING_KWARGS
+    return (
+        embedding_call and param not in _UNKEYED_EMBEDDING_KWARGS and not param.startswith(_DEPLOYMENT_SETTING_PREFIXES)
+    )
 
 
 class _SupportsAsyncPing(Protocol):
