@@ -84,8 +84,8 @@ async def move_team_keys(
     includes keys that store none, since auth caches the team's organization for them, and the previous tokens of
     rotated keys that are in their grace period, or left it within the auth cache's TTL.
 
-    Rows are locked organization first, then team, then keys, as the budget reset and the model rename lock them. The
-    keys are locked by their own statement so that the update sees a key that was rotated while this waited for it.
+    Rows are locked organization first, then team, then keys in token order, as the budget reset, the model rename, and
+    the spend writes lock them, so none of them can deadlock with a move.
     """
     if change.organization_id is not None:
         _ = await tx.query_raw(_LOCK_DESTINATION_SQL, change.organization_id)

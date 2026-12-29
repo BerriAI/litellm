@@ -324,6 +324,30 @@ def test_a_move_waiting_for_its_destination_holds_no_team_or_key_locks(gateway: 
         assert (_team_organization(gateway, team), _stored_organization(gateway, key)) == (new, new)
 
 
+def test_a_move_locks_keys_in_the_order_spend_writes_lock_them(gateway: Gateway) -> None:
+    """Spend writes lock keys in token order. The key with the later token is created first, so that an update left
+    to its own order would lock it first and deadlock with a spend write that holds the other one."""
+    with gateway.scenario() as scenario, ThreadPoolExecutor(1) as pool:
+        old: Final = scenario.organization()
+        new: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=old)
+        earlier, later = sorted(
+            (f"sk-{uuid4().hex}" for _ in range(2)), key=lambda key: sha256(key.encode()).hexdigest()
+        )
+        keys: Final = tuple(scenario.key(team_id=team, key=key) for key in (later, earlier))
+        lock_key: Final = 'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = %s FOR UPDATE NOWAIT'
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as spend_write:
+            spend_write.execute(lock_key, (sha256(earlier.encode()).hexdigest(),))
+            move: Final = pool.submit(_move, gateway, team, new)
+            eventually(lambda: _updates_waiting_on_a_lock(gateway), lambda waiting: waiting == 1)
+            spend_write.execute(lock_key, (sha256(later.encode()).hexdigest(),))
+            spend_write.rollback()
+
+        assert move.result().status_code == 200, move.result().text
+        assert tuple(_stored_organization(gateway, key) for key in keys) == (new, new)
+
+
 def test_a_rotated_key_follows_the_team_while_its_old_secret_still_works(gateway: Gateway, peer: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
