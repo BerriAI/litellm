@@ -20,7 +20,7 @@ use litellm_redis_store::{
     Number, Remote,
     rate_limits::{Counter, Entry, Increment, Kind, Local, RateLimits, Scope},
 };
-use litellm_redis_testing::RedisServer;
+use litellm_redis_testing::{RedisServer, eventually};
 use litellm_secret_value::SecretValue;
 use rstest::rstest;
 use serde_json::json;
@@ -1102,5 +1102,276 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
             .await
             .unwrap(),
         Some("100".to_owned())
+    );
+}
+
+fn parallel_call(limit: i64, fail_closed: bool) -> PreCallFacts {
+    let mut call = facts(
+        descriptors(
+            json!([{"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": limit}}]),
+        ),
+        None,
+    );
+    call.policy.fail_closed = fail_closed;
+    call
+}
+
+fn redis_worker(server: &RedisServer) -> ParallelRequestLimiter {
+    let remote = Remote {
+        client: client_of(server),
+        default_ttl: Duration::from_secs(60),
+    };
+    limiter_over(true, |_| RateLimits::new(Some(remote), None)).0
+}
+
+async fn wait_until_redis_answers(worker: &ParallelRequestLimiter, server: &RedisServer) {
+    let probe = || {
+        facts(
+            descriptors(
+                json!([{"key": "api_key", "value": "probe", "rate_limit": {"max_parallel_requests": 1000}}]),
+            ),
+            None,
+        )
+    };
+    eventually(async || {
+        worker
+            .pre_call(&LimiterState::default(), probe(), None)
+            .await;
+        let keys = server.cli(&["KEYS", "*probe*"]).await.unwrap();
+        (!keys.trim().is_empty()).then_some(())
+    })
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_lowered_parallel_limit_admits_once_the_other_workers_slots_are_free() {
+    let server = RedisServer::start().await.unwrap();
+    let (first, second) = (redis_worker(&server), redis_worker(&server));
+    let own = LimiterState::default();
+    assert_eq!(
+        first.pre_call(&own, parallel_call(6, false), None).await,
+        None
+    );
+    let others: [LimiterState; 3] = Default::default();
+    for state in &others {
+        assert_eq!(
+            second.pre_call(state, parallel_call(6, false), None).await,
+            None
+        );
+    }
+    first.release_on_disconnect(&own).await;
+
+    let over = first
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    for state in &others {
+        second.release_on_disconnect(state).await;
+    }
+    assert_eq!(
+        first
+            .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+            .await,
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_admits_at_the_limit_once_another_workers_call_ends() {
+    let server = RedisServer::start().await.unwrap();
+    let (first, second) = (redis_worker(&server), redis_worker(&server));
+    let (theirs, own) = (LimiterState::default(), LimiterState::default());
+    assert_eq!(
+        second
+            .pre_call(&theirs, parallel_call(2, false), None)
+            .await,
+        None
+    );
+    assert_eq!(
+        first.pre_call(&own, parallel_call(2, false), None).await,
+        None
+    );
+
+    let over = first
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    second.release_on_disconnect(&theirs).await;
+    let next = LimiterState::default();
+    assert_eq!(
+        first.pre_call(&next, parallel_call(2, false), None).await,
+        None
+    );
+
+    let over = second
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+}
+
+#[rstest]
+#[tokio::test]
+async fn calls_admitted_while_redis_was_down_still_count_once_it_is_back() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = redis_worker(&server);
+    let before = LimiterState::default();
+    assert_eq!(
+        worker
+            .pre_call(&before, parallel_call(2, false), None)
+            .await,
+        None
+    );
+    worker.release_on_disconnect(&before).await;
+
+    server.stop().await.unwrap();
+    let held: [LimiterState; 2] = Default::default();
+    assert_eq!(
+        worker
+            .pre_call(&held[0], parallel_call(2, false), None)
+            .await,
+        None
+    );
+    assert_eq!(
+        worker
+            .pre_call(&held[1], parallel_call(2, false), None)
+            .await,
+        None
+    );
+
+    server.resume().await.unwrap();
+    wait_until_redis_answers(&worker, &server).await;
+
+    let over = worker
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    worker.release_on_disconnect(&held[0]).await;
+    worker.release_on_disconnect(&held[1]).await;
+    assert_eq!(
+        worker
+            .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+            .await,
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_fail_closed_worker_at_its_limit_still_answers_429_while_redis_is_down() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = redis_worker(&server);
+    let held = LimiterState::default();
+    assert_eq!(
+        worker.pre_call(&held, parallel_call(1, true), None).await,
+        None
+    );
+    server.stop().await.unwrap();
+    let over = worker
+        .pre_call(&LimiterState::default(), parallel_call(1, true), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_call_admitted_while_redis_was_too_slow_to_answer_is_counted_once() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = redis_worker(&server);
+    let before = LimiterState::default();
+    assert_eq!(
+        worker
+            .pre_call(&before, parallel_call(2, false), None)
+            .await,
+        None
+    );
+    worker.release_on_disconnect(&before).await;
+
+    server.freeze().await.unwrap();
+    let slow = LimiterState::default();
+    assert_eq!(
+        worker.pre_call(&slow, parallel_call(2, false), None).await,
+        None
+    );
+    server.thaw().await.unwrap();
+    wait_until_redis_answers(&worker, &server).await;
+
+    assert_eq!(
+        worker
+            .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+            .await,
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_at_its_limit_still_refuses_after_redis_loses_its_slots() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = redis_worker(&server);
+    let held: [LimiterState; 2] = Default::default();
+    assert_eq!(
+        worker
+            .pre_call(&held[0], parallel_call(2, false), None)
+            .await,
+        None
+    );
+    assert_eq!(
+        worker
+            .pre_call(&held[1], parallel_call(2, false), None)
+            .await,
+        None
+    );
+
+    server.cli(&["FLUSHALL"]).await.unwrap();
+    let over = worker
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    worker.release_on_disconnect(&held[0]).await;
+    assert_eq!(
+        worker
+            .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+            .await,
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_call_refused_while_redis_was_too_slow_to_answer_does_not_leak_a_slot() {
+    let server = RedisServer::start().await.unwrap();
+    let (first, second) = (redis_worker(&server), redis_worker(&server));
+    let held = LimiterState::default();
+    assert_eq!(
+        second.pre_call(&held, parallel_call(1, false), None).await,
+        None
+    );
+    server.freeze().await.unwrap();
+    let refused = first
+        .pre_call(&LimiterState::default(), parallel_call(1, true), None)
+        .await;
+    assert!(refused.is_some());
+    server.thaw().await.unwrap();
+
+    second.release_on_disconnect(&held).await;
+    wait_until_redis_answers(&first, &server).await;
+
+    // The refused call's orphan slot must have been reaped so the key is free again.
+    let count = server
+        .cli(&["ZCARD", "{api_key:k}:max_parallel_requests"])
+        .await
+        .unwrap();
+    assert_eq!(count.trim(), "0");
+    assert_eq!(
+        second
+            .pre_call(&LimiterState::default(), parallel_call(1, false), None)
+            .await,
+        None
     );
 }
