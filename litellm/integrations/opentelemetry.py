@@ -36,7 +36,7 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
+from litellm.integrations.otel.model.semconv import GenAI, LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
@@ -2825,6 +2825,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         )
             self.safe_set_attribute(span=span, key=LiteLLM.CACHE_HIT, value=cache_hit)
             if cache_hit:
+                self.safe_set_attribute(span=span, key=GenAI.RESPONSE_CACHED, value=True)
                 saved_cache_cost: Final = cache_view.get("saved_cache_cost")
                 if isinstance(saved_cache_cost, (int, float)):
                     self.safe_set_attribute(span=span, key=LiteLLM.SAVED_CACHE_COST, value=saved_cache_cost)

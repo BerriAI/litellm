@@ -120,6 +120,33 @@ def test_sync_cache_hits_reach_sync_custom_logger(
     assert Counter(logged_cache_hits) == Counter({None: 1, True: 2}), logged_cache_hits
 
 
+def test_sync_cache_hit_logs_the_same_model_as_the_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    logged_models: Final[list[tuple[object, object]]] = []
+    all_logged: Final = threading.Event()
+
+    class SyncRecorder(CustomLogger):
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged_models.append((kwargs.get("cache_hit"), kwargs.get("model")))
+            if len(logged_models) == 2:
+                all_logged.set()
+
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [SyncRecorder()])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    for _ in range(2):
+        completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="x")
+
+    assert all_logged.wait(timeout=10)
+    assert sorted(logged_models, key=str) == [(None, "gpt-4o-mini"), (True, "gpt-4o-mini")], logged_models
+
+
 @pytest.fixture
 def copilot_response_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)

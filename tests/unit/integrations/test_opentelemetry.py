@@ -892,6 +892,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
         otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=response_obj)
 
         mock_span.set_attribute.assert_any_call("litellm.cache_hit", True)
+        mock_span.set_attribute.assert_any_call("gen_ai.response.cached", True)
         mock_span.set_attribute.assert_any_call("litellm.saved_cache_cost", 0.003)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.total_cost", 0.0)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.input_cost", 0.0)
@@ -925,6 +926,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
 
         call_args_list: Final = [call[0] for call in mock_span.set_attribute.call_args_list]
         assert ("litellm.cache_hit", False) in call_args_list
+        assert all(key != "gen_ai.response.cached" for key, _value in call_args_list)
         assert all(key != "litellm.saved_cache_cost" for key, _value in call_args_list)
         assert all(not key.startswith("gen_ai.cost.") for key, _value in call_args_list)
 
