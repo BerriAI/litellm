@@ -1678,6 +1678,77 @@ async def test_paths_under_a_config_subpath_parent_follow_its_saved_replacement_
     assert (while_replaced, after_its_delete) == ({"from": "saved parent"}, {"from": "config parent"})
 
 
+_ROUTE_A: Final = {"id": "route-a", "path": "/team-p/a", "target": "https://child.example/a"}
+_ROUTE_P: Final = {"id": "route-p", "path": "/team-p", "include_subpath": True, "target": "https://parent.example/p"}
+_ROUTE_R: Final = {"id": "route-r", "path": "/team-r", "target": "https://parent.example/r"}
+_ROUTE_RC: Final = {"id": "route-rc", "path": "/team-r/c", "target": "https://child.example/rc"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before_the_edit", "after_the_edit", "requested_path", "expected"),
+    [
+        (
+            [_ROUTE_A, _ROUTE_P],
+            [{**_ROUTE_A, "path": "/team-p/c"}, _ROUTE_P],
+            "/team-p/c",
+            {"from": "parent with the subpath"},
+        ),
+        (
+            [_ROUTE_R, _ROUTE_RC],
+            [{**_ROUTE_R, "include_subpath": True}, _ROUTE_RC],
+            "/team-r/c",
+            {"from": "child"},
+        ),
+    ],
+    ids=["an exact route moved under a subpath route", "a subpath route switched on above an exact route"],
+)
+async def test_an_edited_saved_route_keeps_each_request_on_one_route_target_and_subpath(
+    monkeypatch: pytest.MonkeyPatch,
+    before_the_edit: list[dict[str, object]],
+    after_the_edit: list[dict[str, object]],
+    requested_path: str,
+    expected: dict[str, str],
+) -> None:
+    import respx
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(
+        side_effect=[
+            types.SimpleNamespace(param_name="general_settings", param_value={"pass_through_endpoints": saved})
+            for saved in (before_the_edit, after_the_edit)
+        ]
+    )
+    worker_config: Final = proxy_server_module.ProxyConfig()
+    worker_app: Final = FastAPI()
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "app", worker_app)
+    monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        _registered_pass_through_routes.clear()
+        with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
+            upstream.route(host="parent.example", path="/p/c").respond(200, json={"from": "parent with the subpath"})
+            upstream.route(host="parent.example").respond(404, json={"from": "parent, wrong path"})
+            upstream.route(host="child.example", path="/rc").respond(200, json={"from": "child"})
+            upstream.route(host="child.example").respond(404, json={"from": "child, wrong path"})
+            await worker_config.reload_pass_through_endpoints_from_db()
+            await worker_config.reload_pass_through_endpoints_from_db()
+            answer: Final = client.get(requested_path).json()
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+    assert answer == expected
+
+
 @pytest.mark.asyncio
 async def test_a_config_route_back_from_under_a_deleted_saved_route_answers_as_on_a_freshly_started_worker(
     monkeypatch: pytest.MonkeyPatch,

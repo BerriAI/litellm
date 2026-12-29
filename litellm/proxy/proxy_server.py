@@ -6391,22 +6391,23 @@ def _replaced_with(target: str, contents: str) -> bool:
     if current is not None and (current.st_nlink > 1 or not os.access(target, os.W_OK)):
         return False
     try:
-        with tempfile.NamedTemporaryFile(
-            "w", dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp", delete=False
-        ) as staged:
-            staged.write(contents)
+        staged_fd, staged_path = tempfile.mkstemp(
+            dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp"
+        )
     except OSError as staging_error:
         verbose_proxy_logger.debug(
             "Writing %s in place, since no file can be staged beside it: %s", target, staging_error
         )
         return False
     try:
+        with os.fdopen(staged_fd, "w") as staged:
+            staged.write(contents)
         if current is not None:
-            _match_file_metadata(staged.name, target, current)
-        os.replace(staged.name, target)
+            _match_file_metadata(staged_path, target, current)
+        os.replace(staged_path, target)
     except OSError as replace_error:
         verbose_proxy_logger.debug("Writing %s in place, since it cannot be replaced: %s", target, replace_error)
-        os.unlink(staged.name)
+        os.unlink(staged_path)
         return False
     return True
 

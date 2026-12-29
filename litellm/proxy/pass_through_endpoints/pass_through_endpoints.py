@@ -26,7 +26,7 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, reduce
-from itertools import accumulate, chain, count, groupby, product, takewhile
+from itertools import chain, count, groupby, product, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -5525,30 +5525,51 @@ async def initialize_pass_through_endpoints(
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )
-    _put_routes_in_order(combined_pass_through_endpoints)
+    _mirror_app_route_order(app, combined_pass_through_endpoints)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
 
 
-def _put_routes_in_order(ordered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint]) -> None:
-    endpoint_ids: Final = tuple(
-        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id") for endpoint in ordered
+def _mirror_app_route_order(
+    app: FastAPI, registered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint]
+) -> None:
+    app_positions: Final = MappingProxyType(
+        dict(reversed(tuple(chain.from_iterable(starmap(_app_route_positions, enumerate(app.routes))))))
     )
-    rank: Final = MappingProxyType(
+    endpoint_ids: Final = tuple(
+        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id")
+        for endpoint in registered
+    )
+    endpoint_rank: Final = MappingProxyType(
         {endpoint_id: index for index, endpoint_id in reversed(tuple(enumerate(endpoint_ids)))}
     )
-    current: Final = tuple(_registered_pass_through_routes.items())
-    places: Final = tuple(
-        accumulate(
-            (rank.get(route["endpoint_id"]) for _, route in current),
-            _own_or_previous_place,
-            initial=-1,
-        )
-    )[1:]
-    in_order: Final = tuple(item for _, item in sorted(zip(places, current), key=lambda pair: pair[0]))
+    in_order: Final = sorted(
+        _registered_pass_through_routes.items(),
+        key=lambda item: (
+            _app_route_position(item[1], app_positions),
+            endpoint_rank.get(item[1]["endpoint_id"], len(endpoint_rank)),
+        ),
+    )
     _registered_pass_through_routes.clear()
     _registered_pass_through_routes.update(in_order)
+
+
+def _app_route_positions(index: int, route: BaseRoute) -> tuple[tuple[tuple[str, str], int], ...]:
+    if not isinstance(route, Route):
+        return ()
+    return tuple(((route.path, method), index) for method in route.methods or ())
+
+
+def _app_route_position(route: _RegisteredPassThroughRoute, app_positions: Mapping[tuple[str, str], int]) -> int:
+    path: Final = route["path"]
+    if path is None:
+        return len(app_positions)
+    starlette_path: Final = path if route["type"] == "exact" else f"{path}/{{subpath:path}}"
+    return min(
+        (app_positions.get((starlette_path, method), len(app_positions)) for method in _route_methods(route)),
+        default=len(app_positions),
+    )
 
 
 def _config_file_route_slots() -> frozenset[tuple[str, str]]:
@@ -5564,10 +5585,6 @@ def _route_slots(endpoint: object) -> tuple[tuple[str, str], ...]:
     path, methods, include_subpath = served
     paths: Final = (path, f"{path}/{{subpath:path}}") if include_subpath else (path,)
     return tuple(product(paths, methods))
-
-
-def _own_or_previous_place(previous: int, own: int | None) -> int:
-    return previous if own is None else own
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:
