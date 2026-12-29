@@ -1,5 +1,6 @@
 import asyncio
 import json
+import queue
 import time
 import uuid
 from collections.abc import Generator, Iterator, Mapping
@@ -316,7 +317,22 @@ class ResponseHeaderRecorder(CustomLogger):
             return {{"x-custom-header": "custom-value", 5: "x", b"x-callback-bytes": "v"}}
         if mode == "obs_text":
             return {{"x-custom-header": "custom-value", "x-callback-obs-text": "caf\\u00e9"}}
+        if mode == "case_pair":
+            return {{"x-custom-header": "custom-value", "Retry-After": "20"}}
         return {{"x-custom-header": "custom-value"}}
+
+
+class LaterResponseHeaders(CustomLogger):
+    async def async_post_call_response_headers_hook(
+        self,
+        data: dict[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: dict[str, str] | None = None,
+    ) -> dict[str, str] | None:
+        if (request_headers or {{}}).get("x-integration-callback") == "case_pair":
+            return {{"retry-after": "60"}}
+        return None
 
 
 class HookRecorder(ResponseHeaderRecorder):
@@ -360,6 +376,7 @@ class SinkGuardrail(CustomGuardrail):
 
 recorder = HookRecorder()
 headers_only = ResponseHeaderRecorder()
+later = LaterResponseHeaders()
 """
 
 
@@ -412,7 +429,7 @@ def hooks_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[HooksRig]:
         ]
         config["litellm_settings"] = {
             **object_value(config["litellm_settings"]),
-            "callbacks": ["hook_recorder.recorder"],
+            "callbacks": ["hook_recorder.recorder", "hook_recorder.later"],
         }
         path: Final = directory / "config.yaml"
         path.write_text(yaml.safe_dump(config))
@@ -1160,6 +1177,24 @@ def test_native_tool_call_that_needs_url_elicitation_carries_callback_response_h
     assert (saw["model"], saw["response"]) == (f"MCP: {server.alias}-lookup", None), saw
 
 
+CASE_PAIR: Final = MappingProxyType({"x-integration-callback": "case_pair"})
+
+
+@pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
+def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_name_two_callbacks_spell_in_different_case(
+    hooks_rig: HooksRig, entry: EntryPoint
+) -> None:
+    consent: Final = ScriptedTool("consent", lambda _: JsonRpcFailure(URL_ELICITATION))
+    with scripted_peer(_lookup_tool(), consent) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        answered: Final = _lookup_response(hooks_rig.sibling, server, entry, CASE_PAIR)
+        refused: Final = _lookup_response(hooks_rig.sibling, server, entry, CASE_PAIR, tool="consent")
+    assert _lookup_outcome(answered) == (200, "found", False), answered.text
+    assert answered.headers.get_list("retry-after") == ["60"], answered.headers
+    assert _lookup_outcome(refused)[2] and json.loads(str(_lookup_outcome(refused)[1])) == URL_ELICITATION
+    assert refused.headers.get_list("retry-after") == ["60"], refused.headers
+
+
 ARTIFACTS_UNAVAILABLE: Final = "Gateway artifact tools are unavailable for this request"
 
 
@@ -1208,6 +1243,35 @@ def test_native_memory_tool_call_carries_callback_response_headers_and_the_callb
     assert (saw["model"], saw["data_keys"]) == ("MCP: search_knowledge", ["arguments", "model", "name"]), saw
     seen: Final = object_value(saw["response"])
     assert (_texts(seen["content"]), seen["is_error"]) == ([MEMORY_UNAVAILABLE], True), saw
+
+
+def _refuses_every_token(_: Request) -> Reply:
+    return Reply(status=401, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+
+
+def test_native_tool_call_with_a_forwarded_token_the_upstream_rejects_carries_callback_response_headers_on_the_401(
+    hooks_rig: HooksRig,
+) -> None:
+    trace: Final = "forwarded-" + uuid.uuid4().hex
+    with wire_server(_refuses_every_token) as upstream, hooks_rig.sibling.scenario() as scenario:
+        alias: Final = "fwd" + uuid.uuid4().hex[:8]
+        peer: Final = McpPeer(upstream.url + "/mcp", queue.Queue())
+        register_mcp(scenario, peer, alias, auth_type="true_passthrough", allow_all_keys=True)
+        hooks_rig.sunk()
+        challenged: Final = McpCaller(
+            hooks_rig.sibling,
+            scenario.key(),
+            "server_mcp",
+            alias,
+            {"Authorization": "Bearer stale", "x-integration-trace": trace, **CASE_PAIR},
+        ).rpc("tools/call", {"name": f"{alias}-lookup", "arguments": {"record": "r-1"}})
+        sunk: Final = hooks_rig.sunk()
+    assert challenged.status_code == 401, challenged.text
+    assert f"/.well-known/oauth-protected-resource/{alias}/mcp" in challenged.headers["www-authenticate"]
+    assert challenged.headers.get("x-custom-header") == "custom-value", challenged.headers
+    assert challenged.headers.get_list("retry-after") == ["60"], challenged.headers
+    saw: Final = _only(_traced(sunk, trace))
+    assert (saw["model"], saw["response"]) == (f"MCP: {alias}-lookup", None), saw
 
 
 @dataclass(frozen=True, slots=True)

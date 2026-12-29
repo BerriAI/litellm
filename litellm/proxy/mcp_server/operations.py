@@ -4113,13 +4113,12 @@ async def _record_callback_response_headers(
 
 
 def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Mapping[str, str]:
-    return sendable_headers(
-        {
-            name: value
-            for name, value in returned
-            if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
-        }
-    )
+    latest_per_name: Final = {
+        name.lower(): (name, value)
+        for name, value in returned
+        if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+    }
+    return sendable_headers(dict(latest_per_name.values()))
 
 
 async def _call_tool_with_callback_response_headers(

@@ -3130,6 +3130,34 @@ async def test_native_tool_call_drops_callback_response_headers_whose_name_is_no
     assert dict(holder.headers()) == {"x-custom-header": "custom-value"}
 
 
+@pytest.mark.asyncio
+async def test_native_tool_call_sends_the_later_callbacks_value_for_a_header_name_two_callbacks_spell_in_different_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ReturnsHeaders({"Retry-After": "20", "x-custom-header": "custom-value"}),
+            _ReturnsHeaders({"retry-after": "60"}),
+        ],
+    )
+    holder: Final = MCPCallbackResponseHeaders()
+
+    await operations._record_callback_response_headers(
+        holder,
+        prepare_context(),
+        CallToolRequestParams(name="lookup", arguments={}),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert dict(holder.headers()) == {"x-custom-header": "custom-value", "retry-after": "60"}
+
+
 def _scope_holding(holder: object) -> ServerRequestContext:
     from starlette.requests import Request
 
