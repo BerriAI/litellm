@@ -941,6 +941,31 @@ async def test_the_native_opt_out_matches_should_run_callback(
     assert len(bucket.puts()) == int(expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_fields", "logged"),
+    [pytest.param({"no-log": True}, False, id="no-log-request"), pytest.param({}, True, id="ordinary-request")],
+)
+async def test_redact_mode_still_keeps_a_no_log_request_out_of_s3(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, client_fields: dict[str, object], logged: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    logger: Final = await _logger(monkeypatch, bucket, {})
+    kwargs: Final = {
+        "litellm_params": {
+            "no-log": False,
+            "proxy_server_request": {"headers": {}, "body": {"model": "gpt-4o", **client_fields}},
+        },
+        "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+        "standard_logging_object": _payload(),
+    }
+
+    await _log_native(logger, kwargs)
+    await logger.flush_queue()
+
+    assert (s3_v2.legacy_should_log(kwargs), len(bucket.puts())) == (logged, int(logged))
+
+
 async def _until_queued(logger: S3Logger) -> None:
     for _ in range(100):
         if logger.sink.queued_keys():

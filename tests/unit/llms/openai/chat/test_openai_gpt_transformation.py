@@ -2030,15 +2030,14 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
             {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
             id="vertex_ai_tuned_model_endpoint",
         ),
-        pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
         pytest.param(
-            "https://aiplatform.googleapis.com.gateway.example.test/v1/projects/p/locations/global/endpoints/openapi",
-            _DOWNLOADED_PDF_PART,
-            id="google_lookalike_host",
+            "https://gateway.example.test/v1beta/openai",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="gateway_in_front_of_gemini",
         ),
     ],
 )
-def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_googles_openai_compatible_endpoints(
+def test_completion_sends_a_gemini_tool_result_pdf_as_an_image_url_on_google_and_gateway_hosts(
     respx_mock: respx.MockRouter, model: str, api_base: str, sent_pdf_part: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
@@ -2055,6 +2054,97 @@ def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_googles_open
     sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
     assert sent_turn["role"] == "user"
     assert sent_turn["content"][-1] == sent_pdf_part
+
+
+@pytest.mark.asyncio
+async def test_messages_tool_result_pdf_reaches_gemini_behind_a_gateway_as_an_image_url(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    gateway_base: Final = "https://gateway.example.test/v1beta/openai"
+    route: Final = respx_mock.post(f"{gateway_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    await litellm.anthropic_messages(
+        model="openai/gemini-3.8-flash",
+        api_base=gateway_base,
+        api_key="fake-key",
+        max_tokens=64,
+        messages=[
+            {"role": "user", "content": "Read a.pdf"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "a.pdf"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": "PDF file read"},
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": base64.b64encode(_PDF_BYTES).decode("utf-8"),
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+        ],
+        tools=[{"name": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["role"] == "user"
+    assert sent_turn["content"][-1] == {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        pytest.param("openai/gpt-4.1-mini", "https://gateway.example.test/v1", id="openai_model_behind_a_gateway"),
+        pytest.param("custom_openai/my-model", "https://gateway.example.test/v1", id="custom_model_behind_a_gateway"),
+    ],
+)
+def test_completion_keeps_a_tool_result_pdf_as_a_file_for_other_models_behind_a_gateway(
+    respx_mock: respx.MockRouter, model: str, api_base: str
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][-1]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
+def test_completion_keeps_a_user_turn_pdf_as_a_file_for_gemini_behind_a_gateway(respx_mock: respx.MockRouter) -> None:
+    gateway_base: Final = "https://gateway.example.test/v1beta/openai"
+    route: Final = respx_mock.post(f"{gateway_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gateway_base,
+        api_key="fake-key",
+        messages=[{"role": "user", "content": [_SUMMARIZE, _DOWNLOADED_PDF_PART]}],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"][-1] == _DOWNLOADED_PDF_PART
 
 
 def test_hosted_vllm_keeps_sending_videos_as_video_url_on_a_vertex_ai_host(respx_mock: respx.MockRouter) -> None:
@@ -3570,3 +3660,43 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 @pytest.mark.parametrize("model", ["openai/claude", "custom_openai/claude"])
 def test_custom_openai_endpoint_gets_the_thinking_order_outside_the_blocks(model: str) -> None:
     assert assistant_turn_sent_upstream(model) == FORWARDED_TURN
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_part_type"),
+    [
+        pytest.param("gemini-3.8-flash", "image_url", id="gemini_in_the_cost_map"),
+        pytest.param("google/gemini-unlisted-preview", "image_url", id="gemini_name_missing_from_the_cost_map"),
+        pytest.param("gpt-4.1-mini", "file", id="openai_model_in_the_cost_map"),
+        pytest.param("my-team-alias", "file", id="alias_missing_from_the_cost_map"),
+        pytest.param("team-pdf-reader", "image_url", id="alias_without_the_name_listed_as_gemini"),
+        pytest.param("vertex_ai/gemini-3-pro-preview", "image_url", id="gemini_name_listed_under_vertex_ai"),
+    ],
+)
+def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_model_name(
+    model: str, expected_part_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "team-pdf-reader", {"litellm_provider": "gemini"})
+    sent: Final = OpenAIGPTConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Read a.pdf"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "file", "file": {"file_data": _PDF_DATA_URL}}],
+            },
+        ],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "https://gateway.example.test/v1"},
+        headers={},
+    )
+
+    assert sent["messages"][-1]["content"][-1]["type"] == expected_part_type
