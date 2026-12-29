@@ -4475,6 +4475,34 @@ async def test_a_name_both_readings_find_from_one_start_is_listed_once():
 
 
 @pytest.mark.asyncio
+async def test_a_detection_under_the_score_threshold_never_unmasks_the_end_of_one_over_it():
+    address: Final = re.compile(r"(?<=\n)[\d.]+\b")
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.LOCATION,
+            re.compile(r"Springfield\\n[\d.]+"),
+            address,
+            score=lambda match: 0.4 if match.re is address else 0.85,
+            other_types={address.pattern: PiiEntityType.IP_ADDRESS},
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.LOCATION: PiiAction.MASK, PiiEntityType.IP_ADDRESS: PiiAction.MASK},
+            presidio_score_thresholds={"ALL": 0.7},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="City: Springfield\\n10.0.0.1 ok", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "City: <LOCATION> ok"
+
+
+@pytest.mark.asyncio
 async def test_a_value_after_an_escaped_backslash_keeps_its_first_letter_masked():
     async with _guardrail_over_regex_presidio(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN, PiiAction.MASK) as guardrail:
         masked: Final = await guardrail.check_pii(

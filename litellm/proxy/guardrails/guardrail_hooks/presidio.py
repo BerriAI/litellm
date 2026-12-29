@@ -1226,15 +1226,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         language model reads line starts in code, such as ``O6:`` or
         ``print("Header\\nReturns:")``, as dates or names once the escape is a
         real line break.
+        Both readings are filtered by the score thresholds and deny list first,
+        so a detection they would drop never shortens or replaces one they keep.
         A first-reading detection that starts inside such a run starts after it
         instead, unless a backslash comes right before the run, and one that
         runs across such runs ends before them when added detections cover the
-        rest. Of the detections of
-        one type that end at the same place a narrower one is kept only when it
-        scores higher than every wider one, so a score threshold applied later
-        never loses the value. A lowercase letter after the escape reads as the
-        rest of a word, as in ``\\rho`` or ``C:\\Users\\nancy``, so nothing is
-        added for it.
+        rest. Of the detections of one type that start or end at the same place
+        a narrower one is kept only when it scores higher than every wider one.
+        A lowercase letter after the escape reads as the rest of a word, as in
+        ``\\rho`` or ``C:\\Users\\nancy``, so nothing is added for it.
         """
         # Chunk oversized texts before the try block so that a failing chunk
         # keeps the same sanitized error message a single call would produce.
@@ -1263,11 +1263,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         runs: Final = _escape_runs_before_a_value(text)
         if not runs:
             return await self._analyze_text_once(text, presidio_config, request_data)
-        found: Final = await self._analyze_text_once(text, presidio_config, request_data)
+        found: Final = self._kept_by_score(await self._analyze_text_once(text, presidio_config, request_data))
         found_in_decoded: Final = await self._analyze_decoded(
             _neighborhoods_decoded(text, runs), presidio_config, request_data
         )
-        return list(_merged_readings(found, found_in_decoded, runs, _runs_after_no_backslash(text, runs)))
+        return list(
+            _merged_readings(found, self._kept_by_score(found_in_decoded), runs, _runs_after_no_backslash(text, runs))
+        )
+
+    def _kept_by_score(self, found: Sequence[PresidioAnalyzeResponseItem]) -> tuple[PresidioAnalyzeResponseItem, ...]:
+        kept: Final = self.filter_analyze_results_by_score(analyze_results=list(found))
+        return tuple(cast("list[PresidioAnalyzeResponseItem]", kept))  # cast-ok: list input yields list
 
     async def _analyze_decoded(
         self,
