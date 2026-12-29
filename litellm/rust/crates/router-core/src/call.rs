@@ -728,7 +728,12 @@ impl<H: RouterHost> Call<'_, H> {
             };
             level.target.failover_excluded = excluded;
             match self
-                .run_fallbacks(&mut level, vec![failover], over_this_deployment)
+                .run_fallbacks(
+                    &mut level,
+                    vec![failover],
+                    over_this_deployment,
+                    over_this_deployment,
+                )
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -770,7 +775,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .cloned()
                 .collect();
             if !tiers.is_empty() {
-                match self.run_fallbacks(&mut level, tiers, true).await {
+                match self.run_fallbacks(&mut level, tiers, true, true).await {
                     Ok(response) => return Ok(response),
                     Err(Some(raised)) => re_picked_group = Some(Some(raised)),
                     // The re-pick already tried every tier left.
@@ -796,7 +801,10 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_hop_error = match self.run_fallbacks(&mut level, targets, false).await {
+        let last_hop_error = match self
+            .run_fallbacks(&mut level, targets, false, over_this_deployment)
+            .await
+        {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
                 return Err(raised);
@@ -915,13 +923,16 @@ impl<H: RouterHost> Call<'_, H> {
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
     /// target tried counts one more, except in a chain that re-picks the group of a request over
-    /// one deployment's itpm (`uncounted`), which neither checks nor adds to the depth. When the chain served nothing, the error its last hop
+    /// one deployment's itpm (`uncounted`), which neither checks nor adds to the depth. A walk of
+    /// such a request's order tiers (`keeps_hook_pick`) resolves the group its pre-routing hook
+    /// picked without asking the hook again. When the chain served nothing, the error its last hop
     /// raised (`error_from_fallbacks`), or `None` when no hop ran.
     fn run_fallbacks<'a>(
         &'a self,
         level: &'a mut Level<'_>,
         targets: Vec<Next>,
         uncounted: bool,
+        keeps_hook_pick: bool,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -1079,15 +1090,15 @@ impl<H: RouterHost> Call<'_, H> {
                     Next::Failover(_, _, tier) => *tier,
                     _ => None,
                 };
-                let hook_pick =
-                    target
-                        .routed
-                        .clone()
-                        .filter(|_| uncounted)
-                        .map(|routed| HookPick {
-                            group: routed,
-                            served_as: target.served_as.clone(),
-                        });
+                let walks_a_tier = matches!(next, Next::Order(..) | Next::OrderPeers(..));
+                let hook_pick = target
+                    .routed
+                    .clone()
+                    .filter(|_| uncounted || (keeps_hook_pick && walks_a_tier))
+                    .map(|routed| HookPick {
+                        group: routed,
+                        served_as: target.served_as.clone(),
+                    });
                 let next = Target {
                     group: group.clone(),
                     order,

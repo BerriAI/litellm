@@ -2639,6 +2639,11 @@ fn a_router_over_a_tier_of_two_then_one() -> RouterConfig {
     true,
     3
 )]
+#[case::walked_to_the_next_tier_fallbacks_on(
+    vec![over_the_picked_deployments_itpm(), over_the_picked_deployments_itpm()],
+    false,
+    3
+)]
 #[tokio::test]
 async fn a_pre_routed_request_over_one_deployments_itpm_asks_the_hook_once(
     #[case] failures: Vec<AttemptError>,

@@ -3626,6 +3626,36 @@ async def _logged_since(logged: _LoggedModelGroups, start: int) -> list[object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+async def test_a_tag_routed_image_too_big_for_its_tier_is_served_by_the_next_tier(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    marker: Final = _weighted_deployment("smart", "marker", weight=1)
+    router: Final = Router(
+        model_list=[
+            {**marker, "litellm_params": {**marker["litellm_params"], "tags": ["route"]}},  # pyright: ignore[reportGeneralTypeIssues]  # the dict built above
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    router.auto_routers = {"smart": [TaggedPreRoutingStrategy(tags=("route",), strategy=_RoutesEverythingTo("tiers"))]}
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model="smart", messages=messages, metadata={"tags": ["route"]}, **request_settings
+        )
+
+    assert answer.choices[0].message.content == "second-tier"
+
+
+@pytest.mark.asyncio
 async def test_a_session_bound_subagent_re_picked_in_its_tier_is_logged_under_its_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
