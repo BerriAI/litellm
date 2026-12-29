@@ -41,6 +41,7 @@ pub enum ExceptionFamily {
     VertexAi,
     Cohere,
     Anthropic,
+    Bedrock,
     Other,
 }
 
@@ -130,6 +131,7 @@ impl ExceptionFamily {
             "vertex_ai" | "vertex_ai_beta" | "gemini" => Self::VertexAi,
             "cohere" | "cohere_chat" => Self::Cohere,
             "anthropic" | "anthropic_text" => Self::Anthropic,
+            "bedrock" | "bedrock_mantle" => Self::Bedrock,
             _ => Self::Other,
         }
     }
@@ -157,7 +159,9 @@ mod tests {
     #[case::cohere_chat("cohere_chat", ExceptionFamily::Cohere)]
     #[case::anthropic("anthropic", ExceptionFamily::Anthropic)]
     #[case::anthropic_text("anthropic_text", ExceptionFamily::Anthropic)]
-    #[case::unported_mapper("bedrock", ExceptionFamily::Other)]
+    #[case::bedrock("bedrock", ExceptionFamily::Bedrock)]
+    #[case::bedrock_mantle("bedrock_mantle", ExceptionFamily::Bedrock)]
+    #[case::unported_mapper("sagemaker", ExceptionFamily::Other)]
     #[case::unknown("reducto", ExceptionFamily::Other)]
     #[case::empty("", ExceptionFamily::Other)]
     fn provider_selects_the_family(#[case] provider: &str, #[case] family: ExceptionFamily) {

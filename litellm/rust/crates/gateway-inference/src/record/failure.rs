@@ -286,6 +286,26 @@ fn provider_failure(
     }
 }
 
+/// The kind router-core picks `context_window_fallbacks` or `content_policy_fallbacks` by, when
+/// `exception_type` maps the answer of `provider` to one of their classes. Any other answer keeps
+/// the kind its status gives.
+pub(crate) fn fallback_kind(provider: &str, status: u16, body: &str) -> Option<FailureKind> {
+    let context = ExceptionContext {
+        custom_llm_provider: provider.to_owned(),
+        ..ExceptionContext::default()
+    };
+    let original = OriginalException::Http {
+        status,
+        body: body.to_owned(),
+        headers: Vec::new(),
+    };
+    match exception_type(&context, None, &original).error {
+        PublicError::ContextWindowExceeded => Some(FailureKind::ContextWindowExceeded),
+        PublicError::ContentPolicyViolation => Some(FailureKind::ContentPolicyViolation),
+        _ => None,
+    }
+}
+
 /// The litellm class a provider failure maps to.
 fn exception_class(error: PublicError) -> ExceptionClass {
     match error {
@@ -848,6 +868,32 @@ mod tests {
                     .is_some_and(|traceback| !traceback.is_empty()),
             ),
             (Some("APIConnectionError"), Some("anthropic"), true)
+        );
+    }
+
+    #[rstest]
+    #[case::invalid_request("max_tokens: must be positive", None)]
+    #[case::prompt_too_long(
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        Some(FailureKind::ContextWindowExceeded)
+    )]
+    fn a_prompt_too_long_for_claude_picks_the_context_window_fallbacks_on_every_provider(
+        #[values("anthropic", "azure_ai", "vertex_ai", "bedrock", "bedrock_mantle")] provider: &str,
+        #[case] message: &str,
+        #[case] expected: Option<FailureKind>,
+    ) {
+        let body = format!(
+            r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{message}"}}}}"#
+        );
+        assert_eq!(fallback_kind(provider, 400, &body), expected);
+    }
+
+    #[rstest]
+    fn bedrock_s_own_words_for_a_long_prompt_pick_the_context_window_fallbacks() {
+        let body = r#"{"message":"Input is too long for requested model."}"#;
+        assert_eq!(
+            fallback_kind("bedrock", 400, body),
+            Some(FailureKind::ContextWindowExceeded)
         );
     }
 

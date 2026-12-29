@@ -44,6 +44,7 @@
 use litellm_redaction::SecretRedactor;
 
 mod anthropic;
+mod bedrock;
 mod cohere;
 mod openai;
 mod original;
@@ -160,6 +161,7 @@ fn family_rules(family: ExceptionFamily) -> &'static [Rule] {
         ExceptionFamily::VertexAi => vertex_ai::RULES,
         ExceptionFamily::Cohere => cohere::RULES,
         ExceptionFamily::Anthropic => anthropic::RULES,
+        ExceptionFamily::Bedrock => bedrock::RULES,
         ExceptionFamily::Other => &[],
     }
 }

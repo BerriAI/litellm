@@ -69,9 +69,13 @@ pub(super) fn is_context_window_exceeded(error_str: &str) -> bool {
             "`inputs` tokens + `max_new_tokens` must be",
             "exceeds the available context size",
             "exceeds the maximum number of tokens allowed",
+            "requested token count exceeds the model's maximum context length",
+            "\"code\": \"context_length_exceeded\"",
+            "prompt is too long",
         ],
     ) || (lower.contains("current length is") && lower.contains("while limit is"))
         || (lower.contains("maximum input length is") && lower.contains("tokens"))
+        || (lower.contains("input too long:") && lower.contains("input tokens, limit is"))
 }
 
 /// The integer `error.code` of a JSON error body, read the way Python's `int()` would.
@@ -146,6 +150,14 @@ mod tests {
     #[case::maximum_tokens("exceeds the maximum number of tokens allowed", true)]
     #[case::current_and_limit("current length is 9 while limit is 8", true)]
     #[case::current_without_limit("current length is 9", false)]
+    #[case::requested_token_count(
+        "The requested token count exceeds the model's maximum context length of 8",
+        true
+    )]
+    #[case::openai_code(r#"{"error": {"code": "context_length_exceeded"}}"#, true)]
+    #[case::prompt_is_too_long("Prompt is too long: 9 tokens > 8 maximum", true)]
+    #[case::input_too_long("input too long: 9 input tokens, limit is 8", true)]
+    #[case::input_too_long_without_limit("input too long: 9", false)]
     #[case::maximum_input_tokens("maximum input length is 8 tokens", true)]
     #[case::maximum_input_without_tokens("maximum input length is 8", false)]
     #[case::string_above_max_length_wins("string_above_max_length exceed context limit", false)]

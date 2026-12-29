@@ -262,6 +262,17 @@ pub(crate) fn route_failure(
     }
 }
 
+/// `failure` under the kind its fallbacks are picked by, for the answer of `provider`.
+fn with_fallback_kind(failure: AttemptError, provider: &str) -> AttemptError {
+    let kind = failure
+        .status
+        .zip(failure.detail.as_deref())
+        .filter(|_| failure.names_provider)
+        .and_then(|(status, body)| record::fallback_kind(provider, status, body))
+        .unwrap_or(failure.kind);
+    AttemptError { kind, ..failure }
+}
+
 /// A route's failed `attempt` as router-core reads it to decide retries and cooldowns. The
 /// failure carries its deployment's own `num_retries`, as Python's exception does, which is the
 /// retry budget when the request names none.
@@ -274,13 +285,13 @@ pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error>
         _ => None,
     };
     match facts {
-        Some(mut facts) => {
-            facts.num_retries = attempt.deployment.num_retries();
-            AttemptFailure::Failed {
-                facts,
-                raised: error,
-            }
-        }
+        Some(facts) => AttemptFailure::Failed {
+            facts: AttemptError {
+                num_retries: attempt.deployment.num_retries(),
+                ..with_fallback_kind(facts, attempt.deployment.provider())
+            },
+            raised: error,
+        },
         None => AttemptFailure::Refused(error),
     }
 }
@@ -456,7 +467,9 @@ where
                 failed
             }
         };
-        let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
+        let provider = routed.output.response.1.deployment.provider();
+        let failure = with_fallback_kind(failure(&failed.cause), provider);
+        let take_over = router.take_over_stream(request, &routed.origin, &failure);
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
             *chunks = ObservedStream::new(failed.into_replay(), read);
             return Ok(routed);
