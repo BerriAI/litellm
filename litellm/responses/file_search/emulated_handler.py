@@ -607,6 +607,7 @@ async def aresponses_with_emulated_file_search(
 
     # 6. Follow-up call — provider writes the final answer given search results.
     # Also an internal sub-call; billing is suppressed so the outer call fires once.
+    answer_call_kwargs: Final = {key: value for key, value in call_kwargs.items() if key != "tool_choice"}
     is_internal_call.set(True)
     try:
         final_response: Final[ResponsesAPIResponse] = cast(
@@ -615,7 +616,7 @@ async def aresponses_with_emulated_file_search(
                 input=follow_up_input,
                 model=model,
                 tools=None,  # no tools needed for the answer step
-                **call_kwargs,
+                **answer_call_kwargs,
             ),
         )
     finally:

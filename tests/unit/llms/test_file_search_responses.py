@@ -12,12 +12,15 @@ Coverage:
 """
 
 import base64
+import json
 import logging
 from importlib import import_module
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
@@ -1126,3 +1129,70 @@ class TestEmulatedFileSearchHandler:
         assert set(searched_ids) == {"vs_two"}, (
             "A request-listed id the model picks should narrow the search to that store only"
         )
+
+
+
+def _responses_api_reply(output: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1767225600,
+        "status": "completed",
+        "model": "kimi-k2p6",
+        "output": output,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    ["required", {"type": "function", "name": "litellm_file_search"}],
+    ids=["required", "named_function"],
+)
+async def test_the_answer_call_after_an_emulated_search_sends_no_forced_tool_choice(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tool_choice: object
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    search_call = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "litellm_file_search",
+        "arguments": json.dumps({"queries": ["what is X?"], "vector_store_id": "vs_001"}),
+        "status": "completed",
+    }
+    answer = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "X is 42.", "annotations": []}],
+    }
+    upstream = respx_mock.post(url__regex=r"https://api\.fireworks\.ai/.*/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_responses_api_reply([search_call])),
+            httpx.Response(200, json=_responses_api_reply([answer])),
+        ]
+    )
+    search_result = MagicMock()
+    search_result.file_id = "file-xyz"
+    search_result.filename = "answers.pdf"
+    search_result.score = 0.9
+    search_result.content = [{"type": "text", "text": "X is 42"}]
+    search_response = MagicMock()
+    search_response.data = [search_result]
+    monkeypatch.setattr(import_module("litellm.vector_stores.main"), "asearch", AsyncMock(return_value=search_response))
+
+    await litellm.aresponses(
+        input="What is X?",
+        model="fireworks_ai/accounts/fireworks/models/kimi-k2p6",
+        api_key="<API_KEY>",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_001"]}],
+        tool_choice=tool_choice,
+    )
+
+    sent = [json.loads(call.request.content) for call in upstream.calls]
+    assert [("tools" in body, "tool_choice" in body) for body in sent] == [(True, True), (False, False)]
