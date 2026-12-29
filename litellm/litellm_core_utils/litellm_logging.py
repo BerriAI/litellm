@@ -250,6 +250,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
 )
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+from litellm.llms.anthropic.messages.native.utils import is_refused_stream
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
@@ -4257,11 +4258,11 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
-    def _redacted_stream_log(self) -> "Logging":
-        """A content policy fallback can take over a stream while its log is still being delivered, and it writes
-        its own request into the shared call details, so a redacted stream log is delivered from its own copy."""
-        redacts_stream: Final = self.stream is True and should_redact_message_logging(self.model_call_details)
-        return self.attempt_scoped_copy() if redacts_stream else self
+    def _log_apart_from_a_fallback(self) -> "Logging":
+        """A content policy fallback can take over a refused /v1/messages stream while its log is still being
+        delivered, and it writes its own request into the shared call details, so a redacted log of that stream is
+        delivered from its own copy."""
+        return self.attempt_scoped_copy() if should_redact_message_logging(self.model_call_details) else self
 
     def _share_log_changes(self, before: Mapping[str, object], log: "Logging") -> Mapping[str, object]:
         """The sync and failure callbacks still read the shared call details after this log. A value the fallback
@@ -6198,6 +6199,10 @@ class Logging(LiteLLMLoggingBaseClass):
         ):  # prevent double logging (non-streaming)
             return
 
+        refused_stream: Final = (
+            self.stream is True and self.call_type == CallTypes.anthropic_messages.value and is_refused_stream(result)
+        )
+
         ## CALCULATE COST FOR BATCH JOBS
         if self.call_type == CallTypes.aretrieve_batch.value and isinstance(result, LiteLLMBatch):
             if self._is_batch_poll_without_logging(result):
@@ -6393,8 +6398,8 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         self._snapshot_held_sync_success()
-        delivery: Final = self._redacted_stream_log()
-        details_before_redaction: Final = MappingProxyType({**delivery.model_call_details})
+        delivery: Final = self._log_apart_from_a_fallback() if refused_stream else self
+        details_before_redaction: Final = MappingProxyType({} if delivery is self else {**delivery.model_call_details})
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=delivery.model_call_details,

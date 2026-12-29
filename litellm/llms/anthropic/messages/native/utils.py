@@ -38,8 +38,8 @@ from litellm.types.llms.anthropic import (
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
-from litellm.types.llms.openai import ChatCompletionSystemMessage
-from litellm.types.utils import LlmProviders, LlmProvidersSet
+from litellm.types.llms.openai import ChatCompletionSystemMessage, ResponseCompletedEvent
+from litellm.types.utils import LlmProviders, LlmProvidersSet, ModelResponse
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -243,6 +243,16 @@ def responses_output_refusal_text(output: Iterable[object]) -> str | None:
     return next(
         (text for item in output if (text := _responses_message_refusal_text(item)) is not None),
         None,
+    )
+
+
+def is_refused_stream(result: object) -> bool:
+    """Whether what a completed ``/v1/messages`` stream hands to logging, an assembled chat response or the Responses
+    event it was bridged from, ended in a refusal."""
+    if isinstance(result, ModelResponse):
+        return any(choice.finish_reason == "content_filter" for choice in result.choices)
+    return isinstance(result, ResponseCompletedEvent) and (
+        responses_output_refusal_text(result.response.output) is not None
     )
 
 

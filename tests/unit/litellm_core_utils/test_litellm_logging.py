@@ -21813,11 +21813,41 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
 
 
+_REFUSED_CHAT_RESPONSE: Final = ModelResponse(
+    model="claude-haiku-5-5",
+    choices=[{"index": 0, "finish_reason": "content_filter", "message": {"role": "assistant", "content": ""}}],
+    usage=Usage(prompt_tokens=1, total_tokens=1),
+)
+_REFUSED_RESPONSES_EVENT: Final = ResponseCompletedEvent(
+    type="response.completed",
+    response=ResponsesAPIResponse(
+        id="resp_refused",
+        created_at=0,
+        model="gpt-5.4-mini",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_refused",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "declined"}],
+            }
+        ],
+        usage=ResponseAPIUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+    ),
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_starts_in", ("async_logging_hook", "async_log_success_event"))
 @pytest.mark.parametrize("setting", ("global", "request", "off"))
-async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_logging_object(
-    monkeypatch: pytest.MonkeyPatch, setting: str, fallback_starts_in: str
+@pytest.mark.parametrize("refusal", (_REFUSED_CHAT_RESPONSE, _REFUSED_RESPONSES_EVENT), ids=("chat", "responses"))
+async def test_a_refused_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_logging_object(
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    fallback_starts_in: str,
+    refusal: ModelResponse | ResponseCompletedEvent,
 ) -> None:
     prompt: Final = [{"role": "user", "content": "made-up prompt"}]
     delivered: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
@@ -21879,7 +21909,7 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
     logging_obj.model_call_details["dropped_by_hook"] = True
 
     await logging_obj.async_success_handler(
-        result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=1, total_tokens=1)),
+        result=refusal.model_copy(deep=True),
         start_time=datetime.datetime.now(),
         end_time=datetime.datetime.now(),
     )
@@ -21897,3 +21927,57 @@ async def test_a_stream_log_keeps_its_redaction_when_a_fallback_reuses_the_loggi
     assert "cleared_by_hook" in shared
     assert shared["standard_logging_object"]["end_user"] == "named-by-hook"
     assert ("made-up prompt" in json.dumps(shared["standard_logging_object"], default=str)) is (setting == "off")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "chunks"), (("acompletion", 5), ("anthropic_messages", 0)))
+@pytest.mark.parametrize("redacted", (True, False))
+async def test_a_stream_log_without_a_refusal_shares_live_state_with_its_callbacks(
+    monkeypatch: pytest.MonkeyPatch, redacted: bool, call_type: str, chunks: int
+) -> None:
+    seen: Final[queue.SimpleQueue[object]] = queue.SimpleQueue()
+
+    class KeepsState(CustomLogger):
+        async def async_log_stream_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            counted: Final = kwargs.get("chunks_counted", 0)
+            assert isinstance(counted, int)
+            kwargs["chunks_counted"] = counted + 1
+            await asyncio.sleep(0.01)
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logging_obj.model_call_details["written_by_stream_hook"] = "late"
+            seen.put((kwargs.get("chunks_counted", 0), kwargs.get("written_by_stream_hook")))
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted)
+    logging_obj: Final = LitellmLogging(
+        model="claude-haiku-5-5",
+        messages=[{"role": "user", "content": "made-up prompt"}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime.datetime.now(),
+        litellm_call_id="answered",
+        function_id="answered",
+        dynamic_async_success_callbacks=[KeepsState()],
+    )
+    now: Final = datetime.datetime.now()
+    logging_obj.update_environment_variables(model="claude-haiku-5-5", user="", optional_params={}, litellm_params={})
+
+    await asyncio.gather(
+        *(
+            logging_obj.async_success_handler(result=ModelResponseStream(), start_time=now, end_time=now)
+            for _ in range(chunks)
+        )
+    )
+    await logging_obj.async_success_handler(
+        result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=1, total_tokens=1)),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert seen.get_nowait() == (chunks, "late")
