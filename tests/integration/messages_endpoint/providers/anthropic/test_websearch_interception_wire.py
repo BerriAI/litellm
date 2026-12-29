@@ -66,7 +66,17 @@ def test_streamed_web_search_turn_capped_by_max_agentic_loops_ends_turn_with_sni
         assert request.headers["authorization"] == "Bearer synthetic-bedrock-token"
         assert "stream" not in body, body
         if "tools" not in body:
-            assert body["messages"][3:] == [
+            assert body["messages"][2:] == [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_0",
+                            "content": "Title: Synthetic result\nURL: https://example.test/result\nSnippet: the snippet text",
+                        }
+                    ],
+                },
                 {
                     "role": "assistant",
                     "content": [
