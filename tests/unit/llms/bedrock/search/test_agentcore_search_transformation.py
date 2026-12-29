@@ -697,3 +697,144 @@ def test_transform_search_response_keeps_a_result_whose_sse_json_holds_unicode_l
     response: Final = _transform_text(f"event: message\ndata: {json.dumps(body, ensure_ascii=False)}\n\n")
 
     assert _as_tuples(response) == [("Result", "https://example.com/1", snippet, None, None)]
+
+
+def test_transform_search_request_omits_filters_and_user_location_when_unset() -> None:
+    data: Final = AgentCoreSearchConfig().transform_search_request(query="q", optional_params={})
+
+    assert data["params"]["arguments"] == {"query": "q", "maxResults": 10}
+
+
+def test_transform_search_request_forwards_native_filters() -> None:
+    native_filters: Final = {
+        "domainFilter": {"include": ["aws.amazon.com"], "exclude": ["example.com"]},
+        "publishedDateFilter": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
+    }
+
+    data: Final = AgentCoreSearchConfig().transform_search_request(
+        query="q",
+        optional_params={"filters": native_filters},
+    )
+
+    assert data["params"]["arguments"]["filters"] == native_filters
+
+
+def test_transform_search_request_maps_search_domain_filter_include_and_exclude() -> None:
+    data: Final = AgentCoreSearchConfig().transform_search_request(
+        query="q",
+        optional_params={
+            "search_domain_filter": ["thehackernews.com", " -spam.example ", "", "-", "stepsecurity.io"],
+        },
+    )
+
+    assert data["params"]["arguments"]["filters"] == {
+        "domainFilter": {
+            "include": ["thehackernews.com", "stepsecurity.io"],
+            "exclude": ["spam.example"],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "raw_domain_filter",
+    [
+        [],
+        ["", "   ", "-", "-   "],
+        "thehackernews.com",
+    ],
+)
+def test_transform_search_request_ignores_empty_or_invalid_search_domain_filter(raw_domain_filter: object) -> None:
+    data: Final = AgentCoreSearchConfig().transform_search_request(
+        query="q",
+        optional_params={"search_domain_filter": raw_domain_filter},
+    )
+
+    assert "filters" not in data["params"]["arguments"]
+
+
+def test_transform_search_request_merges_filters_without_mutating_caller_dict() -> None:
+    caller_domain_filter: Final = {"include": ["docs.aws.amazon.com"]}
+    caller_filters: Final = {
+        "domainFilter": caller_domain_filter,
+        "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+    }
+
+    data: Final = AgentCoreSearchConfig().transform_search_request(
+        query="q",
+        optional_params={
+            "search_domain_filter": ["ignored.example", "-blocked.example"],
+            "filters": caller_filters,
+        },
+    )
+
+    assert data["params"]["arguments"]["filters"] == {
+        "domainFilter": {
+            "include": ["docs.aws.amazon.com"],
+            "exclude": ["blocked.example"],
+        },
+        "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+    }
+    assert caller_domain_filter == {"include": ["docs.aws.amazon.com"]}
+    assert caller_filters == {
+        "domainFilter": {"include": ["docs.aws.amazon.com"]},
+        "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+    }
+
+
+def test_transform_search_request_maps_country_and_prefers_user_location() -> None:
+    config: Final = AgentCoreSearchConfig()
+
+    from_country: Final = config.transform_search_request(query="q", optional_params={"country": " de "})
+    assert from_country["params"]["arguments"]["userLocation"] == {"country": "DE"}
+
+    explicit_location: Final = config.transform_search_request(
+        query="q",
+        optional_params={"country": "de", "userLocation": {"country": "FR"}},
+    )
+    assert explicit_location["params"]["arguments"]["userLocation"] == {"country": "FR"}
+
+
+def test_agentcore_domain_filter_metadata() -> None:
+    config: Final = AgentCoreSearchConfig()
+
+    assert config.domain_filter_params() == frozenset(("search_domain_filter", "filters"))
+    assert config.max_search_domain_filter_entries() == 100
+
+
+@pytest.mark.asyncio
+async def test_asearch_forwards_domain_and_date_filters_to_agentcore(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTCORE_GATEWAY_URL", GATEWAY_URL)
+    mock_response: Final = _make_mock_response(_mcp_response_body())
+
+    with (
+        patch(
+            "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+            new_callable=AsyncMock,
+            return_value=mock_response,
+        ),
+        patch.object(
+            AgentCoreSearchConfig,
+            "_sign_request",
+            return_value=(
+                {"Authorization": "AWS4-HMAC-SHA256 test", "Content-Type": "application/json"},
+                b"{}",
+            ),
+        ) as mock_sign,
+    ):
+        await litellm.asearch(
+            query="npm latest news of supply chain",
+            search_provider="agentcore",
+            max_results=3,
+            search_domain_filter=["thehackernews.com", "stepsecurity.io"],
+            filters={"publishedDateFilter": {"from": "2026-01-01T00:00:00Z"}},
+        )
+
+    request_data: Final = mock_sign.call_args.kwargs["request_data"]
+    assert request_data["params"]["arguments"] == {
+        "query": "npm latest news of supply chain",
+        "maxResults": 3,
+        "filters": {
+            "publishedDateFilter": {"from": "2026-01-01T00:00:00Z"},
+            "domainFilter": {"include": ["thehackernews.com", "stepsecurity.io"]},
+        },
+    }

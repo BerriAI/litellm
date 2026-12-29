@@ -34,10 +34,11 @@ Usage:
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -57,6 +58,9 @@ AGENTCORE_MAX_QUERY_LENGTH: Final = 200
 # The provider contract documents a default of 10 results, send it explicitly
 # so the gateway can't silently apply a different default.
 AGENTCORE_DEFAULT_MAX_RESULTS: Final = 10
+
+# AgentCore web-search connector 1.2.0+ accepts up to 100 entries per domain filter list
+AGENTCORE_MAX_DOMAIN_FILTER_ENTRIES: Final = 100
 
 # Default MCP tool name for a gateway web-search connector target:
 # "<target-name>___<tool-name>". Override with AGENTCORE_SEARCH_TOOL_NAME
@@ -85,6 +89,53 @@ _SSE_EVENT_SEPARATOR: Final = re.compile(r"\r?\n[ \t]*\r?\n")
 _SSE_LINE_PREFIXES: Final = ("event:", "data:", ":", "id:", "retry:")
 
 _JSON_VALUE: Final = TypeAdapter(object)
+_JSON_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_DOMAIN_LIST: Final = TypeAdapter(list[str])
+_EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _as_mapping(raw: object) -> Mapping[str, object]:
+    try:
+        return _JSON_MAPPING.validate_python(raw)
+    except ValidationError:
+        return _EMPTY_MAPPING
+
+
+def _split_search_domain_filter(raw: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    try:
+        entries: Final = _DOMAIN_LIST.validate_python(raw)
+    except ValidationError:
+        return (), ()
+    stripped: Final = tuple(entry.strip() for entry in entries)
+    included: Final = tuple(entry for entry in stripped if entry and not entry.startswith("-"))
+    excluded: Final = tuple(entry[1:].strip() for entry in stripped if entry.startswith("-") and entry[1:].strip())
+    return included, excluded
+
+
+def _build_filters(optional_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    raw_filters: Final = _as_mapping(optional_params.get("filters"))
+    raw_domain_filter: Final = _as_mapping(raw_filters.get("domainFilter"))
+    included, excluded = _split_search_domain_filter(optional_params.get("search_domain_filter"))
+    merged_domain_filter: Final[Mapping[str, object]] = {
+        **raw_domain_filter,
+        **({"include": list(included)} if included and raw_domain_filter.get("include") is None else {}),
+        **({"exclude": list(excluded)} if excluded and raw_domain_filter.get("exclude") is None else {}),
+    }
+    merged_filters: Final[Mapping[str, object]] = {
+        **raw_filters,
+        **({"domainFilter": merged_domain_filter} if merged_domain_filter else {}),
+    }
+    return merged_filters or None
+
+
+def _build_user_location(optional_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    raw_location: Final = _as_mapping(optional_params.get("userLocation"))
+    if raw_location:
+        return dict(raw_location)
+    country: Final = optional_params.get("country")
+    if isinstance(country, str) and country.strip():
+        return {"country": country.strip().upper()}
+    return None
 
 
 def _gateway_host_match(api_base: str) -> re.Match[str] | None:
@@ -170,6 +221,12 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
     def ui_friendly_name() -> str:
         return "Web Search on Amazon Bedrock"
 
+    def domain_filter_params(self) -> frozenset[str]:
+        return frozenset(("search_domain_filter", "filters"))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        return AGENTCORE_MAX_DOMAIN_FILTER_ENTRIES
+
     def validate_environment(
         self,
         headers: dict[str, object],  # mutable-ok: BaseSearchConfig hands providers the mutable request header dict
@@ -212,7 +269,7 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
     def transform_search_request(
         self,
         query: str | list[str],  # mutable-ok: BaseSearchConfig accepts a list of queries
-        optional_params: dict,  # mutable-ok: BaseSearchConfig passes optional params as a dict
+        optional_params: dict[str, object],  # mutable-ok: BaseSearchConfig passes optional params as a dict
         **kwargs: object,  # kwargs-ok: BaseSearchConfig.transform_search_request forwards provider-specific extras
     ) -> dict[str, object]:  # mutable-ok: the JSON-RPC body is serialized as a JSON object
         """
@@ -224,13 +281,25 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
             optional_params: Optional parameters for the request
                 - max_results: Maximum number of results (1-25), default 10
                 - tool_name: Override the MCP tool name of the gateway target
+                - search_domain_filter: Unified list of domains (plain entries ->
+                  filters.domainFilter.include, "-"-prefixed entries ->
+                  filters.domainFilter.exclude)
+                - filters: Native AgentCore filters object (connector 1.2.0+),
+                  e.g. domainFilter and publishedDateFilter; explicit
+                  domainFilter.include/exclude take precedence over
+                  search_domain_filter
+                - country: Unified ISO 3166-1 alpha-2 country code ->
+                  userLocation.country (connector 1.3.1+)
+                - userLocation: Native AgentCore userLocation object (connector
+                  1.3.1+); takes precedence over country
 
         Returns:
             Dict with the JSON-RPC 2.0 request body
         """
         joined_query: Final = " ".join(query) if isinstance(query, list) else query
+        raw_tool_name: Final = optional_params.get("tool_name")
         tool_name: Final = (
-            optional_params.get("tool_name")
+            (raw_tool_name if isinstance(raw_tool_name, str) and raw_tool_name else None)
             or get_secret_str("AGENTCORE_SEARCH_TOOL_NAME")
             or AGENTCORE_DEFAULT_TOOL_NAME
         )
@@ -241,6 +310,9 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
                 "Other gateway tools cannot be invoked through this provider."
             )
 
+        filters: Final = _build_filters(optional_params)
+        user_location: Final = _build_user_location(optional_params)
+
         return {
             "jsonrpc": "2.0",
             "id": 1,
@@ -250,6 +322,8 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
                 "arguments": {
                     "query": joined_query[:AGENTCORE_MAX_QUERY_LENGTH],
                     "maxResults": optional_params.get("max_results", AGENTCORE_DEFAULT_MAX_RESULTS),
+                    **({"filters": filters} if filters else {}),
+                    **({"userLocation": user_location} if user_location else {}),
                 },
             },
         }
