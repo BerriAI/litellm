@@ -1,8 +1,8 @@
 """A shipped during_call guardrail whose own work holds the event loop before the model call's request goes out keeps
 that request back, and when its vendor then answers after that call ended, the caller waits for both. The Guardrails
 Monitor counts the two added together. The guardrail is generic_guardrail_api, whose request to its vendor grows with
-the prompt. Loop time a run holds after the model call's request went out, while the provider works, delays nothing, so
-the Monitor leaves it out. The guardrail there is Presidio, parsing a long list of detections from its analyzer."""
+the prompt. Loop time a run holds while the provider works, before the model call ends, counts too. The guardrail there
+is Presidio, parsing a long list of detections from its analyzer."""
 
 import json
 import threading
@@ -312,7 +312,7 @@ def _parse(rig: _Rig, mark: str, run: Mapping[str, JsonValue]) -> _Parse:
     )
 
 
-def test_a_during_call_run_that_holds_the_loop_while_the_provider_works_leaves_that_time_out(rig: _Rig) -> None:
+def test_a_during_call_run_that_holds_the_loop_while_the_provider_works_counts_that_time(rig: _Rig) -> None:
     marks: Final = tuple(_mark() for _ in range(_REQUESTS))
     statuses: Final = tuple(
         rig.owned.gateway.request("POST", "/v1/chat/completions", _scan_body(mark), key=rig.keys[_PRESIDIO]).status_code
@@ -329,5 +329,5 @@ def test_a_during_call_run_that_holds_the_loop_while_the_provider_works_leaves_t
     assert all(parse.request_out < parse.parse_began for parse in parses), parses
     assert all(parse.parse_ended < parse.answered and parse.parse >= 0.15 for parse in parses), parses
     assert all(parse.past_answer > 0.5 for parse in parses), parses
-    assert all(_seconds(parse.run, "latency_added") - parse.past_answer < parse.parse / 2 for parse in parses), parses
-    assert all(_seconds(parse.run, "latency_added") >= parse.past_answer / 2 for parse in parses), parses
+    assert all(_seconds(parse.run, "latency_added") - parse.past_answer >= parse.parse / 2 for parse in parses), parses
+    assert all(_seconds(parse.run, "latency_added") <= _seconds(parse.run, "duration") for parse in parses), parses

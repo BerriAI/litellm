@@ -1,8 +1,6 @@
 """The wait a during_call or during_mcp_call guardrail adds: the part of its run past the end of the call it runs
-beside, since the caller waits for both, plus the time its own steps held the event loop before the call's request left
-for its provider, which held that request back. Loop time it held while the provider worked delayed nothing, so it is
-not counted. When the request's departure is not known, as for MCP tool calls, loop time up to the call's end counts.
-Only guardrails litellm ships are timed this way, and only runs that keep their work in the hook's own task. Custom Code
+beside, since the caller waits for both, plus the time its own steps held the event loop before that call ended, which
+held the call back too. Only guardrails litellm ships are timed this way, and only runs that keep their work in the hook's own task. Custom Code
 runs user code in tasks and threads of its own, any other guardrail class may too, and a shipped run that waits on a
 task or on gathered tasks hands its work to them. Step timing cannot see that work, so those runs count their whole
 duration."""
@@ -13,7 +11,6 @@ import time
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import chain
 from typing import Final, TypeVar
 
@@ -109,40 +106,32 @@ class CallBeside:
         counted_from: Final = max(start, self.ended_at) if isinstance(start, float) else self.ended_at
         return max(0.0, end - counted_from)
 
-    def record_latency_added(self, went_out: float | None = None) -> None:
-        """Stamp the during runs the hook task started by ``start_during`` logged. ``went_out`` is when the call's
-        first request left for its provider, when known. A list or tag mode is logged as is, so it counts as during
-        when it names a during hook. A run whose end_time is not a wall-clock time after this call was set up, such as
-        a monotonic clock reading, is left to count in full."""
+    def record_latency_added(self) -> None:
+        """Stamp the during runs the hook task started by ``start_during`` logged. A list or tag mode is logged as
+        is, so it counts as during when it names a during hook. A run whose end_time is not a wall-clock time after
+        this call was set up, such as a monotonic clock reading, is left to count in full."""
         self._collecting = False
         call_end: Final = math.inf if self.ended_at is None else self.ended_at
-        held_until: Final = call_end if went_out is None else min(went_out, call_end)
         for run in _records(self._during_runs):
             if not _runs_during(run.get("guardrail_mode")):
                 continue
             if not isinstance(end := run.get("end_time"), float) or end < self.opened_at:
                 continue
-            if (added := self._latency_added(run, end, held_until)) is not None:
+            if (added := self._latency_added(run, end, call_end)) is not None:
                 run["latency_added"] = added
         self._during_runs.clear()
         self._holds.clear()
 
-    def _latency_added(self, run: Mapping[str, object], end: float, held_until: float) -> float | None:
+    def _latency_added(self, run: Mapping[str, object], end: float, call_end: float) -> float | None:
         holds: Final = self._holds.get(id(run))
         if holds is None:
             return None
-        held: Final = holds.before(min(end, held_until))
+        held: Final = holds.before(min(end, call_end))
         counted: Final = held + self._wait_past_call(run.get("start_time"), end)
         whole: Final = run.get("duration")
         if isinstance(whole, float):
             return min(counted, whole)
         return None if math.isinf(counted) else counted
-
-
-def first_request_out(details: Mapping[str, object]) -> float | None:
-    """When the call's first request left for its provider, as the call's logging object stamped it."""
-    sent: Final = details.get("first_api_call_start_time")
-    return sent.timestamp() if isinstance(sent, datetime) else None
 
 
 def _is_native_coroutine(run: object) -> bool:

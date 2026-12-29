@@ -3833,11 +3833,10 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
 
     latency_added: float | None  # writable-ok: stamped once the call this run went beside has ended
     """Seconds a during_call or during_mcp_call run added to the model or MCP tool call it ran beside: the
-    wait past that call's end plus the time its own steps held the event loop before the call's request left for its
-    provider, or before the call ended when that is not known, capped at its duration. Absent on runs that did not
-    run beside a call and on runs of Custom Code or of a guardrail class litellm does not ship. None on runs that
-    handed their work to other tasks, on runs timed with a since-boot clock, and on runs that never yielded and logged
-    no duration. Runs without a number count their whole duration."""
+    wait past that call's end plus the time its own steps held the event loop before that call ended, capped at its
+    duration. Absent on runs that did not run beside a call and on runs of Custom Code or of a guardrail class
+    litellm does not ship. None on runs that handed their work to other tasks, on runs timed with a since-boot clock,
+    and on runs that never yielded and logged no duration. Runs without a number count their whole duration."""
 
     masked_entity_count: dict[str, int] | None
     """

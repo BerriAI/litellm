@@ -403,30 +403,6 @@ async def test_a_run_that_holds_the_loop_before_the_call_ends_and_outlasts_it_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("went_out", "added"),
-    [(_CALL_END - 1.9375, 0.5), (_CALL_END - 1.0, 1.25)],
-    ids=["request out before the run held the loop", "request out after it"],
-)
-async def test_only_loop_time_held_before_the_call_request_went_out_counts(went_out: float, added: float) -> None:
-    request: Final[dict[str, object]] = {}
-    beside: Final = _ended_call()
-    clock: Final = _Clock(_CALL_END - 2.0)
-
-    async def guardrail() -> None:
-        started: Final = clock.now
-        await _vendor_reply(clock, 0.125)
-        clock.now += 0.75
-        await _vendor_reply(clock, 1.625)
-        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=2.5)
-
-    await _timed(beside, guardrail, clock)
-    beside.record_latency_added(went_out=went_out)
-
-    assert _runs(request)[0]["latency_added"] == added
-
-
-@pytest.mark.asyncio
 async def test_the_first_record_of_a_run_counts_the_loop_time_its_run_held_before_it_started() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
