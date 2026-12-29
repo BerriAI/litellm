@@ -8,18 +8,18 @@ from typing_extensions import override
 from litellm.proxy.common_utils.general_settings_flag import general_setting_is_on
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
-_BETA_NOTE: Final = "Beta: answers 404 unless `general_settings.enable_roles` is true."
+_BETA_NOTE: Final = "Beta: answers 404 unless `general_settings.enable_custom_roles` is true."
 
 
 def roles_enabled() -> bool:
-    return general_setting_is_on("enable_roles")
+    return general_setting_is_on("enable_custom_roles")
 
 
 class RolesGatedRoute(SwitchedRoute):
     """A route that does not exist while roles are off."""
 
     listed = True
-    ui_setting = "enable_roles"
+    ui_setting = "enable_custom_roles"
 
     def __init__(
         self,

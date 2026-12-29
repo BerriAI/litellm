@@ -3524,7 +3524,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
-    enable_roles: bool = Field(
+    enable_custom_roles: bool = Field(
         default=False,
         description="Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.",
     )
