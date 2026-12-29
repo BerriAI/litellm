@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use litellm_db::Call;
 use serde_json::Value;
 
-use super::queries::{self, User};
+use super::queries::{self, LensPrivacy, User};
 use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
@@ -37,6 +37,12 @@ const CREATE_USER: Call = Call {
     call_type: "create",
     table: Some("LiteLLM_UserTable"),
     operation: Some("insert"),
+};
+
+const LENS_PRIVACY: Call = Call {
+    call_type: "query_raw",
+    table: Some("LiteLLM_UserTable"),
+    operation: Some("query_raw"),
 };
 
 /// Who is signing in: the requested id plus the sign-in's SSO id and email. `links_any_user` is
@@ -231,6 +237,71 @@ impl UserRepository {
                 self.database
                     .query(Side::Writer, DefaultSchema::Public, async |db| {
                         queries::set_user_role(db, user_id, user_role).await
+                    })
+            })
+            .await
+    }
+
+    /// The Lens privacy settings of `user_id` from the writer, or `None` when no row has that id.
+    pub async fn lens_privacy(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<LensPrivacy>, litellm_db::Error> {
+        self.database
+            .run(LENS_PRIVACY, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::find_lens_privacy(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    /// Sets the Lens privacy settings that are given and keeps the others; both as stored, or `None` when no row has
+    /// that id.
+    pub async fn set_lens_privacy(
+        &self,
+        user_id: &str,
+        opted_out: Option<bool>,
+        excluded: Option<bool>,
+    ) -> Result<Option<LensPrivacy>, litellm_db::Error> {
+        self.database
+            .run(LENS_PRIVACY, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::set_lens_privacy(db, user_id, opted_out, excluded).await
+                    })
+            })
+            .await
+    }
+
+    /// The first `limit` users an admin excluded from Lens whose id comes after `cursor`, in id order, from the
+    /// writer.
+    pub async fn lens_exclusions(
+        &self,
+        cursor: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        self.database
+            .run(LENS_PRIVACY, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::find_lens_exclusions(db, cursor, limit).await
+                    })
+            })
+            .await
+    }
+
+    /// Those of `user_ids` who opted out of Lens or were excluded from it, from the writer.
+    pub async fn blocked_lens_owners(
+        &self,
+        user_ids: &[String],
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        self.database
+            .run(LENS_PRIVACY, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::find_blocked_lens_owners(db, user_ids).await
                     })
             })
             .await
