@@ -1439,6 +1439,40 @@ def test_the_proxy_keeps_its_databricks_oauth_credentials_off_a_request_chosen_a
 
 
 @pytest.mark.asyncio
+async def test_a_user_config_deployment_on_the_callers_host_never_vouches_for_a_request_base_url(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    caller_base: Final = f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "base_url": caller_base,
+        "user_config": {
+            "model_list": [
+                {"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, "order": 1}},
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, "api_base": caller_base, "order": 2},
+                },
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.route(host="user-config-admin.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with contextlib.suppress(litellm.BadRequestError):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.asyncio
 async def test_a_user_config_deployment_without_its_own_api_base_still_runs_on_the_env_oauth_token(
     _databricks_env_oauth_m2m: responses.RequestsMock,
 ) -> None:

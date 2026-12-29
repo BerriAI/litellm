@@ -69,6 +69,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
@@ -2038,6 +2039,13 @@ def _missing_model() -> TypeError:
     return TypeError("_ageneric_api_call_with_fallbacks() missing 1 required positional argument: 'model'")
 
 
+def _admin_configured(deployment: Mapping[str, object]) -> bool:
+    return (
+        not as_dict(deployment.get("model_info")).get("team_id")
+        and as_dict(deployment.get("litellm_params")).get(REQUEST_CHOSE_API_BASE_FIELD) is not True
+    )
+
+
 class RustEndpoints:
     """The public endpoint methods of one Rust core, beyond the routed call loop the core drives."""
 
@@ -2154,7 +2162,7 @@ class RustEndpoints:
         return tuple(
             as_dict(deployment.get("litellm_params"))
             for deployment in deployments or ()
-            if not as_dict(deployment.get("model_info")).get("team_id")
+            if _admin_configured(deployment)
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
