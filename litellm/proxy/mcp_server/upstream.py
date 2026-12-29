@@ -110,9 +110,9 @@ _OBJECTS: Final = TypeAdapter(list[object])
 _CLAIMS: Final = TypeAdapter(Mapping[str, object])
 _STATIC_AUTHORIZATION_REPLACES_TOKEN: Final = "its static Authorization header replaces the caller's token"
 _OWN_ISSUERS_UNCHECKED: Final = "could not check the token against this server's accepted issuers"
-# Outlasts the JWT host's three tries at a dead key URL (about 16 s). A shorter deadline cancels them, so the outage
-# is never remembered and expired cached keys are never used.
-_OWN_ISSUERS_DEADLINE_SECONDS: Final = 20.0
+# Outlasts the JWT host's tries at a dead discovery URL and at a dead key URL together (about 16 s each). A shorter
+# deadline cancels them, so the outage is never remembered and expired cached keys are never used.
+_OWN_ISSUERS_DEADLINE_SECONDS: Final = 40.0
 _STDIO_ENV_NON_AUTH_HEADER: Final = (
     "its stdio env expands a non-Authorization request header, which cannot be checked as a forwarded token"
 )

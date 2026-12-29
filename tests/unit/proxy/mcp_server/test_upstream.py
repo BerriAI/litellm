@@ -31,6 +31,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import proxy_settings
+from litellm.proxy.auth.host import python as jwt_host
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache,
@@ -2013,8 +2014,10 @@ async def _key_host() -> AsyncIterator[_KeyHost]:
         connections.append(writer)
         if not answering.is_set():
             return
-        await reader.readuntil(b"\r\n\r\n")
-        body: Final = json.dumps(_jwks(_OTHER_KEY)).encode()
+        request: Final = await reader.readuntil(b"\r\n\r\n")
+        keys_url: Final = f"http://127.0.0.1:{writer.get_extra_info('sockname')[1]}/keys"
+        discovery: Final = b"/.well-known/openid-configuration " in request
+        body: Final = json.dumps({"jwks_uri": keys_url} if discovery else _jwks(_OTHER_KEY)).encode()
         head: Final = f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n"
         writer.write(head.encode() + body)
         writer.close()
@@ -2136,12 +2139,20 @@ async def test_one_issuers_outage_leaves_the_others_working(
 
 
 @pytest.mark.asyncio
-async def test_a_hanging_issuer_falls_back_to_its_cached_keys(_idps: respx.MockRouter) -> None:
+@pytest.mark.parametrize("discovered", [False, True], ids=["jwks_url", "discovery"])
+async def test_a_hanging_issuer_falls_back_to_its_cached_keys(
+    _idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, discovered: bool
+) -> None:
     _idps.route(url__startswith="http://127.0.0.1").pass_through()
-    credential: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+    # The host's timeouts and the deadline shrink by the same factor, so their relation is the real one.
+    monkeypatch.setattr(proxy_server.jwt_http_handler.client, "timeout", httpx.Timeout(5.0 / 5))
+    monkeypatch.setattr(jwt_host, "JWKS_FETCH_RETRY_BACKOFF_SECONDS", jwt_host.JWKS_FETCH_RETRY_BACKOFF_SECONDS / 5)
+    monkeypatch.setattr(mcp_upstream, "_OWN_ISSUERS_DEADLINE_SECONDS", mcp_upstream._OWN_ISSUERS_DEADLINE_SECONDS / 5)
 
     async with _key_host() as keys:
-        server: Final = _listing((_OWN, keys.url))
+        issuer: Final = keys.url.removesuffix("/keys") if discovered else _OWN
+        server: Final = _listing((issuer, None if discovered else keys.url))
+        credential: Final = _bearer(_token({"iss": issuer}, _OTHER_KEY))
         with time_machine.travel(datetime(2030, 1, 1, tzinfo=timezone.utc), tick=True) as clock:
             keys.answering.set()
             assert await _forward(credential, server) == credential
