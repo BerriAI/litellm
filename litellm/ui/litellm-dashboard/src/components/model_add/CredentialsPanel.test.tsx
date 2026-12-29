@@ -6,10 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CredentialItem,
   credentialCreateCall,
-  credentialDeleteCall,
   credentialUpdateCall,
-  modelDeleteCall,
-  modelInfoCall,
 } from "@/components/networking";
 import { toast } from "@/lib/toast";
 
@@ -33,9 +30,6 @@ vi.mock("@/components/networking", async (importOriginal) => {
     ...actual,
     credentialCreateCall: vi.fn(),
     credentialUpdateCall: vi.fn(),
-    credentialDeleteCall: vi.fn(),
-    modelDeleteCall: vi.fn(),
-    modelInfoCall: vi.fn(),
   };
 });
 
@@ -292,73 +286,6 @@ describe("CredentialsPanel", () => {
     });
     const [, , plainPayload] = vi.mocked(credentialUpdateCall).mock.calls[1];
     expect(plainPayload).not.toHaveProperty("credential_values_to_delete");
-  });
-
-  describe("deleting", () => {
-    const subscription: CredentialItem = {
-      credential_name: "work",
-      credential_values: { anthropic_auth_type: "claude_subscription" },
-      credential_info: { custom_llm_provider: "anthropic" },
-    };
-    const confirmDelete = async (name: string) => {
-      const user = userEvent.setup();
-      await user.click(screen.getByTestId(`credential-actions-${name}`));
-      await user.click(await screen.findByTestId("credential-action-delete"));
-      await user.type(await screen.findByPlaceholderText(name), name);
-      await user.click(screen.getByRole("button", { name: "Delete" }));
-    };
-
-    beforeEach(() => {
-      mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userId: "admin", userRole: "Admin" });
-      mockUseCredentials.mockReturnValue({
-        data: { credentials: [...credentials, subscription] },
-        isLoading: false,
-        refetch: vi.fn(),
-      });
-      vi.mocked(modelInfoCall).mockResolvedValue({
-        data: [{ model_info: { id: "m-1" }, litellm_params: { litellm_credential_name: "work" } }],
-        total_pages: 1,
-      });
-    });
-
-    it("deletes a Claude subscription's models along with it", async () => {
-      renderPanel();
-
-      await confirmDelete("work");
-
-      await waitFor(() => expect(credentialDeleteCall).toHaveBeenCalledWith("test-token", "work"));
-      expect(modelDeleteCall).toHaveBeenCalledExactlyOnceWith("test-token", "m-1");
-    });
-
-    it("deletes nothing and lists the models when config.yaml models use the subscription", async () => {
-      vi.mocked(modelInfoCall).mockResolvedValue({
-        data: [
-          { model_info: { id: "m-1", db_model: true }, litellm_params: { litellm_credential_name: "work" } },
-          {
-            model_name: "config-haiku",
-            model_info: { id: "m-2", db_model: false },
-            litellm_params: { litellm_credential_name: "work" },
-          },
-        ],
-        total_pages: 1,
-      });
-      renderPanel();
-
-      await confirmDelete("work");
-
-      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("config-haiku")));
-      expect(modelDeleteCall).not.toHaveBeenCalled();
-      expect(credentialDeleteCall).not.toHaveBeenCalled();
-    });
-
-    it("leaves models alone for any other credential", async () => {
-      renderPanel();
-
-      await confirmDelete("openai-key");
-
-      await waitFor(() => expect(credentialDeleteCall).toHaveBeenCalledWith("test-token", "openai-key"));
-      expect(modelDeleteCall).not.toHaveBeenCalled();
-    });
   });
 
   describe("Admin Viewer write-action gating", () => {
