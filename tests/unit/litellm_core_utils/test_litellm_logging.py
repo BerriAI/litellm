@@ -21987,3 +21987,61 @@ async def test_a_stream_log_no_fallback_can_change_shares_live_state_with_its_ca
     await logging_obj.async_success_handler(result=response.model_copy(deep=True), start_time=now, end_time=now)
 
     assert seen.get_nowait() == (chunks, "late")
+
+
+def _responses_event(**response: object) -> ResponseCompletedEvent:
+    shaped: Final = _REFUSED_RESPONSES_EVENT.response.model_copy(update=response)
+    return _REFUSED_RESPONSES_EVENT.model_copy(update={"response": shaped})
+
+
+def _responses_event_without_output() -> ResponseCompletedEvent:
+    event: Final = _responses_event()
+    del event.response.output
+    return event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted", (True, False), ids=("redacted", "unredacted"))
+@pytest.mark.parametrize(
+    "result",
+    (
+        pytest.param(_responses_event_without_output(), id="output-missing"),
+        pytest.param(_responses_event(output=None), id="output-null"),
+        pytest.param(_responses_event(output={"type": "message"}), id="output-dict"),
+        pytest.param(_responses_event(output=[None]), id="output-null-item"),
+        pytest.param(_responses_event(output=[{"type": "message", "content": None}]), id="content-null"),
+        pytest.param(_responses_event(output=[{"type": "message", "content": [None]}]), id="content-null-part"),
+        pytest.param(_ANSWERED_CHAT_RESPONSE.model_copy(update={"choices": []}), id="choices-empty"),
+        pytest.param(_ANSWERED_CHAT_RESPONSE.model_copy(update={"choices": [None]}), id="choices-null-item"),
+    ),
+)
+async def test_a_messages_stream_with_an_odd_response_shape_is_still_logged(
+    monkeypatch: pytest.MonkeyPatch, result: ModelResponse | ResponseCompletedEvent, redacted: bool
+) -> None:
+    logged: Final[queue.SimpleQueue[object]] = queue.SimpleQueue()
+
+    class Records(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.put(kwargs["litellm_call_id"])
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted)
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "made-up prompt"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=now,
+        litellm_call_id="odd-shape",
+        function_id="odd-shape",
+        dynamic_async_success_callbacks=[Records()],
+    )
+    logging_obj.update_environment_variables(model="gpt-5.4-mini", user="", optional_params={}, litellm_params={})
+
+    await logging_obj.async_success_handler(result=result.model_copy(deep=True), start_time=now, end_time=now)
+
+    assert logged.qsize() == 1

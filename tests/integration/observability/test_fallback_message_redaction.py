@@ -11,6 +11,7 @@ import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
 from integration._support.openai_wire import responses_reply
 from integration._support.process import owned_proxy
+from integration._support.responses_stream import spend_row
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
@@ -84,6 +85,17 @@ def _refused_stream(model: str) -> Reply:
     )
 
 
+def _answer_whose_completed_event_has_no_output(model: str) -> Reply:
+    answer: Final = responses_reply(uuid.uuid4().hex, model, "answered without output", stream=True)
+    *streamed, closing = answer.chunks
+    *before, completed, _ = closing.decode().split("\n\n")
+    prefix, data = completed.split("data: ", 1)
+    event: Final = json.loads(data)
+    without_output: Final = {**event, "response": {**event["response"], "output": None}}
+    closed: Final = "\n\n".join((*before, f"{prefix}data: {json.dumps(without_output)}", ""))
+    return Reply(content_type=answer.content_type, chunks=(*streamed, closed.encode()))
+
+
 @dataclass(frozen=True, slots=True)
 class _Rig:
     proxy: Gateway
@@ -104,6 +116,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         if request.target == "/v1/messages":
             return _refused_stream(body["model"])
         fallback_started.release()
+        if body["model"] == "gpt-5.4-nano":
+            return _answer_whose_completed_event_has_no_output(body["model"])
         return responses_reply(uuid.uuid4().hex, body["model"], "answered by the fallback", stream=body["stream"])
 
     def collect(request: Request) -> Reply:
@@ -122,6 +136,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                 ("refuses", "anthropic/claude-haiku-5-5", provider.url),
                 ("also-refuses", "anthropic/claude-haiku-5-5", provider.url),
                 ("answers", "openai/gpt-5.4-mini", provider.url + "/v1"),
+                ("answers-without-output", "openai/gpt-5.4-nano", provider.url + "/v1"),
             )
         ]
         config["litellm_settings"].update(
@@ -169,3 +184,25 @@ def test_a_stream_answered_by_a_content_policy_fallback_logs_the_request_as_conf
         events: Final = eventually(rig.logged, bool, seconds=30)
         assert len(events) == 1, events
         assert (marker not in json.dumps(events[0])) is redacted, events[0]
+
+
+@pytest.mark.parametrize(
+    "headers", ({}, {"x-litellm-enable-message-redaction": "true"}), ids=("unredacted", "redacted")
+)
+def test_a_bridged_stream_whose_completed_event_has_no_output_is_logged(rig: _Rig, headers: Mapping[str, str]) -> None:
+    response: Final = rig.proxy.request(
+        "POST",
+        "/v1/messages",
+        {
+            "model": "answers-without-output",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": "made-up prompt"}],
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    assert "answered without output" in response.text
+
+    assert len(eventually(rig.logged, bool, seconds=30)) == 1
+    _ = spend_row(response.headers["x-litellm-call-id"])

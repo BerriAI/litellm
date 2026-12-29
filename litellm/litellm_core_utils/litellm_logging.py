@@ -4258,15 +4258,11 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
-    def _log_apart_from_a_fallback(self) -> "Logging":
-        """A content policy fallback can take over a refused /v1/messages stream while its log is still being
-        delivered, and it writes its own request into the shared call details, so a redacted log of that stream is
-        delivered from its own copy."""
-        return self.attempt_scoped_copy() if should_redact_message_logging(self.model_call_details) else self
-
     def _share_log_changes(self, before: Mapping[str, object], log: "Logging") -> Mapping[str, object]:
-        """The sync and failure callbacks still read the shared call details after this log. A value the fallback
-        has already replaced there stays the fallback's. Returns the details as they are now shared."""
+        """A redacted log of a refused /v1/messages stream is delivered from its own copy, because a content policy
+        fallback writes its own request into the shared call details meanwhile. The sync and failure callbacks still
+        read the shared details after this log. A value the fallback has already replaced there stays the fallback's.
+        Returns the details as they are now shared."""
         if log is self:
             return before
         after: Final = log._model_call_details_view
@@ -6199,8 +6195,11 @@ class Logging(LiteLLMLoggingBaseClass):
         ):  # prevent double logging (non-streaming)
             return
 
-        refused_stream: Final = (
-            self.stream is True and self.call_type == CallTypes.anthropic_messages.value and is_refused_stream(result)
+        redacts_refused_stream: Final = (
+            self.stream is True
+            and self.call_type == CallTypes.anthropic_messages.value
+            and should_redact_message_logging(self.model_call_details)
+            and is_refused_stream(result)
         )
 
         ## CALCULATE COST FOR BATCH JOBS
@@ -6398,7 +6397,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         self._snapshot_held_sync_success()
-        delivery: Final = self._log_apart_from_a_fallback() if refused_stream else self
+        delivery: Final = self.attempt_scoped_copy() if redacts_refused_stream else self
         details_before_redaction: Final = MappingProxyType({} if delivery is self else {**delivery.model_call_details})
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
