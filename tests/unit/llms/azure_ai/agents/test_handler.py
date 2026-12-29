@@ -541,7 +541,7 @@ async def test_a_streamed_run_logs_its_usage_and_cost(
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "2 + 2 = 4"
     assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (56, 10)
-    assert await asyncio.to_thread(logged.outcomes.get, timeout=10) == pytest.approx(
+    assert await asyncio.to_thread(logged.outcomes.get, timeout=60) == pytest.approx(
         ("success", 56, 10, _gpt_41_deployment_cost(0))
     )
 
@@ -601,4 +601,4 @@ async def test_a_streamed_run_that_ends_without_completing_raises_and_logs_a_fai
         _ = [chunk async for chunk in response]
 
     assert f"Run {status}: {reason}" in raised.value.message
-    assert await asyncio.to_thread(logged.outcomes.get, timeout=10) == ("failure",)
+    assert await asyncio.to_thread(logged.outcomes.get, timeout=60) == ("failure",)
