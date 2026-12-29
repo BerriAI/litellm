@@ -25,7 +25,7 @@ else:
 
     import litellm_runtime._rust
 
-    _rust: Final = litellm_runtime._rust
+    _rust: Final = sys.modules["litellm_runtime._rust"]
     __path__ = [*litellm_runtime.__path__, *__path__]
     sys.modules[f"{__name__}._rust"] = _rust
 
