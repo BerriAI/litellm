@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 # Constants for analytics periods
@@ -144,13 +145,14 @@ _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
 # A tag row has no user of its own when an older release wrote it or when several users shared its key.
-# A batch of a key without a user is billed to "key:<hash of the key>", which is nobody either. A key that custom auth
-# returned without hashing it is spelled out there, and the row carries its hash.
-_IS_A_KEY: Final = (
-    "dts.user_id LIKE 'key:%' AND (dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$'"
+# Requests let through during a database outage and batches of a key without a user carry a made-up name. For a batch it
+# is "key:<hash of the key>", or the key itself when custom auth returned it unhashed, and then the row has the hash.
+_NOT_A_PERSON: Final = (
+    f"dts.user_id = '{DB_UNAVAILABLE_FALLBACK_USER_ID}' OR dts.user_id LIKE 'key:%' AND ("
+    "dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$'"
     " OR dts.api_key = encode(sha256(convert_to(substr(dts.user_id, 5), 'UTF8')), 'hex'))"
 )
-_SENDER: Final = f"CASE WHEN {_IS_A_KEY} THEN NULL ELSE NULLIF(dts.user_id, '') END"
+_SENDER: Final = f"CASE WHEN {_NOT_A_PERSON} THEN NULL ELSE NULLIF(dts.user_id, '') END"
 _USER_ID: Final = f"COALESCE({_SENDER}, NULLIF(vt.user_id, ''))"
 _KEY_OWNER_JOIN: Final = 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = dts.api_key'
 
@@ -720,6 +722,7 @@ async def get_per_user_analytics(
         period: Final = "dts.date >= $1 AND dts.date <= $2"
         tagged: Final = f"{period} AND {tag_condition}" if tag_condition else period
         totals_rollup: Final = "LiteLLM_DailyTagSpend" if tag_condition else "LiteLLM_DailyUserSpend"
+        own_tags_first: Final = "own_requests IS NULL, (tag LIKE 'User-Agent:%') DESC, own_requests DESC,"
         sql_query: Final = f"""
         WITH tag_usage AS (
             SELECT dts.api_key, dts.user_id, dts.tag, SUM(dts.api_requests) AS requests
@@ -761,13 +764,17 @@ async def get_per_user_analytics(
         top_tag AS (
             SELECT DISTINCT ON (user_id) user_id, tag
             FROM (
-                SELECT {_USER_ID} AS user_id, dts.tag, SUM(dts.requests) AS requests
+                SELECT
+                    {_USER_ID} AS user_id,
+                    dts.tag,
+                    SUM(dts.requests) AS requests,
+                    SUM(dts.requests) FILTER (WHERE dts.user_id IS DISTINCT FROM '') AS own_requests
                 FROM tag_usage dts
                 {_KEY_OWNER_JOIN}
                 WHERE {_USER_ID} IS NOT NULL
                 GROUP BY 1, dts.tag
             ) user_tags
-            ORDER BY user_id, {"" if tag_condition else "(tag LIKE 'User-Agent:%') DESC,"} requests DESC, tag
+            ORDER BY user_id, {"" if tag_condition else own_tags_first} requests DESC, tag
         )
         SELECT
             ut.user_id,

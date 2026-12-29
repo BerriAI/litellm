@@ -316,22 +316,19 @@ def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: 
 
 
 @pytest.mark.parametrize(
-    "billed_to",
+    "name",
     [
-        pytest.param("key:{key}", id="key"),
-        pytest.param("key:{rotated_key}", id="rotated_key"),
-        pytest.param("key:hashed-jwt-{key}", id="jwt_without_a_user"),
-        pytest.param("key:{unhashed_key}", id="key_custom_auth_did_not_hash"),
+        pytest.param("key:{key}", id="batch_of_a_key_without_a_user"),
+        pytest.param("key:{rotated_key}", id="batch_of_a_rotated_key"),
+        pytest.param("key:hashed-jwt-{key}", id="batch_of_a_jwt_without_a_user"),
+        pytest.param("key:{unhashed_key}", id="batch_of_a_key_custom_auth_did_not_hash"),
+        pytest.param("__db_unavailable_fallback__", id="request_during_a_database_outage"),
     ],
 )
-def test_a_batch_billed_to_a_key_without_a_user_is_not_listed_as_a_person(
-    gateway: Gateway, scenario: Scenario, billed_to: str
-) -> None:
+def test_a_name_litellm_made_up_is_not_listed_as_a_person(gateway: Gateway, scenario: Scenario, name: str) -> None:
     unhashed_key: Final = scenario.key()
     api_key: Final = sha256(unhashed_key.encode()).hexdigest()
-    user: Final = billed_to.format(
-        key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest(), unhashed_key=unhashed_key
-    )
+    user: Final = name.format(key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest(), unhashed_key=unhashed_key)
     with _usage_of_key(api_key) as usage:
         usage.tagged(user, 2)
         usage.of_user(user, 2)
@@ -353,6 +350,28 @@ def test_a_person_whose_user_id_starts_like_a_key_is_listed(gateway: Gateway) ->
         assert _requests_per_user(gateway, frozenset({user}), tag_filters=usage.tag) == {user: 2}
         assert _active_users(gateway, usage.tag) == {"/tag/dau": [1], "/tag/wau": [1], "/tag/mau": [1]}
         assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
+
+
+def test_a_key_owner_is_listed_with_the_tool_they_used_and_not_the_one_others_used_on_their_key(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    owner, alice, bob = scenario.user(), scenario.user(), scenario.user()
+    own_key, shared_key = (sha256(scenario.key(user_id=owner).encode()).hexdigest() for _ in range(2))
+    with _usage_of_key(own_key) as own, _usage_of_key(shared_key) as shared:
+        own.tagged(owner, 1)
+        own.of_user(owner, 1)
+        for user in (alice, bob):
+            shared.tagged(user, 5)
+            shared.of_user(user, 5)
+
+        body: Final = gateway.get("/tag/user-agent/per-user-analytics", {"page_size": "1000"})
+
+        rows: Final = tuple(object_value(row) for row in list_value(body["results"]))
+        assert {row["user_id"]: row["user_agent"] for row in rows if row["user_id"] in (owner, alice, bob)} == {
+            owner: own.tag,
+            alice: None,
+            bob: None,
+        }
 
 
 def test_requests_on_somebody_elses_key_are_listed_under_the_user_who_sent_them(
