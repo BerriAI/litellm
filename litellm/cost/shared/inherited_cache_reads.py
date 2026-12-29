@@ -1,5 +1,6 @@
 """Caps the cache read rates a custom-priced deployment inherits from the cost map at the rates its fresh tokens bill"""
 
+import functools
 import itertools
 import math
 import re
@@ -19,7 +20,8 @@ _EXPLICIT_CACHE_READ: Final = "explicit_cache_read_input_token_cost"
 _BATCH_SUFFIX: Final = "_batches"
 _DECISIONS_SUFFIX: Final = "_decisions"
 _TIERS: Final = "tiered_pricing"
-_TIME_WINDOWS: Final = ("off_peak_pricing", "scheduled_pricing")
+_OFF_PEAK: Final = "off_peak_pricing"
+_TIME_WINDOWS: Final = (_OFF_PEAK, "scheduled_pricing")
 _ONLINE_TEXT_CACHE_READS: Final = (_EXPLICIT_CACHE_READ, _CACHE_READ)
 _FRESH_RATE_OF_CACHE_READ: Final = (
     (_EXPLICIT_CACHE_READ, _INPUT_RATE),
@@ -29,6 +31,7 @@ _FRESH_RATE_OF_CACHE_READ: Final = (
 )
 _TOKEN_THRESHOLD: Final = re.compile(r"_above_(\d+)(k?)_tokens")
 _RATE_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_RATE_WINDOW: Final = TypeAdapter(Mapping[str, object])
 _FLOAT_SLACK: Final = 1e-9
 
 _Cell: TypeAlias = tuple[str, str]
@@ -44,6 +47,7 @@ def _rate_value(value: object) -> float | None:
     return rate if math.isfinite(rate) else None
 
 
+@functools.cache
 def _cache_read_and_fresh_rate(field: str) -> tuple[str, str] | None:
     return next(
         (
@@ -53,6 +57,11 @@ def _cache_read_and_fresh_rate(field: str) -> tuple[str, str] | None:
         ),
         None,
     )
+
+
+def is_cache_read_rate(field: str) -> bool:
+    """Whether ``field`` prices a cached token, of any modality, prompt size, service tier, or batch"""
+    return _cache_read_and_fresh_rate(field) is not None
 
 
 def _is_online_text_cache_read(field: str) -> bool:
@@ -67,6 +76,12 @@ def _is_online_text_cache_read(field: str) -> bool:
 def _is_standard_cache_read(field: str) -> bool:
     pair: Final = _cache_read_and_fresh_rate(field)
     return pair is not None and _TOKEN_THRESHOLD.sub("", field.removeprefix(pair[0])) == ""
+
+
+def _marked(value: object) -> object:
+    """A price no inherited field can hold, so a cell whose quote moves with it is billed from the field it replaced"""
+    rate: Final = _rate_value(value)
+    return value if rate is None else rate * 2 + 1
 
 
 def _above(rate: float, fresh: float) -> bool:
@@ -143,13 +158,13 @@ def _pinned_meter(
     if not any(_is_online_text_cache_read(field) and field.startswith(cache_read) for field in rates):
         return {}
     own_fields: Final = frozenset(field for field in own if field.startswith(cache_read) and own.get(field) is not None)
-    inherited_billed: Final = (
-        _quotes({k: v for k, v in rates.items() if k not in own_fields}, provider, cells) if own_fields else billed
+    own_marked: Final = (
+        _quotes({k: _marked(v) if k in own_fields else v for k, v in rates.items()}, provider, cells)
+        if own_fields
+        else billed
     )
     inherited: Final = tuple(
-        cell
-        for cell in cells
-        if _quoted_rate(billed[cell], cache_read) == _quoted_rate(inherited_billed[cell], cache_read)
+        cell for cell in cells if _quoted_rate(billed[cell], cache_read) == _quoted_rate(own_marked[cell], cache_read)
     )
     if not any(_above(_quoted_rate(billed[cell], cache_read), billed[cell].input) for cell in inherited):
         return {}
@@ -186,7 +201,7 @@ def _service_tier_fallbacks(rates: Mapping[str, object], flat_input: float) -> M
     }
 
 
-def _batch_fallback(rates: Mapping[str, object]) -> Mapping[str, object]:
+def _batch_fallback(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
     """The standard cache read rate a batch bills beside a batch input rate when no batch cache read rate is set,
     written under the batch field where it bills above that batch input rate, so it can be capped there while
     real-time cached tokens keep it"""
@@ -195,9 +210,69 @@ def _batch_fallback(rates: Mapping[str, object]) -> Mapping[str, object]:
     standard: Final = _rate_value(rates.get(_CACHE_READ))
     if rates.get(batch_cache_read) is not None or batch_input is None or standard is None:
         return {}
-    if not _above(standard, batch_input):
+    if own.get(_CACHE_READ) is not None or not _above(standard, batch_input):
         return {}
     return {batch_cache_read: rates[_CACHE_READ]}
+
+
+def _band_batch_fallback(rates: Mapping[str, object], own: Mapping[str, object], band: str) -> Mapping[str, object]:
+    """The cache read rate a long-prompt batch bills when its band has a batch input rate and no batch cache read rate
+    (the flat batch cache read rate, else the standard one), written under the band's batch field where it bills above
+    that band's batch input rate"""
+    band_cache_read: Final = f"{_CACHE_READ}{band}{_BATCH_SUFFIX}"
+    band_input: Final = _rate_value(rates.get(f"{_INPUT_RATE}{band}{_BATCH_SUFFIX}"))
+    source: Final = next(
+        (
+            field
+            for field in (f"{_CACHE_READ}{_BATCH_SUFFIX}", f"{_CACHE_READ}{band}", _CACHE_READ)
+            if rates.get(field) is not None
+        ),
+        None,
+    )
+    if rates.get(band_cache_read) is not None or band_input is None or source is None:
+        return {}
+    if own.get(source) is not None:
+        return {}
+    billed: Final = _rate_value(rates[source])
+    if billed is None or not _above(billed, band_input):
+        return {}
+    return {band_cache_read: rates[source]}
+
+
+def _batch_fallbacks(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    flat: Final = _batch_fallback(rates, own)
+    with_flat: Final = {**rates, **flat}
+    batch_input_fields: Final = (
+        field for field in rates if field.startswith(_INPUT_RATE) and field.endswith(_BATCH_SUFFIX)
+    )
+    bands: Final = sorted(
+        {match.group(0) for field in batch_input_fields if (match := _TOKEN_THRESHOLD.search(field)) is not None}
+    )
+    return dict(
+        itertools.chain(
+            flat.items(),
+            itertools.chain.from_iterable(_band_batch_fallback(with_flat, own, band).items() for band in bands),
+        )
+    )
+
+
+def _with_capped_off_peak_window(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    """``rates`` with the off-peak window the deployment sets billing cached tokens at no more than the window's
+    input rate, when the window sets an input rate and no cache read rate, so its cached tokens would fall back to an
+    inherited standard cache read rate above it"""
+    if own.get(_OFF_PEAK) is None:
+        return rates
+    try:
+        window: Final = _RATE_WINDOW.validate_python(rates.get(_OFF_PEAK))
+    except ValueError:
+        return rates
+    window_input: Final = _rate_value(window.get(_INPUT_RATE))
+    standard: Final = _rate_value(rates.get(_CACHE_READ))
+    if window_input is None or standard is None or window.get(_CACHE_READ) is not None:
+        return rates
+    if own.get(_CACHE_READ) is not None or not _above(standard, window_input):
+        return rates
+    return {**rates, _OFF_PEAK: {**window, _CACHE_READ: window_input}}
 
 
 def _fresh_rate(rates: Mapping[str, object], flat_input: float, cache_read_field: str) -> float | None:
@@ -241,7 +316,7 @@ def _capped_field(
     if own.get(field) is not None:
         return value
     if field != _TIERS:
-        return _capped(field, value, rates, flat_input)
+        return _capped(field, value, rates, flat_input) if is_cache_read_rate(field) else value
     try:
         tiers: Final = _RATE_TIERS.validate_python(value)
     except ValueError:
@@ -255,15 +330,16 @@ def cache_reads_capped_at_fresh_rates(
     """``rates``, a billing row, with each cache read rate that ``own``, the prices the deployment or call sets, leaves
     unset lowered to the rate a fresh token of the same request bills, once ``own`` sets an input token rate of any
     prompt size, service tier, or batch. A price ``own`` sets stays as set"""
+    windowed: Final = _with_capped_off_peak_window(rates, own)
     sets_an_input_rate: Final = any(field.startswith(_INPUT_RATE) and value is not None for field, value in own.items())
-    flat_input: Final = _rate_value(rates.get(_INPUT_RATE))
+    flat_input: Final = _rate_value(windowed.get(_INPUT_RATE))
     if not sets_an_input_rate or flat_input is None:
-        return rates
-    pinned: Final = _pinned_online_cache_reads(rates, own, provider)
+        return windowed
+    pinned: Final = _pinned_online_cache_reads(windowed, own, provider)
     with_fallbacks: Final = {
-        **rates,
-        **_service_tier_fallbacks(rates, flat_input),
-        **_batch_fallback(rates),
+        **windowed,
+        **_service_tier_fallbacks(windowed, flat_input),
+        **_batch_fallbacks(windowed, own),
         **(pinned or {}),
     }
     return {
