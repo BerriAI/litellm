@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import threading
+import uuid
 from collections.abc import Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -155,36 +156,88 @@ def test_a_span_carries_the_session_id_only_when_the_request_has_one(
     assert {key: value for key, value in span.items() if key == "session_id"} == expected
 
 
-def _span_for_request_metadata(logger: DataDogLLMObsLogger, metadata: dict[str, object]) -> dict[str, Any]:
-    kwargs: Final = {**build_payload(), "litellm_params": {"metadata": metadata}}
+def _span_for_request(
+    logger: DataDogLLMObsLogger, metadata: dict[str, object], trace_id: object = "trace-1"
+) -> dict[str, Any]:
+    payload: Final = build_payload()
+    kwargs: Final = {
+        **payload,
+        "standard_logging_object": {**payload["standard_logging_object"], "trace_id": trace_id},
+        "litellm_params": {"metadata": metadata},
+    }
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
     return json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
 
 
+def _is_uuid(value: object) -> bool:
+    try:
+        _ = uuid.UUID(str(value))
+    except ValueError:
+        return False
+    return True
+
+
 @pytest.mark.parametrize(
-    "span_id", [12345, ["a"], {"a": 1}, "", None], ids=["int", "list", "dict", "empty-string", "null"]
+    "span_id",
+    [["a"], {"a": 1}, True, "", "\x00", None],
+    ids=["list", "dict", "bool", "empty-string", "nul-only", "null"],
 )
 def test_a_caller_span_id_datadog_would_refuse_is_replaced_with_a_minted_one(
     logger: DataDogLLMObsLogger, span_id: object
 ) -> None:
     """The intake answers 400 and drops every span in the batch when one span_id is not a non-empty string."""
-    span: Final = _span_for_request_metadata(logger, {"span_id": span_id})
-
-    assert isinstance(span["span_id"], str)
-    assert span["span_id"]
+    assert _is_uuid(_span_for_request(logger, {"span_id": span_id})["span_id"])
 
 
-@pytest.mark.parametrize("name", [5, ["a"], "", None], ids=["int", "list", "empty-string", "null"])
+@pytest.mark.parametrize("name", [5, ["a"], "", "\x00", None], ids=["int", "list", "empty-string", "nul-only", "null"])
 def test_a_caller_span_name_datadog_would_refuse_falls_back_to_the_default_name(
     logger: DataDogLLMObsLogger, name: object
 ) -> None:
-    assert _span_for_request_metadata(logger, {"name": name})["name"] == _span_for_request_metadata(logger, {})["name"]
+    assert _span_for_request(logger, {"name": name})["name"] == _span_for_request(logger, {})["name"]
 
 
-def test_a_caller_span_id_and_name_reach_the_span(logger: DataDogLLMObsLogger) -> None:
-    span: Final = _span_for_request_metadata(logger, {"span_id": "caller-span-7", "name": "checkout-agent"})
+CALLER_SPAN_UUID: Final = uuid.UUID("3f2b8c1e-5d4a-4b6f-9e21-7a0c8d9e1f23")
+CALLER_NAME_UUID: Final = uuid.UUID("9b1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f")
 
-    assert (span["span_id"], span["name"]) == ("caller-span-7", "checkout-agent")
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"span_id": "caller-span-7", "name": "checkout-agent"}, ("caller-span-7", "checkout-agent")),
+        ({"span_id": 8675309, "name": "checkout-agent"}, ("8675309", "checkout-agent")),
+        ({"span_id": CALLER_SPAN_UUID, "name": CALLER_NAME_UUID}, (str(CALLER_SPAN_UUID), str(CALLER_NAME_UUID))),
+        ({"span_id": "caller\x00span", "name": " "}, ("callerspan", " ")),
+    ],
+    ids=["text", "ddtrace-integer-span-id", "uuid-object", "text-around-nul-and-whitespace"],
+)
+def test_a_caller_span_id_and_name_the_intake_takes_reach_the_span_as_sent(
+    logger: DataDogLLMObsLogger, metadata: dict[str, object], expected: tuple[str, str]
+) -> None:
+    span: Final = _span_for_request(logger, metadata)
+
+    assert (span["span_id"], span["name"]) == expected
+
+
+def test_an_integer_span_id_and_its_childs_integer_parent_id_still_link(logger: DataDogLLMObsLogger) -> None:
+    parent: Final = _span_for_request(logger, {"span_id": 8675309})
+    child: Final = _span_for_request(logger, {"parent_id": 8675309})
+
+    assert child["parent_id"] == parent["span_id"]
+
+
+def test_a_caller_parent_id_that_is_only_nul_characters_leaves_the_span_a_root(logger: DataDogLLMObsLogger) -> None:
+    assert _span_for_request(logger, {"parent_id": "\x00\x00"})["parent_id"] == "undefined"
+
+
+@pytest.mark.parametrize("trace_id", ["\x00", "", None], ids=["nul-only", "empty-string", "null"])
+def test_a_trace_id_datadog_would_refuse_is_replaced_with_a_minted_one(
+    logger: DataDogLLMObsLogger, trace_id: object
+) -> None:
+    assert _is_uuid(_span_for_request(logger, {}, trace_id=trace_id)["trace_id"])
+
+
+def test_a_request_trace_id_reaches_the_span(logger: DataDogLLMObsLogger) -> None:
+    assert _span_for_request(logger, {}, trace_id="trace-1")["trace_id"] == "trace-1"
 
 
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])

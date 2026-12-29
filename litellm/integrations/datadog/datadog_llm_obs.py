@@ -49,7 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
@@ -328,15 +328,21 @@ def _text_field(source: Mapping[str, object], key: str, default: str = "") -> st
     return _safe_identifier(source.get(key, default))
 
 
-def _intake_text(metadata: Mapping[str, object], key: str) -> str | None:
-    """The caller's value for a span field Datadog takes only as a non-empty string, since the intake refuses the whole
-    batch over one span that breaks that rule."""
-    value: Final = metadata.get(key)
-    if isinstance(value, str) and value:
-        return value
+def _intake_text(key: str, value: object) -> str | None:
+    """The value as the intake receives it, kept only when that is a non-empty string, since the intake refuses the whole
+    batch over one span whose id or name is anything else."""
+    sent: Final = safe_json_structure(value)
+    if isinstance(sent, str) and sent:
+        return sent
     if value is not None:
-        verbose_logger.debug("DataDogLLMObs: ignoring metadata %s, which Datadog takes only as a non-empty string", key)
+        verbose_logger.debug("DataDogLLMObs: ignoring %s, which Datadog takes only as a non-empty string", key)
     return None
+
+
+def _caller_span_id(metadata: Mapping[str, object]) -> str | None:
+    value: Final = metadata.get("span_id")
+    is_integer: Final = isinstance(value, int) and not isinstance(value, bool)
+    return _intake_text("span_id", str(value) if is_integer else value)
 
 
 def _content_blocks(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
@@ -883,7 +889,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         error_info: Final = self._assemble_error_info(standard_logging_payload)
 
         raw_parent_id: Final = metadata.get("parent_id")
-        metadata_parent_id: Final[str | None] = f"{raw_parent_id}" if raw_parent_id else None
+        metadata_parent_id: Final = _intake_text("parent_id", f"{raw_parent_id}") if raw_parent_id else None
 
         tool_definitions: Final = (
             () if redact_payload else _to_dd_tool_definitions(standard_logging_payload.get("model_parameters"))
@@ -915,9 +921,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
-            trace_id=standard_logging_payload.get("trace_id", str(uuid.uuid4())),
-            span_id=_intake_text(metadata, "span_id") or str(uuid.uuid4()),
-            name=_intake_text(metadata, "name") or "litellm_llm_call",
+            trace_id=_intake_text("trace_id", standard_logging_payload.get("trace_id")) or str(uuid.uuid4()),
+            span_id=_caller_span_id(metadata) or str(uuid.uuid4()),
+            name=_intake_text("name", metadata.get("name")) or "litellm_llm_call",
             meta=meta,
             start_ns=int(start_time.timestamp() * 1e9),
             duration=int((end_time - start_time).total_seconds() * 1e9),
