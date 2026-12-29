@@ -5333,6 +5333,26 @@ async def test_a_call_refused_for_another_reason_keeps_that_error_when_arguments
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{"title": "x"}, [1]])
+async def test_mcp_tool_call_without_an_accessible_server_is_a_403_whatever_the_arguments(
+    monkeypatch: pytest.MonkeyPatch, arguments: object
+) -> None:
+    server: Final = tickets_server(overrides={"allow_all_keys": False})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"name": "mcp_tool_call", "arguments": {"tool_name": "tickets-add", "arguments": arguments}}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (403, {"detail": "User not allowed to call this tool."})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
 async def test_a_call_rejected_for_non_object_arguments_is_still_recorded_as_a_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
