@@ -3560,9 +3560,7 @@ class CustomStreamWrapper:
     def _keep_error_frame_usage(self, error: BaseException) -> None:
         cause: Final = error.__cause__
         if isinstance(cause, InBodyStreamError) and cause.frame.usage is not None:
-            self.chunks.append(
-                ModelResponseStream(choices=[], model=self.model, usage=_usage_from_payload(cause.frame.usage))
-            )
+            self.chunks.append(ModelResponseStream(choices=[], model=self.model, usage=cause.frame.usage))
 
     def _record_partial_usage_for_failure(self) -> None:
         """

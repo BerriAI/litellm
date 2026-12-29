@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
@@ -18,12 +19,15 @@ if TYPE_CHECKING:
 from litellm.types.llms.openai import ChatCompletionRedactedThinkingBlock, ChatCompletionThinkingBlock
 from litellm.types.utils import (
     Choices,
+    CompletionTokensDetailsWrapper,
     Delta,
     GenericStreamingChunk,
     Message,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetailsWrapper,
     StreamingChoices,
+    Usage,
 )
 
 
@@ -149,7 +153,7 @@ class StreamErrorFrame:
     status_code: int
     message: str
     body: Mapping[str, object] | None
-    usage: Mapping[str, object] | None = None
+    usage: Usage | None = None
 
 
 class _FrameUsage(BaseModel):
@@ -157,13 +161,30 @@ class _FrameUsage(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int | None = None
+    prompt_tokens_details: PromptTokensDetailsWrapper | None = None
+    completion_tokens_details: CompletionTokensDetailsWrapper | None = None
 
 
-def _frame_usage(usage: object) -> Mapping[str, object] | None:
+def _frame_usage(usage: object) -> Usage | None:
     try:
-        return MappingProxyType(_FrameUsage.model_validate(usage).model_dump(exclude_none=True))
+        validated: Final = _FrameUsage.model_validate(usage)
     except ValidationError:
         return None
+    return Usage(
+        prompt_tokens=validated.prompt_tokens,
+        completion_tokens=validated.completion_tokens,
+        total_tokens=validated.total_tokens,
+        prompt_tokens_details=validated.prompt_tokens_details,
+        completion_tokens_details=validated.completion_tokens_details,
+    )
+
+
+def _frame_message(error_object: Mapping[str, object]) -> str:
+    message: Final = error_object.get("message")
+    if isinstance(message, str) and message.strip():
+        return message
+    verbose_logger.warning("The provider streamed an error event without a message: %s", dict(error_object))
+    return UPSTREAM_ERROR_WITHOUT_MESSAGE
 
 
 class InBodyStreamError(Exception):
@@ -207,11 +228,15 @@ def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
     usage: Final = _frame_usage(chunk.get("usage"))
     if error_object is None:
         return StreamErrorFrame(status_code=500, message=str(error), body=None, usage=usage)
-    message: Final = error_object.get("message")
+    message: Final = _frame_message(error_object)
     return StreamErrorFrame(
         status_code=_error_status_code(error_object),
-        message=message if isinstance(message, str) else UPSTREAM_ERROR_WITHOUT_MESSAGE,
-        body=error_object,
+        message=message,
+        body=(
+            error_object
+            if error_object.get("message") == message
+            else MappingProxyType({**error_object, "message": message})
+        ),
         usage=usage,
     )
 

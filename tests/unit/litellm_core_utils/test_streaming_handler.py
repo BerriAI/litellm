@@ -2051,6 +2051,12 @@ async def test_in_body_error_frame_with_null_choices_keeps_its_status_and_messag
         pytest.param(
             {"code": 503, "detail": "session=s3cr3t-cookie"}, 503, UPSTREAM_ERROR_WITHOUT_MESSAGE, id="no_message_field"
         ),
+        pytest.param(
+            {"message": "  ", "code": 503, "detail": "session=s3cr3t-cookie"},
+            503,
+            UPSTREAM_ERROR_WITHOUT_MESSAGE,
+            id="blank_message",
+        ),
     ],
 )
 async def test_in_body_error_frame_without_a_message_string_never_copies_the_raw_error_object_into_the_message(
@@ -2066,6 +2072,21 @@ async def test_in_body_error_frame_without_a_message_string_never_copies_the_raw
     assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
 
 
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_error_frame_without_a_message_keeps_the_raw_error_object_in_the_operator_log(
+    route: str, logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
+    response: Final = _error_frame_stream_wrapper(
+        route, "Partial answer", {"code": 503, "trace": "worker-7 KVCacheFull"}, True, logging_obj
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(MidStreamFallbackError):
+        _chunks: Final = [chunk async for chunk in response]
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("worker-7 KVCacheFull" in message for message in warnings)
+
+
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
 @pytest.mark.parametrize("prefix", ["", "Partial answer"])
@@ -2079,7 +2100,12 @@ async def test_in_body_error_frame_usage_is_billed_on_the_failed_attempt(
         {"message": "Backend failed.", "code": 503},
         async_stream,
         logging_obj,
-        usage={"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+        usage={
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18,
+            "prompt_tokens_details": {"cached_tokens": 9},
+        },
     )
 
     with pytest.raises(MidStreamFallbackError, match="Backend failed"):
@@ -2087,9 +2113,17 @@ async def test_in_body_error_frame_usage_is_billed_on_the_failed_attempt(
 
     billed: Final = logging_obj.model_call_details["combined_usage_object"]
     assert (billed.prompt_tokens, billed.completion_tokens) == (11, 7)
+    assert billed.prompt_tokens_details.cached_tokens == 9
 
 
-@pytest.mark.parametrize("usage", [{"prompt_tokens": "eleven", "completion_tokens": 7}, "not a usage object"])
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": "eleven", "completion_tokens": 7},
+        {"prompt_tokens": 11, "completion_tokens": 7, "prompt_tokens_details": "cached"},
+        "not a usage object",
+    ],
+)
 async def test_in_body_error_frame_with_malformed_usage_still_raises_the_frame_error(
     usage: object, logging_obj: Logging
 ) -> None:
