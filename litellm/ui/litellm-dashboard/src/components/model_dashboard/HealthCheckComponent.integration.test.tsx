@@ -256,6 +256,23 @@ describe("HealthCheckComponent", () => {
         await waitFor(() => expect(checkedIds()).toEqual(manyIds));
       });
 
+      it("checks the loaded page when the model list never answers", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          holdHealthChecks();
+          const fetchAllModelIds = () => new Promise<string[]>(() => {});
+          const props = { modelData: twoModels, allModelsOnProxy: manyIds, fetchAllModelIds, rowCount: 25 };
+          await renderHealthCheck(props);
+          fireEvent.click(screen.getByTestId("run-health-checks"));
+
+          await act(async () => vi.advanceTimersByTimeAsync(60_000));
+
+          expect(checkedIds()).toEqual(bothIds);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("starts every selected check at once", async () => {
         holdHealthChecks();
         await renderHealthCheck({ modelData: manyModels, allModelsOnProxy: [...manyIds, "id-other"], rowCount: 26 });

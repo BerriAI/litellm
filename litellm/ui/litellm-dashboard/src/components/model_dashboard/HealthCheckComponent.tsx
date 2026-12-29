@@ -50,6 +50,10 @@ const HEALTH_STATUSES_QUERY = {
   structuralSharing: false,
 } satisfies UseQueryOptions<HealthStatusMap>;
 const LIST_MODELS_KEY = ["modelHealthStatuses", "listModels"];
+const LIST_MODELS_TIMEOUT_MS = 15_000;
+
+const rejectAfter = (ms: number) =>
+  new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error(`No reply after ${ms} ms`)), ms));
 
 const useModelHealthStatuses = () => {
   const queryClient = useQueryClient();
@@ -216,7 +220,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useModelHealthStatuses();
   const listModelsMutation: UseMutationOptions<string[]> = {
     mutationKey: LIST_MODELS_KEY,
-    mutationFn: fetchAllModelIds,
+    mutationFn: () => Promise.race([fetchAllModelIds(), rejectAfter(LIST_MODELS_TIMEOUT_MS)]),
     networkMode: "always",
     onError: () => toast.error(t("modelDashboard.healthCheckComponent.healthCheckFailed")),
   };
