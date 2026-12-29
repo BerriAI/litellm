@@ -41,6 +41,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     USER_ROWS_LOCK_SQL,
 )
 from litellm.proxy.management_helpers.utils import reject_budget_windows
+from litellm.proxy.spend_tracking.committed_spend import drop_deleted_key_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.team_repository import TeamRepository
@@ -362,6 +363,9 @@ async def _settle_caches(
         proxy_logging_obj=proxy_logging_obj,
     )
     await broadcast_evictions(cache_keys=evicted)
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_deleted_key_spend(spend_counter_store, deleted_tokens)
 
 
 async def sync_team_roster(

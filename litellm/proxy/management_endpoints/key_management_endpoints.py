@@ -232,7 +232,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import rotate_search_tools_master_key
-from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend, drop_deleted_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend, drop_deleted_key_spend
 from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  # legacy module exports
     _is_master_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_master_key,
@@ -6804,9 +6804,7 @@ async def delete_verification_tokens(
     await PrismaChatStore(prisma_client).delete_for_principals(
         key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
-    await drop_deleted_spend(
-        spend_counter_store, tuple(key_counter(key.token) for key in authorized_keys if key.token is not None)
-    )
+    await drop_deleted_key_spend(spend_counter_store, (key.token for key in authorized_keys if key.token is not None))
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
     for deleted_key in authorized_keys:

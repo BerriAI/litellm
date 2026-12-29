@@ -59,7 +59,7 @@ const FENCE_HOLDS_ALL: &str = "-";
 /// How soon a spend reset Redis refused is sent again, the wait doubling up to
 /// [`RESET_RETRY_MAX`].
 const RESET_RETRY_FIRST: Duration = Duration::from_secs(1);
-const RESET_RETRY_MAX: Duration = Duration::from_secs(30);
+const RESET_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
@@ -467,7 +467,7 @@ impl SpendCounters {
                     let moved = commands::incr_by_float(
                         &key,
                         Number::Float(target.as_f64() - spend.as_f64()).into(),
-                        None,
+                        Some(Expiry::KeepExisting(ttl)),
                     );
                     Number::Float(client.send(moved).await?)
                 }
@@ -550,7 +550,10 @@ impl SpendCounters {
     /// holds its charges, and an expired counter reseeds from it, so a reset Redis refused would
     /// leave the spend from before it enforced that long: until Redis takes it, the reset is sent
     /// again with a doubling wait, giving up once the twin it left has had time to expire on its
-    /// own or a newer reset of the counter was sent from this process.
+    /// own or a newer reset of the counter was sent from this process. A resend drops the counter
+    /// rather than writing the spend back, so the next read reseeds it from the row, which holds
+    /// any newer reset another process sent meanwhile, and it fences only a counter no newer reset
+    /// has fenced.
     async fn reset(
         self: &Arc<Self>,
         remote: &Remote,
@@ -573,18 +576,13 @@ impl SpendCounters {
                 let give_up_after = remote.default_ttl.max(Duration::from_millis(
                     self.committed_ttl_millis.load(Ordering::Relaxed),
                 ));
-                self.retry_resets(claimed, ttl, give_up_after);
+                self.retry_resets(claimed, give_up_after);
                 Err(error)
             }
         }
     }
 
-    fn retry_resets(
-        self: &Arc<Self>,
-        claimed: Vec<(Reset, u64)>,
-        ttl: Duration,
-        give_up_after: Duration,
-    ) {
+    fn retry_resets(self: &Arc<Self>, claimed: Vec<(Reset, u64)>, give_up_after: Duration) {
         let store = Arc::clone(self);
         drop(litellm_call_scope::spawn_detached(async move {
             let deadline = tokio::time::Instant::now() + give_up_after;
@@ -601,7 +599,7 @@ impl SpendCounters {
                 if pending.is_empty() {
                     return;
                 }
-                if write_resets(remote, pending.iter().map(|(reset, _)| reset), ttl)
+                if write_resent_resets(remote, pending.iter().map(|(reset, _)| reset))
                     .await
                     .is_ok()
                 {
@@ -787,16 +785,52 @@ fn fence<'a>(
 ) -> Vec<Declared<()>> {
     resets
         .filter_map(|reset| {
-            let fence = remote
-                .client
-                .sibling_key(&reset.counter.stored_key(), RESET_FENCE)?;
-            let cap = match reset.cap {
-                Some(cap) => to_str(&cap.to_value()),
-                None => FENCE_HOLDS_ALL.to_owned(),
-            };
+            let (fence, cap) = fence_of(remote, reset)?;
             Some(pipeline.add(commands::set(&fence, cap, RESET_FENCE_TTL)))
         })
         .collect()
+}
+
+/// A resent reset's drops in one pipeline, each behind its fence unless a newer reset's fence is
+/// already there.
+async fn write_resent_resets<'a>(
+    remote: &Remote,
+    resets: impl Iterator<Item = &'a Reset> + Clone,
+) -> Result<(), Error> {
+    let pipeline = RedisBatch::pipelined(remote.client.clone());
+    let fences: Vec<Declared<bool>> = resets
+        .clone()
+        .filter_map(|reset| {
+            let (fence, cap) = fence_of(remote, reset)?;
+            Some(pipeline.add(commands::set_nx(&fence, cap, RESET_FENCE_TTL)))
+        })
+        .collect();
+    let drops: Vec<Declared<usize>> = resets
+        .map(|reset| pipeline.add(commands::del(&[&reset.counter.stored_key()])))
+        .collect();
+    let dropped = Declared::all(drops).await;
+    log_failed_fences(
+        Declared::all(fences)
+            .await
+            .into_iter()
+            .map(|fenced| fenced.map(drop))
+            .collect(),
+    );
+    dropped
+        .into_iter()
+        .try_for_each(|dropped| dropped.map(drop))?;
+    Ok(())
+}
+
+fn fence_of(remote: &Remote, reset: &Reset) -> Option<(String, String)> {
+    let fence = remote
+        .client
+        .sibling_key(&reset.counter.stored_key(), RESET_FENCE)?;
+    let cap = match reset.cap {
+        Some(cap) => to_str(&cap.to_value()),
+        None => FENCE_HOLDS_ALL.to_owned(),
+    };
+    Some((fence, cap))
 }
 
 /// A fence that did not land leaves its reset standing, only open to a late repair.

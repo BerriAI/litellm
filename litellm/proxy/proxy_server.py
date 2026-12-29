@@ -1152,6 +1152,7 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
+from litellm.proxy.spend_tracking.committed_spend import committed_spend_key, has_committed_twin
 from litellm.proxy.spend_tracking.experimental_cost_features import (
     prompt_cache_alerts_flag_enabled,
     spend_reconciliation_flag_enabled,
@@ -3774,7 +3775,17 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
         return db_spend, True
 
     # 4. Caller-supplied fallback (DB unavailable).
-    return fallback_spend, False
+    committed: Final = await _committed_spend_floor(counter_key)
+    return (fallback_spend if committed is None else max(fallback_spend, committed)), False
+
+
+async def _committed_spend_floor(counter_key: str) -> float | None:
+    """A counter with no row to reseed from (an end user, or a failed DB read) still has its charges-only twin,
+    which outlives the batched DB write the fallback spend is still missing."""
+    if not has_committed_twin(counter_key):
+        return None
+    committed, _ = await read_spend_counter_cache_value(counter_key=committed_spend_key(counter_key))
+    return committed
 
 
 async def increment_spend_counters(

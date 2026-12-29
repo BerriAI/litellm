@@ -955,7 +955,9 @@ class ResetBudgetJob:
         """Drop a spend counter so the next read reseeds from the committed DB
         row, the only value that includes increments that raced the reset.
         ``spend_after_reset`` caps a repair or reseed that read the row before
-        the reset, so it cannot bring the pre-reset spend back.
+        the reset, so it cannot bring the pre-reset spend back. The twin goes
+        first, since a counter reseeded between the two drops would take its
+        pre-reset spend.
 
         Call AFTER the DB write commits. Clearing Redis before the DB
         commit opens a window where get_current_spend reads 0 from Redis
@@ -965,8 +967,9 @@ class ResetBudgetJob:
 
         try:
             await spend_counter_store.delete_after_reset(
-                tuple((key, spend_after_reset) for key in (counter_key, *committed_spend_keys((counter_key,))))
+                tuple((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
             )
+            await spend_counter_store.delete_after_reset(((counter_key, spend_after_reset),))
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to reset spend counter %s in Redis: %s. Budget may be over-enforced until counter expires.",
@@ -1031,7 +1034,8 @@ class ResetBudgetJob:
         from litellm.proxy.proxy_server import spend_counter_store
 
         try:
-            await spend_counter_store.delete_after_reset((*counter_resets, *twins))
+            await spend_counter_store.delete_after_reset(twins)
+            await spend_counter_store.delete_after_reset(counter_resets)
         except RedisStoreError as e:
             verbose_proxy_logger.warning(
                 "Failed to invalidate %d spend counter entries: %s. Budgets may be over-enforced until they expire.",

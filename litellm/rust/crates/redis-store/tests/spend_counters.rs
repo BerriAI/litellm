@@ -1147,14 +1147,15 @@ async fn refuse_writes(deployment: &RedisDeployment, refused: bool) {
 }
 
 /// A reset during a Redis blip used to leave the old spend in force for as long as the counter
-/// lived, which is now as long as the DB write that holds its charges.
+/// lived, and an expired counter now seeds from a twin that lives as long as the DB write that
+/// holds its charges. Once Redis takes writes again the reset is resent as a drop, so the next
+/// read reseeds from the row.
 #[rstest]
-#[case::zeroed(Some(Number::Float(0.0)), Some("0.0"))]
-#[case::dropped(None, None)]
+#[case::zeroed(Some(Number::Float(0.0)))]
+#[case::dropped(None)]
 #[tokio::test]
 async fn a_reset_redis_refused_lands_once_redis_takes_writes_again(
     #[case] reset_to: Option<Number>,
-    #[case] stored: Option<&str>,
 ) {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let raw = connect(&deployment);
@@ -1171,14 +1172,60 @@ async fn a_reset_redis_refused_lands_once_redis_takes_writes_again(
 
     assert!(refused.is_err());
     litellm_redis_testing::eventually(async || {
-        (raw.send(commands::get::<String>(&counter.key()))
+        raw.send(commands::get::<String>(&counter.key()))
             .await
             .unwrap()
-            .as_deref()
-            == stored)
+            .is_none()
             .then_some(())
     })
     .await;
+}
+
+/// The resend of a reset Redis refused lands after an admin set the spend again through another
+/// pod: the counter is dropped rather than set back, and the newer reset's fence stays, so the
+/// next read reseeds the newer spend from the row.
+#[tokio::test]
+async fn a_resent_reset_leaves_a_newer_reset_from_another_pod_standing() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let pod = store(Some(connect(&deployment)));
+    let other_pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+
+    refuse_writes(&deployment, true).await;
+    assert!(pod.set(&counter, Number::Float(0.0), None).await.is_err());
+    refuse_writes(&deployment, false).await;
+    other_pod
+        .set(&counter, Number::Float(5.0), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let reseeded = other_pod
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(reseeded.as_f64(), 5.0);
+}
+
+/// While Redis refuses writes a cold counter's seed fails, so the reader answers the row it read,
+/// the spend the reset left, and never a twin the reset could not drop.
+#[tokio::test]
+async fn a_seed_while_redis_refuses_writes_fails_rather_than_answering_the_twin() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    pod.increment(&committed(counter.clone()), Number::Float(20.0))
+        .await
+        .unwrap();
+
+    refuse_writes(&deployment, true).await;
+    let seeded = pod
+        .seed(&counter, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await;
+    refuse_writes(&deployment, false).await;
+
+    assert!(seeded.is_err(), "{seeded:?}");
 }
 
 #[tokio::test]

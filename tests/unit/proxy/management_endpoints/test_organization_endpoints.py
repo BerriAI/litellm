@@ -1599,7 +1599,7 @@ def test_organization_routes_reach_their_handler_with_enterprise_license(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
+async def test_delete_organization_evicts_the_cache_and_spend_counters_of_the_keys_it_deletes(
     monkeypatch, rust_auth_stores: RustAuthStores
 ):
     """/organization/delete bulk-deletes the org's keys without going through /key/delete, so the
@@ -1611,7 +1611,14 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
     from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+    kept_counters: Final = {"spend:key:hashed-other-key": 1.0, "spend:committed:key:hashed-other-key": 1.0}
+    spend: Final = FakeSpendCounters(
+        redis=None,
+        memory={"spend:key:hashed-org-key": 4.0, "spend:committed:key:hashed-org-key": 4.0, **kept_counters},
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     doomed_cache_keys: Final = (
         AuthObject.virtual_key("hashed-org-key"),
         AuthObject.jwt_key_mapping("sub", "svc-account", None),
@@ -1666,6 +1673,7 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
     assert all(cache.get_cache(key=cache_key) is None for cache_key in doomed_cache_keys)
     assert all(cache.get_cache(key=cache_key) == {"retained": True} for cache_key in kept_cache_keys)
     assert jwt_table.rows == (kept_row,)
+    assert spend.memory == kept_counters
 
 
 @pytest.mark.asyncio

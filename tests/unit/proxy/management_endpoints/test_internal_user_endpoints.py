@@ -5406,6 +5406,44 @@ async def test_admin_user_update_spend_reaches_the_counter_that_a_late_repair_ca
 
 
 @pytest.mark.asyncio
+async def test_admin_user_update_spend_cannot_be_undone_by_a_seed_that_runs_between_the_counter_and_twin_drops(
+    mocker,
+):
+    """Another worker finds the user's counter missing while the edit is still dropping its counter and twin, and
+    seeds it from the row it read before the edit: the counter must not come back at the old spend."""
+    from litellm.proxy.management_endpoints.internal_user_endpoints import (
+        _update_single_user_helper,
+    )
+
+    mock_prisma_client = mocker.MagicMock()
+    existing_user = mocker.MagicMock()
+    existing_user.model_dump.return_value = {"user_id": "target-user", "spend": 50.0}
+    existing_user.user_id = "target-user"
+    mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
+    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user", "spend": 0.0})
+    mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
+
+    def seed_from_the_row_read_before_the_edit(_: tuple[str, ...]) -> None:
+        spend.seed("spend:user:target-user", 50.0, increment_if_lost=False)
+
+    spend = FakeSpendCounters(
+        redis={"spend:user:target-user": 50.0, "spend:committed:user:target-user": 50.0},
+        on_delete=seed_from_the_row_read_before_the_edit,
+    )
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="target-user", spend=0),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    next_read = await spend.store().seed("spend:user:target-user", 0.0, increment_if_lost=False)
+
+    assert next_read == 0.0
+
+
+@pytest.mark.asyncio
 async def test_user_update_rejects_non_finite_spend(mocker):
     """NaN/inf spend is rejected before any DB write or counter invalidation."""
     from fastapi import HTTPException

@@ -29,6 +29,7 @@ from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
     SpendCounterStore,
     committed_counter,
+    key_counter,
 )
 from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend, EntitySpendCounterKeys
@@ -158,6 +159,11 @@ async def drop_deleted_spend(spend_counter_store: SpendCounterStore, counter_key
         await spend_counter_store.delete((*counter_keys, *committed_spend_keys(counter_keys)))
     except RedisStoreError as e:
         verbose_proxy_logger.warning("spend counter drop after a delete failed: %s", e)
+
+
+async def drop_deleted_key_spend(spend_counter_store: SpendCounterStore, hashed_tokens: Iterable[str]) -> None:
+    """Every path that deletes key rows, so a key re-created with the same key value starts from its own row."""
+    await drop_deleted_spend(spend_counter_store, tuple(key_counter(token) for token in hashed_tokens))
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)

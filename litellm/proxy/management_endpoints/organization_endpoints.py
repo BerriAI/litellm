@@ -75,7 +75,11 @@ from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
 )
-from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend, drop_deleted_spend
+from litellm.proxy.spend_tracking.committed_spend import (
+    drop_committed_spend,
+    drop_deleted_key_spend,
+    drop_deleted_spend,
+)
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import org_counter, team_counter
 from litellm.repositories.base_repository import is_unique_violation
@@ -894,11 +898,11 @@ async def update_organization(
     if data.spend is not None:
         from litellm.proxy.proxy_server import drop_spend_counter_after_reset, spend_counter_store
 
-        await drop_spend_counter_after_reset(
-            counter_key=org_counter(data.organization_id), spend_after_reset=data.spend
-        )
         await drop_committed_spend(
             spend_counter_store, (org_counter(data.organization_id),), spend_after_reset=data.spend
+        )
+        await drop_spend_counter_after_reset(
+            counter_key=org_counter(data.organization_id), spend_after_reset=data.spend
         )
 
     return organization_without_team_secrets(response)
@@ -1213,6 +1217,9 @@ async def _delete_organization_keys(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_deleted_key_spend(spend_counter_store, hashed_tokens_to_delete)
     await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
 
 

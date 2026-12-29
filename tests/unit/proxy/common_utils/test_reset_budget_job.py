@@ -2572,6 +2572,35 @@ def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refil
     assert counter_cache.redis.get("spend:key:sk-abc", 0.0) == 0.0
 
 
+def test_a_seed_that_runs_while_a_key_budget_reset_drops_its_counters_cannot_bring_the_old_spend_back(
+    reset_budget_job, mock_prisma_client, monkeypatch
+):
+    """A second worker finds the key's counter missing while the scheduled reset is still dropping the counter and
+    its twin, and seeds it from the $100 row it read before the reset."""
+    counter_cache = _make_counter_invalidation_job(monkeypatch)
+    assert counter_cache.redis is not None
+    counter_cache.redis["spend:key:sk-abc"] = 100.0
+    counter_cache.redis["spend:committed:key:sk-abc"] = 100.0
+
+    def seed_from_the_row_read_before_the_reset(_: tuple[str, ...]) -> None:
+        counter_cache.seed("spend:key:sk-abc", 100.0, increment_if_lost=False)
+
+    counter_cache.on_delete = seed_from_the_row_read_before_the_reset
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["key"] = [
+        type(
+            "Key",
+            (),
+            {"spend": 100.0, "budget_duration": "30d", "budget_reset_at": now, "id": "key-1", "token": "sk-abc"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
+    next_read = asyncio.run(counter_cache.store().seed("spend:key:sk-abc", 0.0, increment_if_lost=False))
+
+    assert next_read == 0.0
+
+
 def _expired_key_row() -> object:
     return type(
         "Key",
