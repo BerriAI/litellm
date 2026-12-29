@@ -539,10 +539,13 @@ class TestResponsesWebSocketSession:
         )
         return websocket
 
-    async def test_a_cysuo_websocket_turn_is_served_by_litellm_without_opening_a_socket_to_cysuo(self):
+    @pytest.mark.parametrize(("provider", "model"), [("cysuo", "glm-5.3"), ("silkcompute", "glm-5.4-uncensored")])
+    async def test_a_websocket_turn_is_served_by_litellm_when_the_provider_has_no_socket(
+        self, provider: str, model: str
+    ):
         import json
 
-        websocket: Final = await self._session("cysuo", "glm-5.3")
+        websocket: Final = await self._session(provider, model)
 
         websocket.close.assert_not_awaited()
         assert json.loads(websocket.send_text.await_args.args[0])["error"]["message"] == "blocked by guardrail"
