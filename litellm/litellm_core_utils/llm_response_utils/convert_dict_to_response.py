@@ -22,6 +22,7 @@ from litellm.constants import (
     RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
+    STREAM_USAGE_METRICS_FIELD,
     VLLM_CHOICE_FIELDS,
     VLLM_STREAM_PROMPT_FIELDS,
 )
@@ -78,9 +79,10 @@ from .get_headers import get_response_headers
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
 _MODEL_RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
-_REPLAYED_ELSEWHERE_FIELDS: Final[frozenset[str]] = _MODEL_RESPONSE_FIELDS | {
+_NOT_REPLAYED_AS_RESPONSE_FIELDS: Final[frozenset[str]] = _MODEL_RESPONSE_FIELDS | {
     *VLLM_STREAM_PROMPT_FIELDS,
     "provider_specific_fields",
+    STREAM_USAGE_METRICS_FIELD,
 }
 
 
@@ -362,10 +364,29 @@ def _replay_frame(
     return frame
 
 
-def _cached_response_fields(cached: Mapping[str, object]) -> Mapping[str, object]:
-    nested: Final = _cached_provider_specific_fields(_CACHED_MESSAGE_PROVIDER_FIELDS.validate_python(cached)) or {}
-    top_level: Final = {key: value for key, value in cached.items() if key not in _REPLAYED_ELSEWHERE_FIELDS}
-    return MappingProxyType({key: value for key, value in {**nested, **top_level}.items() if value is not None})
+@dataclass(frozen=True, slots=True)
+class _CachedResponseFields:
+    own_provider_fields: Mapping[str, object]
+    top_level: Mapping[str, object]
+
+
+def _cached_response_fields(cached: Mapping[str, object]) -> _CachedResponseFields:
+    own: Final = _cached_provider_specific_fields(_CACHED_MESSAGE_PROVIDER_FIELDS.validate_python(cached)) or {}
+    return _CachedResponseFields(
+        own_provider_fields=MappingProxyType({key: value for key, value in own.items() if value is not None}),
+        top_level=MappingProxyType(
+            {
+                key: value
+                for key, value in cached.items()
+                if key not in _NOT_REPLAYED_AS_RESPONSE_FIELDS and value is not None
+            }
+        ),
+    )
+
+
+def _with_own_provider_fields(fields: Mapping[str, object], cached: _CachedResponseFields) -> Mapping[str, object]:
+    own: Final = cached.own_provider_fields
+    return {**fields, "provider_specific_fields": dict(own)} if own else fields
 
 
 def _naming_response_level_fields(frame: ModelResponseStream, fields: Mapping[str, object]) -> ModelResponseStream:
@@ -398,17 +419,19 @@ def _logprobs_by_chunk(logprobs: object, texts: Sequence[str]) -> tuple[object, 
 
 
 def _replay_frames(
-    response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: Mapping[str, object]
+    response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: _CachedResponseFields
 ) -> Iterator[ModelResponseStream]:
+    top_level: Final = response_fields.top_level
     if len(response.choices) != 1:
+        provider_fields: Final = {**response_fields.own_provider_fields, **top_level}
         yield _naming_response_level_fields(
             response.model_copy(
                 update={
                     **prompt_fields,
-                    **({"provider_specific_fields": dict(response_fields)} if response_fields else {}),
+                    **({"provider_specific_fields": provider_fields} if provider_fields else {}),
                 }
             ),
-            response_fields,
+            top_level,
         )
         return
     usage: Final = getattr(response, "usage", None)
@@ -428,18 +451,18 @@ def _replay_frames(
             chunk,
             finish_reason=None,
             keeps_choice_metadata=index == first_text,
-            prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
+            prompt_fields=_with_own_provider_fields(prompt_fields, response_fields) if index == 0 else _NO_FIELDS,
             logprobs=logprobs[index],
         )
     finish_frame: Final = _replay_frame(
         without_logprobs,
-        _ReplayChunk(Delta(), response_fields),
+        _ReplayChunk(Delta(), top_level),
         finish_reason=choice.finish_reason,
         keeps_choice_metadata=False,
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
-    yield _naming_response_level_fields(finish_frame, response_fields)
+    yield _naming_response_level_fields(finish_frame, top_level)
 
 
 def _first_replay_delta(message: Mapping[str, object]) -> Delta:

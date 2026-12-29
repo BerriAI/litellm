@@ -251,9 +251,13 @@
   "x-real-ip",
   "x-vercel-forwarded-for"
  ],
- "_MATCHED_TEXT_KEYS": [
+ "_TRACE_TEXT_KEYS": [
+  "logic",
   "match",
-  "regex"
+  "modelOutput",
+  "naturalLanguage",
+  "regex",
+  "text"
  ],
  "accounting._METADATA_FIELDS": [
   "billed_retry_attempt",

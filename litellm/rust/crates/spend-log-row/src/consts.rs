@@ -279,8 +279,15 @@ pub(crate) const VERTEX_AI_PROVIDER_METADATA_FIELDS: [&str; 5] = [
 /// `BEDROCK_GUARDRAIL_TRACE_FIELDS` from `redact_messages.py`.
 pub(crate) const BEDROCK_GUARDRAIL_TRACE_FIELDS: [&str; 2] = ["trace", "amazon-bedrock-trace"];
 
-/// `_MATCHED_TEXT_KEYS` from `redact_messages.py`.
-pub(crate) const MATCHED_TEXT_KEYS: [&str; 2] = ["match", "regex"];
+/// `_TRACE_TEXT_KEYS` from `redact_messages.py`.
+pub(crate) const TRACE_TEXT_KEYS: [&str; 6] = [
+    "match",
+    "regex",
+    "modelOutput",
+    "naturalLanguage",
+    "text",
+    "logic",
+];
 
 /// `_METADATA_FIELDS` from `accounting/snapshot.py`: the row metadata the accounting payload keeps.
 pub(crate) const ACCOUNTING_METADATA_FIELDS: [&str; 9] = [
@@ -419,7 +426,7 @@ mod tests {
     )]
     #[case::scrubbed_error_text_fields("_SCRUBBED_ERROR_TEXT_FIELDS", &SCRUBBED_ERROR_TEXT_FIELDS)]
     #[case::client_ip_headers("_CLIENT_IP_HEADERS", &CLIENT_IP_HEADERS)]
-    #[case::matched_text_keys("_MATCHED_TEXT_KEYS", &MATCHED_TEXT_KEYS)]
+    #[case::trace_text_keys("_TRACE_TEXT_KEYS", &TRACE_TEXT_KEYS)]
     #[case::accounting_metadata_fields("accounting._METADATA_FIELDS", &ACCOUNTING_METADATA_FIELDS)]
     #[case::guardrail_metadata_fields(
         "accounting._GUARDRAIL_METADATA_FIELDS",

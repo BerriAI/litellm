@@ -5074,6 +5074,48 @@ def test_perform_redaction_strips_the_matched_text_from_the_bedrock_guardrail_tr
     assert "123-45-6789" in response.model_dump_json(), "the caller's own response is not redacted"
 
 
+_ASSESSED_TEXT: Final = "the loan is for Jane Roe at 42 Elm Street"
+
+
+def _reasoning_finding(statement: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "guardrail": {
+            "outputAssessments": {
+                "gid": [{"automatedReasoningPolicy": {"findings": [{"valid": {"translation": statement}}]}}]
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "trace",
+    [
+        {"guardrail": {"modelOutput": [_ASSESSED_TEXT], "actionReason": "Guardrail masked."}},
+        _reasoning_finding({"premises": [{"naturalLanguage": _ASSESSED_TEXT}]}),
+        _reasoning_finding({"claims": [{"logic": _ASSESSED_TEXT}]}),
+        _reasoning_finding({"untranslatedClaims": [{"text": _ASSESSED_TEXT}]}),
+    ],
+    ids=["model_output", "natural_language", "logic", "untranslated_text"],
+)
+def test_perform_redaction_strips_the_assessed_text_from_the_bedrock_guardrail_traces(
+    trace: dict[str, JsonValue],
+) -> None:
+    response: Final = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "hi"}}], model="x")
+    setattr(response, "trace", copy.deepcopy(trace))
+    opted_out: Final = CustomLogger(message_logging=False)
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, opted_out)
+    redacted_dict: Final = fully_redacted_response_obj_for_custom_logger(
+        {"choices": [], "trace": copy.deepcopy(trace)}, opted_out
+    )
+
+    assert isinstance(redacted, litellm.ModelResponse)
+    assert "Jane Roe" not in redacted.model_dump_json()
+    assert "Jane Roe" not in str(redacted_dict)
+    assert redacted.model_dump()["trace"].keys() == trace.keys(), "the trace stays, only the text it assessed goes"
+    assert "Jane Roe" in response.model_dump_json(), "the caller's own response is not redacted"
+
+
 _GUARDRAIL_RECORD: Final = MappingProxyType(
     {
         "guardrail_name": "bedrock-guard",

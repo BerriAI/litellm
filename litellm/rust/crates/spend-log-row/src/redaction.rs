@@ -11,11 +11,11 @@ use litellm_python_compat::Value;
 
 use crate::RowConfig;
 use crate::consts::{
-    BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
-    MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
-    PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
-    REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
-    VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
+    BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MESSAGE_REDACTION_ENABLE_HEADERS,
+    NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS, PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS, REDACTED_SEARCH_REQUEST_FIELDS,
+    RERANK_CALL_TYPES, SEARCH_CALL_TYPES, TRACE_TEXT_KEYS, VERTEX_AI_PROVIDER_METADATA_FIELDS,
+    WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
 };
 use crate::input::{RequestMetadata, RowInput};
 use crate::privacy::json_serializable;
@@ -307,36 +307,36 @@ fn without_vertex_metadata(response: &Value) -> Value {
     })
 }
 
-/// `_without_matched_text(trace)`: every `match` and `regex` value at any depth replaced.
-fn without_matched_text(node: &Value) -> Value {
+/// `_without_trace_text(trace)`: every value under a `TRACE_TEXT_KEYS` key at any depth replaced.
+fn without_trace_text(node: &Value) -> Value {
     match node {
         Value::Dict(items) => Value::Dict(
             items
                 .iter()
                 .map(|(key, value)| {
                     let matched =
-                        matches!(key, Value::Str(name) if MATCHED_TEXT_KEYS.contains(&name.as_str()));
+                        matches!(key, Value::Str(name) if TRACE_TEXT_KEYS.contains(&name.as_str()));
                     let stored = if matched {
                         text("[REDACTED]")
                     } else {
-                        without_matched_text(value)
+                        without_trace_text(value)
                     };
                     (key.clone(), stored)
                 })
                 .collect(),
         ),
-        Value::List(items) => Value::List(items.iter().map(without_matched_text).collect()),
+        Value::List(items) => Value::List(items.iter().map(without_trace_text).collect()),
         other => other.clone(),
     }
 }
 
 /// `_redact_bedrock_guardrail_trace(response)` for a dict: a Bedrock guardrail trace echoes the
-/// matched text of its findings back.
-fn without_bedrock_matched_text(response: &Value) -> Value {
+/// text it assessed back.
+fn without_bedrock_trace_text(response: &Value) -> Value {
     edit_dict(response, |source, copy| {
         for field in BEDROCK_GUARDRAIL_TRACE_FIELDS {
             if let trace @ Value::Dict(_) = get_or_none(source, field) {
-                copy.set(field, without_matched_text(trace));
+                copy.set(field, without_trace_text(trace));
             }
         }
     })
@@ -349,7 +349,7 @@ fn redacted_model_response(response: &Value) -> Value {
             copy.set("choices", map_list(choices, redacted_choice));
         }
     });
-    without_bedrock_matched_text(&without_vertex_metadata(&with_choices))
+    without_bedrock_trace_text(&without_vertex_metadata(&with_choices))
 }
 
 fn is_rerank(call_type: &Value) -> bool {
@@ -741,6 +741,23 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed("[1]"))).unwrap(),
             r#"{"text":"redacted-by-litellm"}"#
+        );
+    }
+
+    #[rstest]
+    #[case::model_output(
+        r#"{"guardrail":{"modelOutput":["Jane Roe"],"actionReason":"masked"}}"#,
+        r#"{"guardrail":{"modelOutput":"[REDACTED]","actionReason":"masked"}}"#
+    )]
+    #[case::reasoning_statements(
+        r#"{"guardrail":{"outputAssessments":{"gid":[{"automatedReasoningPolicy":{"findings":[{"valid":{"translation":{"premises":[{"logic":"Jane Roe","naturalLanguage":"Jane Roe"}],"untranslatedClaims":[{"text":"Jane Roe"}]}}}]}}]}}}"#,
+        r#"{"guardrail":{"outputAssessments":{"gid":[{"automatedReasoningPolicy":{"findings":[{"valid":{"translation":{"premises":[{"logic":"[REDACTED]","naturalLanguage":"[REDACTED]"}],"untranslatedClaims":[{"text":"[REDACTED]"}]}}}]}}]}}}"#
+    )]
+    fn bedrock_traces_lose_the_text_they_assessed(#[case] trace: &str, #[case] expected: &str) {
+        let response = parsed(&format!(r#"{{"choices":[],"trace":{trace}}}"#));
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&response)).unwrap(),
+            format!(r#"{{"choices":[],"trace":{expected}}}"#)
         );
     }
 
