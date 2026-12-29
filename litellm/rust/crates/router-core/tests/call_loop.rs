@@ -2665,10 +2665,16 @@ async fn a_pre_routed_request_over_one_deployments_itpm_asks_the_hook_once(
     assert_eq!(*host.pre_routed_names.lock(), ["context"]);
 }
 
+#[rstest]
+#[case::by_the_name_it_asked_for(to_primary(), "context")]
+#[case::by_the_group_its_session_is_bound_to(to_primary_bound(), "unused")]
 #[tokio::test]
-async fn a_pre_routed_request_re_picked_in_its_tier_falls_back_under_the_name_it_asked_for() {
+async fn a_pre_routed_request_re_picked_in_its_tier_falls_back_under_the_name_it_asked_for(
+    #[case] routed: PreRouted,
+    #[case] logged_as: &str,
+) {
     let mut host = ScriptedHost::failing("primary", vec![over_the_picked_deployments_itpm()]);
-    host.pre_routes = Some(("context", to_primary()));
+    host.pre_routes = Some(("context", routed));
     let host = Arc::new(host);
     let router = router(
         a_router_over_a_tier_of_two_then_one(),
@@ -2695,7 +2701,7 @@ async fn a_pre_routed_request_re_picked_in_its_tier_falls_back_under_the_name_it
             _ => None,
         })
         .collect();
-    assert_eq!(hops, [("context".to_owned(), "context".to_owned())]);
+    assert_eq!(hops, [("context".to_owned(), logged_as.to_owned())]);
 }
 
 #[rstest]

@@ -1042,9 +1042,15 @@ impl<H: RouterHost> Call<'_, H> {
                     cause: RetryCause::Level,
                 });
                 chain.scopes += 1;
+                let served_as = match &next {
+                    Next::Failover(..) if uncounted => {
+                        target.served_as.clone().unwrap_or_else(|| group.clone())
+                    }
+                    _ => group.clone(),
+                };
                 self.host.observe(&RouterEvent::Fallback {
                     from: target.group.clone(),
-                    to: group.clone(),
+                    to: served_as.clone(),
                     order,
                     depth: hop,
                     level: at.level + 1,
@@ -1118,7 +1124,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 self.host.observe(&RouterEvent::FallbackDone {
                     from: target.group.clone(),
-                    to: group,
+                    to: served_as,
                     level: parent.level,
                     scope: at.scope,
                     parent: parent.scope,
