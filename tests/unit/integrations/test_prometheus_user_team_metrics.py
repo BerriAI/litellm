@@ -16,8 +16,10 @@ from litellm.proxy._types import UserAPIKeyAuth
 
 
 @pytest.fixture(autouse=True)
-def cleanup_prometheus_registry():
-    """Clean up prometheus registry between tests"""
+def cleanup_prometheus_registry(monkeypatch: pytest.MonkeyPatch):
+    """Clean up prometheus registry and multiprocess env between tests."""
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    monkeypatch.delenv("prometheus_multiproc_dir", raising=False)
     # Clear the registry before each test
     collectors = list(REGISTRY._collector_to_names.keys())
     for collector in collectors:
@@ -166,6 +168,202 @@ class TestPrometheusUserTeamCountMetrics:
             for row in rows
         }
         assert remaining_budget_by_alias == {"no-team": 75.0, "team": 40.0, "ui-session": None}
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_retracts_deleted_keys(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        reset_at: Final = "2099-01-01T00:00:00+00:00"
+        initial_rows: Final[tuple[_Row, ...]] = (
+            {
+                "token": "hash-deleted",
+                "key_alias": "deleted-key",
+                "team_id": None,
+                "spend": 2.0,
+                "max_budget": 10.0,
+                "budget_reset_at": reset_at,
+            },
+            {
+                "token": "hash-active",
+                "key_alias": "active-key",
+                "team_id": None,
+                "spend": 5.0,
+                "max_budget": 20.0,
+                "budget_reset_at": reset_at,
+            },
+        )
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(initial_rows)
+
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        deleted_labels: Final = {"hashed_api_key": "hash-deleted", "api_key_alias": "deleted-key"}
+        active_labels: Final = {"hashed_api_key": "hash-active", "api_key_alias": "active-key"}
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", deleted_labels) == 8.0
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", deleted_labels) == 10.0
+        assert REGISTRY.get_sample_value("litellm_api_key_budget_remaining_hours_metric", deleted_labels) is not None
+
+        # Simulate deleting the revoked key from the database before the next refresh.
+        prisma.db.litellm_verificationtoken = _KeyTable(initial_rows[1:])
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", deleted_labels) is None
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", deleted_labels) is None
+        assert REGISTRY.get_sample_value("litellm_api_key_budget_remaining_hours_metric", deleted_labels) is None
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", active_labels) == 15.0
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", active_labels) == 20.0
+        assert REGISTRY.get_sample_value("litellm_api_key_budget_remaining_hours_metric", active_labels) is not None
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_retracts_key_populated_by_request(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        await prometheus_logger._set_api_key_budget_metrics_after_api_request(
+            user_api_key="hash-ephemeral",
+            user_api_key_alias="ephemeral-key",
+            response_cost=0.25,
+            key_max_budget=1.0,
+            key_spend=0.0,
+        )
+        ephemeral_labels: Final = {"hashed_api_key": "hash-ephemeral", "api_key_alias": "ephemeral-key"}
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", ephemeral_labels) == 0.75
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", ephemeral_labels) == 1.0
+
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(())
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", ephemeral_labels) is None
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", ephemeral_labels) is None
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_preserves_gauges_on_db_error(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        initial_rows: Final[tuple[_Row, ...]] = (
+            {"token": "hash-keep", "key_alias": "keep-key", "team_id": None, "spend": 1.0, "max_budget": 10.0},
+        )
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(initial_rows)
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        keep_labels: Final = {"hashed_api_key": "hash-keep", "api_key_alias": "keep-key"}
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", keep_labels) == 9.0
+
+        failing_table: Final = MagicMock()
+        failing_table.find_many = AsyncMock(
+            side_effect=[[UserAPIKeyAuth(**initial_rows[0])], RuntimeError("db unavailable")]
+        )
+        failing_table.count = AsyncMock(return_value=60)
+        prisma.db.litellm_verificationtoken = failing_table
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", keep_labels) == 9.0
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", keep_labels) == 10.0
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_retracts_cleared_max_budget_and_reset_time(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        reset_at: Final = "2099-01-01T00:00:00+00:00"
+        initial_rows: Final[tuple[_Row, ...]] = (
+            {
+                "token": "hash-unbounded",
+                "key_alias": "unbounded-key",
+                "team_id": None,
+                "spend": 3.0,
+                "max_budget": 10.0,
+                "budget_reset_at": reset_at,
+            },
+        )
+        updated_rows: Final[tuple[_Row, ...]] = (
+            {
+                "token": "hash-unbounded",
+                "key_alias": "unbounded-key",
+                "team_id": None,
+                "spend": 3.0,
+                "max_budget": None,
+                "budget_reset_at": None,
+            },
+        )
+        labels: Final = {"hashed_api_key": "hash-unbounded", "api_key_alias": "unbounded-key"}
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(initial_rows)
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", labels) == 10.0
+        assert REGISTRY.get_sample_value("litellm_api_key_budget_remaining_hours_metric", labels) is not None
+
+        prisma.db.litellm_verificationtoken = _KeyTable(updated_rows)
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", labels) == float("inf")
+        assert REGISTRY.get_sample_value("litellm_api_key_max_budget_metric", labels) is None
+        assert REGISTRY.get_sample_value("litellm_api_key_budget_remaining_hours_metric", labels) is None
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_retracts_with_excluded_labels_and_series_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["hashed_api_key"])
+        monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
+        capped_logger: Final = PrometheusLogger()
+
+        initial_rows: Final[tuple[_Row, ...]] = (
+            {"token": "hash-1", "key_alias": "alias-1", "team_id": None, "spend": 1.0, "max_budget": 10.0},
+            {"token": "hash-2", "key_alias": "alias-2", "team_id": None, "spend": 2.0, "max_budget": 20.0},
+        )
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(initial_rows)
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await capped_logger._initialize_api_key_budget_metrics()
+
+        assert REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", {"api_key_alias": "alias-1"}) == 9.0
+        assert (
+            REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", {"api_key_alias": "alias-2"}) == 18.0
+        )
+
+        # Delete alias-1 so capacity opens for alias-3 within the 2-series cap.
+        next_rows: Final[tuple[_Row, ...]] = (
+            {"token": "hash-2", "key_alias": "alias-2", "team_id": None, "spend": 2.0, "max_budget": 20.0},
+            {"token": "hash-3", "key_alias": "alias-3", "team_id": None, "spend": 4.0, "max_budget": 30.0},
+        )
+        prisma.db.litellm_verificationtoken = _KeyTable(next_rows)
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await capped_logger._initialize_api_key_budget_metrics()
+
+        assert (
+            REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", {"api_key_alias": "alias-1"}) is None
+        )
+        assert (
+            REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", {"api_key_alias": "alias-2"}) == 18.0
+        )
+
+        # Verify tracker forgot alias-1 so a subsequent refresh admits alias-3 within the 2-series cap.
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await capped_logger._initialize_api_key_budget_metrics()
+
+        assert (
+            REGISTRY.get_sample_value("litellm_remaining_api_key_budget_metric", {"api_key_alias": "alias-3"}) == 26.0
+        )
 
     def test_active_users_metric_initialized(self, prometheus_logger):
         """litellm_active_users gauge must exist alongside litellm_total_users."""
