@@ -1129,22 +1129,33 @@ def _warn_on_guardrails_that_cannot_scan(
         )
 
 
-def _listed_from_the_request(guardrail: CustomGuardrail, call_type: str) -> bool:
+def _listed_from_the_request(
+    guardrail: CustomGuardrail,
+    call_type: str,
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+) -> bool:
     if runs_through_apply_guardrail(guardrail, call_type):
-        return guardrail.records_own_guardrail_information
+        return (
+            guardrail.records_own_guardrail_information
+            or guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
+        )
     return own_hooks_read_request_text(guardrail, call_type) or not type(guardrail).__module__.startswith(
         _SHIPPED_GUARDRAIL_MODULES
     )
 
 
-def _requested_guardrails_listed_from_the_request(requested: frozenset[str], call_type: str) -> tuple[str, ...]:
+def _requested_guardrails_listed_from_the_request(
+    requested: frozenset[str],
+    call_type: str,
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+) -> tuple[str, ...]:
     return tuple(
         callback.guardrail_name
         for callback in ProxyLogging.callback_capabilities().resolved_callbacks
         if isinstance(callback, CustomGuardrail)
         and callback.guardrail_name is not None
         and callback.guardrail_name in requested
-        and _listed_from_the_request(callback, call_type)
+        and _listed_from_the_request(callback, call_type, data)
     )
 
 
@@ -4125,7 +4136,7 @@ class ProxyLogging:
                 if isinstance(name, str)
             )
             for guardrail_name in _requested_guardrails_listed_from_the_request(
-                requested - _request_steps_left_out_of_the_header(request, skip_guardrails), call_type
+                requested - _request_steps_left_out_of_the_header(request, skip_guardrails), call_type, request
             ):
                 add_guardrail_to_applied_guardrails_header(request_data=request, guardrail_name=guardrail_name)
             return
