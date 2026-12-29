@@ -612,7 +612,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             attempt,
             first_failed_at=first_failed_at,
             retry_at=min(
-                now if left_empty else now + min(now - first_failed_at, _MAX_RETRY_WAIT_SECONDS),
+                now if left_empty else now + min(max(now - first_failed_at, 0.0), _MAX_RETRY_WAIT_SECONDS),
                 first_failed_at + _MAX_RETRY_AGE_SECONDS,
             ),
             created_etag=left_empty or report.created_etag or attempt.created_etag,

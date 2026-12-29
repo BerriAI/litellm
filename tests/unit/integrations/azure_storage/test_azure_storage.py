@@ -1507,6 +1507,22 @@ async def test_log_held_untried_in_an_outage_is_given_up_on_after_an_hour(data_l
 
 
 @pytest.mark.asyncio
+async def test_held_log_survives_a_failed_send_after_the_clock_was_set_back(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.append("chatcmpl-1.json")
+    logger._hold(_queued_log(*_chat_events("chatcmpl-1")[0]), tried=False)
+
+    now[0] -= 500
+    await logger.retry_held_logs()
+    await logger.retry_held_logs()
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
 async def test_retry_pass_skips_a_held_log_whose_newer_log_a_flush_stored_while_the_pass_was_running(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
