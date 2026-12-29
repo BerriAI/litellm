@@ -26,7 +26,7 @@ export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t
     }
 
     if (guardrailProvider === "llm_as_a_judge") {
-      validateLlmJudgeFields(values, t, ctx);
+      validateLlmJudgeFields(values, t, ctx, false);
       return;
     }
 

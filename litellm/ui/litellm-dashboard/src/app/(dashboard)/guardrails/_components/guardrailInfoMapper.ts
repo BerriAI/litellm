@@ -77,13 +77,16 @@ const runningParams = (storedParams: Record<string, unknown>): Record<string, un
 const isLlmJudge = (storedParams: Record<string, unknown> | undefined): boolean =>
   storedParams?.guardrail === "llm_as_a_judge";
 
+const storedCriteria = (storedParams: Record<string, unknown> | undefined): GuardrailCriterion[] =>
+  Array.isArray(storedParams?.criteria) ? storedParams.criteria : [];
+
 const llmJudgeFormValues = (storedParams: Record<string, unknown> | undefined): GuardrailFormValues =>
   isLlmJudge(storedParams)
     ? {
         judge_model: storedParams?.judge_model,
         overall_threshold: storedParams?.overall_threshold,
         on_failure: storedParams?.on_failure,
-        criteria: (storedParams?.criteria as GuardrailCriterion[] | null | undefined) ?? [],
+        criteria: storedCriteria(storedParams),
       }
     : {};
 
@@ -92,14 +95,20 @@ export const llmJudgeUpdate = (
   storedParams: Record<string, unknown> | undefined,
 ): Record<string, unknown> => {
   if (!isLlmJudge(storedParams)) return {};
+  const saved: Record<string, unknown> = {
+    judge_model: storedParams?.judge_model,
+    overall_threshold: storedParams?.overall_threshold ?? 80,
+    on_failure: storedParams?.on_failure ?? "block",
+    criteria: toStoredCriteria(storedCriteria(storedParams)),
+  };
   const edited = {
     judge_model: values.judge_model,
-    overall_threshold: values.overall_threshold,
-    on_failure: values.on_failure,
+    overall_threshold: values.overall_threshold ?? 80,
+    on_failure: values.on_failure ?? "block",
     criteria: toStoredCriteria(values.criteria ?? []),
   };
   return Object.fromEntries(
-    Object.entries(edited).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(storedParams?.[name])),
+    Object.entries(edited).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(saved[name])),
   );
 };
 

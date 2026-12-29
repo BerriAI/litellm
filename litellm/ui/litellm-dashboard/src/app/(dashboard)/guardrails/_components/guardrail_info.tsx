@@ -87,6 +87,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
   const isLlmJudge = guardrailProvider === "llm_as_a_judge";
+  const hasOwnProviderEditor = isLlmJudge || guardrailProvider === "tool_permission";
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const storedJudgeModel = asText(guardrailData?.litellm_params?.judge_model);
   const judgeModels = [...new Set([storedJudgeModel, ...availableModels].filter(Boolean))];
@@ -676,17 +677,21 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           onUnsavedChanges={setHasUnsavedContentFilterChanges}
                         />
 
-                        {(guardrailData.litellm_params?.guardrail === "tool_permission" ||
-                          isLlmJudge ||
-                          guardrailProviderSpecificParams) && (
+                        {(hasOwnProviderEditor || guardrailProviderSpecificParams) && (
                           <SectionHeading>{t("guardrails.info.settings.sections.providerSettings")}</SectionHeading>
                         )}
 
-                        {guardrailData.litellm_params?.guardrail === "tool_permission" ? (
+                        {guardrailProvider === "tool_permission" && (
                           <ToolPermissionRulesEditor value={toolPermissionConfig} onChange={setToolPermissionConfig} />
-                        ) : isLlmJudge ? (
-                          <LLMJudgeFields availableModels={judgeModels} control={form.control} />
-                        ) : (
+                        )}
+                        {isLlmJudge && (
+                          <LLMJudgeFields
+                            availableModels={judgeModels}
+                            control={form.control}
+                            descriptionRequired={false}
+                          />
+                        )}
+                        {!hasOwnProviderEditor && (
                           <>
                             {/* Provider-specific fields */}
                             <GuardrailProviderFields

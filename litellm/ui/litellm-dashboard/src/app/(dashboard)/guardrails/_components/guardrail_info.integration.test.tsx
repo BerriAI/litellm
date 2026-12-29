@@ -112,14 +112,13 @@ it("keeps a value typed before the page's own field list arrives", async () => {
   expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
 });
 
-it("opens a saved LLM-as-a-Judge guardrail with its settings and saves only what the admin changed", async () => {
+const openSavedJudgeGuardrail = async (criterion: { name: string; weight: number | string; description: string }) => {
   const providerParams = { llm_as_a_judge: { ui_friendly_name: "LiteLLM LLM as a Judge" } };
   populateGuardrailProviderMap(providerParams);
   vi.mocked(networking.updateGuardrailCall).mockClear();
   vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue(providerParams);
   vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
   vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-new" }] });
-  const criterion = { name: "Politeness", weight: 100, description: "The response is polite." };
   const judgeParams = {
     guardrail: "llm_as_a_judge",
     mode: "post_call",
@@ -133,8 +132,14 @@ it("opens a saved LLM-as-a-Judge guardrail with its settings and saves only what
   render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
   await user.click(await screen.findByText("Settings"));
   await user.click(await screen.findByText("Edit Settings"));
-
   expect(await screen.findByLabelText(/Judge Model/)).toHaveValue("judge-stored");
+  return user;
+};
+
+it("opens a saved LLM-as-a-Judge guardrail with its settings and saves only what the admin changed", async () => {
+  const criterion = { name: "Politeness", weight: 100, description: "The response is polite." };
+  const user = await openSavedJudgeGuardrail(criterion);
+
   expect(screen.getByDisplayValue("Politeness")).toBeInTheDocument();
   expect(screen.getByDisplayValue("The response is polite.")).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText(/Minimum Score/), { target: { value: "70" } });
@@ -144,5 +149,19 @@ it("opens a saved LLM-as-a-Judge guardrail with its settings and saves only what
   await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
   expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
     litellm_params: { overall_threshold: 70, criteria: [{ ...criterion, description: "No insults." }] },
+  });
+});
+
+it("saves another judge model when a saved criterion has no description and the minimum score is cleared", async () => {
+  const user = await openSavedJudgeGuardrail({ description: "", weight: "100", name: "Politeness" });
+
+  fireEvent.change(screen.getByLabelText(/Minimum Score/), { target: { value: "" } });
+  await user.click(screen.getByLabelText(/Judge Model/));
+  await user.click(await screen.findByRole("option", { name: "judge-new" }));
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { judge_model: "judge-new" },
   });
 });

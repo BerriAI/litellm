@@ -112,7 +112,12 @@ export const validateOptionalParams = (
   }
 };
 
-export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunction, ctx: z.RefinementCtx) => {
+export const validateLlmJudgeFields = (
+  values: Record<string, unknown>,
+  t: TFunction,
+  ctx: z.RefinementCtx,
+  descriptionRequired = true,
+) => {
   if (isBlankGuardrailValue(values.judge_model)) {
     ctx.addIssue({
       code: "custom",
@@ -137,7 +142,7 @@ export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunc
         message: t("guardrails.llmJudge.criteria.weightRequired"),
       });
     }
-    if (isBlankGuardrailValue(item.description)) {
+    if (descriptionRequired && isBlankGuardrailValue(item.description)) {
       ctx.addIssue({
         code: "custom",
         path: ["criteria", index, "description"],

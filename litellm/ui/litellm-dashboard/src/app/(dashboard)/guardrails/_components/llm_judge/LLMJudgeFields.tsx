@@ -31,6 +31,7 @@ import {
 interface LLMJudgeFieldsProps {
   availableModels: string[];
   control: GuardrailFormControl;
+  descriptionRequired?: boolean;
 }
 
 const DEFAULT_CRITERIA: GuardrailCriterion[] = [{ name: "", weight: 100, description: "" }];
@@ -78,7 +79,7 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
   );
 };
 
-const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control }) => {
+const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control, descriptionRequired = true }) => {
   const { t } = useTranslation();
   const { field } = useController({ control, name: "criteria", defaultValue: DEFAULT_CRITERIA });
   const criteria: GuardrailCriterion[] = Array.isArray(field.value) ? field.value : [];
@@ -212,7 +213,9 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
             <GuardrailField
               control={control}
               name={`criteria.${index}.description`}
-              rules={requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired"))}
+              rules={
+                descriptionRequired ? requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired")) : undefined
+              }
               className="mt-2"
             >
               {({ ref, value, ...field }) => (
