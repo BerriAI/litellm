@@ -15,6 +15,8 @@ from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
+from pydantic import ConfigDict, TypeAdapter
+
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
@@ -97,16 +99,41 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-_CREDENTIALS_OUTRANKING_API_KEY: Final = ("token", "zen_api_key")
+_CALLER_CREDENTIAL_PARAMS: Final = ("api_key", "token", "zen_api_key")
+_DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES: Final = ("token", "zen_api_key")
+_CREDENTIALS_PARAMS: Final = ("wx_credentials", "watsonx_credentials")
+CREDENTIALS_PARAM_SECRETS: Final = ("apikey", "api_key", "token", "watsonx_token", "zen_api_key")
+_CREDENTIALS_PARAM_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+
+def credentials_param_fields(value: object) -> Mapping[str, object]:
+    return _CREDENTIALS_PARAM_FIELDS.validate_python(value) if isinstance(value, Mapping) else MappingProxyType({})
+
+
+def _carries_a_secret(credentials: object) -> bool:
+    fields: Final = credentials_param_fields(credentials)
+    return any(not is_blank_credential(fields.get(secret)) for secret in CREDENTIALS_PARAM_SECRETS)
+
+
+def _caller_brings_credential(request: Mapping[str, object]) -> bool:
+    return any(not is_blank_credential(request.get(key)) for key in _CALLER_CREDENTIAL_PARAMS) or any(
+        _carries_a_secret(request.get(key)) for key in _CREDENTIALS_PARAMS
+    )
 
 
 def without_credentials_the_caller_replaced(
     deployment_params: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
-    caller_credentials: Final = (*clientside_credential_keys, *_CREDENTIALS_OUTRANKING_API_KEY)
-    if all(is_blank_credential(request.get(key)) for key in caller_credentials):
+    if not _caller_brings_credential(request):
         return dict(deployment_params)
-    return {key: value for key, value in deployment_params.items() if key not in _CREDENTIALS_OUTRANKING_API_KEY}
+    replaced: Final = (*_DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES, *_CREDENTIALS_PARAMS)
+    kept: Final = {key: value for key, value in deployment_params.items() if key not in replaced}
+    endpoints: Final = {
+        key: {"url": url}
+        for key in _CREDENTIALS_PARAMS
+        if (url := credentials_param_fields(deployment_params.get(key)).get("url")) is not None
+    }
+    return {**kept, **endpoints}
 
 
 CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")

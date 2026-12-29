@@ -446,43 +446,76 @@ def test_a_url_param_that_names_no_endpoint_is_ignored(
     assert caller_route.call_count == 0
 
 
+_HOST_BASE: Final = {"api_base": "https://wx.example"}
+_CALLER_KEY: Final = {"api_key": "caller-apikey"}
+_CALLER_KEY_AND_BASE: Final = {"api_key": "caller-apikey", "api_base": "https://caller.example"}
+
+
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
 @pytest.mark.parametrize(
-    ("deployment_credential", "caller_params", "expected_host", "expected_authorization"),
+    ("deployment_params", "caller_params", "expected_host", "expected_authorization"),
     (
-        ({"token": "deploy-token"}, {"api_key": "caller-apikey"}, "wx.example", "Bearer iam-for-caller-apikey"),
-        ({"zen_api_key": "deploy-zen"}, {"api_key": "caller-apikey"}, "wx.example", "Bearer iam-for-caller-apikey"),
+        ({**_HOST_BASE, "token": "deploy-token"}, _CALLER_KEY, "wx.example", "Bearer iam-for-caller-apikey"),
+        ({**_HOST_BASE, "zen_api_key": "deploy-zen"}, _CALLER_KEY, "wx.example", "Bearer iam-for-caller-apikey"),
         (
-            {"token": "deploy-token"},
-            {"api_key": "caller-apikey", "api_base": "https://caller.example"},
+            {**_HOST_BASE, "token": "deploy-token"},
+            _CALLER_KEY_AND_BASE,
             "caller.example",
             "Bearer iam-for-caller-apikey",
         ),
         (
-            {"zen_api_key": "deploy-zen"},
-            {"api_key": "caller-apikey", "api_base": "https://caller.example"},
+            {**_HOST_BASE, "zen_api_key": "deploy-zen"},
+            _CALLER_KEY_AND_BASE,
             "caller.example",
             "Bearer iam-for-caller-apikey",
         ),
-        ({"token": "deploy-token"}, {}, "wx.example", "Bearer deploy-token"),
-        ({"zen_api_key": "deploy-zen"}, {}, "wx.example", "ZenApiKey deploy-zen"),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "apikey": "deploy-apikey"}},
+            _CALLER_KEY,
+            "wx.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        (
+            {"wx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+            {"token": "caller-token"},
+            "wx.example",
+            "Bearer caller-token",
+        ),
+        (
+            {**_HOST_BASE, "token": "deploy-token"},
+            {"watsonx_credentials": {"url": "https://caller.example", "apikey": "caller-apikey"}},
+            "caller.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        ({**_HOST_BASE, "token": "deploy-token"}, {}, "wx.example", "Bearer deploy-token"),
+        ({**_HOST_BASE, "zen_api_key": "deploy-zen"}, {}, "wx.example", "ZenApiKey deploy-zen"),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "apikey": "deploy-apikey"}},
+            {},
+            "wx.example",
+            "Bearer iam-for-deploy-apikey",
+        ),
     ),
     ids=(
         "caller key over deployment token",
         "caller key over deployment zen key",
         "caller endpoint never gets the deployment token",
         "caller endpoint never gets the deployment zen key",
+        "caller key over deployment watsonx_credentials, deployment endpoint kept",
+        "caller token over deployment wx_credentials",
+        "caller watsonx_credentials endpoint never gets the deployment token",
         "deployment token without caller credentials",
         "deployment zen key without caller credentials",
+        "deployment watsonx_credentials without caller credentials",
     ),
 )
 def test_a_callers_credential_replaces_the_deployments_through_the_router(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     route: str,
-    deployment_credential: dict[str, str],
-    caller_params: dict[str, str],
+    deployment_params: dict[str, object],
+    caller_params: dict[str, object],
     expected_host: str,
     expected_authorization: str,
 ):
@@ -496,12 +529,7 @@ def test_a_callers_credential_replaces_the_deployments_through_the_router(
         "rerank": "watsonx/ibm/slate-rr",
     }[route]
     router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "wx",
-                "litellm_params": {"model": model, "api_base": "https://wx.example", **deployment_credential},
-            }
-        ]
+        model_list=[{"model_name": "wx", "litellm_params": {"model": model, **deployment_params}}]
     )
 
     if route == "chat":
@@ -512,4 +540,7 @@ def test_a_callers_credential_replaces_the_deployments_through_the_router(
         asyncio.run(router.arerank(model="wx", query="q", documents=["a"], **caller_params))
 
     assert routes[expected_host].calls.last.request.headers["authorization"] == expected_authorization
-    assert all("deploy-" not in sent.request.headers["authorization"] for sent in routes["caller.example"].calls)
+    assert all(
+        "deploy-" not in sent.request.headers["authorization"] and "deploy-" not in sent.request.content.decode()
+        for sent in routes["caller.example"].calls
+    )

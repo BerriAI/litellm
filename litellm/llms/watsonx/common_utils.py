@@ -1,13 +1,14 @@
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Final, cast
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import TypeAdapter
 
 import litellm
 from litellm import verbose_logger
 from litellm.caching import InMemoryCache
+from litellm.litellm_core_utils.clientside_credential_handler import credentials_param_fields
 from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.litellm_core_utils.prompt_templates import factory as ptf
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -105,9 +106,6 @@ def optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-_CREDENTIAL_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
-
-
 @dataclass(frozen=True, slots=True)
 class WatsonXCallAuth:
     api_key: str | None
@@ -117,9 +115,7 @@ class WatsonXCallAuth:
 
 
 def with_watsonx_credentials(credentials: object, call: WatsonXCallAuth) -> WatsonXCallAuth:
-    if not isinstance(credentials, Mapping):
-        return call
-    fields: Final = _CREDENTIAL_FIELDS.validate_python(credentials)
+    fields: Final = credentials_param_fields(credentials)
     api_base: Final = optional_str(fields.get("url")) or call.api_base
     own: Final = WatsonXCallAuth(
         api_key=optional_str(fields.get("apikey")) or optional_str(fields.get("api_key")),
