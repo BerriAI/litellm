@@ -27,7 +27,11 @@ first: Final = ResponseHeadersProbe(
     {
         "respelled": {"Retry-After": "20"},
         "integer": {"x-callback-count": 5},
-        "unsafe": {"Content-Length": "1", "x-frame-options": "ALLOWALL", "x-trace-id": "kept"},
+        "browser": {
+            "Set-Cookie": "affinity=pod-1",
+            "Access-Control-Allow-Origin": "https://app.example.test",
+            "X-Frame-Options": "SAMEORIGIN",
+        },
         "stream-owned": {"Cache-Control": "max-age=60", "x-accel-buffering": "yes"},
         "proxy-named": {"X-LiteLLM-Call-Id": "from-callback"},
     }

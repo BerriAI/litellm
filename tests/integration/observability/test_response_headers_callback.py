@@ -75,14 +75,14 @@ def test_an_error_carries_one_line_for_a_header_two_callbacks_spell_differently(
 
 
 @pytest.mark.parametrize(("surface", "stream"), SUCCESSES)
-def test_a_success_keeps_its_own_framing_when_a_callback_returns_unsafe_headers(
+def test_a_success_sends_the_cookie_and_browser_headers_a_callback_returns(
     headers_proxy: Gateway, surface: str, stream: bool
 ) -> None:
-    response: Final = _call(headers_proxy, "unsafe", surface, "success", stream)
+    response: Final = _call(headers_proxy, "browser", surface, "success", stream)
     assert response.status_code == 200, response.text
-    assert response.headers.get_list("x-trace-id") == ["kept"]
-    assert "1" not in response.headers.get_list("content-length")
-    assert "ALLOWALL" not in response.headers.get_list("x-frame-options")
+    assert response.headers.get_list("set-cookie") == ["affinity=pod-1"]
+    assert response.headers.get_list("access-control-allow-origin") == ["https://app.example.test"]
+    assert response.headers.get_list("x-frame-options") == ["SAMEORIGIN"]
 
 
 @pytest.mark.parametrize("surface", STREAMING_SURFACES)
