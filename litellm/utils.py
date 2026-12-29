@@ -6447,7 +6447,7 @@ def _prompted_tools_need_json_reply(messages: Sequence[AllMessageValues] | None,
     return (
         tool_choice == "required"
         or isinstance(tool_choice, Mapping)
-        or all(message.get("role") not in _TOOL_RESULT_ROLES for message in messages or ())
+        or all(message["role"] not in _TOOL_RESULT_ROLES for message in messages or ())
     )
 
 

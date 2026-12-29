@@ -14,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
@@ -379,15 +380,13 @@ class OllamaConfig(BaseConfig):
                         json.loads(_strip_json_code_fence(response_text))
                     )
 
+                    function_call: Final = as_str_mapping(response_content)
+
                     # Check if this is a function call format with name/arguments structure
-                    if (
-                        isinstance(response_content, dict)
-                        and "name" in response_content
-                        and "arguments" in response_content
-                    ):
+                    if function_call is not None and "name" in function_call and "arguments" in function_call:
                         # Handle as function call (original behavior)
                         model_response.choices[0].message = _tool_call_message(
-                            response_content["name"], response_content["arguments"], thinking
+                            function_call["name"], function_call["arguments"], thinking
                         )
                         model_response.choices[0].finish_reason = "tool_calls"
                     else:
@@ -397,13 +396,11 @@ class OllamaConfig(BaseConfig):
                             reasoning_content=thinking,
                         )
                         model_response.choices[0].message = message
-                        model_response.choices[0].finish_reason = "stop"
                 except json.JSONDecodeError:
                     # If JSON parsing fails, treat as regular text response
                     reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
                     message = litellm.Message(content=content, reasoning_content=reasoning_content)
                     model_response.choices[0].message = message
-                    model_response.choices[0].finish_reason = "stop"
         else:
             reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
             tool_call: Final = _prompted_tool_call(content) if json_mode and "format" not in request_data else None
