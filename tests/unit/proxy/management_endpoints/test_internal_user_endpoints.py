@@ -3023,16 +3023,16 @@ async def _set_blocked(blocked: bool | None) -> Mapping[str, object]:
     [
         ({"team": "core"}, True, {"team": "core", "scim_active": False}, ("hash-live",)),
         ({"team": "core", "scim_active": False}, False, {"team": "core", "scim_active": True}, ("hash-marked",)),
-        ({"team": "core"}, False, {"team": "core"}, ("hash-marked",)),
+        ({"team": "core"}, False, None, ("hash-marked",)),
         ({"team": "core", "scim_active": False}, True, {"team": "core", "scim_active": False}, ("hash-live",)),
-        ({"team": "core", "scim_active": False}, None, {"team": "core", "scim_active": False}, ()),
+        ({"team": "core", "scim_active": False}, None, None, ()),
     ],
 )
 async def test_user_update_blocked_maps_to_scim_active_and_flips_only_its_own_keys(
     mocker: MockerFixture,
     stored_metadata: dict[str, object],
     blocked: bool | None,
-    written_metadata: dict[str, object],
+    written_metadata: dict[str, object] | None,
     flipped_tokens: tuple[str, ...],
 ) -> None:
     _license_with_seats(mocker, max_users=None)
@@ -3042,7 +3042,7 @@ async def test_user_update_blocked_maps_to_scim_active_and_flips_only_its_own_ke
 
     written: Final = prisma_client.update_data.call_args.kwargs["data"]
     assert "blocked" not in written
-    assert written["metadata"] == written_metadata
+    assert written.get("metadata") == written_metadata
     token_writes: Final = prisma_client.db.litellm_verificationtoken.update.await_args_list
     assert tuple(call.kwargs["where"]["token"] for call in token_writes) == flipped_tokens
     assert all(call.kwargs["data"]["blocked"] is blocked for call in token_writes)
@@ -3056,7 +3056,7 @@ async def test_user_update_blocked_maps_to_scim_active_and_flips_only_its_own_ke
         ({"scim_active": False}, False, 2, 3, 2, True),
         ({"scim_active": False}, False, None, 500, 0, True),
         ({}, False, 1, 5, 0, None),
-        ({"scim_active": False}, None, 2, 3, 1, False),
+        ({"scim_active": False}, None, 2, 3, 1, "not written"),
     ],
 )
 async def test_reenabling_a_user_counts_them_against_the_license_seat_limit(
@@ -3066,7 +3066,7 @@ async def test_reenabling_a_user_counts_them_against_the_license_seat_limit(
     max_users: int | None,
     total_users: int,
     deactivated_users: int,
-    written_scim_active: bool | None | Literal["refused"],
+    written_scim_active: bool | None | Literal["refused", "not written"],
 ) -> None:
     _license_with_seats(mocker, max_users=max_users)
     prisma_client: Final = _blocked_update_rig(
@@ -3085,7 +3085,37 @@ async def test_reenabling_a_user_counts_them_against_the_license_seat_limit(
         return
 
     await _set_blocked(blocked)
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"].get("scim_active") is written_scim_active
+    written: Final = prisma_client.update_data.call_args.kwargs["data"]
+    if written_scim_active in ("not written", None):
+        assert "metadata" not in written
+    else:
+        assert written["metadata"]["scim_active"] is written_scim_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edit", "written_metadata"),
+    [
+        ({"tpm_limit": 5}, None),
+        ({"tpm_limit": 5, "metadata": {"department": "engineering"}}, {"department": "engineering"}),
+        ({"model_rpm_limit": {"m": 3}}, {"department": "engineering", "model_rpm_limit": {"m": 3}}),
+    ],
+)
+async def test_an_edit_writes_metadata_only_when_it_sends_or_changes_it(
+    mocker: MockerFixture, edit: dict[str, object], written_metadata: dict[str, object] | None
+) -> None:
+    """A budget edit that wrote back the metadata it read could undo a disable that landed in between."""
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    _license_with_seats(mocker, max_users=None)
+    prisma_client: Final = _blocked_update_rig(mocker, {"department": "engineering"})
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest.model_validate({"user_id": "user-fir", **edit}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert prisma_client.update_data.call_args.kwargs["data"].get("metadata") == written_metadata
 
 
 @pytest.mark.asyncio

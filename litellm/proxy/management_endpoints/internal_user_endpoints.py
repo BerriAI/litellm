@@ -1965,6 +1965,13 @@ async def _update_single_user_helper(
             **_ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values["metadata"]),
             "scim_active": scim_active,
         }
+    elif (
+        existing_user_row is not None
+        and user_request.metadata is None
+        and non_default_values["metadata"] == existing_metadata
+    ):
+        # Writing back the metadata read above would undo a disable that landed in between.
+        del non_default_values["metadata"]
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))

@@ -405,6 +405,19 @@ def test_scim_and_blocked_each_undo_what_the_other_disabled(gateway: Gateway, di
         assert _chat(gateway, model, key).status_code == 200
 
 
+def test_budget_edits_sent_with_a_disable_never_undo_it(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario, ThreadPoolExecutor(5) as pool:
+        for _ in range(12):
+            user_id: str = scenario.user(user_role="internal_user")
+            edits: tuple[dict[str, JsonValue], ...] = (
+                *({"user_id": user_id, "max_budget": budget} for budget in range(1, 5)),
+                {"user_id": user_id, "blocked": True},
+            )
+            answers: list[httpx.Response] = list(pool.map(lambda body: _update(gateway, body), edits))
+            assert [answer.status_code for answer in answers] == [200] * 5, [answer.text for answer in answers]
+            assert _user_metadata(user_id) == {"scim_active": False}
+
+
 def test_bulk_update_disables_only_the_entries_that_ask_for_it(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
