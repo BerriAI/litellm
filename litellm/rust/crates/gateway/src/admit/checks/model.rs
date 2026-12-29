@@ -244,12 +244,12 @@ fn signs_itself(params: &LitellmParams) -> bool {
     .is_ok_and(|resolved| CLOUD_CREDENTIAL_PROVIDERS.contains(&resolved.provider))
 }
 
-/// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
-/// logged and charged under. Only the OpenAI and Azure clients read `organization`. The loader has
-/// put the values of a `litellm_credential_name` under the params, and [`deployment`] names one it
-/// could not. A deployment with no `api_key` outside the cloud credential providers gets its
-/// credential from a flow the proxy can host and the gateway may not, as Entra and workload
-/// identity are.
+/// `rpm` and `tpm` are honored as the shuffle's weights and, as `max_parallel_requests` is, as the
+/// slots an attempt takes one of, and `tags` as the tags a served call is logged and charged under.
+/// Only the OpenAI and Azure clients read `organization`. The loader has put the values of a
+/// `litellm_credential_name` under the params, and [`deployment`] names one it could not. A
+/// deployment with no `api_key` outside the cloud credential providers gets its credential from a
+/// flow the proxy can host and the gateway may not, as Entra and workload identity are.
 fn params(params: &LitellmParams) -> Vec<Box<str>> {
     let needs_api_key = !signs_itself(params);
     let LitellmParams {
@@ -275,7 +275,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         max_retries,
         itpm,
         otpm,
-        max_parallel_requests,
+        max_parallel_requests: _,
         organization: _,
         tags: _,
         tag_regex,
@@ -322,7 +322,6 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             max_retries,
             itpm,
             otpm,
-            max_parallel_requests,
             tag_regex,
             max_budget,
             budget_duration,
