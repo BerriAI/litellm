@@ -1,6 +1,7 @@
 import hashlib
 import itertools
 import json
+import os
 import threading
 import time
 import uuid
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs, quote
 
+import psycopg
 import pytest
 from _s3_v2_support import BUCKET, PREFIX, s3_config, surface_reply
 from integration._support.client import (
@@ -22,10 +24,11 @@ from integration._support.client import (
     gateway_from_environment,
     object_value,
 )
-from integration._support.database import write_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import INITIALIZE, McpCaller, echo_tool, register_mcp, scripted_peer
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
+from psycopg.types.json import Jsonb
 
 UPSTREAM_FAILURE: Final = "upstream-failure"
 UPSTREAM_ABORT: Final = "upstream-abort"
@@ -756,6 +759,19 @@ def test_an_organizations_own_data_under_logging_stays_saveable_and_is_not_a_des
         _ = rig.lands_only_in(BUCKET, marker)
 
 
+def _save_metadata(
+    rig: Rig, route: str, org: str, metadata: dict[str, JsonValue], key: str | None = None
+) -> tuple[int, str]:
+    replaces: Final = route != "/organization/update"
+    response: Final = rig.proxy.request(
+        "PATCH",
+        f"/v2/organization/{org}" if replaces else route,
+        {"metadata": metadata} if replaces else {"organization_id": org, "metadata": metadata},
+        key=key,
+    )
+    return response.status_code, response.text
+
+
 @pytest.mark.parametrize("route", ("/organization/update", "/v2/organization/*"))
 def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route: str) -> None:
     first: Final = _s3_entry("org-bucket")
@@ -767,14 +783,7 @@ def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route
         )
 
         def save(metadata: dict[str, JsonValue], key: str | None = None) -> tuple[int, str]:
-            replaces: Final = route != "/organization/update"
-            response: Final = rig.proxy.request(
-                "PATCH",
-                f"/v2/organization/{org}" if replaces else route,
-                {"metadata": metadata} if replaces else {"organization_id": org, "metadata": metadata},
-                key=key,
-            )
-            return response.status_code, response.text
+            return _save_metadata(rig, route, org, metadata, key)
 
         def stored() -> JsonValue:
             return rig.proxy.get("/organization/info", {"organization_id": org})["metadata"]
@@ -798,6 +807,37 @@ def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route
         another: Final[dict[str, JsonValue]] = {"organization_alias": _marker(), "metadata": {"logging": [first]}}
         created: Final = rig.proxy.request("POST", "/organization/new", another, key=org_admin)
         assert (created.status_code, "Only proxy admins can create" in created.text) == (401, True), created.text
+
+
+@pytest.mark.parametrize("route", ("/organization/update", "/v2/organization/*"))
+def test_an_org_admins_save_does_not_undo_a_destination_change_made_meanwhile(rig: Rig, route: str) -> None:
+    first: Final = _s3_entry("org-bucket")
+    changed: Final[dict[str, JsonValue]] = {"cost_center": "cc-1", "logging": [_s3_entry("another-bucket")]}
+    with rig.proxy.scenario() as scenario:
+        org: Final = scenario.organization(metadata={"cost_center": "cc-1", "logging": [first]})
+        org_admin: Final = scenario.key(user_id=scenario.org_member(org, "org_admin"), allowed_routes=[route])
+        with ThreadPoolExecutor(max_workers=1) as saver:
+            with psycopg.connect(rig.proxy.database_url or os.environ["DATABASE_URL"]) as uncommitted:
+                (holder,) = uncommitted.execute(
+                    'UPDATE "LiteLLM_OrganizationTable" SET metadata = %s WHERE organization_id = %s '
+                    "RETURNING pg_backend_pid()::text",
+                    (Jsonb(changed), org),
+                ).fetchall()[0]
+                save: Final = saver.submit(
+                    _save_metadata, rig, route, org, {"cost_center": "cc-2", "logging": [first]}, org_admin
+                )
+                _ = eventually(
+                    lambda: read_rows(
+                        "SELECT count(*) AS waiting FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
+                        (holder,),
+                        database_url=rig.proxy.database_url,
+                    ),
+                    lambda rows: rows[0]["waiting"] == 1,
+                )
+            status, answer = save.result()
+        assert (status, "Reload the organization" in answer) == (409, True), answer
+        assert rig.proxy.get("/organization/info", {"organization_id": org})["metadata"] == changed
+        assert _save_metadata(rig, route, org, {**changed, "cost_center": "cc-2"}, org_admin)[0] == 200
 
 
 @pytest.mark.parametrize("organization_from", ("key", "team"))
