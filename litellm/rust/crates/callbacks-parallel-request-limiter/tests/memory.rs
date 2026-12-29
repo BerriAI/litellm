@@ -8,8 +8,8 @@ use std::{
 
 use litellm_callbacks::Abort;
 use litellm_callbacks_parallel_request_limiter::{
-    Candidate, Code, Ctx, Descriptor, Engine, FailureFacts, LimiterState, LoggedCall, ModelFacts,
-    ParallelRequestLimiter, Policy, PostCallFailureFacts, PreCallFacts, PriorResponse,
+    Candidate, Ceiling, Code, Ctx, Descriptor, Engine, FailureFacts, LimiterState, LoggedCall,
+    ModelFacts, ParallelRequestLimiter, Policy, PostCallFailureFacts, PreCallFacts, PriorResponse,
     RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts, TargetFacts,
     TokenRateLimitType,
 };
@@ -415,6 +415,61 @@ async fn every_billed_refusal_of_a_fallback_chain_counts_toward_project_itpm_und
     assert_eq!(
         count(&store, "model_per_project_itpm", "p:gpt", Kind::Tokens),
         Some(Local::Number(Number::Float(777.0 + 900.0)))
+    );
+}
+
+#[rstest]
+#[case::fits(300, false)]
+#[case::over_the_limit(500, true)]
+#[tokio::test]
+async fn nested_tool_calls_are_checked_against_tpm_and_leave_the_requests_reservation_to_settle_at_its_end(
+    #[case] tool_call_tokens: i64,
+    #[case] refused: bool,
+) {
+    let (limiter, store, _) = limiter(true);
+    let tpm = descriptors(
+        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000}}]),
+    );
+    let state = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(&state, facts(tpm.clone(), Some(600)), None)
+            .await,
+        None
+    );
+    for _ in 0..2 {
+        let tool_call = PreCallFacts {
+            call_id: None,
+            nested_tool_call: true,
+            ..facts(tpm.clone(), Some(tool_call_tokens))
+        };
+        assert_eq!(
+            limiter.pre_call(&state, tool_call, None).await.is_some(),
+            refused
+        );
+    }
+    assert_eq!(
+        count(&store, "api_key", "k", Kind::Tokens),
+        Some(Local::Number(Number::Int(600)))
+    );
+    limiter
+        .settle_success(
+            &state,
+            SuccessFacts {
+                call_id: Some("call".into()),
+                total_tokens: 15,
+                targets: TargetFacts {
+                    user_api_key_hash: Some("k".into()),
+                    ..TargetFacts::default()
+                },
+                ..SuccessFacts::default()
+            },
+            None,
+        )
+        .await;
+    assert_eq!(
+        count(&store, "api_key", "k", Kind::Tokens),
+        Some(Local::Number(Number::Int(15)))
     );
 }
 
@@ -847,11 +902,43 @@ async fn the_response_another_limiter_stored_is_kept_like_the_python_stash(
     );
 }
 
-fn key_tokens(store: &RateLimits) -> Option<f64> {
-    match count(store, "api_key", "k", Kind::Tokens)? {
+fn tokens(store: &RateLimits, key: &str, value: &str) -> Option<f64> {
+    match count(store, key, value, Kind::Tokens)? {
         Local::Number(number) => Some(number.as_f64()),
         _ => None,
     }
+}
+
+fn key_tokens(store: &RateLimits) -> Option<f64> {
+    tokens(store, "api_key", "k")
+}
+
+#[rstest]
+#[case::no_slot(json!({"tokens_per_unit": 10000}))]
+#[case::reused_slot(json!({"tokens_per_unit": 10000, "max_parallel_requests": 1}))]
+#[tokio::test]
+async fn a_tool_call_inside_the_request_keeps_the_requests_rate_limit_headers(
+    #[case] limits: serde_json::Value,
+) {
+    let (limiter, _, _) = limiter(true);
+    let limited = descriptors(json!([{"key": "api_key", "value": "k", "rate_limit": limits}]));
+    let state = Arc::new(LimiterState::default());
+    assert_eq!(
+        limiter
+            .pre_call(&state, facts(limited.clone(), Some(52)), None)
+            .await,
+        None
+    );
+    let tool_call = PreCallFacts {
+        call_id: None,
+        nested_tool_call: true,
+        reuses_request_slot: state.snapshot().parallel_slot.is_some(),
+        ..facts(limited, Some(1026))
+    };
+    assert_eq!(limiter.pre_call(&state, tool_call, None).await, None);
+    let response = state.snapshot().rate_limit_response.unwrap();
+    let headers = litellm_callbacks_parallel_request_limiter::header_map(&response.statuses);
+    assert_eq!(headers["x-ratelimit-api_key-remaining-tokens"], json!(9948));
 }
 
 #[rstest]
@@ -861,30 +948,42 @@ fn key_tokens(store: &RateLimits) -> Option<f64> {
 #[case::turn_unfinished(SocketClose::TurnUnfinished, 300.0)]
 #[case::settled_by_its_log(SocketClose::SettledByItsLog, 300.0)]
 #[tokio::test]
-async fn a_socket_left_to_its_close_holds_its_tpm_through_its_failure_callbacks_until_the_close_settles_it(
+async fn a_socket_left_to_its_close_holds_its_tpm_and_ptu_through_its_failure_callbacks_until_the_close_settles_them(
     #[case] close: SocketClose,
     #[case] settled: f64,
 ) {
     let (limiter, store, _) = limiter(true);
-    let socket = descriptors(
-        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000, "max_parallel_requests": 1}}]),
-    );
+    let socket = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000, "max_parallel_requests": 1}},
+        {"key": "model_per_team_ptu", "value": "t:gpt", "rate_limit": {"tokens_per_unit": 2000}},
+    ]));
     let state = LimiterState::default();
-    assert_eq!(
-        limiter
-            .pre_call(&state, facts(socket.clone(), Some(300)), None)
-            .await,
-        None
-    );
+    let admitted = PreCallFacts {
+        ptu_ceiling: Some(Ceiling {
+            model_group: "gpt".into(),
+            tpm_limit: 2000,
+            output_to_input_ratio: 1.0,
+            cached_input_ratio: 0.0,
+        }),
+        ..facts(socket, Some(300))
+    };
+    assert_eq!(limiter.pre_call(&state, admitted, None).await, None);
     limiter.leave_reservation_to_socket_close(&state);
     limiter
         .post_call_failure(&state, PostCallFailureFacts::default())
         .await;
     assert!(state.snapshot().parallel_slot.is_none());
-    assert_eq!(key_tokens(&store), Some(300.0));
+    let ptu_tokens = || tokens(&store, "model_per_team_ptu", "t:gpt");
+    assert_eq!(
+        (key_tokens(&store), ptu_tokens()),
+        (Some(300.0), Some(300.0))
+    );
     limiter.close_socket(&state, close).await;
     limiter.close_socket(&state, close).await;
-    assert_eq!(key_tokens(&store), Some(settled));
+    assert_eq!(
+        (key_tokens(&store), ptu_tokens()),
+        (Some(settled), Some(settled))
+    );
 }
 
 #[rstest]

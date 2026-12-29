@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, get_key_object
-from litellm.proxy.auth.auth_utils import bearer_credential
+from litellm.proxy.auth.auth_utils import bearer_credential, enforce_request_key_ip_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -39,7 +39,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
 )
+from litellm.proxy.hooks.parallel_request_limiter_v3 import pass_parallel_slot_to_realtime_session
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -52,6 +54,7 @@ from litellm.types.realtime import (
     RealtimeTranscriptionSessionRequest,
     RealtimeTranscriptionSessionResponse,
 )
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -361,12 +364,19 @@ def _caller_auth_for_token(
 ) -> Mapping[str, object]:
     """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key."""
     if stored_key is None:
-        return user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN))
-    stored: Final = stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN))
+        user_parallel: Final = user_api_key_dict.user_max_parallel_requests
+        return {
+            **user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN)),
+            **({} if user_parallel is None else {"user_max_parallel_requests": user_parallel}),
+        }
+    stored: Final = _carried_fields(stored_key)
+    return {name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value}
+
+
+def _carried_fields(key: UserAPIKeyAuth) -> Mapping[str, object]:
     return {
-        name: value
-        for name, value in user_api_key_dict.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)).items()
-        if stored.get(name) != value
+        **key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+        "user_max_parallel_requests": key.user_max_parallel_requests,
     }
 
 
@@ -379,7 +389,7 @@ def _is_usable(stored_key: UserAPIKeyAuth) -> bool:
 
 
 async def _caller_auth_from_token(
-    decoded_payload: Mapping[str, object] | None, user_id: str | None, team_id: str | None
+    decoded_payload: Mapping[str, object] | None, user_id: str | None, team_id: str | None, request: Request
 ) -> UserAPIKeyAuth | None:
     """The caller that minted the token, read from its stored key as it is now, or None when that key is gone."""
     caller_auth: Final = None if decoded_payload is None else as_str_mapping(decoded_payload.get("caller_auth"))
@@ -388,16 +398,19 @@ async def _caller_auth_from_token(
         stored_key: Final = await _stored_key(key)
         if stored_key is None or not _is_usable(stored_key):
             return None
+        enforce_request_key_ip_allowlist(stored_key.allowed_ips, request)
         return UserAPIKeyAuth.model_validate(
             {
-                **stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+                **_carried_fields(stored_key),
                 **(caller_auth or {}),
                 "api_key": key,
             }
         )
     if caller_auth is None:
         return UserAPIKeyAuth(user_id=user_id, team_id=team_id)
-    return UserAPIKeyAuth.model_validate({**caller_auth, "api_key": caller_auth.get("token")})
+    rebuilt_caller: Final = UserAPIKeyAuth.model_validate({**caller_auth, "api_key": caller_auth.get("token")})
+    enforce_request_key_ip_allowlist(rebuilt_caller.allowed_ips, request)
+    return rebuilt_caller
 
 
 def _header_value(headers: Mapping[str, str], name: str, default: str) -> str:
@@ -447,9 +460,11 @@ async def _start_realtime_billing_sideband(
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns realtime metering
     )
 
+    pass_parallel_slot_to_realtime_session()
     path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
     return await join_sideband(
         path,
+        call_id,
         lambda client, _metered_seconds: _route_realtime_websocket_session(
             client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
             caller_auth.model_copy(),
@@ -520,12 +535,15 @@ async def create_realtime_client_secret(
         version,
     )
 
+    is_translation_request: Final = "/realtime/translations/client_secrets" in request.url.path
+    call_type: Final = (
+        "acreate_realtime_translation_client_secret" if is_translation_request else "acreate_realtime_client_secret"
+    )
     data: dict[str, object] = {}
     try:
         body: Final = await read_request_body(request=request)
         with _invalid_request_body_answers_400():
             req: Final = RealtimeClientSecretRequest.model_validate(body)
-        is_translation_request: Final = "/realtime/translations/client_secrets" in request.url.path
 
         model, session_data, session_type = await _prepare_client_secret_session(
             req=req,
@@ -556,9 +574,6 @@ async def create_realtime_client_secret(
             proxy_config=proxy_config,
         )
 
-        call_type: Final = (
-            "acreate_realtime_translation_client_secret" if is_translation_request else "acreate_realtime_client_secret"
-        )
         data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -588,6 +603,7 @@ async def create_realtime_client_secret(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=call_type,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.webrtc.create_realtime_client_secret(): Exception - %s",
@@ -600,6 +616,7 @@ async def create_realtime_client_secret(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -761,7 +778,7 @@ async def proxy_realtime_calls(
         team_id = None
         session_type = "realtime"
 
-    token_caller_auth: Final = await _caller_auth_from_token(decoded_payload, user_id, team_id)
+    token_caller_auth: Final = await _caller_auth_from_token(decoded_payload, user_id, team_id, request)
     if token_caller_auth is None:
         return Response(
             content=_REVOKED_KEY_REFUSAL, status_code=http_status.HTTP_401_UNAUTHORIZED, media_type="application/json"
@@ -769,6 +786,7 @@ async def proxy_realtime_calls(
     raw_deployment_id: Final = None if decoded_payload is None else decoded_payload.get("deployment_id")
     token_deployment_id: Final = raw_deployment_id if isinstance(raw_deployment_id, str) else None
 
+    call_type: Final = "arealtime_translation_calls" if is_translation_request else "arealtime_calls"
     data: dict[str, object] = {}
     try:
         session_config: Final[dict[str, object]] = {
@@ -799,7 +817,6 @@ async def proxy_realtime_calls(
             proxy_config=proxy_config,
         )
 
-        call_type: Final = "arealtime_translation_calls" if is_translation_request else "arealtime_calls"
         if token_deployment_id:
             data[PINNED_DEPLOYMENT_KEY] = token_deployment_id
         data = await proxy_logging_obj.pre_call_hook(
@@ -823,6 +840,7 @@ async def proxy_realtime_calls(
             user_api_key_dict=token_caller_auth,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=call_type,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.webrtc.proxy_realtime_calls(): Exception - %s",
@@ -833,6 +851,7 @@ async def proxy_realtime_calls(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -914,13 +933,28 @@ async def create_realtime_transcription_session(
         with _invalid_request_body_answers_400():
             req: Final = RealtimeTranscriptionSessionRequest.model_validate(body)
 
-        model: Final[str] = req.resolved_model() or "gpt-realtime-whisper"
-        await can_key_call_resolved_model(
-            model=model,
-            valid_token=user_api_key_dict,
-            llm_model_list=llm_model_list,
-            llm_router=llm_router,
-        )
+        requested_model: Final = req.resolved_model()
+        model: Final[str] = requested_model or _DEFAULT_TRANSCRIPTION_MODEL
+        try:
+            await can_key_call_resolved_model(
+                model=model,
+                valid_token=user_api_key_dict,
+                llm_model_list=llm_model_list,
+                llm_router=llm_router,
+            )
+        except ProxyException as default_model_denied:
+            if requested_model:
+                raise
+            raise ProxyException(
+                message=(
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model "
+                    "at the top level of the request body. No model was read from this request, and the caller does not "
+                    f"have access to the default '{_DEFAULT_TRANSCRIPTION_MODEL}'."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            ) from default_model_denied
 
         transcription_session: Final = {k: v for k, v in body.items() if k != "model"}
         _set_transcription_model_on_session(session=transcription_session, model=model, create_if_missing=True)
@@ -956,6 +990,7 @@ async def create_realtime_transcription_session(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=CallTypes.acreate_realtime_transcription_session.value,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.create_realtime_transcription_session(): Exception - %s",
@@ -968,6 +1003,7 @@ async def create_realtime_transcription_session(
                 message=getattr(e, "detail", getattr(e, "message", str(e))),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(

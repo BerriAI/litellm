@@ -9,13 +9,15 @@ import asyncio
 import json
 import os
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Final,
     Literal,
     TypeVar,
+    cast,  # noqa: TID251  # a message copy with only its content parts replaced
 )
 from urllib.parse import urljoin
 
@@ -29,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     LiteLLMResponsesTransformationHandler,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
+from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, as_str_mapping, require_get
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -59,7 +61,42 @@ _LEGACY_NOMA_DEPRECATION_WARNED = False
 _DECODED_JSON: Final = TypeAdapter(object)
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.proxy.guardrails.guardrail_hooks.noma import NomaGuardrailConfigModel
+
+
+def _reasoning_summary_texts(summary: object) -> tuple[str, ...]:
+    if isinstance(summary, str):
+        return (summary,) if summary else ()
+    return tuple(
+        text
+        for part in as_object_list(summary) or ()
+        if isinstance(text := (as_str_mapping(part) or {}).get("text"), str) and text
+    )
+
+
+def _scannable_parts(part: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(part)
+    if fields is None or fields.get("type") != "reasoning" or fields.get("text"):
+        return (part,)
+    return tuple({"type": "text", "text": text} for text in _reasoning_summary_texts(fields.get("summary")))
+
+
+def _with_reasoning_summary_as_text(message: "AllMessageValues") -> "AllMessageValues":
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    if fields is None or content is None:
+        return message
+    scannable_content: Final = tuple(chain.from_iterable(_scannable_parts(part) for part in content))
+    return cast(  # cast-ok: the same message with only its reasoning parts replaced by text parts
+        "AllMessageValues", {**fields, "content": list(scannable_content)}
+    )
+
+
+def _with_reasoning_summaries_as_text(messages: Sequence["AllMessageValues"]) -> tuple["AllMessageValues", ...]:
+    """The Responses conversion drops a replayed reasoning item that has no ``text``, while a chat provider such as
+    Databricks is still sent its summary, so the summary is scanned as text."""
+    return tuple(_with_reasoning_summary_as_text(message) for message in messages)
 
 
 class NomaBlockedMessage(HTTPException):
@@ -174,14 +211,14 @@ class NomaGuardrail(CustomGuardrail):
     ) -> str | None:
         """Shared logic for processing user message checks"""
         start_time: Final = datetime.now()
-        extra_data: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        extra_data: Final[dict[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data)
 
         messages: Final = request_data.get("messages") or []
         if not messages:
             return None
 
         input_items, instructions = self._responses_transform_handler.convert_chat_completion_messages_to_responses_api(
-            messages
+            list(_with_reasoning_summaries_as_text(messages))
         )
 
         if instructions:
@@ -284,7 +321,7 @@ class NomaGuardrail(CustomGuardrail):
         event_type: GuardrailEventHooks | None,
     ) -> str:
         start_time: Final = datetime.now()
-        extra_data: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        extra_data: Final[dict[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data)
 
         payload: Final = {
             "input": [
@@ -749,7 +786,7 @@ class NomaGuardrail(CustomGuardrail):
         extra_data: Mapping[str, object],
     ) -> object:
         call_id: Final = request_data.get("litellm_call_id")
-        headers: Final = {
+        headers: Final[Mapping[str, object]] = {
             **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
             **({"X-Noma-Request-ID": call_id} if call_id else {}),
         }
@@ -809,7 +846,7 @@ class NomaGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(msg)
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[NomaGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.noma import (
             NomaGuardrailConfigModel,
         )

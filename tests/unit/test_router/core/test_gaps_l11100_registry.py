@@ -482,8 +482,8 @@ def test_group_info_counts_only_a_boolean_true_supports_continuation(make_core: 
 @pytest.mark.parametrize(
     ("models", "fast"),
     [
-        (["anthropic/claude-opus-4-8"], True),
-        (["anthropic/claude-opus-4-8", "anthropic/claude-opus-4-6"], False),
+        (["anthropic/claude-opus-5-5"], True),
+        (["anthropic/claude-opus-5-5", "anthropic/claude-opus-4-6"], False),
     ],
     ids=["every-deployment-fast", "one-not-fast"],
 )

@@ -8,9 +8,10 @@ from itertools import chain
 from typing import Final
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
 from litellm.types.llms.base import LiteLLMBaseModel, StrAsGiven
+from litellm.types.llms.base_model import LiteLLMRootModel
 
 _PROBE: Final = """
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -78,6 +79,86 @@ print(Holder(item=validated).model_dump_json(serialize_as_any=True), Holder(item
 
 def test_deferred_instances_created_without_their_own_init_still_serialize_as_any() -> None:
     assert _run_probe(_NESTED_PROBE, None) == '{"item":{"value":1}} {"item":{"value":2}}'
+
+
+class _DeferredInnerRoot(LiteLLMRootModel[tuple[int, ...]]):
+    model_config = ConfigDict(defer_build=True)
+
+
+class _DeferredRootParent(LiteLLMBaseModel):
+    model_config = ConfigDict(defer_build=True)
+    inner: _DeferredInnerRoot
+
+
+class _AnyHolder(BaseModel):
+    item: object
+
+
+def test_deferred_root_model_created_by_a_parent_validator_still_serializes_as_any() -> None:
+    validated: Final = _DeferredRootParent.model_validate({"inner": [1, 2]}).inner
+
+    assert _AnyHolder(item=validated).model_dump_json(serialize_as_any=True) == '{"item":[1,2]}'
+
+
+class _UnpickledRecord(LiteLLMBaseModel):
+    model_config = ConfigDict(defer_build=True)
+    value: int = 0
+
+
+class _UnpickledRoot(LiteLLMRootModel[int]):
+    model_config = ConfigDict(defer_build=True)
+
+
+class _UnpickledRecordReadingItsFields(_UnpickledRecord):
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        assert self.value >= 0
+
+
+class _UnpickledRootReadingItsValue(_UnpickledRoot):
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        assert self.root >= 0
+
+
+@pytest.mark.parametrize(
+    ("model", "fields", "dumped"),
+    [
+        (_UnpickledRecord, {"value": 3}, '{"item":{"value":3}}'),
+        (_UnpickledRoot, {"root": 3}, '{"item":3}'),
+        (_UnpickledRecordReadingItsFields, {"value": 3}, '{"item":{"value":3}}'),
+        (_UnpickledRootReadingItsValue, {"root": 3}, '{"item":3}'),
+    ],
+)
+def test_deferred_instance_restored_from_pickle_state_before_any_build_still_serializes_as_any(
+    model: type[BaseModel], fields: dict[str, int], dumped: str
+) -> None:
+    restored: Final = model.__new__(model)
+    restored.__setstate__(
+        {
+            "__dict__": fields,
+            "__pydantic_extra__": None,
+            "__pydantic_fields_set__": set(fields),
+            "__pydantic_private__": None,
+        }
+    )
+
+    assert _AnyHolder(item=restored).model_dump_json(serialize_as_any=True) == dumped
+
+
+def test_deferred_root_model_first_use_build_leaves_caller_locals_snapshot_untouched() -> None:
+    class DeferredRootProbe(LiteLLMRootModel[int]):
+        model_config = ConfigDict(defer_build=True)
+
+    def build(model: type[DeferredRootProbe]) -> list[str]:
+        local_vars: Final = locals()
+        later: Final = 1
+        _ = model(later)
+        return sorted(local_vars)
+
+    assert not DeferredRootProbe.__pydantic_complete__
+    assert build(DeferredRootProbe) == ["model"]
+    assert DeferredRootProbe.__pydantic_complete__
 
 
 def test_deferred_first_use_build_leaves_caller_locals_snapshot_untouched() -> None:

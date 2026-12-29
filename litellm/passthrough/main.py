@@ -21,13 +21,26 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig, PassthroughStreamCollector
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup
 from litellm.passthrough.utils import CommonUtils
-from litellm.utils import client
+from litellm.utils import client, get_base_model_from_metadata
 
 base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
+_ONE_CHAR_PER_BYTE: Final = "latin-1"
+
+
+def _utf8_bytes_as_text(value: str) -> str:
+    return value.encode("utf-8").decode(_ONE_CHAR_PER_BYTE)
+
+
+def _loggable_header_text(sent_value: str) -> str:
+    text: Final = sent_value.encode(_ONE_CHAR_PER_BYTE).decode("utf-8")
+    return "".join(
+        char if char.isascii() or char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text
+    )
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
@@ -68,6 +81,7 @@ class _SpendCollection:
             custom_llm_provider=litellm_logging_obj.model_call_details.get("custom_llm_provider", ""),
             endpoint=litellm_logging_obj.model_call_details.get("endpoint", ""),
             response_headers=response_headers,
+            base_model=get_base_model_from_metadata(litellm_logging_obj.model_call_details),
         )
         self.chunk_count = 0
         self._failed = False
@@ -96,6 +110,7 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         litellm_logging_obj: LiteLLMLoggingObj,
         provider_config: BasePassthroughConfig,
     ) -> None:
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._initialized = False
         self._status_code: int = 0
         self._headers = httpx.Headers()
@@ -193,6 +208,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         return self
 
     async def __anext__(self) -> bytes:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_chunk()
+
+    async def _next_chunk(self) -> bytes:
         if not self._initialized:
             await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
         try:
@@ -209,9 +228,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
             return chunk
 
     async def asend(self, value: bytes) -> bytes:
-        if not self._initialized:
-            await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
-        return await self._iterator.asend(value)
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            if not self._initialized:
+                await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
+            return await self._iterator.asend(value)
 
     async def athrow(
         self,
@@ -219,9 +239,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         val: BaseException | object = None,
         tb: TracebackType | None = None,
     ) -> bytes:
-        if not self._initialized:
-            await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
-        return await self._iterator.athrow(typ, val, tb)  # pyright: ignore[reportCallIssue, reportArgumentType]  # matches one of the athrow overloads
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            if not self._initialized:
+                await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
+            return await self._iterator.athrow(typ, val, tb)  # pyright: ignore[reportCallIssue, reportArgumentType]  # matches one of the athrow overloads
 
     async def aclose(self) -> None:
         self._start_flush()
@@ -231,6 +252,8 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
                 await self._response.aclose()
         except Exception:  # noqa: BLE001, S110 # Safe catch-all for cleanup logic
             pass
+        finally:
+            await self.async_stream_cleanup.aclose()
 
 
 class PassthroughStreamingResponse(Generator[bytes, bytes, None]):
@@ -446,7 +469,7 @@ def llm_passthrough_route(
     cookies: CookieTypes | None = None,
     client: HTTPHandler | AsyncHTTPHandler | None = None,
     guardrailConfig: object = None,
-    **kwargs,
+    **kwargs: object,
 ) -> (
     httpx.Response
     | Coroutine[object, object, httpx.Response]
@@ -529,8 +552,8 @@ def llm_passthrough_route(
         litellm_params=litellm_params_dict,
     )
 
-    # [TODO: Refactor to bedrockpassthroughconfig] need to encode the id of application-inference-profile for bedrock
-    if custom_llm_provider == "bedrock" and "application-inference-profile" in endpoint:
+    # [TODO: Refactor to bedrockpassthroughconfig] need to encode the id of an ARN model for bedrock
+    if custom_llm_provider == "bedrock":
         encoded_url_str: Final = CommonUtils.encode_bedrock_runtime_modelid_arn(str(updated_url))
         updated_url = httpx.URL(encoded_url_str)
 
@@ -557,7 +580,7 @@ def llm_passthrough_route(
         data if isinstance(data, dict) else (json if isinstance(json, dict) else None)
     )
     headers, signed_json_body = provider_config.sign_request(
-        headers=headers,
+        headers={name: _utf8_bytes_as_text(value) for name, value in headers.items()},
         litellm_params={**litellm_params_dict, "guardrailConfig": guardrailConfig},
         request_data=_request_data,
         api_base=str(updated_url),
@@ -576,7 +599,9 @@ def llm_passthrough_route(
         files=files,
         json=json if (signed_json_body is None and content is None) else None,
         params=params,
-        headers=headers,
+        headers=httpx.Headers(
+            [(name.encode("ascii"), value.encode(_ONE_CHAR_PER_BYTE)) for name, value in headers.items()]
+        ),
         cookies=cookies,
     )
 
@@ -597,6 +622,9 @@ def llm_passthrough_route(
         litellm_logging_obj.passthrough_model_parameters = logged_request.model_parameters
     if logged_request is not None and logged_request.messages:
         litellm_logging_obj.update_messages(list(logged_request.messages))
+    litellm_logging_obj.set_price_region(
+        provider_config.price_region(model=model, endpoint=endpoint, api_base=api_base, litellm_params=kwargs)
+    )
 
     ## LOGGING PRE-CALL
     request_data: Final = data if data else json
@@ -606,7 +634,7 @@ def llm_passthrough_route(
         additional_args={
             "complete_input_dict": request_data,
             "api_base": str(updated_url),
-            "headers": headers,
+            "headers": {name: _loggable_header_text(value) for name, value in headers.items()},
         },
     )
 

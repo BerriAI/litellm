@@ -1,7 +1,8 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as networking from "@/components/networking";
 import { setSecureItem } from "@/utils/secureStorage";
+import { OAuthClientMissingError } from "@/components/mcp_tools/types";
 import { pendingUserMcpOAuthServerId, useUserMcpOAuthFlow } from "./useUserMcpOAuthFlow";
 
 vi.mock("@/components/networking", () => ({
@@ -69,6 +70,21 @@ describe("user OAuth granted scopes", () => {
     expect(onSuccess).toHaveBeenCalledOnce();
   });
 
+  it("finishes without a second save when the token relay already stored the credential", async () => {
+    vi.mocked(networking.exchangeMcpOAuthToken).mockResolvedValue({
+      access_token: "vendor-token",
+      litellm_credential_stored: true,
+    });
+    const onSuccess = vi.fn();
+    const { result } = renderHook(() =>
+      useUserMcpOAuthFlow({ accessToken: "caller", serverId: "server-1", onSuccess }),
+    );
+
+    await waitFor(() => expect(result.current.status).toBe("success"));
+    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledOnce();
+  });
+
   it("keeps the returned login until there is a token to save it with", async () => {
     vi.mocked(networking.exchangeMcpOAuthToken).mockResolvedValue({
       access_token: "vendor-token",
@@ -105,5 +121,24 @@ describe("pending user OAuth return", () => {
 
   it("names nothing while the login has not come back", () => {
     expect(pendingUserMcpOAuthServerId()).toBeNull();
+  });
+});
+
+describe("user sign-in without a vendor client", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+  });
+
+  it("stops and explains instead of leaving for the vendor", async () => {
+    vi.mocked(networking.registerMcpOAuthClient).mockRejectedValue(
+      new OAuthClientMissingError("github needs an OAuth client"),
+    );
+    const { result } = renderHook(() =>
+      useUserMcpOAuthFlow({ accessToken: "caller", serverId: "server-1", onSuccess: vi.fn() }),
+    );
+    await act(() => result.current.startOAuthFlow());
+    expect(result.current.error).toBe("github needs an OAuth client");
+    expect(networking.buildMcpOAuthAuthorizeUrl).not.toHaveBeenCalled();
   });
 });

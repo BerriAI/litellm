@@ -24,20 +24,23 @@ pub(super) fn failing(left: &[&Deployment], facts: &PreCallFacts) -> Vec<bool> {
         .collect()
 }
 
-/// The error for a group with nothing left, when every one of its deployments rejects a
-/// requested param.
-pub(super) fn unsupported(
+/// Refuses a group with nothing left when every one of its deployments rejects a requested
+/// param.
+pub(super) fn check_params_supported(
     model: &str,
     pool: &[Arc<Deployment>],
     facts: &PreCallFacts,
-) -> Option<Error> {
+) -> Result<(), Error> {
     let every_rejects = !facts.requested_params.is_empty()
         && !pool.is_empty()
         && pool
             .iter()
             .all(|deployment| facts.of(deployment).rejects_params);
-    every_rejects.then(|| Error::UnsupportedParams {
-        model: model.to_owned(),
-        params: facts.requested_params.clone(),
-    })
+    if every_rejects {
+        return Err(Error::UnsupportedParams {
+            model: model.to_owned(),
+            params: facts.requested_params.clone(),
+        });
+    }
+    Ok(())
 }

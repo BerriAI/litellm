@@ -12,6 +12,7 @@ REASONING_ITEM_ID_PREFIX: Final = "rs_"
 WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
 _JSON_LIST: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_HOSTED_TOOL_RESULT_TYPES: Final = frozenset(("web_search_tool_result", "web_fetch_tool_result"))
 
 
 def mint_reasoning_item_id() -> str:
@@ -27,8 +28,23 @@ def is_verifiable_thinking_block(block: Mapping[str, object]) -> bool:
     return False
 
 
-def encode_thinking_blocks(thinking_blocks: Sequence[Mapping[str, object]]) -> str | None:
-    preserved: Final = [block for block in thinking_blocks if is_verifiable_thinking_block(block)]
+def is_hosted_tool_result(block: Mapping[str, object]) -> bool:
+    return block.get("type") in _HOSTED_TOOL_RESULT_TYPES and isinstance(block.get("tool_use_id"), str)
+
+
+def encode_thinking_blocks(
+    thinking_blocks: Sequence[Mapping[str, object]],
+    late_hosted_tool_results: Sequence[Mapping[str, object]] = (),
+) -> str | None:
+    """
+    A hosted tool result that arrives a response after its ``server_tool_use`` rides
+    along, since a client resends this field untouched and a ``web_search_call``
+    item has no field for the result.
+    """
+    preserved: Final = [
+        *(block for block in thinking_blocks if is_verifiable_thinking_block(block)),
+        *filter(is_hosted_tool_result, late_hosted_tool_results),
+    ]
     return json.dumps(preserved, separators=(",", ":")) if preserved else None
 
 
@@ -55,6 +71,14 @@ def decode_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, obje
         if block is not None and is_verifiable_thinking_block(block)
     )
     return blocks or None
+
+
+def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        block
+        for block in map(_json_object, _json_members(encrypted_content))
+        if block is not None and is_hosted_tool_result(block)
+    )
 
 
 def _minted_blob(encrypted_content: object) -> str | None:
@@ -111,6 +135,7 @@ def _is_minted(fields: Mapping[str, object]) -> bool:
     return (
         is_minted_reasoning_item_id(fields.get("id"))
         or decode_thinking_blocks(fields.get("encrypted_content")) is not None
+        or bool(decode_late_hosted_tool_results(fields.get("encrypted_content")))
     )
 
 

@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import urllib.parse as urlparse
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -25,6 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
+from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -39,12 +40,13 @@ from litellm.proxy.db.pgbouncer import (
     start_in_container_pgbouncer,
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
+from litellm.proxy.granian_respawn import serve_replacing_dead_workers
 from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from openai import OpenAI
+    from openai import APIStatusError, OpenAI
 
     from litellm.proxy.control_plane.main import Tls
     from litellm.proxy.rust_forward.peer import ASGIApp
@@ -250,6 +252,7 @@ def _empty_as_none(value: object) -> object:
 
 class _ConfigStartupOutputSettings(TypedDict, total=False):
     litellm_settings: ReadOnly[Annotated[StartupOutputSettings | None, BeforeValidator(_empty_as_none)]]
+    logging_settings: ReadOnly[object]
 
 
 _CONFIG_STARTUP_OUTPUT_SETTINGS: Final = TypeAdapter(_ConfigStartupOutputSettings)
@@ -276,6 +279,7 @@ def _apply_config_logging_settings(litellm_settings: StartupOutputSettings | Non
 
 WORKER_APP: Final = "litellm_cli.main:proxy_worker_app"
 WORKER_LOG_CONFIG_ENV: Final = "LITELLM_WORKER_LOG_CONFIG"
+WORKER_LOGGING_SETTINGS_ENV: Final = "LITELLM_WORKER_LOGGING_SETTINGS"
 _LOG_CONFIG: Final = TypeAdapter[str | Mapping[str, object]](str | Mapping[str, object])
 _LOG_CONFIG_FILE: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _GENERAL_SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
@@ -344,7 +348,7 @@ def _is_retired(listed_model: str) -> bool:
     return is_cost_map_model_past_deprecation_date(provider_model if checks_bare_name else listed_model)
 
 
-def _pick_test_model(target: _ProxyTarget) -> str:
+def _test_model_candidates(target: _ProxyTarget) -> tuple[str, ...]:
     response: Final = httpx.get(
         url=f"{target.base_url}/v1/models",
         params={"return_wildcard_routes": "true"},
@@ -360,10 +364,14 @@ def _pick_test_model(target: _ProxyTarget) -> str:
     )
     if not chat_models:
         raise click.ClickException(f"the proxy at {target.base_url} lists no chat model by name, pass one with --model")
-    return next((model for model in chat_models if not _is_retired(model)), chat_models[0])
+    return tuple(model for model in chat_models if not _is_retired(model)) or chat_models[:1]
 
 
-def _send_test_requests(client: "OpenAI", request_model: str) -> None:
+def _refuses_non_streaming(error: "APIStatusError") -> bool:
+    return error.status_code == 400 and error.param == "stream"
+
+
+def _send_test_chat_request(client: "OpenAI", request_model: str) -> None:
     response: Final = client.chat.completions.create(
         model=request_model,
         messages=[
@@ -375,6 +383,8 @@ def _send_test_requests(client: "OpenAI", request_model: str) -> None:
     )
     click.echo(f"\nLiteLLM: response from proxy {response}")
 
+
+def _send_test_streaming_and_text_requests(client: "OpenAI", request_model: str) -> None:
     print(f"\n LiteLLM: Making a test ChatCompletions + streaming r equest to proxy. Model={request_model}")
 
     stream_response: Final = client.chat.completions.create(
@@ -475,17 +485,26 @@ class ProxyInitializationHelpers:
         import openai
 
         target: Final = _proxy_target(host, port)
-        request_model: Final = model or _pick_test_model(target)
-        click.echo(f"\nLiteLLM: Making a test ChatCompletions request to your proxy. Model={request_model}")
+        candidates: Final = (model,) if model else _test_model_candidates(target)
         client: Final = openai.OpenAI(
             api_key=target.api_key,
             base_url=target.base_url,
             http_client=openai.DefaultHttpxClient(trust_env=target.trust_env),
         )
-        try:
-            _send_test_requests(client, request_model)
-        except openai.APIStatusError as error:
-            raise _proxy_error(error.response) from error
+        for position, request_model in enumerate(candidates, start=1):
+            click.echo(f"\nLiteLLM: Making a test ChatCompletions request to your proxy. Model={request_model}")
+            try:
+                _send_test_chat_request(client, request_model)
+            except openai.APIStatusError as error:
+                if position == len(candidates) or not _refuses_non_streaming(error):
+                    raise _proxy_error(error.response) from error
+                click.echo(f"LiteLLM: {request_model} answers streaming requests only, trying the next listed model")
+                continue
+            try:
+                _send_test_streaming_and_text_requests(client, request_model)
+            except openai.APIStatusError as error:
+                raise _proxy_error(error.response) from error
+            return
 
     _run_test_chat_completion = run_test_chat_completion
 
@@ -511,6 +530,22 @@ class ProxyInitializationHelpers:
         ProxyInitializationHelpers.apply_log_config(_LOG_CONFIG.validate_python(log_config))
         os.environ[WORKER_LOG_CONFIG_ENV] = json.dumps(log_config)
         return MappingProxyType({"app": WORKER_APP, "factory": True, "log_config": None})
+
+    @staticmethod
+    def configure_logging_facilities_for_workers(raw_settings: object) -> None:
+        settings: Final = configure_logging_facilities(raw_settings)
+        os.environ[WORKER_LOGGING_SETTINGS_ENV] = settings.model_dump_json(exclude_defaults=True)
+
+    @staticmethod
+    def apply_worker_logging_settings(environ: Mapping[str, str]) -> None:
+        logging_settings: Final = environ.get(WORKER_LOGGING_SETTINGS_ENV)
+        if logging_settings is not None:
+            configure_logging_facilities(LoggingSettings.model_validate_json(logging_settings))
+
+    @staticmethod
+    def debug_server_logs(environ: Mapping[str, str]) -> bool:
+        logging_settings: Final = environ.get(WORKER_LOGGING_SETTINGS_ENV)
+        return logging_settings is not None and server_logs_debug(LoggingSettings.model_validate_json(logging_settings))
 
     @staticmethod
     def apply_worker_log_config(environ: Mapping[str, str]) -> None:
@@ -556,6 +591,8 @@ class ProxyInitializationHelpers:
             uvicorn_args["log_config"] = _get_uvicorn_json_log_config()
         elif litellm_log := os.environ.get("LITELLM_LOG"):
             uvicorn_args["log_level"] = resolve_log_level(litellm_log)
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            uvicorn_args["log_level"] = logging.DEBUG
         uvicorn_args["timeout_keep_alive"] = (
             DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS if keepalive_timeout is None else keepalive_timeout
         )
@@ -724,6 +761,8 @@ class ProxyInitializationHelpers:
         print_startup_message(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Hypercorn\033[0m\n")
         config: Final = Config()
         config.bind = [f"{host}:{port}"]
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            config.loglevel = "DEBUG"
 
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
             print_startup_message(
@@ -758,6 +797,7 @@ class ProxyInitializationHelpers:
         """
         from granian import Granian
         from granian.constants import Interfaces
+        from granian.server import MPServer  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
 
         print_startup_message(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Granian\033[0m\n")
         if max_requests_before_restart is not None:
@@ -776,6 +816,8 @@ class ProxyInitializationHelpers:
             "interface": Interfaces.ASGI,
             "websockets": True,
         }
+        if ProxyInitializationHelpers.debug_server_logs(os.environ):
+            kwargs["log_level"] = "debug"
         if granian_runtime_threads is not None:
             kwargs["runtime_threads"] = granian_runtime_threads
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
@@ -787,7 +829,12 @@ class ProxyInitializationHelpers:
         elif ssl_certfile_path is not None or ssl_keyfile_path is not None:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
-        Granian(**kwargs).serve()
+        server: Final = Granian(**kwargs)  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
+        serve_replacing_dead_workers(
+            server,  # pyright: ignore[reportUnknownArgumentType]  # granian is not type-checked
+            process_workers=isinstance(server, MPServer),
+            start_reaper=functools.partial(start_query_engine_reaper, reap_adopted_zombies=True),
+        )
 
     _init_granian_server = init_granian_server
 
@@ -803,6 +850,8 @@ class ProxyInitializationHelpers:
         max_requests_before_restart_jitter: int | None = None,
         max_request_header_size: int | None = None,
         private_listener: PrivateListener | None = None,
+        reset_pipelined_requests: bool = False,
+        log_pipelined_requests: bool = False,
     ):
         """
         Run litellm with `gunicorn`
@@ -879,13 +928,18 @@ class ProxyInitializationHelpers:
             "bind": f"{host}:{port}",
             "workers": num_workers,  # default is 1
             "worker_class": build_graceful_shutdown_uvicorn_worker(
-                graceful_shutdown_timeout, max_request_header_size, recycle_workers=bool(max_requests_before_restart)
+                graceful_shutdown_timeout,
+                max_request_header_size,
+                recycle_workers=bool(max_requests_before_restart),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
             "accesslog": "-",  # Log to stdout
             "timeout": 600,  # default to very high number, bedrock/anthropic.claude-v2:1 can take 30+ seconds for the 1st chunk to come in
             "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s',
+            "loglevel": "debug" if ProxyInitializationHelpers.debug_server_logs(os.environ) else None,
             **gunicorn_overrides(private_listener),
         }
 
@@ -1034,17 +1088,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        if litellm_settings is None:
-            return False
-        configured: Final = tuple(
-            litellm_settings.get(key) for key in ("callbacks", "success_callback", "failure_callback")
-        )
-        return any(
-            setting == "prometheus"
-            if isinstance(setting, str)
-            else isinstance(setting, Sequence) and "prometheus" in setting
-            for setting in configured
-        )
+        from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
+
+        return prometheus_scrape_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(
@@ -1057,26 +1103,45 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        import tempfile
+        from litellm.proxy.prometheus_cleanup import (
+            configured_directory,
+            forget_directory_when_only_pushed,
+            metrics_only_pushed,
+            prepare_shared_directory,
+            wipe_directory,
+        )
 
-        from litellm.proxy.prometheus_cleanup import wipe_directory
-
-        configured_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get("prometheus_multiproc_dir")
+        configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
             num_workers <= 1 or not ProxyInitializationHelpers._prometheus_callback_configured(litellm_settings)
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
             return None
-
-        multiproc_dir: Final = configured_dir or os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
-        os.environ["PROMETHEUS_MULTIPROC_DIR"] = multiproc_dir
-
-        os.makedirs(multiproc_dir, exist_ok=True)
-        wipe_directory(multiproc_dir)
-        action: Final = "Using existing" if configured_dir else "Auto-created"
-        print_startup_message(f"LiteLLM: {action} PROMETHEUS_MULTIPROC_DIR={multiproc_dir}")
-        return multiproc_dir
+        if metrics_only_pushed(litellm_settings):
+            if configured_dir:
+                wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            print_startup_warning(
+                "\033[1;33mLiteLLM: --prometheus_metrics_port is ignored because prometheus_metrics_export_mode is "
+                "otlp, so metrics are pushed over OTLP and none are served for a scrape.\033[0m"
+            )
+            return None
+        directory: Final = prepare_shared_directory(os.environ)
+        if directory is not None:
+            return directory
+        if prometheus_metrics_port is not None:
+            raise click.ClickException(
+                "--prometheus_metrics_port needs a directory the workers and the metrics process share, and this "
+                "host has no usable temp directory. Set PROMETHEUS_MULTIPROC_DIR to a writable directory."
+            )
+        print_startup_warning(
+            "\033[1;33mLiteLLM: No usable temp directory for PROMETHEUS_MULTIPROC_DIR, so each worker reports only "
+            "its own Prometheus metrics. Set PROMETHEUS_MULTIPROC_DIR to a writable directory to aggregate them "
+            "across workers.\033[0m"
+        )
+        return None
 
     _maybe_setup_prometheus_multiproc_dir = maybe_setup_prometheus_multiproc_dir
 
@@ -1202,7 +1267,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     type=int,
     help="Set timeout in seconds for completion calls",
 )
-@click.option("--drop_params", is_flag=True, help="Drop any unmapped params")
+@click.option("--drop_params", "--best_effort", is_flag=True, help="Drop any unmapped params")
 @click.option(
     "--add_function_to_prompt",
     is_flag=True,
@@ -1330,7 +1395,12 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     default=False,
     help="Use prisma db push instead of prisma migrate for database schema updates",
 )
-@click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Zero-config DB-free local mode on 127.0.0.1: auto-discovers provider API keys in env and local Ollama models.",
+)
 @click.option(
     "--skip_server_startup",
     is_flag=True,
@@ -1417,6 +1487,31 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
         "(ignored under --run_gunicorn / --run_hypercorn / --run_granian)."
     ),
     envvar="LIMIT_CONCURRENCY",
+)
+@click.option(
+    "--reset_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Reset the connection when a new request arrives on it before the previous response has finished. "
+        "A load balancer that reuses a connection after giving up on a request would otherwise receive the "
+        "previous request's response and hand it to the wrong client. With this on, that client gets a "
+        "connection error to retry instead. Applies to uvicorn and --run_gunicorn "
+        "(ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="RESET_PIPELINED_REQUESTS",
+)
+@click.option(
+    "--log_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Log a warning, without resetting the connection, when a new request arrives on it before the previous "
+        "response has finished. Use it to confirm the warnings line up with the load balancer's errors before "
+        "turning on --reset_pipelined_requests, which takes priority when both are set. Applies to uvicorn and "
+        "--run_gunicorn (ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="LOG_PIPELINED_REQUESTS",
 )
 @click.option(
     "--enforce_prisma_migration_check",
@@ -1532,6 +1627,8 @@ def run_server(
     max_requests_before_restart: int | None,
     max_requests_before_restart_jitter: int | None,
     limit_concurrency: int | None,
+    reset_pipelined_requests: bool,
+    log_pipelined_requests: bool,
     enforce_prisma_migration_check: bool,
     use_v2_migration_resolver: bool,
     use_legacy_migration_resolver: bool,
@@ -1586,11 +1683,68 @@ def run_server(
         )
         return
 
+    if local and not utility_command and not skip_server_startup:
+        from litellm.proxy.local_mode import (
+            DEFAULT_LOCAL_HOST,
+            LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_CONFIG_ENV_VARS,
+            LOCAL_MODE_IGNORED_DB_ENV_VARS,
+            LocalModeError,
+            discover_local_providers,
+            format_local_banner,
+            generate_ephemeral_local_token,
+            is_loopback_host,
+            validate_local_host,
+            write_ephemeral_local_config,
+            write_local_proxy_rendezvous,
+        )
+
+        host_source: Final = ctx.get_parameter_source("host")
+        if host_source is not click.core.ParameterSource.COMMANDLINE:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback unless --host is passed
+        master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
+        try:
+            validate_local_host(host, master_key_env)
+        except LocalModeError as err:
+            raise click.ClickException(str(err)) from None
+
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(
+                f"Port {port} is already in use. Pass `--port <other>` or `--local-port <other>`."
+            )
+        resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
+        port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(f"Port {port} is already in use.")
+
+        os.environ[LOCAL_MODE_ENV_VAR] = "true"
+        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
+        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
+        if is_loopback_host(host):
+            if local_banner_api_key is not None:
+                os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+                write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+            else:
+                try:
+                    write_local_proxy_rendezvous(host=host, port=port, token="")
+                except OSError:
+                    pass
+        if config is None:
+            for ignored_env_var in (*LOCAL_MODE_IGNORED_DB_ENV_VARS, *LOCAL_MODE_IGNORED_CONFIG_ENV_VARS):
+                os.environ.pop(ignored_env_var, None)
+            try:
+                discovery: Final = discover_local_providers(os.environ)
+                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+            except LocalModeError as err:
+                raise click.ClickException(str(err)) from None
+            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
+
     from pydantic import ValidationError
 
     from litellm.proxy.rust_forward.mode import (
         Mode,
         environment_error,
+        prepared_prometheus_multiproc_dir,
         private_listener,
         rust_forward_mode,
         stop_with_supervisor,
@@ -1742,11 +1896,11 @@ def run_server(
         ):
             import asyncio
 
-            _apply_config_suppress_startup_output(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
-                    asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
-                ).get("litellm_settings")
+            env_config: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
+                asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
             )
+            _apply_config_suppress_startup_output(env_config.get("litellm_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(env_config.get("logging_settings"))
         if config is not None:
             """
             Allow user to pass in db url via config
@@ -1764,8 +1918,10 @@ def run_server(
 
             ### LITELLM SETTINGS ###
             litellm_settings = _config.get("litellm_settings", None)
-            _apply_config_logging_settings(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config).get("litellm_settings")
+            startup_settings: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config)
+            _apply_config_logging_settings(startup_settings.get("litellm_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(
+                startup_settings.get("logging_settings")
             )
             if held_prisma_notice is not None:
                 held_prisma_notice()
@@ -2103,7 +2259,9 @@ def run_server(
             return
 
         # Auto-create PROMETHEUS_MULTIPROC_DIR for multi-worker setups
-        prometheus_multiproc_dir: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+        prometheus_multiproc_dir: Final = prepared_prometheus_multiproc_dir(
+            forward_mode
+        ) or ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
             num_workers=num_workers,
             litellm_settings=litellm_settings if config else None,
             prometheus_metrics_port=prometheus_metrics_port,
@@ -2123,6 +2281,16 @@ def run_server(
                 f"(pid {metrics_process.pid})\033[0m"
             )
 
+        from litellm.proxy.pipelined_request_guard import http_protocol, unsupported_server_warning
+
+        pipelined_requests_warning: Final = unsupported_server_warning(
+            reset_pipelined_requests=reset_pipelined_requests,
+            log_pipelined_requests=log_pipelined_requests,
+            run_hypercorn=run_hypercorn is True,
+            run_granian=run_granian is True,
+        )
+        if pipelined_requests_warning is not None:
+            print_startup_warning(f"\033[1;33m{pipelined_requests_warning}\033[0m\n")
         running_uvicorn: Final = run_gunicorn is False and run_hypercorn is False
         uvicorn_args: Final = ProxyInitializationHelpers.get_default_unvicorn_init_args(
             host=host,
@@ -2146,10 +2314,13 @@ def run_server(
             if single_worker_warning is not None:
                 print_startup_warning(f"\033[1;33m{single_worker_warning}\033[0m\n")
         if run_gunicorn is False and run_hypercorn is False and run_granian is False:
-            if max_requests_before_restart is not None:
-                from litellm.proxy.shutdown.recycling_http_protocol import RecyclingHTTPProtocol
-
-                uvicorn_args["http"] = RecyclingHTTPProtocol
+            protocol: Final = http_protocol(
+                recycle_workers=max_requests_before_restart is not None,
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
+            )
+            if protocol is not None:
+                uvicorn_args["http"] = protocol
             if limit_concurrency is not None:
                 uvicorn_args["limit_concurrency"] = limit_concurrency
             if max_requests_before_restart_jitter is not None:
@@ -2222,6 +2393,8 @@ def run_server(
                 max_requests_before_restart_jitter=max_requests_before_restart_jitter,
                 max_request_header_size=max_request_header_size,
                 private_listener=private_listener(forward_mode),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             )
         elif run_hypercorn is True:
             ProxyInitializationHelpers.init_hypercorn_server(

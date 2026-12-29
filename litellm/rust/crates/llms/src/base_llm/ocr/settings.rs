@@ -30,15 +30,15 @@ impl OcrSettings {
         let defaults = Self::default();
         Self {
             request_timeout: env
-                .parsed::<f64>("REQUEST_TIMEOUT")
+                .get_parsed::<f64>("REQUEST_TIMEOUT")
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .unwrap_or(defaults.request_timeout),
             max_download_bytes: env
-                .parsed::<f64>("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB")
+                .get_parsed::<f64>("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB")
                 .filter(|size| size.is_finite())
                 .map_or(defaults.max_download_bytes, megabytes),
             poll_timeout: env
-                .parsed::<i64>("AZURE_OPERATION_POLLING_TIMEOUT")
+                .get_parsed::<i64>("AZURE_OPERATION_POLLING_TIMEOUT")
                 .map_or(defaults.poll_timeout, |seconds| {
                     Duration::from_secs(seconds.max(0).unsigned_abs())
                 }),
@@ -46,7 +46,7 @@ impl OcrSettings {
                 .get("AZURE_DOCUMENT_INTELLIGENCE_API_VERSION")
                 .unwrap_or(defaults.document_intelligence_api_version),
             document_intelligence_dpi: env
-                .parsed("AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI")
+                .get_parsed("AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI")
                 .unwrap_or(defaults.document_intelligence_dpi),
             ..defaults
         }

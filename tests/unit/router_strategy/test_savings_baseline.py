@@ -72,6 +72,21 @@ class TestModelsForGroup:
             "anthropic/claude-opus-5",
         ]
 
+    def test_resolves_a_model_group_alias_to_the_deployments_it_routes_to(self):
+        ctx: RoutingContext = Router(
+            model_list=[
+                {
+                    "model_name": "top",
+                    "litellm_params": {"model": "anthropic/claude-opus-5"},
+                    "model_info": {"id": "top-1"},
+                }
+            ],
+            model_group_alias={"big": "top", "hidden-big": {"model": "top", "hidden": True}},
+        )._core_ctx
+        assert [_models_in(ctx, name) for name in ("big", "hidden-big")] == [
+            (Baseline("anthropic/claude-opus-5", "top-1"),)
+        ] * 2
+
     def test_treats_an_unknown_group_as_a_model_name(self, parent):
         """A tier can point straight at a provider model rather than a configured group."""
         assert [c.model for c in _models_in(parent, "claude-opus-5")] == ["anthropic/claude-opus-5"]
@@ -214,6 +229,47 @@ class TestDeploymentsPricedByBaseModel:
             },
         )
         assert resolve_baseline(router, ["cheap", "big"]).model == f"bedrock/converse/{big}"
+
+    def test_a_bedrock_prefixed_profile_base_model_is_priced_at_its_profile_row(self, monkeypatch):
+        import litellm
+
+        cheap = "anthropic.savings-profile-cheap-test"
+        served = "anthropic.savings-profile-served-test"
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/savings-row-test"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                cheap: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                served: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                profile: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.05,
+                    "output_cost_per_token": 0.06,
+                },
+            },
+        )
+        router = self._router(
+            {"model_name": "cheap", "litellm_params": {"model": f"bedrock/converse/{cheap}"}},
+            {
+                "model_name": "profile",
+                "litellm_params": {"model": f"bedrock/converse/{served}"},
+                "model_info": {"base_model": f"bedrock/{profile}"},
+            },
+        )
+        assert resolve_baseline(router, ["cheap", "profile"]).model == f"bedrock/{profile}"
 
 
 class TestDeploymentPricingOverrides:

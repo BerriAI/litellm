@@ -1,4 +1,4 @@
-# A router setting router-core does not read sends every request to Python. The native app is still
+# A router setting router-core does not read sends every request to Python. The Rust app is still
 # built, from the config as written, so the config sets each of them.
 config:
   model_list:

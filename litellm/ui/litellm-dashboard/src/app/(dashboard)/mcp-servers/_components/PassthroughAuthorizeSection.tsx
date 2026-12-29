@@ -10,12 +10,42 @@ import DcrBridgeToggle from "./DcrBridgeToggle";
 import { MountedFormField } from "@/components/common_components/MountedFormField";
 import { tagsControl, textControl } from "./mcpFieldRules";
 import { credentialAuthClass, isClientForwardedTokenMode } from "@/components/mcp_tools/types";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 interface PassthroughOAuthFlow {
   startOAuthFlow: () => void | Promise<void>;
   status: string;
   error: string | null;
   tokenResponse: { access_token?: string; expires_in?: number } | null;
+}
+
+function AuthorizeAndFetch({ oauthFlow }: { oauthFlow: PassthroughOAuthFlow }) {
+  const { t } = useTranslation();
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
+  const authorizeButtonLabels: Record<string, string> = {
+    authorizing: t("mcpServers.passthroughAuthorizeSection.authorize.authorizing"),
+    exchanging: t("mcpServers.passthroughAuthorizeSection.authorize.exchanging"),
+  };
+  const authorizeButtonLabel =
+    authorizeButtonLabels[oauthFlow.status] ?? t("mcpServers.passthroughAuthorizeSection.authorize.start");
+  return (
+    <>
+      <ControlPlaneActionTooltip reason={unavailableReason}>
+        <Button
+          variant="outline"
+          onClick={oauthFlow.startOAuthFlow}
+          disabled={!!unavailableReason || oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
+        >
+          {authorizeButtonLabel}
+        </Button>
+      </ControlPlaneActionTooltip>
+      {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
+      {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
+        <p className="text-sm text-success">{t("mcpServers.passthroughAuthorizeSection.authorize.success")}</p>
+      )}
+    </>
+  );
 }
 
 /**
@@ -49,7 +79,8 @@ export default function PassthroughAuthorizeSection({
   appMayNotMatchUpstream = false,
 }: {
   authType?: string | null;
-  oauthFlow: PassthroughOAuthFlow;
+  /** Left out where signing in is not offered. */
+  oauthFlow?: PassthroughOAuthFlow;
   dcrBridgeInitialChecked?: boolean;
   isEditing?: boolean;
   savedAuthType?: string | null;
@@ -59,12 +90,6 @@ export default function PassthroughAuthorizeSection({
 }) {
   const { t } = useTranslation();
   if (!isClientForwardedTokenMode(authType)) return null;
-  const authorizeButtonLabels: Record<string, string> = {
-    authorizing: t("mcpServers.passthroughAuthorizeSection.authorize.authorizing"),
-    exchanging: t("mcpServers.passthroughAuthorizeSection.authorize.exchanging"),
-  };
-  const authorizeButtonLabel =
-    authorizeButtonLabels[oauthFlow.status] ?? t("mcpServers.passthroughAuthorizeSection.authorize.start");
   // On edit, "keep existing" only holds when the stored credential class is unchanged; a cross-class
   // switch (e.g. oauth2 -> true_passthrough) replaces credentials, so blanks then mean "no app".
   const classUnchanged = isEditing && credentialAuthClass(savedAuthType) === credentialAuthClass(authType);
@@ -80,7 +105,9 @@ export default function PassthroughAuthorizeSection({
     : t("mcpServers.passthroughAuthorizeSection.clientId.helpClassChanged");
   return (
     <div className="rounded-lg border border-dashed border-border p-4 space-y-2 mb-4">
-      <p className="text-sm text-muted-foreground">{t("mcpServers.passthroughAuthorizeSection.description")}</p>
+      {oauthFlow && (
+        <p className="text-sm text-muted-foreground">{t("mcpServers.passthroughAuthorizeSection.description")}</p>
+      )}
       {appMayNotMatchUpstream && (
         <p className="text-sm text-warning">{t("mcpServers.passthroughAuthorizeSection.appMayNotMatchUpstream")}</p>
       )}
@@ -177,17 +204,7 @@ export default function PassthroughAuthorizeSection({
           {t("mcpServers.passthroughAuthorizeSection.removeStoredApp")}
         </Label>
       )}
-      <Button
-        variant="outline"
-        onClick={oauthFlow.startOAuthFlow}
-        disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-      >
-        {authorizeButtonLabel}
-      </Button>
-      {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
-      {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
-        <p className="text-sm text-success">{t("mcpServers.passthroughAuthorizeSection.authorize.success")}</p>
-      )}
+      {oauthFlow && <AuthorizeAndFetch oauthFlow={oauthFlow} />}
     </div>
   );
 }

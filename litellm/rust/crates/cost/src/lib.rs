@@ -6,6 +6,7 @@ pub mod candidates;
 mod engine;
 mod error;
 pub mod money;
+mod per_second;
 pub mod price;
 pub mod priced;
 pub mod query;
@@ -19,8 +20,9 @@ mod testing;
 mod tokens;
 pub mod usage;
 
-pub use bound::bound;
+pub use bound::estimate_cost_bound;
 pub use calculate::calculate;
 pub use engine::price;
 pub use error::*;
+pub use per_second::{PerSecondCost, cost_per_second};
 pub use rates::rates;

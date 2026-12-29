@@ -137,6 +137,20 @@ def test_flag_registers_every_feature_at_startup(monkeypatch: pytest.MonkeyPatch
         assert _paths(app) == at_startup, "first feature request changed the table"
 
 
+@pytest.mark.parametrize("root_path", ["/v1/", "/", ""])
+def test_a_feature_loads_on_its_first_request_under_a_root_path_starlette_does_not_take_off(
+    monkeypatch: pytest.MonkeyPatch, root_path: str
+) -> None:
+    monkeypatch.setenv(FLAG, "false")
+    app: Final = FastAPI(root_path=root_path)
+    attach_lazy_features(app, (_feature_module(monkeypatch, "eta", "/v1/messages"),))
+
+    with TestClient(app) as client:
+        response: Final = client.get("/v1/messages")
+
+    assert response.json() == {"feature": "eta"}
+
+
 def test_flag_registers_before_the_inner_lifespan_and_after_late_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FLAG, "true")
     features: Final = (_feature_module(monkeypatch, "epsilon", "/epsilon/{name}"),)
