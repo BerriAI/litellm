@@ -4,6 +4,10 @@ use bytes::Bytes;
 use litellm_host::protocol::Reply;
 use litellm_host_python::to_py;
 use litellm_inference_messages::{Error, Sent, SentBody, TransportCall};
+use litellm_llms::{
+    anthropic::common_utils::untrimmed_messages_url, vertex_ai::common_utils::join_api_base,
+};
+use litellm_python_compat::unicode::isspace;
 use pyo3::{
     exceptions::{PyBaseException, PyException, PyStopAsyncIteration},
     gc::{PyTraverseError, PyVisit},
@@ -30,6 +34,33 @@ fn failed(py: Python<'_>, error: PyErr, raw: bool) -> Error {
     Error::transport(HostTransportFailure {
         error: error.into_value(py),
         raw,
+    })
+}
+
+/// The URL as Python sends it: the Rust builders trim the caller's `api_base`, which Python's
+/// Anthropic and Bedrock ones keep as given.
+fn sent_url(py: Python<'_>, request: &Bound<'_, PyDict>, url: String) -> PyResult<String> {
+    let api_base = request
+        .get_item("api_base")?
+        .and_then(|api_base| api_base.extract::<String>().ok())
+        .filter(|api_base| api_base != api_base.trim_matches(isspace));
+    let Some(api_base) = api_base else {
+        return Ok(url);
+    };
+    let provider: String = py
+        .import(ROUTE_HOST_MODULE)?
+        .getattr("failure_provider")?
+        .call1((request,))?
+        .extract()?;
+    Ok(match provider.as_str() {
+        "anthropic" => untrimmed_messages_url(&api_base),
+        "bedrock" => url
+            .strip_prefix(&format!(
+                "{}/",
+                api_base.trim_matches(isspace).trim_end_matches('/')
+            ))
+            .map_or_else(|| url.clone(), |route| join_api_base(&api_base, route)),
+        _ => url,
     })
 }
 
@@ -107,7 +138,7 @@ impl HostedTransport {
                     .call1((
                         handler,
                         request,
-                        &sent.url,
+                        sent_url(py, request, sent.url)?,
                         to_py(py, &sent.headers)?,
                         PyBytes::new(py, &sent.body),
                         sent.stream,

@@ -28,6 +28,7 @@ use litellm_llms::{
     bedrock_mantle::messages::transformation::{mantle_capability_lookup, mantle_logged_model},
 };
 use litellm_llms_types::headers::ProviderSpecificHeaders;
+use litellm_python_compat::urllib::urlsplit_fault;
 use litellm_router_types::LitellmParams;
 use litellm_secret_value::SecretValue;
 use pyo3::{
@@ -44,7 +45,10 @@ use super::plan::MessagesPlan;
 use super::safeguards::SafeguardsHost;
 use super::transport::{HostedTransport, python_failure};
 use crate::{
-    errors::{RequestMarker, raises_bad_request, route_failure},
+    errors::{
+        MESSAGES_LATE_REJECTION, MESSAGES_PYTHON_RAISED, RequestMarker, raises_bad_request,
+        route_failure,
+    },
     marshal::{
         ArgumentError, optional_timeout, project_optional_fields, public_json_response,
         python_timeout_seconds,
@@ -210,6 +214,32 @@ fn bedrock_chunk_raise(py: Python<'_>, raise: &BedrockChunkRaise) -> PyResult<Py
             Ok(raised)
         }
     }
+}
+
+/// The codec error Python's HTTP client raises for a header value it cannot encode.
+fn unencodable_header(py: Python<'_>, value: &[u8], received: bool) -> PyResult<PyErr> {
+    let surrogates = if received {
+        "surrogateescape"
+    } else {
+        "surrogatepass"
+    };
+    let text = PyBytes::new(py, value).call_method1("decode", ("utf-8", surrogates))?;
+    Ok(match text.call_method1("encode", ("ascii",)) {
+        Err(unencodable) => unencodable,
+        Ok(_) => PyValueError::new_err(text.unbind()),
+    })
+}
+
+/// Python's Anthropic URL builder raises a bare `ValueError`, after the provider resolved, for an
+/// `api_base` that `urlsplit` cannot split.
+fn unsplittable_api_base(py: Python<'_>, api_base: &str) -> PyResult<Option<PyErr>> {
+    let Some(fault) = urlsplit_fault(api_base.trim_end_matches('/')) else {
+        return Ok(None);
+    };
+    let raised = PyValueError::new_err(fault);
+    raised.value(py).setattr(MESSAGES_LATE_REJECTION, true)?;
+    raised.value(py).setattr(MESSAGES_PYTHON_RAISED, true)?;
+    Ok(Some(raised))
 }
 
 fn json_messages(messages: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -781,6 +811,12 @@ impl MessagesPythonHost {
                 .call1((&model, api_base.as_deref()))?
                 .extract()?,
         };
+        if custom_llm_provider.as_deref() == Some("anthropic")
+            && let Some(api_base) = &api_base
+            && let Some(raised) = unsplittable_api_base(py, api_base)?
+        {
+            return Err(raised);
+        }
         let mantle = custom_llm_provider
             .as_deref()
             .and_then(|provider| mantle_capability_lookup(provider, &model));
@@ -1124,16 +1160,12 @@ impl MessagesPythonHost {
                 UnencodableHeader::Sent(value) => (value, false),
                 UnencodableHeader::Received(value) => (value, true),
             };
-            let raised = py
-                .import(ROUTE_HOST_MODULE)?
-                .getattr("unencodable_header")?
-                .call1((PyBytes::new(py, value), received))?;
-            return self.map_transport_failure(py, PyErr::from_value(raised));
+            return self.map_transport_failure(py, unencodable_header(py, value, received)?);
         }
         if let Some(UnsendableUrl(message)) = litellm_error::find::<UnsendableUrl>(&error) {
             let raised = py
-                .import(ROUTE_HOST_MODULE)?
-                .getattr("unsendable_url")?
+                .import("httpx")?
+                .getattr("InvalidURL")?
                 .call1((message.as_str(),))?;
             return self.map_transport_failure(py, PyErr::from_value(raised));
         }
