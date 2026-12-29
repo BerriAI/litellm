@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
@@ -31,6 +31,17 @@ from litellm.types.vector_stores import VectorStoreSearchResult
 ToolParam: TypeAlias = object
 
 FILE_SEARCH_FUNCTION_NAME: Final = "litellm_file_search"
+_CALLER_RUN_TOOL_CALL_TYPES: Final = frozenset(
+    {
+        "function_call",
+        "custom_tool_call",
+        "computer_call",
+        "shell_call",
+        "local_shell_call",
+        "apply_patch_call",
+        "mcp_approval_request",
+    }
+)
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -329,6 +340,29 @@ def _extract_text_from_responses_output(response: ResponsesAPIResponse) -> str:
     return "".join(chain.from_iterable(map(_output_texts, parts_of(response.output))))
 
 
+def _is_file_search_function_call(item: object) -> bool:
+    return _get_field(item, "type") == "function_call" and _get_field(item, "name") == FILE_SEARCH_FUNCTION_NAME
+
+
+def _plain_item(item: object) -> object:
+    return item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else item
+
+
+def _is_run_by_the_caller(item: object) -> bool:
+    item_type: Final = _get_field(item, "type")
+    return item_type in _CALLER_RUN_TOOL_CALL_TYPES or (
+        item_type == "tool_search_call" and _get_field(item, "execution") == "client"
+    )
+
+
+def _output_for_caller_tool_calls(response: ResponsesAPIResponse) -> tuple[object, ...]:
+    """The model's own output, without the internal search calls, when it calls a tool the caller has to run."""
+    items: Final = tuple(
+        _plain_item(item) for item in parts_of(response.output) if not _is_file_search_function_call(item)
+    )
+    return items if any(map(_is_run_by_the_caller, items)) else ()
+
+
 def _synthesize_responses_api_response(
     original_response: ResponsesAPIResponse,
     file_search_call_output: dict[str, object],
@@ -338,22 +372,24 @@ def _synthesize_responses_api_response(
     """
     Return a new ResponsesAPIResponse with:
       output[0] = file_search_call item
-      output[1] = message item (with citations)
+      output[1] = message item (with citations), or the model's own items when it calls one of the caller's tools
 
     When first_response is provided, its response_cost is accumulated into the
     synthesized _hidden_params so that billing callbacks see the total cost of
     both provider calls that the emulated flow makes.
     """
-    synthesized_output: Final[list[dict[str, object]]] = [file_search_call_output, message_output]
+    answer_items: Final = _output_for_caller_tool_calls(original_response) or (message_output,)
+    synthesized_output: Final[list[object]] = [file_search_call_output, *answer_items]
     synthesized: Final = ResponsesAPIResponse(
         id=getattr(original_response, "id", f"resp_{uuid.uuid4().hex}"),
         object="response",
         created_at=getattr(original_response, "created_at", int(time.time())),
-        status="completed",
+        status=getattr(original_response, "status", None) or "completed",
+        incomplete_details=getattr(original_response, "incomplete_details", None),
         model=getattr(original_response, "model", ""),
-        output=cast(list[ResponseOutputItem | dict[str, object]], synthesized_output),  # cast-ok: list is invariant
+        output=cast(list[ResponseOutputItem | dict[str, object]], synthesized_output),  # cast-ok: pydantic checks it
         usage=getattr(original_response, "usage", None),
-        error=None,
+        error=getattr(original_response, "error", None),
     )
     if hasattr(original_response, "_hidden_params"):
         hidden: Final = dict(getattr(original_response, "_hidden_params") or {})
@@ -541,20 +577,7 @@ async def aresponses_with_emulated_file_search(
         is_internal_call.set(_prev_internal)
 
     # 3. Look for a file_search function_call in the output
-    file_search_calls: Final = [
-        item
-        for item in first_response.output
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "function_call"
-            and item.get("name") == FILE_SEARCH_FUNCTION_NAME
-        )
-        or (
-            hasattr(item, "type")
-            and getattr(item, "type") == "function_call"
-            and getattr(item, "name", None) == FILE_SEARCH_FUNCTION_NAME
-        )
-    ]
+    file_search_calls: Final = [item for item in first_response.output if _is_file_search_function_call(item)]
 
     if not file_search_calls:
         # Provider answered without calling the tool (e.g. it had enough context).
@@ -581,6 +604,18 @@ async def aresponses_with_emulated_file_search(
         file_search_call_id=file_search_call_id,
     )
 
+    if _output_for_caller_tool_calls(first_response):
+        return _synthesize_responses_api_response(
+            original_response=first_response,
+            file_search_call_output=_build_file_search_call_output(
+                call_id=file_search_call_id,
+                queries=all_queries or [str(input)],
+                results=all_results,
+                include_search_results=_include_search_results,
+            ),
+            message_output=_build_message_output(_extract_text_from_responses_output(first_response), all_results),
+        )
+
     # 5. Build follow-up input: original messages + ALL first-response output items + tool results
     follow_up_input: Final = _build_follow_up_input(
         input=input,
@@ -597,8 +632,9 @@ async def aresponses_with_emulated_file_search(
             await _call_aresponses(
                 input=follow_up_input,
                 model=model,
-                tools=None,  # no tools needed for the answer step
-                **call_kwargs,
+                tools=[tool for tool in transformed_tools if _get_field(tool, "name") != FILE_SEARCH_FUNCTION_NAME]
+                or None,
+                **{**call_kwargs, "tool_choice": None},
             ),
         )
     finally:
