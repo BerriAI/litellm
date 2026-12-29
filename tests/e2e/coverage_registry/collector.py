@@ -188,7 +188,7 @@ def _blank(text: str) -> str:
     return _NOT_NEWLINE.sub(" ", text)
 
 
-def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
+def _spec_tokens(source: str, *, brace_ends_block: bool = True) -> Iterator[tuple[str, str]]:
     """The spec as `(kind, text)` tokens that join back to the source unchanged.
 
     A `/` is a regex literal wherever an expression may start and a division
@@ -202,10 +202,11 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
     regex can swallow the opener of a comment or a string and leave its text
     scanned as code, so the operators that can be both are told apart the way
     the language does it: `++`, `--` and TypeScript's `!` assertion are postfix
-    after a value on the same line and prefix anywhere else. A `}` is always
-    taken as the end of a block, whatever opened it, because an object literal
-    is never a dividend in code that means anything while a statement may well
-    open with a regex after a function, class or `case` body."""
+    after a value on the same line and prefix anywhere else.
+
+    A `}` cannot be told apart without parsing: after a block a regex may open
+    the next statement, after an object literal a `/` divides. The caller picks
+    the reading with `brace_ends_block` and `_spec_titles` trusts neither alone."""
     position = 0
     previous = ""
     regex_may_start = True
@@ -235,14 +236,15 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
         elif text in ("++", "--") or (text == "!" and not source.startswith("=", position)):
             regex_may_start = not (follows_value and same_line)
         else:
-            regex_may_start = kind == "punct" and text != "]"
+            regex_may_start = kind == "punct" and text != "]" and (text != "}" or brace_ends_block)
         previous = text
         same_line = True
 
 
-def _masked(source: str, kinds: frozenset[str]) -> str:
+def _masked(source: str, kinds: frozenset[str], *, brace_ends_block: bool = True) -> str:
     """The source with every token of the given kinds blanked, offsets preserved."""
-    return "".join(_blank(text) if kind in kinds else text for kind, text in _spec_tokens(source))
+    tokens = _spec_tokens(source, brace_ends_block=brace_ends_block)
+    return "".join(_blank(text) if kind in kinds else text for kind, text in tokens)
 
 
 def _without_comments(source: str) -> str:
@@ -254,11 +256,16 @@ def _without_comments(source: str) -> str:
     return _masked(source, frozenset({"comment"}))
 
 
-def _code_only(source: str) -> str:
+def _code_only(source: str, *, brace_ends_block: bool) -> str:
     """The source with comments and string, template and regex literals blanked
     out, offsets preserved. What is left is code, so text that merely looks like
     `test("title", ...)` inside a literal is not a call."""
-    return _masked(source, _LITERAL_KINDS | {"comment"})
+    return _masked(source, _LITERAL_KINDS | {"comment"}, brace_ends_block=brace_ends_block)
+
+
+def _titled_call_ends(source: str, *, brace_ends_block: bool) -> frozenset[int]:
+    code = _code_only(source, brace_ends_block=brace_ends_block)
+    return frozenset(call.end() for call in _TITLED_CALL.finditer(code))
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,12 +299,17 @@ def _spec_titles(spec_source: str) -> _SpecTitles:
 
     Calls are located in the code alone and their titles then read from the same
     offsets in the comment-free source, so `test("title", ...)` written inside a
-    string, a template or a regex backs nothing."""
+    string, a template or a regex backs nothing. A call counts only when it is
+    code under both readings of a `/` after a `}`, so neither a regex after a
+    block nor a comment after a divided object literal can expose one."""
     source = _without_comments(spec_source)
+    call_ends = _titled_call_ends(spec_source, brace_ends_block=True) & _titled_call_ends(
+        spec_source, brace_ends_block=False
+    )
     titles = tuple(
         (literal.group(1), literal.group(2))
-        for call in _TITLED_CALL.finditer(_code_only(spec_source))
-        if (literal := _TITLE_LITERAL.match(source, call.end())) is not None
+        for end in sorted(call_ends)
+        if (literal := _TITLE_LITERAL.match(source, end)) is not None
     )
     return _SpecTitles(
         literal=frozenset(text for quote, text in titles if not (quote == "`" and "${" in text)),
