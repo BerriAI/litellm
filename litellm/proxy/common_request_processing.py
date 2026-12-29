@@ -3039,6 +3039,17 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
     return logging_obj.get_preset_cache_key() or response_cache_key
 
 
+def _cache_age_header(response_cache_age: object, logging_obj: LiteLLMLoggingObj | None) -> float | None:
+    if isinstance(response_cache_age, (int, float)) and not isinstance(response_cache_age, bool):
+        return response_cache_age
+    if logging_obj is None or attribute_or_none(logging_obj, "call_type") not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return None
+    handler: Final = logging_obj.llm_caching_handler
+    if handler is None or not _is_cache_hit(logging_obj):
+        return None
+    return handler.hit_cache_age
+
+
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -3854,6 +3865,7 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-id": model_id,
             "x-litellm-model-name": model_name,
             "x-litellm-cache-key": cache_key,
+            "x-litellm-cache-age": _cache_age_header(hidden_params.get("cache_age"), litellm_logging_obj),
             "x-litellm-model-api-base": (
                 api_base.split("?")[0] if api_base else None
             ),  # don't include query params, risk of leaking sensitive info

@@ -4813,3 +4813,111 @@ def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original
         )
 
     assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sync", [False, True])
+async def test_chat_cache_hit_reports_seconds_since_the_entry_was_first_written(
+    monkeypatch: pytest.MonkeyPatch, sync: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": _unique_messages(),
+        "mock_response": "Paris",
+        "stream": stream,
+    }
+
+    async def call() -> object:
+        if sync:
+            response = completion(**request, caching=True)
+            if stream:
+                list(response)
+        else:
+            response = await litellm.acompletion(**request)
+            if stream:
+                [chunk async for chunk in response]
+                await asyncio.sleep(0)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response
+
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    miss: Final = await call()
+    monkeypatch.setattr(time, "time", lambda: 1042.5)
+    hit: Final = await call()
+    monkeypatch.setattr(time, "time", lambda: 1050.0)
+    later_hit: Final = await call()
+
+    assert "cache_age" not in miss._hidden_params
+    assert (hit._hidden_params["cache_age"], later_hit._hidden_params["cache_age"]) == (42.5, 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize(
+    ("stored_timestamp", "age"),
+    [({}, None), ({"timestamp": float("nan")}, None), ({"timestamp": float("inf")}, None)]
+    + [({"timestamp": True}, None), ({"timestamp": 2000.0}, 0.0)],
+    ids=["missing", "nan", "inf", "bool", "future"],
+)
+async def test_chat_cache_hit_is_served_whether_or_not_its_timestamp_gives_an_age(
+    monkeypatch: pytest.MonkeyPatch, sync: bool, stored_timestamp: Mapping[str, object], age: float | None
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    request: Final = {"model": "gpt-4o-mini", "messages": _unique_messages(), "mock_response": "Paris"}
+
+    async def call() -> object:
+        response = completion(**request, caching=True) if sync else await litellm.acompletion(**request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response
+
+    await call()
+    ((key, written),) = cache.cache.cache_dict.items()
+    response_json: Final = (json.loads(written) if isinstance(written, str) else written)["response"]
+    cache.cache.set_cache(
+        key, {**stored_timestamp, "response": response_json} if stored_timestamp else json.loads(response_json)
+    )
+
+    hit: Final = await call()
+
+    assert hit._hidden_params["cache_hit"] is True
+    assert hit.choices[0].message.content == "Paris"
+    assert hit._hidden_params.get("cache_age") == age
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_hit_reports_the_age_of_its_oldest_cached_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    old, new, untimed = (f"{name} {uuid.uuid4()}" for name in ("old", "new", "untimed"))
+    model: Final = "openai/text-embedding-3-small"
+
+    async def age_of(request_input: str | list[str]) -> object:
+        response = await litellm.aembedding(model=model, input=request_input, mock_response=[0.1, 0.2])
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response._hidden_params.get("cache_age", "unset")
+
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    assert await age_of(old) == "unset"
+    assert await age_of([old]) == 0.0
+    written_keys: Final = frozenset(cache.cache.cache_dict)
+    await age_of(untimed)
+    (untimed_key,) = frozenset(cache.cache.cache_dict) - written_keys
+    stored: Final = cache.cache.cache_dict[untimed_key]
+    entry: Final = json.loads(stored) if isinstance(stored, str) else stored
+    cache.cache.set_cache(untimed_key, {**entry, "timestamp": float("nan")})
+    monkeypatch.setattr(time, "time", lambda: 190.0)
+    await age_of(new)
+    monkeypatch.setattr(time, "time", lambda: 200.0)
+
+    assert await age_of(new) == 10.0
+    assert await age_of([new, old]) == 100.0
+    assert await age_of([old, new]) == 100.0
+    assert await age_of([old, untimed]) == "unset"
+    assert await age_of([new, f"fresh {uuid.uuid4()}"]) == 10.0
+    assert await age_of([old, f"fresh {uuid.uuid4()}"]) == 100.0
+    assert await age_of([f"miss {uuid.uuid4()}"]) == "unset"
+    assert embedding(model=model, input=old, caching=True)._hidden_params["cache_age"] == 100.0

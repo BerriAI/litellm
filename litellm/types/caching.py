@@ -160,3 +160,4 @@ class CachedEmbedding(TypedDict):
     prompt_tokens_details: ReadOnly[dict | None]
     format_version: ReadOnly[int]
     litellm_model_prefix: ReadOnly[str | None]
+    cache_age: NotRequired[ReadOnly[float | None]]

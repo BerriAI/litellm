@@ -127,6 +127,27 @@ class _UnvalidatedCachedEmbedding(TypedDict):
     litellm_model_prefix: ReadOnly[str | None]
 
 
+class CachedResponse(dict[str, object]):
+    __slots__ = ("stored_at",)
+
+    def __init__(self, response: Mapping[str, object], stored_at: float) -> None:
+        super().__init__(response)
+        self.stored_at: Final = stored_at
+
+
+def _with_stored_time(response: object, timestamp: object) -> object:
+    fields: Final = as_str_mapping(response)
+    if fields is None or isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        return response
+    return CachedResponse(fields, timestamp) if math.isfinite(timestamp) else response
+
+
+def cache_entry_age(cached: object) -> float | None:
+    if not isinstance(cached, CachedResponse):
+        return None
+    return round(max(time.time() - cached.stored_at, 0.0), 3)
+
+
 def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
     return response.data[index]
 
@@ -483,9 +504,10 @@ def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> 
     if fields is None:
         return response
     stored: Final = _stored_entry_fields(entry)
-    if not stored and CACHE_ENTRY_STREAM_LOGPROBS_KEY not in entry:
-        return response
-    return {**_with_stream_logprobs(fields, entry), **stored}
+    unchanged: Final = not stored and CACHE_ENTRY_STREAM_LOGPROBS_KEY not in entry
+    return _with_stored_time(
+        response if unchanged else {**_with_stream_logprobs(fields, entry), **stored}, entry.get("timestamp")
+    )
 
 
 _REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])

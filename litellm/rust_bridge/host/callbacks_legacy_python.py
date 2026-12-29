@@ -119,14 +119,12 @@ def finalize(
         MetadataUpdater, response_metadata.update_response_metadata
     )
     if cache_hit:
-        from litellm.caching.caching_handler import (
-            _set_cached_hidden_param,  # pyright: ignore[reportPrivateUsage]  # the @client cache hit's own hidden params
-        )
-        from litellm.rust_bridge.host.cache import hit_cache_key, restore_hit
+        from litellm.caching.caching_handler import set_cache_hit_params
+        from litellm.rust_bridge.host.cache import hit_cache_age, hit_cache_key, restore_hit
 
         restore_hit(response, logger)
         update(response, logger, logger.model, kwargs, start_time, end_time, cache_hit=True)
-        _set_cached_hidden_param(response, "cache_key", hit_cache_key(logger))
+        set_cache_hit_params(response, hit_cache_key(logger), hit_cache_age(logger))
         return
     update(response, logger, model if isinstance(model, str) else None, kwargs, start_time, end_time)
     cache_key: Final = logger.model_call_details.get("cache_key")

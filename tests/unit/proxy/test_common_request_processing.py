@@ -20446,3 +20446,18 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     ]
 
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
+
+
+@pytest.mark.parametrize(
+    ("hidden_params", "header"),
+    [({"cache_age": 12.345}, "12.345"), ({"cache_age": 0.0}, "0.0"), ({}, None)]
+    + [({"cache_age": None}, None), ({"cache_age": True}, None), ({"cache_age": "12"}, None)],
+)
+def test_custom_headers_send_the_cache_age_only_when_the_response_has_one(
+    hidden_params: Mapping[str, object], header: str | None
+) -> None:
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"), hidden_params=hidden_params
+    )
+
+    assert headers.get("x-litellm-cache-age") == header
