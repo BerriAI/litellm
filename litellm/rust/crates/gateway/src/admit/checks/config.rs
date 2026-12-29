@@ -4,7 +4,7 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings, McpServer,
     PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
@@ -12,7 +12,7 @@ use litellm_python_compat::lenient::Lenient;
 
 use super::{
     Admit, Reason, Refused, elsewhere,
-    fields::{IsSet, other, unknown},
+    fields::{IsSet, other},
 };
 use crate::admit::{Companion, PythonEnforced};
 use crate::{
@@ -30,12 +30,24 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that a request the Rust app serves is
 /// shaped by, each honored. `always_include_stream_usage` only adds `stream_options`, which no
-/// Messages call sends on. [`elsewhere::general`] lists the ones no such request is.
-const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+/// Messages call sends on. [`forwarded_mcp_headers`] reads `mcp_client_side_auth_header_name`.
+/// [`elsewhere::general`] lists the ones no such request is.
+const HONORED_GENERAL_SETTINGS: [&str; 4] = [
     "supported_db_objects",
     "encryption_algorithm",
     "always_include_stream_usage",
+    MCP_CLIENT_SIDE_AUTH_HEADER,
 ];
+
+/// The `general_settings` key that renames the header a client sends its MCP credential in, which
+/// only a logged copy of a Messages call's headers is read for.
+const MCP_CLIENT_SIDE_AUTH_HEADER: &str = "mcp_client_side_auth_header_name";
+
+const LOGGING_SETTINGS: &str = "logging_settings";
+/// `LogFacility`, but for `access`.
+const QUIET_FACILITIES: [&str; 5] = ["database", "proxy", "router", "sdk", "server"];
+/// `LogLevelName`.
+const LOG_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 
 /// What the proxy gives each user it creates. Every other place it reads them is a management
 /// route or the role of a user with none, which decides nothing on an inference route.
@@ -115,15 +127,27 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
         })
 }
 
-/// A callback that reads `HostFact::McpHeaderNames` while a stored MCP server forwards a caller's
-/// header upstream, or may in a database the gateway cannot read. Python drops such a header from
-/// the headers the callback logs and the Rust app does not know to, unless
-/// `general_settings.supported_db_objects` leaves the stored servers out.
+/// A callback that reads `HostFact::McpHeaderNames` while an MCP server forwards a caller's header
+/// upstream, one of the config's or one stored, or one may in a database the gateway cannot read,
+/// or while `general_settings` renames the header a client sends its MCP credential in. Python
+/// drops such a header from the headers the callback logs and the Rust app does not know to.
+/// `general_settings.supported_db_objects` can leave the stored servers out.
 fn forwarded_mcp_headers(admit: &Admit) -> Option<Box<str>> {
-    (registration::reads(&admit.config, HostFact::McpHeaderNames)
-        && admit.mcp_servers.forward_headers()
-        && SupportedDbObjects::of(&admit.config.general_settings).loads(DbObject::Mcp))
-    .then(|| "LiteLLM_MCPServerTable.extra_headers".into())
+    if !registration::reads(&admit.config, HostFact::McpHeaderNames) {
+        return None;
+    }
+    let general = &admit.config.general_settings;
+    if general
+        .additional_fields
+        .contains_key(MCP_CLIENT_SIDE_AUTH_HEADER)
+    {
+        return Some(format!("general_settings.{MCP_CLIENT_SIDE_AUTH_HEADER}").into());
+    }
+    if admit.config.mcp_servers.values().any(forwards_headers) {
+        return Some("mcp_servers.extra_headers".into());
+    }
+    (admit.mcp_servers.forward_headers() && SupportedDbObjects::of(general).loads(DbObject::Mcp))
+        .then(|| "LiteLLM_MCPServerTable.extra_headers".into())
 }
 
 /// The setting Python reads only where it sends a Messages request on.
@@ -138,6 +162,52 @@ pub(super) fn messages_only(config: &Config) -> Option<Box<str>> {
     )
     .map(|key| to_origin_name(config, key))
     .next()
+}
+
+/// Whether a server of `mcp_servers` forwards a caller's header upstream, `authorization` aside,
+/// which Python drops from every logged copy anyway.
+fn forwards_headers(server: &McpServer) -> bool {
+    match server.unsupported.get("extra_headers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Sequence(names)) => names.iter().any(|name| {
+            !name
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
+        }),
+        Some(_) => true,
+    }
+}
+
+/// `logging_settings` sets the levels of the Python process's own logs, but a level for the
+/// `access` facility, its own or the one every facility falls back to, has Python log a line for
+/// each request, which it cannot for one it never sees. A block Python would refuse to start with
+/// counts too.
+fn starts_an_access_log(settings: &Value) -> bool {
+    let is_level = |level: &Value| {
+        level.as_str().is_some_and(|level| {
+            LOG_LEVELS
+                .iter()
+                .any(|named| named.eq_ignore_ascii_case(level))
+        })
+    };
+    let names_a_quiet_facility = |(facility, level): (&Value, &Value)| {
+        facility
+            .as_str()
+            .is_some_and(|facility| QUIET_FACILITIES.contains(&facility))
+            && is_level(level)
+    };
+    let is_quiet = |(key, value): (&Value, &Value)| match key.as_str() {
+        Some("level") => value.is_null(),
+        Some("facilities") => value
+            .as_mapping()
+            .is_some_and(|facilities| facilities.iter().all(names_a_quiet_facility)),
+        _ => false,
+    };
+    match settings {
+        Value::Null => false,
+        Value::Mapping(settings) => !settings.iter().all(is_quiet),
+        _ => true,
+    }
 }
 
 fn unhonored_settings<'a>(
@@ -671,6 +741,10 @@ fn response_cache(settings: &LiteLlmSettings) -> Option<Box<str>> {
         .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into())
 }
 
+/// The sections that only set up routes Python serves are honored beside it and refused without it,
+/// since nothing would serve them. `sandbox_tools` is read by the code interpreter callback alone,
+/// which is refused over its own name. `assistant_settings` only logs a warning, since its routes
+/// are gone. A callback that logs headers refuses `mcp_servers` in [`forwarded_mcp_headers`].
 fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
     let Config {
         model_list: _,
@@ -681,7 +755,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         include: _,
         origins: _,
         callback_settings,
-        assistant_settings,
+        assistant_settings: _,
         default_vertex_config,
         mcp_servers,
         credential_list: _,
@@ -705,25 +779,41 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         "",
         [
             callback_settings,
-            assistant_settings,
-            default_vertex_config,
-            mcp_servers,
             guardrails,
             prompts,
-            sandbox_tools,
-            files_settings,
-            finetune_settings,
-            mcp_tools,
             vector_store_registry,
-            worker_registry,
             agents,
             agent_list,
             policies,
             policy_attachments,
         ]
     )
-    .chain(set!("", [search_tools]).filter(move |_| companion == Companion::Alone))
-    .chain(unknown("", additional_fields))
+    .chain(
+        set!(
+            "",
+            [
+                default_vertex_config,
+                mcp_servers,
+                sandbox_tools,
+                search_tools,
+                files_settings,
+                finetune_settings,
+                mcp_tools,
+                worker_registry,
+            ]
+        )
+        .filter(move |_| companion == Companion::Alone),
+    )
+    .chain(other(
+        "",
+        additional_fields
+            .iter()
+            .filter(|(key, written)| {
+                key.as_str() != LOGGING_SETTINGS || starts_an_access_log(written)
+            })
+            .map(|(key, _)| key),
+        &[],
+    ))
 }
 
 #[cfg(test)]
@@ -857,7 +947,37 @@ mod tests {
         McpServers::with_forwards_headers(true),
         None
     )]
-    fn a_stored_mcp_server_forwarding_headers_sends_s3_v2_to_python(
+    #[case::s3_v2_beside_a_config_server_forwarding_a_header(
+        "litellm_settings: {callbacks: [s3_v2]}\nmcp_servers: {docs: {url: https://mcp.example}, code: {url: https://mcp.example, extra_headers: [Authorization, x-code-token]}}\n",
+        McpServers::default(),
+        Some("mcp_servers.extra_headers")
+    )]
+    #[case::s3_v2_beside_a_config_server_with_headers_it_does_not_list(
+        "litellm_settings: {callbacks: [s3_v2]}\nmcp_servers: {code: {url: https://mcp.example, extra_headers: x-code-token}}\n",
+        McpServers::default(),
+        Some("mcp_servers.extra_headers")
+    )]
+    #[case::s3_v2_beside_a_config_server_forwarding_authorization(
+        "litellm_settings: {callbacks: [s3_v2]}\nmcp_servers: {code: {url: https://mcp.example, extra_headers: [Authorization]}, docs: {url: https://mcp.example, extra_headers: null}}\n",
+        McpServers::default(),
+        None
+    )]
+    #[case::a_config_server_forwarding_a_header_nothing_logs(
+        "mcp_servers: {code: {url: https://mcp.example, extra_headers: [x-code-token]}}\n",
+        McpServers::default(),
+        None
+    )]
+    #[case::s3_v2_beside_a_renamed_mcp_credential_header(
+        "litellm_settings: {callbacks: [s3_v2]}\ngeneral_settings: {mcp_client_side_auth_header_name: x-tool-token}\n",
+        McpServers::default(),
+        Some("general_settings.mcp_client_side_auth_header_name")
+    )]
+    #[case::a_renamed_mcp_credential_header_nothing_logs(
+        "general_settings: {mcp_client_side_auth_header_name: x-tool-token}\n",
+        McpServers::default(),
+        None
+    )]
+    fn a_header_that_is_an_mcp_credential_sends_s3_v2_to_python(
         #[case] yaml: &str,
         #[case] mcp_servers: McpServers,
         #[case] over: Option<&str>,
@@ -1019,6 +1139,39 @@ mod tests {
         "litellm_settings.disable_end_user_cost_tracking"
     )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
+    #[case::an_access_log_level(
+        "logging_settings: {facilities: {access: INFO}}\n",
+        "logging_settings"
+    )]
+    #[case::a_level_the_access_log_falls_back_to(
+        "logging_settings: {level: WARNING}\n",
+        "logging_settings"
+    )]
+    #[case::a_log_facility_there_is_none_of(
+        "logging_settings: {facilities: {audit: INFO}}\n",
+        "logging_settings"
+    )]
+    #[case::a_log_level_there_is_none_of(
+        "logging_settings: {facilities: {proxy: TRACE}}\n",
+        "logging_settings"
+    )]
+    #[case::a_logging_setting_there_is_none_of(
+        "logging_settings: {format: json}\n",
+        "logging_settings"
+    )]
+    #[case::log_facilities_written_with_no_value(
+        "logging_settings: {facilities: null}\n",
+        "logging_settings"
+    )]
+    #[case::logging_settings_that_are_no_mapping("logging_settings: DEBUG\n", "logging_settings")]
+    #[case::vector_stores_refused_until_granted(
+        "general_settings: {vector_store_deny_by_default: true}\n",
+        "general_settings.vector_store_deny_by_default"
+    )]
+    #[case::an_openai_org_header_passed_on(
+        "general_settings: {forward_openai_org_id: true}\n",
+        "general_settings.forward_openai_org_id"
+    )]
     #[case::a_callback_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, langfuse]\n",
         "litellm_settings.callbacks"
@@ -1095,6 +1248,34 @@ mod tests {
     )]
     fn a_messages_setting_the_rust_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::quiet_facilities(
+        "logging_settings: {level: null, facilities: {proxy: debug, database: ERROR, router: INFO, sdk: WARNING, server: Critical}}\n"
+    )]
+    #[case::no_facilities("logging_settings: {facilities: {}}\n")]
+    #[case::nothing("logging_settings: {}\n")]
+    #[case::no_value("logging_settings:\n")]
+    fn log_levels_that_start_no_access_log_are_not_named(#[case] yaml: &str) {
+        assert_eq!(written(yaml), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::beside_python(Companion::Python, vec![])]
+    #[case::alone(Companion::Alone, vec!["general_settings.ldap_sync"])]
+    fn the_ldap_sync_is_named_only_without_python_to_run_it(
+        #[case] companion: Companion,
+        #[case] named: Vec<&str>,
+    ) {
+        let config = Config::from_yaml("general_settings: {ldap_sync: {enabled: true}}\n").unwrap();
+
+        assert_eq!(
+            unhonored_settings(&config, &Environment::default(), companion, false)
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            named
+        );
     }
 
     #[rstest]
@@ -1178,6 +1359,19 @@ mod tests {
 
     #[rstest]
     #[case::search("search_tools: [{search_tool_name: docs}]", "search_tools")]
+    #[case::mcp_servers("mcp_servers: {docs: {url: https://mcp.example}}", "mcp_servers")]
+    #[case::mcp_tools("mcp_tools: [{name: clock}]", "mcp_tools")]
+    #[case::sandbox_tools("sandbox_tools: [{sandbox_tool_name: py}]", "sandbox_tools")]
+    #[case::files("files_settings: [{custom_llm_provider: openai}]", "files_settings")]
+    #[case::fine_tuning(
+        "finetune_settings: [{custom_llm_provider: openai}]",
+        "finetune_settings"
+    )]
+    #[case::vertex_pass_through(
+        "default_vertex_config: {vertex_project: p}",
+        "default_vertex_config"
+    )]
+    #[case::workers("worker_registry: [{worker_id: w}]", "worker_registry")]
     #[case::pass_through(
         "general_settings: {pass_through_endpoints: [{path: /external, target: https://upstream.invalid}]}",
         "general_settings.pass_through_endpoints"
