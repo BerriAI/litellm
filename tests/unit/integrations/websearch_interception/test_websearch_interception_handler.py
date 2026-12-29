@@ -1808,3 +1808,133 @@ async def test_provider_enum_from_the_sdk_is_intercepted_like_its_name(
     logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
 
     assert await intercepts(logger, LlmProviders.BEDROCK) is True
+
+
+def _search_tool(name: str, provider: str) -> dict[str, object]:
+    return {"search_tool_name": name, "litellm_params": {"search_provider": provider, "api_key": f"key-of-{name}"}}
+
+
+def _router_with_search_fallbacks(primary_provider: str = "tavily") -> MagicMock:
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(
+        search_tools=[
+            _search_tool("search-a", primary_provider),
+            _search_tool("search-b", "exa_ai"),
+            _search_tool("search-c", "tavily"),
+        ],
+        fallbacks=[{"search-a": ["search-b", "search-c"]}],
+    )
+    return router
+
+
+def _key_granted(*search_tools: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-search-fallback", search_tools=list(search_tools)
+        )
+    )
+
+
+def _asearch_failing_for(*failing_keys: str) -> AsyncMock:
+    async def asearch(**kwargs: object) -> SearchResponse:
+        if kwargs["api_key"] in failing_keys:
+            raise RuntimeError(f"rate limited: {kwargs['api_key']}")
+        return SearchResponse(object="search", results=[])
+
+    return AsyncMock(side_effect=asearch)
+
+
+@pytest.mark.asyncio
+async def test_execute_search_falls_back_to_the_next_router_fallback_tool_and_bills_it(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a", "key-of-search-b")
+    monkeypatch.setattr(proxy_server, "llm_router", _router_with_search_fallbacks())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    _, result = await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+        "what is litellm",
+        kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-b", "search-c")}},
+    )
+
+    assert result == SearchResponse(object="search", results=[])
+    assert [
+        (call.kwargs["search_provider"], call.kwargs["api_key"], call.kwargs["litellm_metadata"]["model_group"])
+        for call in mock_asearch.await_args_list
+    ] == [
+        ("tavily", "key-of-search-a", "search-a"),
+        ("exa_ai", "key-of-search-b", "search-b"),
+        ("tavily", "key-of-search-c", "search-c"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_search_skips_fallback_tools_the_key_may_not_use(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a")
+    monkeypatch.setattr(proxy_server, "llm_router", _router_with_search_fallbacks())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+        "what is litellm", kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-c")}}
+    )
+
+    assert [call.kwargs["api_key"] for call in mock_asearch.await_args_list] == ["key-of-search-a", "key-of-search-c"]
+
+
+@pytest.mark.asyncio
+async def test_execute_search_raises_the_primary_error_when_no_permitted_fallback_tool_answers(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a", "key-of-search-c")
+    monkeypatch.setattr(proxy_server, "llm_router", _router_with_search_fallbacks())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    with pytest.raises(RuntimeError, match="rate limited: key-of-search-a"):
+        await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+            "what is litellm", kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-c")}}
+        )
+
+    assert [call.kwargs["api_key"] for call in mock_asearch.await_args_list] == ["key-of-search-a", "key-of-search-c"]
+
+
+@pytest.mark.asyncio
+async def test_execute_search_does_not_fall_back_when_the_key_may_not_use_the_primary_tool(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    mock_asearch: Final = _asearch_failing_for()
+    monkeypatch.setattr(proxy_server, "llm_router", _router_with_search_fallbacks())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    with pytest.raises(ProxyException):
+        await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+            "what is litellm", kwargs={"metadata": {"user_api_key_auth": _key_granted("search-b", "search-c")}}
+        )
+
+    mock_asearch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_search_reshapes_a_rich_query_for_the_fallback_provider(monkeypatch):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    mock_asearch: Final = _asearch_failing_for("key-of-search-a")
+    monkeypatch.setattr(proxy_server, "llm_router", _router_with_search_fallbacks(primary_provider="parallel_ai"))
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await WebSearchInterceptionLogger(search_tool_name="search-a")._execute_search(
+        "what is litellm",
+        kwargs={"metadata": {"user_api_key_auth": _key_granted("search-a", "search-b")}},
+        rich={"objective": "learn what litellm is", "search_queries": ["litellm", "ai gateway"]},
+    )
+
+    primary_call, fallback_call = (call.kwargs for call in mock_asearch.await_args_list)
+    assert (primary_call["query"], primary_call["objective"]) == (["litellm", "ai gateway"], "learn what litellm is")
+    assert fallback_call["query"] == "what is litellm"
+    assert "objective" not in fallback_call
