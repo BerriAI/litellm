@@ -11,7 +11,8 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 from urllib.parse import urlsplit, urlunsplit
@@ -126,8 +127,13 @@ def same_endpoint(sent: object, configured: object) -> bool:
     return endpoint is not None and endpoint == _endpoint(configured)
 
 
-def redirects_api_base(request_kwargs: Mapping[str, object], configured: Mapping[str, object] | None = None) -> bool:
-    own: Final = frozenset(filter(None, (_endpoint((configured or {}).get(key)) for key in _ENDPOINT_KEYS)))
+def _configured_endpoints(configured: Iterable[Mapping[str, object]]) -> frozenset[str]:
+    values: Final = chain.from_iterable((params.get(key) for key in _ENDPOINT_KEYS) for params in configured)
+    return frozenset(filter(None, map(_endpoint, values)))
+
+
+def redirects_api_base(request_kwargs: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
+    own: Final = _configured_endpoints(configured)
     sent: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
     return any(not is_blank_credential(value) and _endpoint(value) not in own for value in sent)
 

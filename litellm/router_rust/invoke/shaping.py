@@ -119,6 +119,7 @@ class Shaping:
     stream_timeout: object
     cache_responses: bool
     host: "PythonHost"
+    group_litellm_params: Callable[[object], tuple[Mapping[str, object], ...]] = lambda _model_name: ()
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -854,7 +855,9 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
-        if redirects_api_base(kwargs, deployment_params):
+        if redirects_api_base(kwargs, deployment_params) and redirects_api_base(
+            kwargs, *shaping.group_litellm_params(deployment_model_name)
+        ):
             kwargs[REQUEST_CHOSE_API_BASE_FIELD] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info

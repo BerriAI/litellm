@@ -252,3 +252,37 @@ async def test_a_caller_sent_chose_api_base_flag_never_reaches_the_attempt(sent:
     (call,) = host.calls_to("acompletion")
     assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
 
+
+@pytest.mark.parametrize(
+    ("sent", "marked"),
+    [
+        pytest.param("https://second.example/v1", False, id="another-admin-deployment-of-the-group"),
+        pytest.param("https://SECOND.example/v1/", False, id="same-host-other-spelling"),
+        pytest.param("https://caller.example/v1", True, id="a-host-no-admin-deployment-names"),
+        pytest.param("https://team.example/v1", True, id="a-team-deployment-of-the-group"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_request_api_base_counts_as_chosen_only_when_no_admin_deployment_of_the_group_names_it(
+    sent: str, marked: bool
+) -> None:
+    host: Final = ScriptedHost()
+    opted_in: Final = {"configurable_clientside_auth_params": ["api_base"]}
+    core: Final = rust_core(
+        host,
+        model_list=[
+            _deployment(api_base="https://first.example/v1", order=1, **opted_in),
+            {**_deployment(api_base="https://second.example/v1", order=2, **opted_in), "model_info": {"id": "b"}},
+            {
+                **_deployment(api_base="https://team.example/v1", order=3, **opted_in),
+                "model_info": {"id": "t", "team_id": "team-a"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    await complete(core, api_base=sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
+

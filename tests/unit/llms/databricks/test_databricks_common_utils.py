@@ -568,3 +568,63 @@ async def test_a_repeated_refusal_answers_the_same_refusal_and_never_a_cooldown(
         with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
             await _ROUTES["chat"](router, {"api_base": _CALLER_BASE})
 
+
+_SECOND_WORKSPACE: Final = "https://second-workspace.example"
+_TEAM_HOST: Final = "https://team-host.example"
+
+
+def _two_workspace_router(*extra: dict[str, object]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "databricks/databricks-claude-sonnet-5-5",
+                    "api_base": f"{workspace}/serving-endpoints",
+                    "configurable_clientside_auth_params": ["api_base"],
+                    "order": order,
+                },
+            }
+            for order, workspace in ((1, _ADMIN_WORKSPACE), (2, _SECOND_WORKSPACE))
+        ]
+        + list(extra),
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sent_base", "extra"),
+    [
+        pytest.param(_CALLER_BASE, (), id="caller-host"),
+        pytest.param(
+            f"{_TEAM_HOST}/serving-endpoints",
+            (
+                {
+                    "model_name": "chat",
+                    "litellm_params": {
+                        "model": "databricks/databricks-claude-sonnet-5-5",
+                        "api_base": f"{_TEAM_HOST}/serving-endpoints",
+                        "configurable_clientside_auth_params": ["api_base"],
+                        "order": 3,
+                    },
+                    "model_info": {"team_id": "team-a"},
+                },
+            ),
+            id="team-model-host",
+        ),
+    ],
+)
+def test_a_group_on_several_admin_workspaces_still_refuses_any_other_host(
+    sent_base: str,
+    extra: tuple[dict[str, object], ...],
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.route(host="caller.example").respond(json={})
+    respx_mock.route(host="team-host.example").respond(json={})
+
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+        _two_workspace_router(*extra).completion(model="chat", messages=_MESSAGES, api_base=sent_base)
+
+    assert [call.request.url for call in _env_oauth_m2m.calls] == []
+

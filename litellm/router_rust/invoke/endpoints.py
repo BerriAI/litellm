@@ -2146,6 +2146,15 @@ class RustEndpoints:
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
             host=self._core.host,
+            group_litellm_params=self._admin_group_litellm_params,
+        )
+
+    def _admin_group_litellm_params(self, model_name: object) -> tuple[Mapping[str, object], ...]:
+        deployments: Final = self._core.group_deployments(model_name) if isinstance(model_name, str) else None
+        return tuple(
+            as_dict(deployment.get("litellm_params"))
+            for deployment in deployments or ()
+            if not as_dict(deployment.get("model_info")).get("team_id")
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
