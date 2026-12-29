@@ -138,6 +138,10 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
     raise_auto_router_environment_reference_error,
 )
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
+from litellm.proxy.management_helpers.model_masked_secrets import (
+    MaskedSecretWithoutStoredValue,
+    params_with_stored_secrets,
+)
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     ModelQuotaPolicy,
@@ -1646,6 +1650,25 @@ def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
 
+def _litellm_params_with_stored_secrets(
+    incoming: updateLiteLLMParams, existing: GenericLiteLLMParams
+) -> updateLiteLLMParams:
+    sent: Final = incoming.model_dump(exclude_none=True, exclude_unset=True)
+    restored: Final = params_with_stored_secrets(sent, _decrypted_litellm_params(existing))
+    if isinstance(restored, MaskedSecretWithoutStoredValue):
+        raise ProxyException(
+            message=(
+                f"litellm_params.{restored.param} holds a masked secret that does not match the stored value. "
+                "Send the real value, or leave the field out to keep what is stored."
+            ),
+            type=ProxyErrorTypes.validation_error.value,
+            code=status.HTTP_400_BAD_REQUEST,
+            param=restored.param,
+        )
+    changed: Final = MappingProxyType({name: value for name, value in restored.items() if value != sent[name]})
+    return incoming.model_copy(update=changed) if changed else incoming
+
+
 def update_db_model(
     db_model: Deployment,
     updated_patch: updateDeployment,
@@ -1669,10 +1692,13 @@ def update_db_model(
 
     # update litellm params
     if updated_patch.litellm_params:
+        incoming_litellm_params: Final = _litellm_params_with_stored_secrets(
+            updated_patch.litellm_params, db_model.litellm_params
+        )
         # Encrypt any sensitive values
         encrypted_params: Final = _encrypted_litellm_params(
-            updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
-            updated_patch.litellm_params,
+            incoming_litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+            incoming_litellm_params,
             db_model.litellm_params,
         )
 

@@ -35,7 +35,8 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.model_checks import AvailableModels
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.common_utils.openai_endpoint_utils import remove_sensitive_info_from_deployment
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     KubernetesPodsResponse,
@@ -10860,9 +10861,11 @@ class TestTeamMemberAutoRouterWrites:
         }
         row: Final = self._plain_row(stored)
         database, actor = self._team_admin_setup(row)
+        shown: Final = remove_sensitive_info_from_deployment({"litellm_params": copy.deepcopy(stored)})
+        masked_key: Final = shown["litellm_params"]["dataSources"][0]["parameters"]["key"]
         resent: Final = {
             "dataSources": [
-                {"type": "azure_search", "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": "os.e****_KEY"}}
+                {"type": "azure_search", "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": masked_key}}
             ],
             "tpm": 100,
         }
@@ -10873,7 +10876,8 @@ class TestTeamMemberAutoRouterWrites:
             await patch_model(row.model_id, request, actor)
 
         written: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
-        assert (written["dataSources"][0]["parameters"]["endpoint"], written["tpm"]) == ("os.environ/SEARCH_ENDPOINT", 100)
+        assert masked_key != "os.environ/SEARCH_KEY"
+        assert (written["dataSources"], written["tpm"]) == (stored["dataSources"], 100)
 
     @pytest.mark.asyncio
     async def test_team_admin_cannot_copy_a_stored_reference_into_another_data_source(self) -> None:
@@ -14529,3 +14533,131 @@ async def test_stored_row_with_a_wrongly_typed_param_is_still_rejected() -> None
         await get_db_model(model_id=_STORED_ROW_ID, prisma_client=prisma)
 
     assert [failure["loc"] for failure in exc_info.value.errors()] == [("litellm_params", "max_retries")]
+
+
+class TestUpdateDBModelMaskedSecretReadBack:
+    TOKEN: Final = "made-up-" + "q" * 20
+    OTHER_TOKEN: Final = "made-up-" + "z" * 20
+
+    def _db_model(self, **params: object) -> Deployment:
+        return Deployment(
+            model_name="hdr",
+            litellm_params=LiteLLM_Params(model=encrypt_value_helper("openai/mock"), **params),
+            model_info=ModelInfo(id="dep-masked-0"),
+        )
+
+    def _as_model_info_shows_it(self, **params: object) -> dict[str, object]:
+        shown: Final = remove_sensitive_info_from_deployment({"litellm_params": copy.deepcopy(params)})
+        return dict(shown["litellm_params"])
+
+    def _patched_params(self, db_model: Deployment, sent: Mapping[str, object]) -> dict[str, object]:
+        result: Final = update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(litellm_params=updateLiteLLMParams(**sent))
+        )
+        return json.loads(result["litellm_params"])
+
+    @pytest.fixture(autouse=True)
+    def _salt_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", "salt-for-this-test")
+
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            {"extra_headers": {"X-Provider-Token": TOKEN, "X-Region": "eu"}},
+            {"extra_headers": {"X-Provider-Token": "short"}},
+            {"extra_body": {"upstream": {"auth": {"access_token": TOKEN}}, "auth_required": True}},
+            {"extra_body": {"tools": [{"name": "a", "token": TOKEN}, {"name": "b", "token": OTHER_TOKEN}]}},
+            {"extra_body": {"auth": [TOKEN, OTHER_TOKEN], "key": 5}},
+        ],
+    )
+    def test_params_read_from_model_info_and_sent_back_keep_the_stored_secrets(self, stored: dict[str, object]):
+        shown: Final = self._as_model_info_shows_it(**stored)
+        assert shown != stored
+
+        params: Final = self._patched_params(self._db_model(**stored), {**shown, "tpm": 500})
+
+        assert params["tpm"] == 500
+        assert {name: params[name] for name in stored} == stored
+
+    def test_masked_top_level_secret_keeps_the_stored_value(self):
+        shown: Final = self._as_model_info_shows_it(aws_session_token=self.TOKEN)
+
+        params: Final = self._patched_params(
+            self._db_model(aws_session_token=encrypt_value_helper(self.TOKEN)), {**shown, "tpm": 500}
+        )
+
+        assert decrypt_value_helper(params["aws_session_token"], key="aws_session_token") == self.TOKEN
+
+    def test_masked_value_of_an_environment_reference_keeps_the_reference(self, monkeypatch: pytest.MonkeyPatch):
+        reference: Final = "os.environ/PROVIDER_TOKEN_FOR_THIS_TEST"
+        monkeypatch.setenv("PROVIDER_TOKEN_FOR_THIS_TEST", self.TOKEN)
+        shown: Final = self._as_model_info_shows_it(azure_ad_token=self.TOKEN)
+
+        params: Final = self._patched_params(
+            self._db_model(azure_ad_token=encrypt_value_helper(reference)), {**shown, "tpm": 500}
+        )
+
+        assert decrypt_value_helper(params["azure_ad_token"], key="azure_ad_token") == reference
+
+    def test_masked_value_that_is_not_the_environment_reference_is_refused(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("PROVIDER_TOKEN_FOR_THIS_TEST", self.TOKEN)
+        shown: Final = self._as_model_info_shows_it(azure_ad_token=self.OTHER_TOKEN)
+
+        with pytest.raises(ProxyException) as refused:
+            self._patched_params(
+                self._db_model(azure_ad_token=encrypt_value_helper("os.environ/PROVIDER_TOKEN_FOR_THIS_TEST")), shown
+            )
+
+        assert refused.value.code == "400"
+
+    def test_edits_beside_a_masked_secret_are_saved(self):
+        stored: Final = {"X-Provider-Token": self.TOKEN, "X-Region": "eu", "X-Old": "1"}
+        shown: Final = self._as_model_info_shows_it(extra_headers=stored)["extra_headers"]
+
+        params: Final = self._patched_params(
+            self._db_model(extra_headers=stored),
+            {"extra_headers": {"X-Provider-Token": shown["X-Provider-Token"], "X-Region": "us"}},
+        )
+
+        assert params["extra_headers"] == {"X-Provider-Token": self.TOKEN, "X-Region": "us"}
+
+    def test_new_secret_replaces_the_stored_one(self):
+        params: Final = self._patched_params(
+            self._db_model(extra_headers={"X-Provider-Token": self.TOKEN}),
+            {"extra_headers": {"X-Provider-Token": self.OTHER_TOKEN}},
+        )
+
+        assert params["extra_headers"] == {"X-Provider-Token": self.OTHER_TOKEN}
+
+    @pytest.mark.parametrize(
+        "sent",
+        [
+            {"extra_headers": {"X-Provider-Token": "othe" + "*" * 20 + "alue"}},
+            {"extra_headers": {"X-Renamed-Token": "made" + "*" * 20 + "qqqq"}},
+            {"extra_body": {"tools": [{"token": "*****"}]}},
+            {"aws_session_token": "made" + "*" * 20 + "qqqq"},
+        ],
+    )
+    def test_masked_secret_with_nothing_to_restore_is_refused(self, sent: dict[str, object]):
+        with pytest.raises(ProxyException) as refusal:
+            self._patched_params(self._db_model(extra_headers={"X-Provider-Token": self.TOKEN}), sent)
+
+        assert str(refusal.value.code) == "400"
+        assert refusal.value.param == next(iter(sent))
+
+    def test_asterisks_that_are_not_a_masked_secret_are_saved(self):
+        extra_body: Final = {"glob": "**/*.py", "access": "*", "note": "****", "token_pattern": "a**b"}
+
+        params: Final = self._patched_params(self._db_model(), {"extra_body": extra_body})
+
+        assert params["extra_body"] == extra_body
+
+    def test_row_that_already_holds_asterisks_can_still_be_edited(self):
+        already_masked: Final = {"X-Provider-Token": "made" + "*" * 20 + "qqqq"}
+
+        params: Final = self._patched_params(
+            self._db_model(extra_headers=already_masked), {"extra_headers": already_masked, "tpm": 500}
+        )
+
+        assert params["extra_headers"] == already_masked
+        assert params["tpm"] == 500
