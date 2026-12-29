@@ -88,7 +88,7 @@ mod _rust {
         RustBudgetRepository, RustCredentialRepository, RustEndUserRepository,
         RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
         RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
-        RustProjectRepository, RustSpendLogRepository, RustTagRepository,
+        RustProjectRepository, RustProxyModelRepository, RustSpendLogRepository, RustTagRepository,
         RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
@@ -307,6 +307,7 @@ mod tests {
                 "RustAuditLogRepository",
                 "RustObjectPermissionRepository",
                 "RustProjectRepository",
+                "RustProxyModelRepository",
                 "RustTagRepository",
                 "RustSpendLogRepository",
                 "trace_encode_error",
