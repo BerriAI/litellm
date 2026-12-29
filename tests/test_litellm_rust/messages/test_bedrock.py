@@ -19,6 +19,7 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
@@ -563,6 +564,55 @@ async def test_bedrock_invoke_stream_failure_raises_and_logs_what_python_does(
     [rust_logged] = recorder.logged
     kind, logged_response, _ = _billed(rust_logged)
     assert [kind, logged_response] == expected["billed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunk", "raised", "text"),
+    (
+        pytest.param(b'{"type": ', json.JSONDecodeError, "Expecting value: line 1 column 10 (char 9)", id="cut"),
+        pytest.param(b"[1]", TypeError, "pop expected at most 1 argument, got 2", id="list"),
+        pytest.param(b'"x"', AttributeError, "'str' object has no attribute 'pop'", id="string"),
+        pytest.param(b"null", AttributeError, "'NoneType' object has no attribute 'pop'", id="null"),
+    ),
+)
+async def test_an_unreadable_bedrock_chunk_raises_pythons_builtin_error_with_the_deployment(
+    server: RecordingServer, chunk: bytes, raised: type[Exception], text: str
+) -> None:
+    server.default_response = ResponseSpec(body=_STREAM_HEAD + _chunk_frame(chunk))
+
+    _, error = await _failed_stream(_rust, server)
+
+    assert (type(error), str(error)) == (raised, text)
+    assert server.base_url in str(getattr(error, "litellm_debug_info", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk", ("x", "\u00e9\u2028", 7, 1.5, True, None))
+async def test_a_bedrock_chunk_without_fields_is_the_object_of_its_attribute_error(
+    server: RecordingServer, chunk: str | float | None
+) -> None:
+    server.default_response = ResponseSpec(body=_STREAM_HEAD + _chunk_frame(json.dumps(chunk).encode()))
+
+    _, error = await _failed_stream(_rust, server)
+
+    assert isinstance(error, AttributeError)
+    assert (error.name, type(error.obj), error.obj) == ("pop", type(chunk), chunk)
+
+
+@pytest.mark.asyncio
+async def test_a_bedrock_exception_frame_raises_the_bedrock_error_with_its_response(server: RecordingServer) -> None:
+    server.default_response = ResponseSpec(
+        body=_STREAM_HEAD + _wire_frame("exception", "throttlingException", b'{"message": "slow"}'),
+        headers={"x-amzn-requestid": "req-1"},
+    )
+
+    _, error = await _failed_stream(_rust, server)
+
+    assert isinstance(error, BedrockError)
+    assert error.status_code == error.response.status_code == 429
+    assert error.message == 'throttlingException {"message": "slow"}'
+    assert error.response.headers["x-amzn-requestid"] == "req-1"
 
 
 @pytest.mark.asyncio

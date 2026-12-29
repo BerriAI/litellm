@@ -65,6 +65,19 @@ pub fn json_loads(py: Python<'_>, document: &[u8]) -> PyResult<Py<PyAny>> {
         .map(Bound::unbind)
 }
 
+/// The `JSONDecodeError` that `json.loads(document)` raises for a fault at `position`.
+pub fn json_decode_error(
+    py: Python<'_>,
+    message: &str,
+    document: &str,
+    position: usize,
+) -> PyResult<PyErr> {
+    py.import("json")?
+        .getattr("JSONDecodeError")?
+        .call1((message, document, position))
+        .map(PyErr::from_value)
+}
+
 pub struct Pythonized<T>(pub T);
 
 impl<'py, T> IntoPyObject<'py> for Pythonized<T>

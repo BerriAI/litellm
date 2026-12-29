@@ -10,7 +10,7 @@ use crate::{
     base_llm::messages::streaming::{ByteStream, FrameStream},
 };
 
-use crate::bedrock::chat::invoke_handler::{BedrockStreamRaise, aiter_bytes, stream_error};
+use crate::bedrock::chat::invoke_handler::{BedrockChunkRaise, aiter_bytes, chunk_error};
 
 const METRICS_USAGE_KEYS: [(&str, &str); 4] = [
     ("input_tokens", "inputTokenCount"),
@@ -72,9 +72,9 @@ fn chunk_parser(chunk: Value) -> Result<Fields, Error> {
     let mut fields = match chunk {
         Value::Dict(fields) => fields,
         other => {
-            return Err(stream_error(BedrockStreamRaise::NotAnObject(dumps(
-                &other,
-            )?)));
+            return Err(chunk_error(BedrockChunkRaise::NotAnObject {
+                json: dumps(&other)?,
+            }));
         }
     };
     let Some(metrics) = pop(&mut fields, INVOCATION_METRICS_KEY).filter(truthy) else {
@@ -430,17 +430,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_list(r#"[1]"#, BedrockStreamRaise::NotAnObject("[1]".into()))]
-    #[case::not_json(r#"{"type": "#, BedrockStreamRaise::InvalidJson(r#"{"type": "#.into()))]
+    #[case::a_list(r#"[1]"#, BedrockChunkRaise::NotAnObject { json: "[1]".into() })]
+    #[case::not_json(r#"{"type": "#, BedrockChunkRaise::InvalidJson {
+        text: r#"{"type": "#.into(),
+        fault: Some(json::DecodeFault { message: "Expecting value", position: 9 }),
+    })]
+    #[case::lone_surrogate(r#""\ud800""#, BedrockChunkRaise::InvalidJson {
+        text: r#""\ud800""#.into(),
+        fault: None,
+    })]
     #[tokio::test]
     async fn a_payload_python_cannot_parse_raises_what_python_raises(
         #[case] chunk: &str,
-        #[case] expected: BedrockStreamRaise,
+        #[case] expected: BedrockChunkRaise,
     ) {
         let error = relayed(&[chunk]).await.unwrap_err();
 
         assert_eq!(
-            litellm_error::find::<BedrockStreamRaise>(&error),
+            litellm_error::find::<BedrockChunkRaise>(&error),
             Some(&expected)
         );
     }
