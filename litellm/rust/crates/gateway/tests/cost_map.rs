@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::{body::Body, http::Request};
 use litellm_config::{Config, Environment, Flag};
-use litellm_gateway::{Admit, AppState, CostMapRefresh, Resources, StoredConfig};
+use litellm_gateway::{AppState, CostMapRefresh, Resources};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -23,7 +23,6 @@ const REMOTE_COST_MAP: &str = r#"{
 struct Rust {
     config: Config,
     state: AppState,
-    admit: Arc<Admit>,
     provider: MockServer,
 }
 
@@ -57,6 +56,7 @@ impl Rust {
       model: anthropic/claude-refresh-test-latest
       api_base: {base}
       api_key: provider-key
+      drop_params: true
 general_settings:
   master_key: gateway-key
 ",
@@ -70,16 +70,9 @@ general_settings:
         let state = AppState::over(&config, &Environment::default(), &resources)
             .await
             .unwrap();
-        let admit = Arc::new(Admit::new(
-            &config,
-            &state,
-            StoredConfig::Unused,
-            litellm_gateway::Companion::Python,
-        ));
         Self {
             config,
             state,
-            admit,
             provider,
         }
     }
@@ -100,18 +93,8 @@ general_settings:
             .unwrap()
     }
 
-    /// Who answers a request for `model`, and the reason it goes to Python.
-    async fn admitted(&self, model: &str) -> Result<(), String> {
-        self.admit
-            .clone()
-            .admit(Self::request(model))
-            .await
-            .map(drop)
-            .map_err(|(_, reason)| String::from(reason.over))
-    }
-
-    /// The temperature the provider received for the last call to `model`.
-    async fn sent_temperature(&self, model: &str) -> Option<Value> {
+    /// The `field` of the body the provider received for a call to `model`.
+    async fn sent(&self, model: &str, field: &str) -> Option<Value> {
         let response = litellm_gateway::router(self.state.clone(), &self.config)
             .oneshot(Self::request(model))
             .await
@@ -119,7 +102,7 @@ general_settings:
         assert_eq!(response.status().as_u16(), 200);
         let received = self.provider.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&received.last().unwrap().body).unwrap();
-        body.get("temperature").cloned()
+        body.get(field).cloned()
     }
 }
 
@@ -139,8 +122,8 @@ async fn the_rust_app_reads_the_remote_cost_map_once_a_refresh_installs_it() {
         ..Environment::default()
     };
     let bundled = (
-        rust.admitted("aliased").await,
-        rust.sent_temperature("sampled").await,
+        rust.sent("aliased", "model").await,
+        rust.sent("sampled", "temperature").await,
     );
 
     CostMapRefresh::new(&rust.config, &environment, &rust.state)
@@ -149,16 +132,16 @@ async fn the_rust_app_reads_the_remote_cost_map_once_a_refresh_installs_it() {
         .run(rust.state.clone())
         .await;
 
-    assert_eq!(bundled, (Ok(()), Some(json!(0.5))));
+    assert_eq!(
+        bundled,
+        (Some(json!("claude-refresh-test-latest")), Some(json!(0.5)))
+    );
     assert_eq!(
         (
-            rust.admitted("aliased").await,
-            rust.sent_temperature("sampled").await,
+            rust.sent("aliased", "model").await,
+            rust.sent("sampled", "temperature").await,
         ),
-        (
-            Err("model_list.litellm_params.model alias claude-refresh-test-latest".to_owned()),
-            None
-        )
+        (Some(json!("claude-refresh-test-9")), None)
     );
     rust.state.close().await;
 }
@@ -183,10 +166,10 @@ async fn a_refused_remote_cost_map_leaves_the_bundled_one_in_use() {
 
     assert_eq!(
         (
-            rust.admitted("aliased").await,
-            rust.sent_temperature("sampled").await,
+            rust.sent("aliased", "model").await,
+            rust.sent("sampled", "temperature").await,
         ),
-        (Ok(()), Some(json!(0.5)))
+        (Some(json!("claude-refresh-test-latest")), Some(json!(0.5)))
     );
     rust.state.close().await;
 }
@@ -210,8 +193,8 @@ async fn a_local_cost_map_file_is_installed_before_start_returns() {
         .await;
 
     assert_eq!(
-        rust.admitted("aliased").await,
-        Err("model_list.litellm_params.model alias claude-refresh-test-latest".to_owned())
+        rust.sent("aliased", "model").await,
+        Some(json!("claude-refresh-test-9"))
     );
     rust.state.close().await;
 }
@@ -246,7 +229,10 @@ async fn a_remote_cost_map_is_left_to_a_background_refresh_by_start() {
     .await
     .expect("start waited on the remote fetch");
 
-    assert_eq!(rust.admitted("aliased").await, Ok(()));
+    assert_eq!(
+        rust.sent("aliased", "model").await,
+        Some(json!("claude-refresh-test-latest"))
+    );
     rust.state.close().await;
 }
 
