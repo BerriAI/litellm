@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, get_llm_provider
+from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 
 if TYPE_CHECKING:
@@ -41,16 +42,17 @@ def _team_public_model_name(deployment: Mapping[str, object]) -> object:
     return model_info.get("team_public_model_name") if isinstance(model_info, Mapping) else None
 
 
+def _owning_team_id(deployment: Mapping[str, object]) -> object:
+    model_info: Final = deployment.get("model_info")
+    return model_info.get("team_id") if is_str_keyed_mapping(model_info) else None
+
+
 def teams_owning_deployments(llm_router: Router | None) -> frozenset[str]:
     """The router tells teams apart only by the deployments they own, so it answers every team outside this set alike."""
     if llm_router is None:
         return frozenset()
     registry: Final = llm_router.registry()
-    owners: Final = (
-        model_info.get("team_id")
-        for row in registry.deployments() or ()
-        if isinstance(model_info := row.get("model_info"), Mapping)
-    )
+    owners: Final = (_owning_team_id(row) for row in registry.deployments() or ())
     return frozenset((*(owner for owner in owners if isinstance(owner, str)), *registry.patterns(team=True)))
 
 
