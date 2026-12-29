@@ -1200,7 +1200,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _logged_outcome(self, outcome: _ModelArmorResponse | Exception, *, alone: bool) -> object:
         if not isinstance(outcome, Exception):
             return self._build_logging_response(outcome)
-        return str(outcome) if alone else {"error": type(outcome).__name__}
+        if alone:
+            return str(outcome)
+        if isinstance(outcome, ModelArmorAPIError) and self.sanitize_error_detail:
+            return {"error": outcome.detail}
+        return {"error": type(outcome).__name__}
 
     def _record_scans(
         self,

@@ -5252,8 +5252,8 @@ def _logged_scan(metadata: object, guardrail: ModelArmorGuardrail) -> dict[str, 
 
 
 class _FakeArmorHandler(AsyncHTTPHandler):
-    def __init__(self, responses: Sequence[dict[str, object] | Exception]):
-        self.responses: Iterator[dict[str, object] | Exception] = iter(responses)
+    def __init__(self, responses: Sequence[dict[str, object] | Exception | httpx.Response]):
+        self.responses: Iterator[dict[str, object] | Exception | httpx.Response] = iter(responses)
         self.calls: list[dict[str, object]] = []
         self.raise_on_call: Exception | None = None
 
@@ -5268,9 +5268,11 @@ class _FakeArmorHandler(AsyncHTTPHandler):
             raise self.raise_on_call
         if json is not None:
             self.calls.append(json)
-        response: dict[str, object] | Exception = next(self.responses)
+        response: dict[str, object] | Exception | httpx.Response = next(self.responses)
         if isinstance(response, Exception):
             raise response
+        if isinstance(response, httpx.Response):
+            return response
         return httpx.Response(200, json=response, request=httpx.Request("POST", url))
 
 
@@ -5775,6 +5777,65 @@ async def test_logging_only_logs_one_request_entry_when_a_tool_output_turn_scan_
     assert entries[0]["guardrail_response"] == [
         {"error": "ConnectError"} if isinstance(answer, Exception) else answer for answer in scan_answers
     ]
+
+
+@pytest.mark.parametrize(
+    ("sanitize_error_detail", "expected_error"),
+    [
+        pytest.param(True, "Model Armor API error (upstream 429)", id="sanitized-keeps-the-upstream-status"),
+        pytest.param(False, "ModelArmorAPIError", id="unsanitized-keeps-only-the-error-type"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_only_names_a_failed_api_scan_in_a_multi_scan_entry_without_upstream_text(
+    sanitize_error_detail: bool, expected_error: str
+):
+    upstream_body: Final = "quota exceeded for project internal-armor-host"
+    handler: Final = _FakeArmorHandler(
+        [
+            _clean_armor_response(),
+            httpx.Response(429, text=upstream_body, request=httpx.Request("POST", "http://armor")),
+        ]
+    )
+    observing: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-logging",
+        event_hook=GuardrailEventHooks.logging_only,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+        sanitize_error_detail=sanitize_error_detail,
+    )
+    messages: Final = [
+        *_EARLIER_TURNS,
+        {"role": "tool", "tool_call_id": "call_0", "content": "tool result"},
+        {"role": "user", "content": "now summarize"},
+    ]
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": messages}, result=None, call_type="acompletion"
+    )
+
+    entries: Final = _metadata_entries(out_kwargs)
+    assert [entry["guardrail_status"] for entry in entries] == ["guardrail_failed_to_respond"]
+    assert entries[0]["guardrail_response"] == [_clean_armor_response(), {"error": expected_error}]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_logs_the_full_message_of_a_lone_failed_scan():
+    observing: Final = _logging_only_guardrail([httpx.ConnectError("boom"), _clean_armor_response()])
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": [{"role": "user", "content": "hi"}]},
+        result=None,
+        call_type="acompletion",
+    )
+
+    request_entries: Final = [
+        entry for entry in _metadata_entries(out_kwargs) if entry["guardrail_status"] == "guardrail_failed_to_respond"
+    ]
+    assert [entry["guardrail_response"] for entry in request_entries] == ["boom"]
 
 
 @pytest.mark.asyncio
