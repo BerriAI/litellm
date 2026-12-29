@@ -86,15 +86,18 @@ from litellm.proxy._types import (
     NewUserResponse,
     ProxyErrorTypes,
     ProxyException,
+    SpecialModelNames,
     SSOUserDefinedValues,
     TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
+    check_model_access_helper,
     effective_user_role,
     email_belongs_to_another_user,
     find_sso_user_read_only,
+    get_org_object,
     get_team_object,
     get_user_object,
     read_email_verified,
@@ -4356,7 +4359,7 @@ class SSOAuthenticationHandler:
             litellm_team_id (str): The ID of the Litellm Team
             litellm_team_name (Optional[str]): The name of the Litellm Team
         """
-        from litellm.proxy.proxy_server import prisma_client
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
         if prisma_client is None:
             raise ProxyException(
@@ -4387,6 +4390,19 @@ class SSOAuthenticationHandler:
                     litellm_team_name=litellm_team_name,
                     team_request=team_request,
                 )
+
+            no_default_models: Final = SpecialModelNames.no_default_models.value
+            if team_request.organization_id and no_default_models in team_request.models:
+                organization: Final = await get_org_object(
+                    team_request.organization_id, prisma_client, user_api_key_cache
+                )
+                if organization and not check_model_access_helper(no_default_models, None, organization.models):
+                    verbose_proxy_logger.warning(
+                        "Not creating team %s from its SSO group: teams default to No Default Models and organization %s has its own model list",
+                        litellm_team_id,
+                        team_request.organization_id,
+                    )
+                    return
 
             await new_team(
                 data=team_request,

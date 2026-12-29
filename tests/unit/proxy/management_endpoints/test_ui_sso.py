@@ -879,6 +879,55 @@ async def test_default_team_params_organization_id_reaches_sso_created_team(team
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("org_models", "created"),
+    [(["model-A"], False), ([], True), (["all-proxy-models"], True), (["model-A", "no-default-models"], True)],
+)
+@pytest.mark.parametrize("team_models", [["no-default-models"], ["no-default-models", "model-A"]])
+async def test_sso_group_team_with_no_default_models_needs_an_org_that_lists_it(
+    monkeypatch: pytest.MonkeyPatch, team_models: list[str], org_models: list[str], created: bool
+) -> None:
+    from litellm.proxy._types import LiteLLM_OrganizationTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    monkeypatch.setattr(litellm, "default_team_params", {"models": team_models, "organization_id": "default-org"})
+
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_first = AsyncMock(return_value=None)
+    stored_team_ids: Final[list[str]] = []
+    mock_prisma.db.litellm_teamtable.create = AsyncMock(
+        side_effect=lambda data, **_: stored_team_ids.append(data["team_id"])
+    )
+    _wire_team_create_tx(mock_prisma)
+    mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    mock_prisma.get_data = AsyncMock(return_value=None)
+    mock_prisma.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
+    organization: Final = LiteLLM_OrganizationTable(
+        organization_id="default-org",
+        budget_id="budget-id",
+        models=org_models,
+        created_by="admin",
+        updated_by="admin",
+    )
+    cache: Final = UserApiKeyCache()
+    for cache_key in (AuthObject.org("default-org"), AuthObject.org_with_budget("default-org")):
+        await cache.async_set_cache(key=cache_key, value=organization, model_type=LiteLLM_OrganizationTable)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        await MicrosoftSSOHandler.create_litellm_teams_from_service_principal_team_ids(
+            service_principal_teams=[
+                MicrosoftServicePrincipalTeam(principalId="new-group", principalDisplayName="New Group")
+            ]
+        )
+
+    assert stored_team_ids == (["new-group"] if created else [])
+
+
+@pytest.mark.asyncio
 async def test_create_team_without_default_params():
     """
     Test team creation when litellm.default_team_params is None
