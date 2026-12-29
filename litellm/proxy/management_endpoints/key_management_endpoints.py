@@ -720,10 +720,21 @@ async def _member_regenerate_denial(
         if key.object_permission_id
         else None
     )
+    team: Final = (
+        await get_team_object(
+            team_id=key.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if key.access_group_ids
+        else None
+    )
     if key_has_admin_only_grants(
         key=key,
         object_permission=object_permission,
         member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(_configured_default_allowed_routes() or ()),
+        team_access_group_ids=(team.access_group_ids if team is not None else None) or (),
     ):
         return (
             "This key has access that only an admin can grant, so a team member cannot regenerate it. "

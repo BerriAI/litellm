@@ -17240,6 +17240,7 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
             Member(user_id="teammate", role="user"),
         ],
         team_member_permissions=permissions,
+        access_group_ids=["team-group"],
     )
 
 
@@ -17338,12 +17339,13 @@ _SPEND_ACCESS: Final = MappingProxyType({"permissions": {"get_spend_routes": Tru
     [
         (_SPEND_ACCESS, None),
         ({"allowed_routes": ["management_routes"]}, None),
+        ({"access_group_ids": ["other-group"]}, None),
         (
             {"object_permission_id": "permission-1"},
             LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", apps=["app-1"]),
         ),
     ],
-    ids=["permissions", "routes", "linked_object_permission"],
+    ids=["permissions", "routes", "access_group_outside_the_team", "linked_object_permission"],
 )
 async def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
     stored_fields: Mapping[str, object], object_permission: LiteLLM_ObjectPermissionTable | None
@@ -17357,6 +17359,13 @@ async def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admi
 @pytest.mark.asyncio
 async def test_team_admin_still_rotates_an_ownerless_key_with_access_only_an_admin_can_grant() -> None:
     written: Final = await _regenerate_team_key("team-admin", None, ["/key/regenerate"], {}, _SPEND_ACCESS)
+    assert written["token"] not in ("hashed-shared", None)
+
+
+@pytest.mark.asyncio
+async def test_member_rotates_an_ownerless_key_whose_access_group_the_team_already_has() -> None:
+    stored: Final = MappingProxyType({"access_group_ids": ["team-group"]})
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
     assert written["token"] not in ("hashed-shared", None)
 
 

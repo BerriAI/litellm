@@ -8,6 +8,7 @@ from litellm.models.verification_token import LiteLLM_VerificationToken
 from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
 
 MEMBER_ROUTES: Final = frozenset({"llm_api_routes", "info_routes"})
+TEAM_GROUPS: Final = frozenset({"team-group"})
 
 
 @pytest.mark.parametrize(
@@ -22,10 +23,16 @@ MEMBER_ROUTES: Final = frozenset({"llm_api_routes", "info_routes"})
         {"metadata": {"allowed_vector_store_indexes": [{"index_name": "private", "index_permissions": ["read"]}]}},
         {"metadata": {"disable_global_guardrails": True}},
         {"metadata": {"opted_out_global_guardrails": ["pii"]}},
+        {"metadata": {"throttle_on_budget_exceeded": True}},
+        {"metadata": {"customer_org_id": "customer-1"}},
+        {"metadata": {"customer_team_id": "customer-team-1"}},
+        {"metadata": {"customer_member_id": "customer-member-1"}},
+        {"access_group_ids": ["other-group"]},
+        {"access_group_ids": ["team-group", "other-group"]},
     ],
 )
 def test_a_grant_only_an_admin_can_set_is_reported(stored: Mapping[str, object]) -> None:
-    assert key_has_admin_only_grants(LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES)
+    assert key_has_admin_only_grants(LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES, TEAM_GROUPS)
 
 
 @pytest.mark.parametrize(
@@ -35,6 +42,9 @@ def test_a_grant_only_an_admin_can_set_is_reported(stored: Mapping[str, object])
         {"allowed_routes": None},
         {"allowed_routes": ["llm_api_routes", "info_routes"]},
         {"config": {"temperature": 0}},
+        {"access_group_ids": None},
+        {"access_group_ids": ["team-group"]},
+        {"metadata": {"auto_registered": True, "jwt_claim_field": "client_id", "jwt_claim_value": "client-1"}},
         {
             "rpm_limit": 50,
             "models": ["model-a"],
@@ -47,7 +57,9 @@ def test_a_grant_only_an_admin_can_set_is_reported(stored: Mapping[str, object])
     ],
 )
 def test_settings_a_member_could_have_chosen_are_not_reported(stored: Mapping[str, object]) -> None:
-    assert not key_has_admin_only_grants(LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES)
+    assert not key_has_admin_only_grants(
+        LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES, TEAM_GROUPS
+    )
 
 
 @pytest.mark.parametrize(
@@ -62,4 +74,4 @@ def test_settings_a_member_could_have_chosen_are_not_reported(stored: Mapping[st
 )
 def test_object_permission_grants(permission: Mapping[str, object], reported: bool) -> None:
     linked: Final = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "permission-1", **permission})
-    assert key_has_admin_only_grants(LiteLLM_VerificationToken(), linked, MEMBER_ROUTES) is reported
+    assert key_has_admin_only_grants(LiteLLM_VerificationToken(), linked, MEMBER_ROUTES, TEAM_GROUPS) is reported

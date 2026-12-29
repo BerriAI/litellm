@@ -534,8 +534,10 @@ def test_member_rotating_a_team_key_nobody_owns_cannot_change_its_settings(gatew
         {"allowed_routes": ["management_routes"]},
         {"allowed_passthrough_routes": ["/private-upstream"]},
         {"metadata": {"disable_global_guardrails": True}},
+        {"throttle_on_budget_exceeded": True},
+        {"metadata": {"customer_org_id": "integration-customer"}},
     ],
-    ids=["permissions", "routes", "passthrough_routes", "guardrail_opt_out"],
+    ids=["permissions", "routes", "passthrough_routes", "guardrail_opt_out", "budget_throttle", "customer_binding"],
 )
 def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
     gateway: Gateway, grant: dict[str, JsonValue]
@@ -553,6 +555,51 @@ def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_
         rotated: Final = gateway.request("POST", "/key/regenerate", {"key": privileged}, key=team_admin_key)
         assert rotated.status_code == 200, rotated.text
         scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
+
+
+def _delete_access_group(gateway: Gateway, group_id: str) -> None:
+    deleted: Final = gateway.request("DELETE", f"/v1/access_group/{group_id}")
+    assert deleted.status_code == 204, deleted.text
+
+
+def _call_model(gateway: Gateway, key: str, model: str) -> int:
+    body: Final[dict[str, JsonValue]] = {"model": model, "messages": [{"role": "user", "content": "access group"}]}
+    return gateway.request("POST", "/v1/chat/completions", body, key=key).status_code
+
+
+@pytest.mark.parametrize("team_has_group, status", [(False, 403), (True, 200)], ids=["outside_the_team", "team_group"])
+def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_access_group(
+    gateway: Gateway, team_has_group: bool, status: int
+) -> None:
+    with gateway.scenario() as scenario:
+        group_model: Final = scenario.model()
+        team: Final = scenario.team(team_member_permissions=["/key/regenerate"], models=[scenario.model()])
+        member_key: Final = scenario.key(team_id=team, user_id=scenario.member(team))
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": f"integration-{uuid.uuid4().hex}",
+                "access_model_names": [group_model],
+                "assigned_team_ids": [team] if team_has_group else [],
+            },
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(group.json()["access_group_id"])
+        scenario.cleanups.callback(_delete_access_group, gateway, group_id)
+        shared: Final = _ownerless_team_key(gateway, scenario, team, access_group_ids=[group_id])
+        assert _call_model(gateway, shared, group_model) == 200
+        assert (_call_model(gateway, member_key, group_model) == 200) is team_has_group
+
+        rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
+        assert rotated.status_code == status, rotated.text
+        if status == 403:
+            assert "only an admin can grant" in rotated.text
+            assert _call_model(gateway, shared, group_model) == 200
+            return
+        replacement: Final = string_value(rotated.json()["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, replacement)
+        assert _call_model(gateway, replacement, group_model) == 200
 
 
 def test_member_rotates_an_ownerless_key_limited_to_model_calls(gateway: Gateway) -> None:
