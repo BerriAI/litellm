@@ -867,6 +867,19 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_gpt_4o_mini_realtime_preview_snapshot_retired_before_its_live_successor(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices["gpt-4o-mini-realtime-preview-2024-12-17"])
+    # openai-python d0aebdd (2026-12-16) announces 2026-05-07 for this snapshot, and
+    # https://developers.openai.com/api/docs/models/gpt-4o-mini-realtime-preview marks it Shut down (2026-12-27)
+    assert retired.deprecation_date == "2026-05-07"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "openai"
+    assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_abliteration_large_retires_into_a_live_abliteration_successor(path: Path) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
     retired: Final = _ShutdownRow.model_validate(prices["abliteration/abliterated-model-large"])

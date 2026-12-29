@@ -16823,3 +16823,91 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+
+
+def _served_by_a_configured_pass_through(route: str) -> Request:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    def configured_pass_through() -> None: ...
+
+    setattr(configured_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "endpoint": configured_pass_through,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_through", ("create", "update"))
+async def test_an_auth_false_pass_through_saved_through_the_api_keeps_its_answer_for_an_ordinary_key(
+    saved_through: str,
+):
+    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        create_pass_through_endpoints,
+        update_pass_through_endpoints,
+    )
+
+    registry: Final[dict[str, object]] = {}
+    endpoint_id: Final = "api-saved-auth-false"
+    saved: Final = PassThroughGenericEndpoint(
+        path="/v1/live", target="http://example.com/live", include_subpath=True, auth=False
+    )
+    stored: Final = [
+        {
+            "id": endpoint_id,
+            "path": "/v1/live",
+            "target": "http://example.com/live",
+            "include_subpath": True,
+            "auth": True,
+        }
+    ]
+
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes", registry),
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(
+            field_name="pass_through_endpoints", field_value=[] if saved_through == "create" else stored
+        )
+        if saved_through == "create":
+            await create_pass_through_endpoints(
+                data=saved, request=MagicMock(spec=Request), user_api_key_dict=MagicMock(spec=UserAPIKeyAuth)
+            )
+        else:
+            await update_pass_through_endpoints(
+                endpoint_id=endpoint_id,
+                data=saved,
+                request=MagicMock(spec=Request),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            )
+
+        outcome: Final = _ordinary_key_outcome("/v1/live/sessions")
+
+    assert outcome == "allowed"
+
+
+def _ordinary_key_outcome(route: str) -> str:
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=_served_by_a_configured_pass_through(route),
+            valid_token=UserAPIKeyAuth(user_id="u", user_role=LitellmUserRoles.INTERNAL_USER),
+            request_data={},
+        )
+    except ProxyException as refused:
+        return f"{refused.code}: {refused.message}"
+    return "allowed"

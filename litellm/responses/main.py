@@ -134,6 +134,7 @@ from litellm.types.llms.openai import (
 if TYPE_CHECKING:
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -765,6 +766,7 @@ def _bridges_to_chat_completions(
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
+_BACKGROUND_FIELDS_THE_BRIDGE_DROPS: Final = frozenset({"background_options"})
 
 
 def follows_a_bridged_model_router_turn(
@@ -830,11 +832,14 @@ def _bridge_kwargs(
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(forwarded_keys, _explicitly_dropped_fields(kwargs))
+    background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
+    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(
+        forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
+    )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(untranslatable)
-    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable)
+    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable, background_fields)
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 
@@ -2105,6 +2110,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,
@@ -3510,6 +3516,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_socket_model_check: "ResponsesWsModelCheck | None" = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3621,5 +3628,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        socket_model_check=responses_ws_socket_model_check,
         **remaining_kwargs,
     )

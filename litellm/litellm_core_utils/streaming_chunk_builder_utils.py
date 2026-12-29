@@ -16,6 +16,9 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -46,6 +49,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
@@ -53,6 +57,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -65,6 +70,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
     ServerToolUse,
     StreamingChoices,
     TextChoices,
@@ -668,6 +674,7 @@ class ChunkProcessor:
             ),
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
             provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
+            logprobs=_joined_choice_logprobs(choices),
             **_streamed_vllm_choice_fields(choices),
         )
 
@@ -745,6 +752,7 @@ class ChunkProcessor:
                             "provider_specific_fields": (
                                 dict(single_choice_fields) if single_choice_fields is not None else None
                             ),
+                            "logprobs": _joined_choice_logprobs(_first_choices(chunks)),
                             **_streamed_vllm_choice_fields(_first_choices(chunks)),
                         }
                     ]
@@ -1681,14 +1689,48 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
+def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Optional["Logging"]) -> bool:
+    if logging_obj is None:
+        return False
+    custom_pricing: Final = logging_obj.custom_pricing_for(response)
+    router_model_id: Final = logging_obj.get_router_model_id()
+    return provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
+        custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
+        requested_model_info_override=logging_obj.custom_model_info
+        if custom_pricing and logging_obj.per_call_pricing_beats_provider_total
+        else None,
+        request_set_prices=logging_obj.prices_set_by_request,
+        router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+        call_type=str(logging_obj.call_type),
+    )
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    ) and not _custom_price_beats_provider_cost(response, logging_obj):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
+            provider_reported_usage_cost(_opencode_chunk_usage(chunk), logged_provider) for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:
@@ -1806,6 +1848,24 @@ def streamed_metrics(chunks: Sequence[object]) -> Mapping[str, object]:
 
 def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
     return tuple(next(iter(object_items(_field_of(chunk, "choices"))), None) for chunk in chunks)
+
+
+def _as_choice_logprobs(logprobs: object) -> ChoiceLogprobs | None:
+    try:
+        parsed: Final = CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs)
+    except ValidationError:
+        return None
+    return parsed if isinstance(parsed, ChoiceLogprobs) else None
+
+
+def _joined_choice_logprobs(choices: Iterable[object]) -> RebuiltStreamLogprobs | None:
+    sent: Final = tuple(logprobs for choice in choices if (logprobs := _field_of(choice, "logprobs")) is not None)
+    parts: Final = tuple(part for part in map(_as_choice_logprobs, sent) if part is not None)
+    if not parts or len(parts) < len(sent):
+        return None
+    content: Final = _joined_or_none(part.content for part in parts)
+    refusal: Final = _joined_or_none(part.refusal for part in parts)
+    return RebuiltStreamLogprobs(content=content, refusal=refusal) if content or refusal else None
 
 
 def _choice_extras(choice: object) -> Mapping[str, object]:
@@ -2172,6 +2232,30 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         yield "provider_specific_fields", combined_provider_fields
 
 
+_LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+_REPLY_REWRITING_HOOKS: Final = (
+    "async_post_call_streaming_iterator_hook",
+    "async_post_call_streaming_hook",
+    "async_post_call_success_hook",
+)
+
+
+def _can_rewrite_replies(callback: CustomLogger) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        return True
+    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in _LITELLM_PACKAGES
+    return not ships_with_litellm and any(
+        subclass_overrides_hook(type(callback), hook) for hook in _REPLY_REWRITING_HOOKS
+    )
+
+
+def a_callback_can_rewrite_replies() -> bool:
+    """A reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told from one
+    read back from a cache, so a rebuilt reply keeps them, and a cached one replays them as a stream, only while no
+    guardrail and no callback of the caller's own that hooks the reply is registered"""
+    return any(_can_rewrite_replies(callback) for callback in litellm.callbacks if isinstance(callback, CustomLogger))
+
+
 def stream_chunk_builder(
     chunks: list,
     messages: Sequence | None = None,
@@ -2181,10 +2265,21 @@ def stream_chunk_builder(
     count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
-    if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
+    if response is None:
+        return None
+    drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
+    if drops_token_ids:
         for choice in response.choices:
             drop_token_ids(choice)
-    return response
+    if not (drops_token_ids or a_callback_can_rewrite_replies()):
+        return response
+    return response.model_copy(update={"choices": [_without_logprobs(choice) for choice in response.choices]})
+
+
+def _without_logprobs(choice: object) -> object:
+    if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
+        return choice.model_copy(update={"logprobs": None})
+    return choice
 
 
 def _assembled_stream_response(
