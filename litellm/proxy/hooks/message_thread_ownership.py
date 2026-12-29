@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import override
 
 from litellm._internal_context import with_service_target
 from litellm.integrations.custom_logger import CustomLogger
@@ -341,6 +342,10 @@ class MessageThreadOwnership(CustomLogger):
         if message_id is not None:
             await self._record_owner(message_id, user_api_key_dict, _sent_anthropic_beta(data))
         return response
+
+    @override
+    def leaves_stream_unchanged(self, user_api_key_dict: "UserAPIKeyAuth", request_data: Mapping[str, object]) -> bool:
+        return not _records_owner(request_data)
 
     async def async_post_call_streaming_iterator_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # the proxy streams bytes, str and dict chunks here, not the base's ModelResponseStream
         self,

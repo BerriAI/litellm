@@ -85,6 +85,26 @@ def _mark_failure_read(pending: asyncio.Future[str] | asyncio.Future[bytes]) -> 
         pending.exception()
 
 
+async def _wait_for_read(pending: asyncio.Future[str] | asyncio.Future[bytes], timeout: float) -> None:
+    """Return once ``pending`` settles or ``timeout`` passes, leaving it running, at less cost than ``asyncio.wait``."""
+    if pending.done():
+        return
+    loop: Final = asyncio.get_running_loop()
+    waiter: Final[asyncio.Future[None]] = loop.create_future()
+
+    def wake(_settled: object = None) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    timer: Final = loop.call_later(timeout, wake)
+    pending.add_done_callback(wake)
+    try:
+        await waiter
+    finally:
+        timer.cancel()
+        _ = pending.remove_done_callback(wake)
+
+
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float,
@@ -96,7 +116,7 @@ async def _keepalive_ping_stream(
     started = False  # rebind-ok: flips once the first frame has sent the response status
     try:
         while True:
-            await asyncio.wait({pending}, timeout=ping_interval_seconds)
+            await _wait_for_read(pending, ping_interval_seconds)
             if not pending.done():
                 if not started and holds_first_ping():
                     continue
@@ -179,7 +199,7 @@ async def _keepalive_ping_byte_stream(
     recent_tail = SSE_STREAM_START_TAIL  # rebind-ok: rolling window over the relayed bytes
     try:
         while True:
-            await asyncio.wait((pending,), timeout=ping_interval_seconds)
+            await _wait_for_read(pending, ping_interval_seconds)
             if not pending.done():
                 # The relayed chunks are raw transport reads, not whole SSE
                 # frames, so an upstream that stalls halfway through a frame

@@ -922,6 +922,21 @@ def _is_messages_route(user_api_key_dict: UserAPIKeyAuth) -> bool:
     return bool(call_types) and call_types[0] == CallTypes.anthropic_messages
 
 
+_DATA_LINE_THAT_DOES_NOT_END_ITS_FRAME: Final = re.compile(rb"^data:[^\n]*\n(?!\n)", re.MULTILINE)
+
+
+def _is_plain_sse(chunks: Sequence[object]) -> bool:
+    """Whether the chunks are bytes that a client and the stream logging split into the same events: whole frames,
+    each with one data line at its end."""
+    return bool(chunks) and all(
+        isinstance(chunk, bytes)
+        and chunk.endswith(b"\n\n")
+        and b"\r" not in chunk
+        and _DATA_LINE_THAT_DOES_NOT_END_ITS_FRAME.search(chunk) is None
+        for chunk in chunks
+    )
+
+
 class _ReadBytesTap(Generic[_T]):
     __slots__ = ("_source", "_upstream", "read")
 
@@ -6454,10 +6469,11 @@ class ProxyLogging:
         running_overrides: Final = tuple(
             (callback, kind)
             for callback, kind in caps.iterator_overrides
-            if not isinstance(callback, CustomGuardrail)
-            or (
+            if (
                 callback.guardrail_name not in pipeline_gated_names
                 and callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is True
+                if isinstance(callback, CustomGuardrail)
+                else not callback.leaves_stream_unchanged(user_api_key_dict, request_data)
             )
         )
         drops_token_ids: Final = bool(post_call_pipelines) or any(
@@ -6568,6 +6584,7 @@ class ProxyLogging:
             served_chunks,
             read_tap,
             upstream,
+            relayed_as_read=not guarded_layers,
         )
 
     @staticmethod
@@ -6577,6 +6594,8 @@ class ProxyLogging:
         served_chunks: Sequence[object],
         read_tap: "_ReadBytesTap[object] | None",
         provider_stream: object,
+        *,
+        relayed_as_read: bool = False,
     ) -> None:
         if await ProxyLogging._log_stream_refused_in_band(
             request_data, report_failure, served_chunks, read_tap, provider_stream
@@ -6589,6 +6608,9 @@ class ProxyLogging:
         # Rebuilding the served output only feeds logging, so it runs after the stream closes,
         # unless enough rebuilds are already pending that this stream should wait like it used to.
         ProxyLogging._drop_unfinished_chat_stream_dispatch(request_data, provider_stream)
+        if relayed_as_read and read_tap is not None and _is_plain_sse(served_chunks):
+            ProxyLogging.fire_deferred_stream_logging(request_data)
+            return
         if len(_ROOTED_STREAM_LOGGING_TASKS) >= _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             ProxyLogging.fire_deferred_stream_logging(request_data)

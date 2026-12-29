@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import override
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
@@ -470,6 +471,10 @@ class ResponsesIDSecurity(CustomLogger):
         if isinstance(response, ResponsesAPIResponse | DeleteResponseResult):
             return self._advertised_response(response, user_api_key_dict, data)
         return response
+
+    @override
+    def leaves_stream_unchanged(self, user_api_key_dict: "UserAPIKeyAuth", request_data: Mapping[str, object]) -> bool:
+        return not _streams_response_ids(user_api_key_dict.request_route)
 
     async def async_post_call_streaming_iterator_hook(
         self, user_api_key_dict: "UserAPIKeyAuth", response: AsyncIterable[object], request_data: dict[str, object]

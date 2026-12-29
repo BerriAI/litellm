@@ -631,7 +631,11 @@ def is_anthropic_sse_stream(all_chunks: Sequence[object]) -> bool:
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
         return False
-    return any(_is_anthropic_event_type(event.get("type")) for event in _parsed_sse_events(sse_stream))
+    client_frames: Final = map(_client_frame, _sse_frames(sse_stream.removeprefix(_BYTE_ORDER_MARK)))
+    return any(
+        client_frame is not None and _client_event(client_frame[0], loads_json_object(client_frame[1])) is not None
+        for client_frame in client_frames
+    )
 
 
 def _is_json_no_reader_can_take(payload: str) -> bool:
@@ -1080,6 +1084,42 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     )
 
 
+_TEXT_DELTA_EVENT_KEYS: Final = frozenset({"type", "index", "delta"})
+_TEXT_DELTA_KEYS: Final = frozenset({"type", "text"})
+
+
+def _plain_text_delta(event: Mapping[str, object]) -> tuple[int, str] | None:
+    """The block index and text of an event that only adds text to a block, else None."""
+    if event.get("type") != "content_block_delta" or frozenset(event) != _TEXT_DELTA_EVENT_KEYS:
+        return None
+    index: Final = event["index"]
+    delta: Final = as_str_mapping(event["delta"])
+    if delta is None or frozenset(delta) != _TEXT_DELTA_KEYS or delta["type"] != "text_delta":
+        return None
+    text: Final = delta["text"]
+    return (index, text) if type(index) is int and isinstance(text, str) else None
+
+
+def _with_text_runs_joined(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """The events with each run of text deltas on one block as a single delta, which assembles to the same text."""
+
+    def block_and_position(numbered: tuple[int, tuple[int, str] | None]) -> tuple[bool, int]:
+        position, text_delta = numbered
+        return (False, position) if text_delta is None else (True, text_delta[0])
+
+    runs: Final = (tuple(run) for _, run in groupby(enumerate(map(_plain_text_delta, events)), key=block_and_position))
+    return tuple(
+        events[run[0][0]]
+        if len(run) == 1
+        else {
+            "type": "content_block_delta",
+            "index": events[run[0][0]]["index"],
+            "delta": {"type": "text_delta", "text": "".join(piece[1] for _, piece in run if piece is not None)},
+        }
+        for run in runs
+    )
+
+
 def assemble_anthropic_sse_stream(
     all_chunks: Sequence[object], *, restore_identity: bool = False, through_upstream_error: bool = False
 ) -> ModelResponse | None:
@@ -1111,7 +1151,7 @@ def assemble_anthropic_sse_stream(
     )
     try:
         assembled: Final = build_complete_streaming_response(
-            all_chunks=_canonical_sse_frames(_with_every_block_stopped(content_events)),
+            all_chunks=_canonical_sse_frames(_with_every_block_stopped(_with_text_runs_joined(content_events))),
             litellm_logging_obj=None,  # pyright: ignore[reportArgumentType]  # only forwarded to stream_chunk_builder, which accepts None
             model=model if isinstance(model, str) else "",
         )

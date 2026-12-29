@@ -709,3 +709,22 @@ async def test_a_streamed_diagnostics_turn_hands_its_message_to_its_key() -> Non
     assert await served(ownership, items, {"diagnostics": START_DIAGNOSTICS}) == list(items)
     assert await may_compare(ownership, OWNER, compared_with("msg_diag_stream"))
     assert not await may_compare(ownership, INTRUDER, compared_with("msg_diag_stream"))
+
+
+@pytest.mark.parametrize(
+    ("callback_name", "route", "data", "unchanged"),
+    [
+        ("thread", "/v1/messages", {}, True),
+        ("thread", "/v1/messages", {"diagnostics": {"previous_message_id": None}}, False),
+        ("responses", "/v1/messages", {}, True),
+        ("responses", "/v1/responses", {}, False),
+    ],
+)
+def test_built_in_stream_hooks_step_aside_only_where_they_do_nothing(callback_name, route, data, unchanged):
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+
+    hook = {"thread": MessageThreadOwnership, "responses": ResponsesIDSecurity}[callback_name]
+    callback = hook.__new__(hook)
+
+    assert callback.leaves_stream_unchanged(UserAPIKeyAuth(request_route=route), data) is unchanged
