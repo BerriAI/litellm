@@ -4823,6 +4823,18 @@ def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, 
             "api_key": "caller-credentials",
             "user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]},
         },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
+            }
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
     ),
     ids=(
         "root",
@@ -4838,6 +4850,8 @@ def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, 
         "user_config deployment without a key",
         "user_config defaults without a key",
         "user_config deployment relying on the root key",
+        "user_config fallback target without a key",
+        "user_config default fallback target without a key",
     ),
 )
 def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_under_the_opt_in(
@@ -4886,6 +4900,22 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
                 "model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})],
             }
         },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [
+                    {
+                        "gigachat": [
+                            {
+                                "model": "gigachat-backup",
+                                "gigachat_auth_url": _CALLER_TOKEN_URL,
+                                "api_key": "caller-credentials",
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
     ),
     ids=(
         "own api_key",
@@ -4896,6 +4926,7 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
         "fallback target inherits the root key",
         "user_config deployment key",
         "user_config defaults key",
+        "user_config fallback target key",
     ),
 )
 def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(

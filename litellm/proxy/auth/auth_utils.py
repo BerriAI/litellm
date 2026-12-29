@@ -1390,6 +1390,8 @@ def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator
     user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
     if user_config is None:
         return
+    for target in _iter_user_config_fallback_targets(user_config):
+        yield from _with_nested_gigachat_levels(target, ())
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
     if defaults is not None:
         yield from _with_nested_gigachat_levels(defaults, ())
