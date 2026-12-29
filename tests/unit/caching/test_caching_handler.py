@@ -4813,3 +4813,105 @@ def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original
         )
 
     assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)
+
+
+@pytest.fixture
+def cached_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    """Embeds a text as its length, transcribes a clip as its own bytes and completes a prompt by repeating it."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+
+    def embed(request: httpx.Request) -> httpx.Response:
+        texts: Final = json.loads(request.content)["input"]
+        data: Final = [{"object": "embedding", "index": i, "embedding": [len(text)]} for i, text in enumerate(texts)]
+        usage: Final = {"prompt_tokens": len(texts), "total_tokens": len(texts)}
+        return httpx.Response(200, json={"object": "list", "model": "e", "data": data, "usage": usage})
+
+    def transcribe(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "alice" if b"alice" in request.content else "bob"})
+
+    def complete(request: httpx.Request) -> httpx.Response:
+        choice: Final = {"index": 0, "finish_reason": "stop", "text": json.loads(request.content)["prompt"]}
+        return httpx.Response(
+            200, json={"id": "cmpl-1", "object": "text_completion", "created": 1, "model": "m", "choices": [choice]}
+        )
+
+    with respx.mock(assert_all_called=False) as router:
+        router.post("https://example.com/v1/embeddings").mock(side_effect=embed)
+        router.post("https://example.com/v1/audio/transcriptions").mock(side_effect=transcribe)
+        router.post("https://example.com/v1/completions").mock(side_effect=complete)
+        yield router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "first", "second", "answer_of", "answers"),
+    [
+        (
+            litellm.atranscription,
+            ("openai/whisper-1", ("a.wav", b"alice")),
+            ("openai/whisper-1", ("a.wav", b"bob")),
+            lambda response: response.text,
+            ("alice", "bob"),
+        ),
+        (
+            litellm.atext_completion,
+            ("one", "text-completion-openai/m"),
+            ("two", "text-completion-openai/m"),
+            lambda response: response.choices[0].text,
+            ("one", "two"),
+        ),
+        (
+            litellm.aembedding,
+            ("openai/e", ["a"]),
+            ("openai/e", ["bcd"]),
+            lambda response: response.data[0]["embedding"],
+            ([1], [3]),
+        ),
+    ],
+    ids=["atranscription", "atext_completion", "aembedding"],
+)
+async def test_positional_requests_are_cached_by_what_they_ask_for(
+    cached_provider: respx.MockRouter,
+    call: Callable[..., Awaitable[object]],
+    first: tuple[object, ...],
+    second: tuple[object, ...],
+    answer_of: Callable[[object], object],
+    answers: tuple[object, object],
+) -> None:
+    async def ask(args: tuple[object, ...]) -> object:
+        response: Final = await call(*args)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return answer_of(response)
+
+    assert [await ask(first), await ask(second), await ask(first)] == [answers[0], answers[1], answers[0]]
+    assert len(cached_provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_positional_batch_asks_the_provider_only_for_the_texts_not_cached_yet(
+    cached_provider: respx.MockRouter,
+) -> None:
+    async def embeddings(*texts: str) -> list[object]:
+        response: Final = await litellm.aembedding("openai/e", list(texts))
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return [item["embedding"] for item in response.data]
+
+    assert await embeddings("a") == [[1]]
+    assert await embeddings("a", "bcd") == [[1], [3]]
+    assert await embeddings("bcd", "a") == [[3], [1]]
+    assert [json.loads(call.request.content)["input"] for call in cached_provider.calls] == [["a"], ["bcd"]]
+
+
+def test_a_repeated_text_completion_with_a_positional_prompt_is_answered_from_the_cache(
+    cached_provider: respx.MockRouter,
+) -> None:
+    texts: Final = [
+        text_completion("say hi", model="text-completion-openai/m").choices[0].text,
+        text_completion("say hi", model="text-completion-openai/m").choices[0].text,
+    ]
+
+    assert texts == ["say hi", "say hi"]
+    assert len(cached_provider.calls) == 1

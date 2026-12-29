@@ -90,6 +90,7 @@ _StreamResultT = TypeVar("_StreamResultT")
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    attribute_or_none,
     get_parent_otel_span_from_kwargs,
     json_contains,
     require_attributes,
@@ -663,6 +664,7 @@ class LLMCachingHandler:
     ) -> CacheRead:
         cache_check_start_time: Final = time.perf_counter()
         read_kwargs: Final = dict(kwargs)
+        read_kwargs.update(convert_args_to_kwargs(original_function, args))
         read_kwargs["parent_otel_span"] = get_parent_otel_span_from_kwargs(read_kwargs)
         if litellm.cache is None or not self._is_call_type_supported_by_cache(original_function=original_function):
             return CacheRead(kwargs=read_kwargs)
@@ -680,7 +682,7 @@ class LLMCachingHandler:
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
         provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-            model=model,
+            model=_requested_model(read_kwargs, model),
             custom_llm_provider=read_kwargs.get("custom_llm_provider", None),
             api_base=read_kwargs.get("api_base", None),
             api_key=read_kwargs.get("api_key", None),
@@ -703,6 +705,9 @@ class LLMCachingHandler:
             end_time=end_time,
             model_prefix=_stored_model_prefix(stored),
         )
+
+    def arguments_by_name(self, args: tuple[object, ...]) -> Mapping[str, object]:
+        return convert_args_to_kwargs(self.original_function, args)
 
     def hit_cache_key(self) -> object:
         if litellm.cache is None:
@@ -780,7 +785,7 @@ class LLMCachingHandler:
                         _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
                     )
                     provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-                        model=model or "",
+                        model=_requested_model(new_kwargs, model or ""),
                         custom_llm_provider=kwargs.get("custom_llm_provider", None),
                         api_base=kwargs.get("api_base", None),
                         api_key=kwargs.get("api_key", None),
@@ -1811,22 +1816,25 @@ class LLMCachingHandler:
         )
 
 
+def _requested_model(named_arguments: Mapping[str, object], first_argument: str) -> str:
+    model: Final = named_arguments.get("model")
+    return model if isinstance(model, str) else first_argument
+
+
+def _positional_names(function: Callable[..., object]) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name, parameter in inspect.signature(function).parameters.items()
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+
+
 def convert_args_to_kwargs(
     original_function: Callable[..., object],
     args: tuple[object, ...] | None = None,
 ) -> dict[str, object]:
-    # Get the signature of the original function
-    signature: Final = inspect.signature(original_function)
-
-    # Get parameter names in the order they appear in the original function
-    param_names: Final = list(signature.parameters.keys())
-
-    # Create a mapping of positional arguments to parameter names
-    args_to_kwargs: Final[dict[str, object]] = {}
-    if args:
-        for index, arg in enumerate(args):
-            if index < len(param_names):
-                param_name = param_names[index]
-                args_to_kwargs[param_name] = arg
-
-    return args_to_kwargs
+    if not args:
+        return {}
+    sync_twin: Final = attribute_or_none(litellm, original_function.__name__.removeprefix("a"))
+    names: Final = _positional_names(original_function) or (_positional_names(sync_twin) if callable(sync_twin) else ())
+    return dict(zip(names, args))

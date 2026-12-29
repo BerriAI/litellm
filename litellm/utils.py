@@ -3106,6 +3106,7 @@ def client(original_function):
             call_kwargs: Final = (
                 {
                     **kwargs,
+                    **_llm_caching_handler.arguments_by_name(args),  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
                     "input": _caching_handler_response.embedding_uncached_input,
                     **(
                         {"extra_body": _caching_handler_response.embedding_uncached_extra_body}
@@ -3117,10 +3118,11 @@ def client(original_function):
                 and _caching_handler_response.embedding_uncached_input is not None
                 else kwargs
             )
+            call_args: Final = args if call_kwargs is kwargs else ()  # pyright: ignore[reportUnknownVariableType]  # args is the untyped request tuple
             try:
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
-                        result = await original_function(*args, **call_kwargs)
+                        result = await original_function(*call_args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3212,7 +3214,7 @@ def client(original_function):
                 result=result,
                 original_function=original_function,
                 kwargs=call_kwargs,
-                args=args,
+                args=call_args,
             )
 
             # REBUILD EMBEDDING CACHING
