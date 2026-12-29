@@ -207,13 +207,12 @@ def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_addr
             else:
                 assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
 
-    warnings: Final = [
-        warning
-        for record in caplog.records
-        for warning in (LOOPBACK_FORWARDER_WARNING, EVERY_FORWARDER_WARNING)
-        if warning in record.message
-    ]
-    assert warnings == ([warning_seen] if warning_seen is not None else [])
+    loopback_warnings: Final = sum(LOOPBACK_FORWARDER_WARNING in record.message for record in caplog.records)
+    every_forwarder_warnings: Final = sum(EVERY_FORWARDER_WARNING in record.message for record in caplog.records)
+    assert (loopback_warnings, every_forwarder_warnings) == (
+        int(warning_seen == LOOPBACK_FORWARDER_WARNING),
+        int(warning_seen == EVERY_FORWARDER_WARNING),
+    )
 
 
 @pytest.mark.parametrize(
