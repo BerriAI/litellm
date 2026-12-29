@@ -119,17 +119,6 @@ export default function UserConnectionsPanel() {
           <p>{t("modelAdd.userConnectionsPanel.instructions")}</p>
           <code className="block break-all">ANTHROPIC_BASE_URL=&lt;gateway&gt;{grant.base_path}</code>
           <code className="block">x-litellm-api-key: &lt;your LiteLLM key&gt;</code>
-          <label className="block">
-            x-litellm-claude-connection-token
-            <input
-              type="password"
-              autoComplete="off"
-              readOnly
-              className="block w-full"
-              value={grant.connection_token}
-              onFocus={(event) => event.target.select()}
-            />
-          </label>
           <Button variant="outline" onClick={() => setGrant(null)}>
             {t("modelAdd.userConnectionsPanel.done")}
           </Button>
