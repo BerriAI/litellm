@@ -430,6 +430,7 @@ class _ServedReply(NamedTuple):
     upstream_charge: float | None
     route_cost: float | None
     bridged: ModelResponse | None
+    cache_hit: bool
 
 
 class BridgedChatRequest(NamedTuple):
@@ -4416,17 +4417,25 @@ class Logging(LiteLLMLoggingBaseClass):
     def _take_reply(self, response: object) -> _ServedReply:
         charge: Final = self._upstream_charge
         self._upstream_charge = None
-        return _ServedReply(response, charge, self._route_priced_cost, self.bridged_model_response)
+        cache_hit: Final = self._model_call_details_view.get("cache_hit") is True
+        return _ServedReply(response, charge, self._route_priced_cost, self.bridged_model_response, cache_hit)
 
     def record_tool_loop_reply(self, response: object) -> None:
         """Only the first reply of a gateway tool loop is parked, so each reply is kept with what it was served at, for
         a content policy fallback to owe them all."""
         self._tool_loop_replies = (*self._tool_loop_replies, self._take_reply(response))
 
+    def _priced_reply(self, reply: _ServedReply) -> ServedRound | None:
+        try:
+            return self.served_round(reply.response, cache_hit=reply.cache_hit)
+        except ValidationError:
+            verbose_logger.warning("A discarded reply reported usage that cannot be read, so its tokens are not billed")
+            return None
+
     def _discarded_round(self, discarded: _ServedReply) -> ServedRound | None:
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
-        priced: Final = self.served_round(discarded.response)
+        priced: Final = self._priced_reply(discarded)
         if not discarded.upstream_charge:
             return priced
         return priced[0] if priced is not None else Usage(), discarded.upstream_charge
@@ -4612,11 +4621,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._stream_success_log is not None:
             await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
-    def served_round(self, response: object) -> ServedRound | None:
+    def served_round(self, response: object, *, cache_hit: bool | None = None) -> ServedRound | None:
         usage: Final = _billed_usage(response)
         if usage is None:
             return None
-        price: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False)
+        price: Final = self._price_without_recording(response, cache_hit=cache_hit, ignore_stamped_cost=False)
         return usage_with_service_tier(usage, served_service_tier(response, None)), price.cost or 0.0
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:

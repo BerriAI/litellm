@@ -11766,6 +11766,22 @@ def test_the_cost_a_discarded_reply_reported_is_owed_even_when_it_reported_no_us
     assert [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(0, 0.5)]
 
 
+def test_a_reported_cost_of_zero_prices_a_discarded_reply_like_a_direct_one() -> None:
+    direct: Final = _anthropic_messages_logging_obj()
+    direct.stream = False
+    direct.optional_params = {}
+    direct.model_call_details["custom_llm_provider"] = "anthropic"
+    direct.record_upstream_charge(0.0)
+    direct._success_handler_helper_fn(result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9)))
+    discarded: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.0, content_policy_fallback=True
+    )
+
+    own_cost: Final = direct.model_call_details["response_cost"]
+    assert own_cost > 0
+    assert [cost for _, cost in discarded.failed_attempts_owed_on_success] == [pytest.approx(own_cost)]
+
+
 def test_a_cost_left_by_another_round_does_not_price_the_discarded_reply() -> None:
     logging_obj: Final = _messages_call_after_a_discarded_reply(
         route_cost=None, leftover_cost=0.5, content_policy_fallback=True
@@ -11818,6 +11834,32 @@ def test_every_round_of_a_refused_tool_loop_is_billed_at_its_own_cost(stated_by_
     own_cost: Final = 12 * price["input_cost_per_token"] + 7 * price["output_cost_per_token"]
     assert (payload["prompt_tokens"], payload["completion_tokens"]) == (82, 10)
     assert payload["response_cost"] == pytest.approx(0.7 + own_cost)
+
+
+def test_a_refused_tool_loop_bills_no_cached_round_and_survives_unreadable_usage() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    for usage, cache_hit in (
+        ({"input_tokens": 10, "output_tokens": 1}, True),
+        ({"input_tokens": 20, "output_tokens": 1}, False),
+        ({"input_tokens": None, "output_tokens": None}, False),
+    ):
+        reply = {**_upstream_messages_reply(usage), "model": "claude-haiku-5-5"}
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    cached, live = logging_obj.failed_attempts_owed_on_success
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+    assert cached[1] == 0
+    assert live[1] == pytest.approx(20 * price["input_cost_per_token"] + price["output_cost_per_token"])
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
