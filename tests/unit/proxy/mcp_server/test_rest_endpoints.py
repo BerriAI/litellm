@@ -5280,9 +5280,12 @@ async def test_every_rest_route_dispatches_with_the_callers_selected_credential(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
 @pytest.mark.parametrize("arguments", [[1], [["title", "x"]], "x", 5, True])
-@pytest.mark.parametrize("tool_name", ["tickets-add", "mcp_tool_search", "mcp_tool_call"])
+@pytest.mark.parametrize(
+    ("tool_name", "inner_tool"),
+    [("tickets-add", None), ("mcp_tool_search", None), ("mcp_tool_call", None), ("mcp_tool_call", "tickets-add")],
+)
 async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_the_upstream(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, arguments: object
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, inner_tool: str | None, arguments: object
 ) -> None:
     upstream: Final = ProfileUpstream()
     install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
@@ -5291,7 +5294,8 @@ async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_t
         api_key="hashed-key",
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
     )
-    body: Final[dict[str, object]] = {"server_id": "tickets", "name": tool_name, "arguments": arguments}
+    sent: Final = arguments if inner_tool is None else {"tool_name": inner_tool, "arguments": arguments}
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": tool_name, "arguments": sent}
 
     response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
 

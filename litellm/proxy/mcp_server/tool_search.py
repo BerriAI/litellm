@@ -874,6 +874,16 @@ async def handle_mcp_proxy_tool(
     )
 
 
+def reject_non_object_tool_arguments(tool_arguments: object) -> None:
+    if tool_arguments and not isinstance(tool_arguments, Mapping):
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_parameter", "message": "arguments must be an object"},
+        )
+
+
 async def handle_mcp_tool_call(
     tool_name: str,
     arguments: Mapping[str, object],
@@ -917,6 +927,7 @@ async def handle_mcp_tool_call(
 
         raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
 
+    reject_non_object_tool_arguments(arguments)
     result: Final = await execute_mcp_tool(
         name=tool_name,
         arguments=arguments,
