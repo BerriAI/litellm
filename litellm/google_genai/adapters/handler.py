@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.routing_common_utils import (
-    BODY_FIELDS_BEFORE_HOOKS_KEY,
+    CALLER_SET_PARAM_NAMES_KEY,
     DEPLOYMENT_PROVIDER_PARAMS_KWARG,
     ROUTER_ONLY_CALL_KWARGS,
 )
@@ -95,10 +95,10 @@ def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, o
     body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
     if proxy_request is None or body is None:
         return {}
-    sent_before_hooks: Final = _field_names(proxy_request.get(BODY_FIELDS_BEFORE_HOOKS_KEY))
-    if sent_before_hooks is None:
+    caller_set: Final = _field_names(proxy_request.get(CALLER_SET_PARAM_NAMES_KEY))
+    if caller_set is None:
         return body
-    return {key: value for key, value in body.items() if key in sent_before_hooks}
+    return {key: value for key, value in body.items() if key in caller_set}
 
 
 def _deployment_provider_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:

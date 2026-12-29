@@ -1186,6 +1186,7 @@ def _attempt_call(
                 "custom_llm_provider": _generic_provider(data),
                 "caching": caching,
                 **kwargs,
+                **_generate_content_deployment_params(plan.endpoint, data, kwargs),
             }
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "moderation":

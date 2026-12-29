@@ -1534,7 +1534,7 @@ async def _request_data_added_by_the_proxy(
 def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> None:
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
+    from litellm.litellm_core_utils.routing_common_utils import CALLER_SET_PARAM_NAMES_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     logging_obj: Final = Logging(
@@ -1563,13 +1563,13 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
     assert logging_obj.shadow_eval_request_snapshot is None
     assert proxy_request == {
         "body": {"messages": [{"role": "user", "content": "new request"}]},
-        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages",),
+        CALLER_SET_PARAM_NAMES_KEY: ("messages",),
     }
 
 
 def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
     from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
-    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
+    from litellm.litellm_core_utils.routing_common_utils import CALLER_SET_PARAM_NAMES_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
@@ -1582,11 +1582,11 @@ def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
 
     refresh_proxy_server_request_body_snapshot(data)
 
-    assert proxy_request == {"body": request, BODY_FIELDS_BEFORE_HOOKS_KEY: ("litellm_session_id", "model")}
+    assert proxy_request == {"body": request, CALLER_SET_PARAM_NAMES_KEY: ("model",)}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
-    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
+    from litellm.litellm_core_utils.routing_common_utils import CALLER_SET_PARAM_NAMES_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
     from litellm.types.litellm_params import TRUSTED_CALLBACK_VARS_FIELD
 
@@ -1608,7 +1608,7 @@ def test_body_snapshot_excludes_team_callback_credentials() -> None:
 
     assert proxy_request == {
         "body": {"messages": [{"role": "user", "content": "hi"}], "success_callback": ["langfuse"]},
-        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages", "success_callback"),
+        CALLER_SET_PARAM_NAMES_KEY: ("messages", "success_callback"),
     }, proxy_request
 
 
@@ -13545,7 +13545,7 @@ def test_signoz_callback_vars_are_scoped_to_the_signoz_callback():
 
 def test_body_snapshot_excludes_the_server_streaming_marker() -> None:
     from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
-    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
+    from litellm.litellm_core_utils.routing_common_utils import CALLER_SET_PARAM_NAMES_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     proxy_request: Final = {"body": {}}
@@ -13559,7 +13559,7 @@ def test_body_snapshot_excludes_the_server_streaming_marker() -> None:
 
     assert proxy_request == {
         "body": {"messages": [{"role": "user", "content": "hi"}]},
-        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages",),
+        CALLER_SET_PARAM_NAMES_KEY: ("messages",),
     }
 
 

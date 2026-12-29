@@ -6,6 +6,7 @@ Test to verify the Google GenAI generate_content handler functionality
 import asyncio
 import json
 import time
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1081,10 +1082,9 @@ async def test_generate_content_through_the_router_sends_deployment_params_named
     assert "cacheControl" not in body
 
 
-@pytest.mark.asyncio
-async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_hook_sets(_httpx_transport: None):
-    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
-
+def test_sync_generate_content_through_the_router_sends_deployment_params_named_like_gemini_fields(
+    _httpx_transport: None,
+):
     router: Final = litellm.Router(
         model_list=[
             {
@@ -1093,19 +1093,56 @@ async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_ho
                     "model": "hosted_vllm/grok",
                     "api_base": "http://upstream.test/v1",
                     "api_key": "k",
-                    "repetition_penalty": 1.1,
+                    **_GEMINI_NAMED_DEPLOYMENT_PARAMS,
                 },
             }
         ]
     )
-    proxy_server_request: Final = {"url": "http://proxy.test", "method": "POST", "body": None}
+    caller_body: Final = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        router.generate_content(
+            model="chat",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == _GEMINI_NAMED_DEPLOYMENT_PARAMS
+
+
+def _routed_to_upstream(deployment_params: Mapping[str, object]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+
+
+async def _upstream_body_after_hooks(
+    router: litellm.Router, caller_params: Mapping[str, object], hook_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
     caller_data: Final = {
         "model": "chat",
         "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
-        "proxy_server_request": proxy_server_request,
+        **caller_params,
+        "proxy_server_request": {"url": "http://proxy.test", "method": "POST", "body": None},
     }
     refresh_proxy_server_request_body_snapshot(caller_data)
-    hooked_data: Final = {**caller_data, "repetition_penalty": 1.5, "min_p": 0.2}
+    hooked_data: Final = {**caller_data, **hook_params}
     refresh_proxy_server_request_body_snapshot(hooked_data, guardrails_applied=True)
 
     with respx.mock() as upstream:
@@ -1113,7 +1150,43 @@ async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_ho
             return_value=httpx.Response(200, json=_CHAT_BODY)
         )
         await router.agenerate_content(**hooked_data)
+    return json.loads(route.calls.last.request.content)
 
-    body: Final = json.loads(route.calls.last.request.content)
+
+@pytest.mark.parametrize(
+    "deployment_params", [{"repetition_penalty": 1.1}, {}], ids=["deployment-sets-it", "deployment-leaves-it"]
+)
+@pytest.mark.parametrize(
+    "caller_params",
+    [{}, {"repetition_penalty": 1.0}, {"repetition_penalty": None}],
+    ids=["caller-leaves-it", "caller-sends-another", "caller-sends-null"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_hook_sets(
+    _httpx_transport: None, deployment_params: Mapping[str, object], caller_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), caller_params, {"repetition_penalty": 1.5, "min_p": 0.2}
+    )
+
     assert body["repetition_penalty"] == 1.5
+    assert body["min_p"] == 0.2
+
+
+@pytest.mark.parametrize(
+    "hook_params",
+    [{"min_p": 0.2}, {"min_p": 0.2, "chat_template_kwargs": {"enable_thinking": True}}],
+    ids=["hook-leaves-it", "hook-sets-an-equal-copy"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_keeps_the_deployment_value_over_a_caller_value_no_hook_changed(
+    _httpx_transport: None, hook_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream({"chat_template_kwargs": {"enable_thinking": False}}),
+        {"chat_template_kwargs": {"enable_thinking": True}},
+        hook_params,
+    )
+
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert body["min_p"] == 0.2

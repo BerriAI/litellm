@@ -509,7 +509,7 @@ def sanitize_for_log(value: object) -> str:
 
 
 from litellm.litellm_core_utils.routing_common_utils import (
-    BODY_FIELDS_BEFORE_HOOKS_KEY,
+    CALLER_SET_PARAM_NAMES_KEY,
     DEPLOYMENT_PROVIDER_PARAMS_KWARG,
     resolve_model_group_alias,
 )
@@ -547,6 +547,7 @@ from litellm.types.utils import (
     StandardLoggingUserAPIKeyMetadata,
     SupportedCacheControls,
 )
+from litellm.utils import get_non_default_completion_params
 
 _DESTINATION_ONLY_CALLBACK_VARS: Final[frozenset[str]] = frozenset(OTEL_DESTINATION_VARS)
 
@@ -3635,6 +3636,28 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+_NOT_IN_BODY: Final = object()
+
+
+def _unchanged(name: str, previous: Mapping[str, object], current: Mapping[str, object]) -> bool:
+    before: Final = previous.get(name, _NOT_IN_BODY)
+    after: Final = current.get(name, _NOT_IN_BODY)
+    return before is after or before == after
+
+
+def _caller_set_param_names(proxy_server_request: Mapping[str, object], body: Mapping[str, object]) -> tuple[str, ...]:
+    try:
+        recorded: Final = _STR_TUPLE_ADAPTER.validate_python(
+            proxy_server_request.get(CALLER_SET_PARAM_NAMES_KEY), strict=True
+        )
+    except PydanticValidationError:
+        return tuple(sorted(get_non_default_completion_params(body)))
+    previous_body: Final = object_mapping(proxy_server_request.get("body"))
+    if previous_body is None:
+        return recorded
+    return tuple(name for name in recorded if _unchanged(name, previous_body, body))
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3683,9 +3706,11 @@ def refresh_proxy_server_request_body_snapshot(
     body: Final = {
         k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
     }
+    caller_set_param_names: Final = _caller_set_param_names(
+        object_mapping(data.get("proxy_server_request")) or {}, body
+    )
     proxy_server_request["body"] = body
-    if BODY_FIELDS_BEFORE_HOOKS_KEY not in proxy_server_request:
-        proxy_server_request[BODY_FIELDS_BEFORE_HOOKS_KEY] = tuple(sorted(body))
+    proxy_server_request[CALLER_SET_PARAM_NAMES_KEY] = caller_set_param_names
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
         proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))
