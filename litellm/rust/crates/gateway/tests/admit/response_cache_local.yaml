@@ -1,0 +1,21 @@
+# A type: local cache is kept in the memory of the process that serves the call.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    cache: true
+    cache_params:
+      type: local
+      ttl: 30
+      max_messages: null
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
