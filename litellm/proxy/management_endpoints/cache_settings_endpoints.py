@@ -198,6 +198,24 @@ def _target_repr(value: object) -> str:
 _DEFAULT_REDIS_PORT: Final[str] = "6379"
 
 
+def _port_selects_target(incoming: Mapping[str, object], overlaid_saved: Mapping[str, object]) -> bool:
+    """Whether the connection dials host:port, so changing the port can redirect a stored secret.
+
+    Cluster, sentinel, and url connections ignore the port, and without a host
+    there is nothing to dial. A cleared url falls back to the environment host.
+    """
+    if _has_connection_target(overlaid_saved.get("redis_startup_nodes")):
+        return False
+    if _has_connection_target(overlaid_saved.get("sentinel_nodes")) and _has_connection_target(
+        overlaid_saved.get("service_name")
+    ):
+        return False
+    keeps_url: Final = _has_connection_target(overlaid_saved.get("url")) and incoming.get(
+        "url", _REDACTED_VALUE
+    ) not in (None, "")
+    return _has_connection_target(overlaid_saved.get("host")) and not keeps_url
+
+
 def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str, object]) -> bool:
     """Whether a stored credential may be restored for this request.
 
@@ -213,9 +231,11 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     in normalized form, so equivalent representations (port "6379" vs 6379, or an
     omitted saved field echoed back from the REDIS_* environment overlay / default
     port 6379) are not seen as a change while an omitted, added, or different value
-    is. ``url`` is the exception: it is itself the secret and the form never
-    re-prefills it, so a redacted or omitted url means "keep the stored url" (same
-    target) and only a different supplied url blocks reuse.
+    is. The port is ignored when the saved connection does not dial host:port, since
+    the form submits its default port in every mode. ``url`` is the exception:
+    it is itself the secret and the form never re-prefills it, so a redacted or
+    omitted url means "keep the stored url" (same target) and only a different
+    supplied url blocks reuse.
     """
     saved_has_discrete_target: Final = (
         _has_connection_target(saved.get("host"))
@@ -227,6 +247,8 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
         overlaid_saved.pop("url", None)
     effective_saved: Final = _resolve_cache_url_precedence(overlaid_saved)
     for field in _CONNECTION_TARGET_FIELDS:
+        if field == "port" and not _port_selects_target(incoming, overlaid_saved):
+            continue
         saved_value = saved.get(field)
         incoming_value = incoming.get(field)
         if saved_value in (None, "", [], {}):

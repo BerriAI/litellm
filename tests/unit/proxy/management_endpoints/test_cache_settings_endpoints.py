@@ -1523,6 +1523,106 @@ def test_merge_over_saved_preserves_secret_for_saved_host_default_port_when_redi
     assert _merge_over_saved(incoming, saved)["password"] == "yaml-conn-secret"
 
 
+_CLUSTER_TARGET: Final[Mapping[str, object]] = {"redis_startup_nodes": [{"host": "cluster-node", "port": 6391}]}
+_SENTINEL_TARGET: Final[Mapping[str, object]] = {
+    "sentinel_nodes": [["sentinel-node", 26379]],
+    "service_name": "primary",
+}
+_UNTOUCHED_FORM_DEFAULTS: Final[Mapping[str, object]] = {
+    "type": "redis",
+    "port": "6379",
+    "ssl": False,
+    "ssl_check_hostname": False,
+}
+
+
+@pytest.fixture
+def no_redis_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("REDIS_HOST", "REDIS_PORT", "REDIS_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("no_redis_env")
+@pytest.mark.parametrize("environment", [{}, {"REDIS_HOST": "env-redis", "REDIS_PORT": "6380"}])
+@pytest.mark.parametrize(
+    ("target", "secrets"),
+    [
+        ({}, {"url": "".join(("redis", "://:", "url-secret", "@url-redis:6390/0"))}),
+        (_CLUSTER_TARGET, {"password": "cluster-secret"}),
+        (_SENTINEL_TARGET, {"password": "data-secret", "sentinel_password": "sentinel-secret"}),
+        ({"host": "node-redis", "port": "6379"}, {"password": "node-secret"}),
+    ],
+    ids=["url", "cluster", "sentinel", "standalone"],
+)
+def test_unchanged_save_with_form_default_port_keeps_stored_credentials(
+    target: Mapping[str, object],
+    secrets: Mapping[str, object],
+    environment: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    merged: Final = _merge_over_saved({**_UNTOUCHED_FORM_DEFAULTS, **target}, {"type": "redis", **target, **secrets})
+
+    assert {key: merged.get(key) for key in secrets} == secrets
+
+
+@pytest.mark.usefixtures("no_redis_env")
+@pytest.mark.parametrize("target", [_CLUSTER_TARGET, _SENTINEL_TARGET], ids=["cluster", "sentinel"])
+def test_unchanged_save_without_the_stored_form_port_keeps_stored_password(target: Mapping[str, object]) -> None:
+    saved: Final = {**_UNTOUCHED_FORM_DEFAULTS, **target, "password": "saved-secret"}
+
+    merged: Final = _merge_over_saved({"type": "redis", **target}, saved)
+
+    assert merged.get("password") == "saved-secret"
+
+
+@pytest.mark.usefixtures("no_redis_env")
+@pytest.mark.parametrize(
+    ("target", "changed_target"),
+    [
+        (_CLUSTER_TARGET, {"redis_startup_nodes": [{"host": "other-node", "port": 6391}]}),
+        (_CLUSTER_TARGET, {}),
+        (_SENTINEL_TARGET, {**_SENTINEL_TARGET, "sentinel_nodes": [["other-sentinel", 26379]]}),
+        (_SENTINEL_TARGET, {**_SENTINEL_TARGET, "service_name": "other-primary"}),
+        ({"url": "redis://url-redis:6390/0"}, {"url": "redis://other-redis:6390/0"}),
+        ({"url": "redis://url-redis:6390/0"}, {"host": "other-redis"}),
+    ],
+)
+def test_changed_target_with_form_default_port_drops_stored_credentials(
+    target: Mapping[str, object], changed_target: Mapping[str, object]
+) -> None:
+    saved: Final = {"type": "redis", **target, "password": "saved-secret", "sentinel_password": "saved-secret"}
+
+    merged: Final = _merge_over_saved({**_UNTOUCHED_FORM_DEFAULTS, **changed_target}, saved)
+
+    assert "password" not in merged
+    assert "sentinel_password" not in merged
+
+
+@pytest.mark.usefixtures("no_redis_env")
+@pytest.mark.parametrize(
+    ("target", "cleared"),
+    [
+        ({"url": "redis://url-redis:6390/0"}, {"url": ""}),
+        ({"sentinel_nodes": [["sentinel-node", 26379]]}, {"sentinel_nodes": [["sentinel-node", 26379]]}),
+        ({}, {}),
+    ],
+    ids=["cleared-url", "sentinel-without-service-name", "environment-host"],
+)
+def test_added_port_that_redirects_environment_host_drops_stored_password(
+    target: Mapping[str, object], cleared: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REDIS_HOST", "env-redis")
+
+    merged: Final = _merge_over_saved(
+        {"type": "redis", "port": "6399", **cleared}, {"type": "redis", **target, "password": "saved-secret"}
+    )
+
+    assert "password" not in merged
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),
