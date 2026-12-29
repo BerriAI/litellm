@@ -6548,11 +6548,16 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "x-frame-options" not in proxy_exc.headers
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
-    async def test_strips_unsafe_headers_added_by_response_headers_hook(self):
-        exc = litellm.RateLimitError(
-            message="Resource exhausted",
-            llm_provider="vertex_ai",
-            model="gemini-2.0-flash",
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_strips_unsafe_headers_added_by_response_headers_hook(self, raised_as_proxy_exception: bool):
+        from litellm.proxy._types import ProxyException
+
+        exc: Final = (
+            ProxyException(message="rejected", type="invalid_request_error", param=None, code=400)
+            if raised_as_proxy_exception
+            else litellm.RateLimitError(
+                message="Resource exhausted", llm_provider="vertex_ai", model="gemini-2.0-flash"
+            )
         )
         exc.headers = {"x-request-id": "abc-123"}
         proxy_exc = await self._invoke(

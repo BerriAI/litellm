@@ -139,3 +139,16 @@ def test_a_callback_cookie_does_not_replace_the_one_a_pass_through_upstream_set(
     )
     assert response.status_code == 200, response.text
     assert sorted(response.headers.get_list("set-cookie")) == ["affinity=pod-1", "upstream=1"]
+
+
+@pytest.mark.parametrize("surface", ["chat", "embedding", "responses"])
+def test_an_error_a_callback_raises_drops_the_cookie_and_browser_headers_callbacks_return(
+    headers_proxy: Gateway, surface: str
+) -> None:
+    response: Final = _call(headers_proxy, "rejected", surface, "success")
+    assert response.status_code == 400, response.text
+    assert "rejected by the probe" in response.text
+    assert response.headers.get_list("x-trace-id") == ["kept"]
+    assert response.headers.get_list("set-cookie") == []
+    assert response.headers.get_list("access-control-allow-origin") == []
+    assert response.headers.get_list("content-type") == ["application/json"]

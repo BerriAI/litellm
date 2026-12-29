@@ -6256,7 +6256,9 @@ class ProxyBaseLLMRequestProcessing:
             # a failed request reports no timing, matching /v1/chat/completions
             read_timing_from_logging_obj=False,
         )
-        callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        callback_headers: Final = _safe_proxy_set_headers(
+            await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        )
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
         safe_headers: Final = (

@@ -2858,9 +2858,10 @@ def _merge_as_latest(
     merged: dict[str, object],  # mutable-ok: the live mapping a hook run's callbacks merge into
     added: Mapping[str, object],
 ) -> None:
-    for name in added:
+    latest: Final = dict(added)
+    for name in latest:
         _ = merged.pop(name, None)
-    merged.update(added)
+    merged.update(latest)
 
 
 class HookRunFields(LiveFields, Generic[_T]):

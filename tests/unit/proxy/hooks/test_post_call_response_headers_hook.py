@@ -163,6 +163,7 @@ async def _hook_result(monkeypatch: pytest.MonkeyPatch, *callbacks: object) -> M
             {"Set-Cookie": "a=1", "set-cookie": "b=2"},
             id="two-cookies-kept",
         ),
+        pytest.param(iter([("x-pair", "1")]), {"x-pair": "1"}, id="iterator-of-pairs"),
         pytest.param({"X-Once": "1", "x-once": "2"}, {"x-once": "2"}, id="one-callback-two-spellings"),
     ],
 )
