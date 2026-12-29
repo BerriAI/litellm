@@ -1194,12 +1194,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         try:
             return await scanned(text)
         except Exception as e:  # noqa: BLE001  # a logging_only scan that fails is logged in its request's one entry
+            verbose_proxy_logger.warning("Model Armor logging_only scan failed: %s", e)
             return e
 
     def _logged_outcome(self, outcome: _ModelArmorResponse | Exception, *, alone: bool) -> object:
         if not isinstance(outcome, Exception):
             return self._build_logging_response(outcome)
-        return str(outcome) if alone else {"error": str(outcome)}
+        return str(outcome) if alone else {"error": type(outcome).__name__}
 
     def _record_scans(
         self,

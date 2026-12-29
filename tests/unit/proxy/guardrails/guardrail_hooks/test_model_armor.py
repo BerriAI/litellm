@@ -5772,7 +5772,9 @@ async def test_logging_only_logs_one_request_entry_when_a_tool_output_turn_scan_
     assert [(entry["guardrail_status"], entry["guardrail_provider"]) for entry in entries] == [
         (expected_status, "model_armor")
     ]
-    assert len(cast(list[object], entries[0]["guardrail_response"])) == len(scan_answers)
+    assert entries[0]["guardrail_response"] == [
+        {"error": "ConnectError"} if isinstance(answer, Exception) else answer for answer in scan_answers
+    ]
 
 
 @pytest.mark.asyncio
