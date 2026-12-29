@@ -15,6 +15,7 @@ import gc
 import io
 import json
 import math
+import re
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager
@@ -775,6 +776,172 @@ def test_audio_transcription_failure_before_a_deployment_is_picked_names_no_depl
     assert response.status_code == 400, response.text
     assert response.headers["x-litellm-call-id"]
     assert "x-litellm-model-id" not in response.headers
+
+
+_TEXT_FORM_FIELD: Final = re.compile(rb'name="([^"]+)"\r\n\r\n(.*?)\r\n--', re.DOTALL)
+
+
+def _upstream_text_fields(request: httpx.Request) -> list[tuple[str, str]]:
+    return sorted((name.decode(), value.decode()) for name, value in _TEXT_FORM_FIELD.findall(request.content))
+
+
+@pytest.fixture
+def onprem_transcription_upstream(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, patched_transcription: None
+) -> respx.Route:
+    monkeypatch.setattr(proxy_server, "get_form_data", get_form_data)
+
+    def _provider_reply(request: httpx.Request) -> httpx.Response:
+        if b'name="response_format"\r\n\r\ntext\r\n' in request.content:
+            return httpx.Response(200, text="hello world\n", headers={"content-type": "text/plain; charset=utf-8"})
+        return httpx.Response(200, json={"text": "hello world"})
+
+    upstream: Final = respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(side_effect=_provider_reply)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {
+                        "model": f"{provider}/stt-model",
+                        "api_base": _PROVIDER_API_BASE,
+                        "api_key": "provider-key",
+                        "max_retries": 0,
+                    },
+                }
+                for model_name, provider in (("stt-onprem", "hosted_vllm"), ("stt-compatible", "openai"))
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "route_request", route_request)
+    return upstream
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_added_fields"),
+    [("stt-onprem", []), ("stt-compatible", [("response_format", "verbose_json")])],
+)
+def test_a_form_extra_body_reaches_the_backend_as_form_fields(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    model: str,
+    litellm_added_fields: list[tuple[str, str]],
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={
+                "model": model,
+                "extra_body": '{"chunking_strategy": "auto", "num_speakers": 2, "known_speaker_names": ["agent", "customer"]}',
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["text"] == "hello world"
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == sorted(
+        [
+            ("chunking_strategy", "auto"),
+            ("known_speaker_names[]", "agent"),
+            ("known_speaker_names[]", "customer"),
+            ("model", "stt-model"),
+            ("num_speakers", "2"),
+            *litellm_added_fields,
+        ]
+    )
+
+
+def test_a_text_response_format_inside_a_form_extra_body_answers_plain_text(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "extra_body": '{"response_format": "text", "num_speakers": 2}'},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.text == "hello world\n"
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("model", "stt-model"),
+        ("num_speakers", "2"),
+        ("response_format", "text"),
+    ]
+
+
+def test_a_top_level_form_field_wins_over_the_same_field_in_a_form_extra_body(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={
+                "model": "stt-onprem",
+                "response_format": "json",
+                "num_speakers": "3",
+                "extra_body": '{"response_format": "text", "num_speakers": 2}',
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["text"] == "hello world"
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("model", "stt-model"),
+        ("num_speakers", "3"),
+        ("response_format", "json"),
+    ]
+
+
+@pytest.mark.parametrize("raw", ["num_speakers=2", '["auto"]', '"auto"', "2", '{"num_speakers": 2'])
+def test_a_form_extra_body_that_is_not_a_json_object_is_rejected_as_a_bad_request(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    raw: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "extra_body": raw},
+        )
+
+    assert response.status_code == 400, response.text
+    assert "`extra_body` must be a JSON object" in response.json()["error"]["message"]
+    assert not onprem_transcription_upstream.called
+
+
+def test_drop_params_drops_a_form_extra_body_that_is_not_a_json_object(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem", "num_speakers": "2", "extra_body": "num_speakers=3"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert _upstream_text_fields(onprem_transcription_upstream.calls.last.request) == [
+        ("model", "stt-model"),
+        ("num_speakers", "2"),
+    ]
 
 
 class _RecordingAudioStream(httpx.AsyncByteStream):

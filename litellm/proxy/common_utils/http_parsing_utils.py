@@ -38,6 +38,7 @@ from litellm.constants import (
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
+    OPENAI_TRANSCRIPTION_PARAMS,
     OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
@@ -66,6 +67,7 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+_TRANSCRIPTION_TOP_LEVEL_PARAMS: Final = frozenset((*OPENAI_TRANSCRIPTION_PARAMS, "prompt", "temperature"))
 MAX_JSON_NESTING: Final = 1024
 _FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
     {
@@ -791,6 +793,31 @@ def parse_form_routing_number(field: str, raw_value: str) -> int | float:
 
 def decode_form_routing_fields(form: Mapping[str, object]) -> Mapping[str, object]:
     return {field: _parse_form_routing_field(field, value) for field, value in form.items()}
+
+
+def decode_transcription_form_fields(form: Mapping[str, object]) -> Mapping[str, object]:
+    """A form carries `extra_body` as JSON text. A JSON object there is sent like the OpenAI SDK's
+    `extra_body`, except the transcription params LiteLLM itself reads move to the top level, and a
+    field the form also sends top-level keeps the top-level value."""
+    fields: Final = decode_form_routing_fields(form)
+    extra_body: Final = _form_extra_body_object(fields.get("extra_body"))
+    if extra_body is None:
+        return fields
+    return {
+        **{key: value for key, value in extra_body.items() if key in _TRANSCRIPTION_TOP_LEVEL_PARAMS},
+        **{key: value for key, value in fields.items() if key != "extra_body"},
+        "extra_body": {key: value for key, value in extra_body.items() if key not in _TRANSCRIPTION_TOP_LEVEL_PARAMS},
+    }
+
+
+def _form_extra_body_object(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, str):
+        return None
+    match _decode_encodable_json_within_nesting_limit(value):
+        case DecodedJson(value=decoded):
+            return as_str_mapping(decoded)
+        case _:
+            return None
 
 
 def _parse_form_routing_field(field: str, value: object) -> object:

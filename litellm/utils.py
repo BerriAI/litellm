@@ -5505,6 +5505,15 @@ def get_optional_params_transcription(
             message="`stream` must be a boolean. To drop it from the call, set `litellm.drop_params = True`.",
         )
 
+    passed_extra_body: Final = passed_params.get("extra_body")
+    if passed_extra_body is not None and not isinstance(passed_extra_body, Mapping):
+        if not drops_unsupported_params:
+            raise UnsupportedParamsError(
+                status_code=400,
+                message="`extra_body` must be a JSON object. To drop it from the call, set `litellm.drop_params = True`.",
+            )
+        passed_params.pop("extra_body")
+
     gnani_stream_off: Final = custom_llm_provider == "gnani" and transcription_stream_flag(stream) is False
     stream_ignored: Final = stream_unset or malformed_stream or gnani_stream_off
     passed_entries: Final[Mapping[str, object]] = MappingProxyType(passed_params)
