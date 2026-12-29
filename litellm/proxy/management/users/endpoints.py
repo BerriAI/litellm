@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, NamedTuple
 
 from fastapi import APIRouter, Depends
 
@@ -18,18 +18,25 @@ if TYPE_CHECKING:
 router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX)
 
 
-async def _lookup_user_alias(prisma_client: "PrismaClient", user_id: str) -> str | None:
+class _SavedIdentity(NamedTuple):
+    user_email: str | None = None
+    user_alias: str | None = None
+
+
+async def _lookup_saved_identity(prisma_client: "PrismaClient", user_id: str) -> _SavedIdentity:
     try:
         user: Final = await bounded_db_lookup(
             UserRepository(prisma_client).table.find_unique(where={"user_id": user_id}),
-            name="current user alias",
+            name="current user identity",
         )
     except Exception as exc:
         if not PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(exc):
             raise
-        verbose_proxy_logger.warning("Database unavailable during current user alias lookup: %s", type(exc).__name__)
-        return None
-    return user.user_alias if user is not None else None
+        verbose_proxy_logger.warning("Database unavailable during current user identity lookup: %s", type(exc).__name__)
+        return _SavedIdentity()
+    return (
+        _SavedIdentity(user_email=user.user_email, user_alias=user.user_alias) if user is not None else _SavedIdentity()
+    )
 
 
 @router.get("/users/me", include_in_schema=False)
@@ -41,12 +48,13 @@ async def get_current_user(
     if caller.user_id is None:
         raise current_user_not_found()
 
-    user_alias: Final = (
-        await _lookup_user_alias(prisma_client, caller.user_id)
-        if prisma_client is not None and not (caller.user_email or "").strip()
-        else None
-    )
+    if prisma_client is None or (caller.user_email or "").strip():
+        return CurrentUserResponse(user_id=caller.user_id, user_role=caller.user_role, user_email=caller.user_email)
 
+    saved: Final = await _lookup_saved_identity(prisma_client, caller.user_id)
     return CurrentUserResponse(
-        user_id=caller.user_id, user_role=caller.user_role, user_email=caller.user_email, user_alias=user_alias
+        user_id=caller.user_id,
+        user_role=caller.user_role,
+        user_email=saved.user_email or caller.user_email,
+        user_alias=saved.user_alias,
     )
