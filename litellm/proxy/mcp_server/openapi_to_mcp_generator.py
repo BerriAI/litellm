@@ -77,6 +77,7 @@ def sanitize_openapi_tool_name(raw_name: str) -> str:
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import (
+    OutboundDNSResolutionError,
     SSRFError,
     async_safe_get,
     hop_headers_for_request,
@@ -352,6 +353,16 @@ async def load_openapi_spec_async(filepath: str, *, max_bytes: int | None = None
 
     # fallback: local file
     return await asyncio.to_thread(_load_openapi_file, filepath)
+
+
+def is_spec_host_outage(error: Exception) -> bool:
+    match error:
+        case httpx.TransportError() | OutboundDNSResolutionError():
+            return True
+        case httpx.HTTPStatusError(response=response):
+            return response.status_code >= 500 or response.status_code in (408, 429)
+        case _:
+            return False
 
 
 def _load_openapi_file(filepath: str) -> _OpenAPISpec:

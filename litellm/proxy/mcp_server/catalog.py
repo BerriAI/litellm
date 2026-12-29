@@ -160,6 +160,10 @@ class CatalogSnapshots:
         self._shared_snapshot = None
         self._refresh_complete = False
 
+    def refresh_snapshot(self) -> None:
+        if self._shared_snapshot is not None:
+            self._shared_snapshot = _snapshot(self.manager, self._database_identity)
+
     def current(self) -> CatalogSnapshot | None:
         scoped: Final = self._operation.get()
         return scoped.snapshot if scoped is not None else None
@@ -531,6 +535,9 @@ class CatalogSnapshots:
             config_ids_capturing_db_identifiers,
             warn_on_shared_identifier_prefixes,
         )
+        from litellm.proxy.mcp_server.openapi_to_mcp_generator import (  # noqa: PLC0415  # lazy: optional mcp dependency
+            is_spec_host_outage,
+        )
 
         verbose_logger.debug("Loading MCP servers from database into registry...")
 
@@ -571,6 +578,20 @@ class CatalogSnapshots:
                 registered_registry[server_id] = new_server
             except Exception as e:
                 self.manager.remove_server_tool_routing(new_server)
+                loaded = previous_registry.get(server_id)
+                kept = (
+                    loaded
+                    if loaded is not None and _configuration_identity(loaded) == _configuration_identity(new_server)
+                    else None
+                )
+                if kept is not None and is_spec_host_outage(e) and self.manager.restore_published_openapi_tools(kept):
+                    registered_registry[server_id] = kept
+                    verbose_logger.warning(
+                        "Keeping the loaded tools of MCP server %s, its OpenAPI spec could not be fetched: %s",
+                        server_id,
+                        e,
+                    )
+                    continue
                 verbose_logger.exception(
                     "Skipping MCP server %s (%s) during DB reload: %s",
                     new_server.server_id,

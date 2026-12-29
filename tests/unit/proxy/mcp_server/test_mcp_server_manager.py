@@ -21138,6 +21138,196 @@ async def test_catalog_reuses_openapi_tools_until_configuration_or_background_re
         assert registry.list_tools() == []
 
 
+_SPEC_URL: Final = "https://93.184.216.34/openapi.json"
+_SPEC_OUTAGES: Final = (
+    httpx.Response(503),
+    httpx.Response(429),
+    httpx.ConnectError("connection refused"),
+    httpx.ReadTimeout("timed out"),
+)
+
+
+def _spec_response(operation_id: str = "echo") -> httpx.Response:
+    return httpx.Response(200, json={"openapi": "3.0.0", "paths": {"/echo": {"get": {"operationId": operation_id}}}})
+
+
+async def _served_tools(manager: MCPServerManager, server_id: str) -> list[str]:
+    async with manager.catalog.operation():
+        server: Final = manager.get_mcp_server_by_id(server_id)
+        return [] if server is None else [tool.name for tool in await manager.get_tools_from_server(server)]
+
+
+@pytest.fixture
+def isolated_tool_registry(monkeypatch):
+    from litellm.proxy.mcp_server import tool_registry
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    registry: Final = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    return registry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", _SPEC_OUTAGES, ids=str)
+async def test_database_openapi_server_keeps_its_tools_while_the_spec_host_is_down(
+    monkeypatch, respx_mock, isolated_tool_registry, outage
+):
+    row: Final = _catalog_row().model_copy(update={"spec_path": _SPEC_URL})
+    _catalog_database(monkeypatch, AsyncMock(return_value=[row]), AsyncMock(return_value=_revision_row(7)))
+    manager: Final = MCPServerManager()
+    respx_mock.get(_SPEC_URL).mock(
+        side_effect=[_spec_response(), outage, outage, _spec_response("renamed"), httpx.Response(404)]
+    )
+
+    await manager.reload_servers_from_database()
+    assert await _served_tools(manager, row.server_id) == ["initial-echo"]
+    for _ in range(2):
+        await manager.reload_servers_from_database(skip_unchanged=True)
+        assert await _served_tools(manager, row.server_id) == ["initial-echo"]
+        assert manager.get_mcp_server_from_tool_name("echo").server_id == row.server_id
+    await manager.reload_servers_from_database(skip_unchanged=True)
+    assert await _served_tools(manager, row.server_id) == ["initial-renamed"]
+    await manager.reload_servers_from_database(skip_unchanged=True)
+    assert await _served_tools(manager, row.server_id) == []
+
+
+@pytest.mark.asyncio
+async def test_database_openapi_server_edited_during_a_spec_outage_does_not_keep_its_old_settings(
+    monkeypatch, respx_mock, isolated_tool_registry
+):
+    row: Final = _catalog_row().model_copy(update={"spec_path": _SPEC_URL})
+    edited: Final = row.model_copy(update={"allowed_tools": ["other"], "updated_at": datetime(2026, 1, 2)})
+    _catalog_database(monkeypatch, AsyncMock(side_effect=([row], [edited])))
+    manager: Final = MCPServerManager()
+    respx_mock.get(_SPEC_URL).mock(side_effect=[_spec_response(), httpx.Response(503)])
+
+    await manager.reload_servers_from_database()
+    await manager.reload_servers_from_database()
+
+    assert isolated_tool_registry.list_tools() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_first", [False, True], ids=["after the update failed", "while the update waits"])
+async def test_an_openapi_server_updated_on_this_worker_during_a_spec_outage_drops_its_old_tools(
+    monkeypatch, respx_mock, isolated_tool_registry, reload_first
+):
+    row: Final = _catalog_row().model_copy(update={"spec_path": _SPEC_URL, "static_headers": {"X-Env": "old"}})
+    edited: Final = row.model_copy(
+        update={
+            "url": "https://moved.example",
+            "static_headers": {"X-Env": "new"},
+            "updated_at": datetime(2026, 1, 2),
+        }
+    )
+    read_rows: Final = AsyncMock(return_value=[row])
+    _catalog_database(monkeypatch, read_rows, AsyncMock(return_value=_revision_row(7)))
+    manager: Final = MCPServerManager()
+    fetching: Final = asyncio.Event()
+    reloaded: Final = asyncio.Event()
+
+    async def slow_outage(_request: httpx.Request) -> httpx.Response:
+        fetching.set()
+        if reload_first:
+            await reloaded.wait()
+        return httpx.Response(503)
+
+    answers: Final = iter((AsyncMock(return_value=_spec_response()), slow_outage))
+    outage: Final = AsyncMock(return_value=httpx.Response(503))
+    respx_mock.get(_SPEC_URL).mock(side_effect=lambda request: next(answers, outage)(request))
+    await manager.reload_servers_from_database()
+    assert await _served_tools(manager, row.server_id) == ["initial-echo"]
+
+    read_rows.return_value = [edited]
+    update: Final = asyncio.create_task(manager.update_server(edited))
+    if reload_first:
+        await fetching.wait()
+        await manager.reload_servers_from_database()
+        assert isolated_tool_registry.list_tools() == []
+        reloaded.set()
+    with pytest.raises(httpx.HTTPStatusError):
+        await update
+    assert await _served_tools(manager, row.server_id) == []
+    for _ in range(2):
+        await manager.reload_servers_from_database()
+        assert isolated_tool_registry.list_tools() == []
+        assert manager.get_mcp_server_from_tool_name("echo") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [_spec_response("renamed"), httpx.Response(503)], ids=["spec", "outage"])
+async def test_requests_do_not_wait_for_the_spec_of_an_openapi_server_that_is_being_updated(
+    monkeypatch, respx_mock, isolated_tool_registry, answer
+):
+    row: Final = _catalog_row().model_copy(update={"spec_path": _SPEC_URL})
+    edited: Final = row.model_copy(update={"alias": "moved", "updated_at": datetime(2026, 1, 2)})
+    read_rows: Final = AsyncMock(return_value=[row])
+    read_revision: Final = AsyncMock(return_value=_revision_row(7))
+    _catalog_database(monkeypatch, read_rows, read_revision)
+    manager: Final = MCPServerManager()
+    fetching: Final = asyncio.Event()
+    answered: Final = asyncio.Event()
+
+    async def slow_spec(_request: httpx.Request) -> httpx.Response:
+        fetching.set()
+        await answered.wait()
+        return answer
+
+    spec_host: Final = AsyncMock(return_value=_spec_response())
+    respx_mock.get(_SPEC_URL).mock(side_effect=lambda request: spec_host(request))
+    await manager.reload_servers_from_database()
+    read_rows.return_value = [edited]
+    read_revision.return_value = _revision_row(8)
+    spec_host.side_effect = slow_spec
+    update: Final = asyncio.create_task(manager.update_server(edited))
+    await fetching.wait()
+
+    request: Final = asyncio.create_task(manager.catalog.list())
+    finished, _ = await asyncio.wait((request,), timeout=2)
+    answered.set()
+    await asyncio.gather(update, request, return_exceptions=True)
+
+    assert finished == {request}
+    assert spec_host.call_count == 2
+    assert await _served_tools(manager, row.server_id) == (["moved-renamed"] if answer.status_code == 200 else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", _SPEC_OUTAGES, ids=str)
+async def test_config_openapi_server_starts_without_its_spec_and_serves_tools_once_it_is_back(
+    monkeypatch, respx_mock, isolated_tool_registry, outage
+):
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    monkeypatch.setattr(mcp_server_manager, "_OPENAPI_SPEC_RETRY_SECONDS", 0)
+    _catalog_database(monkeypatch, AsyncMock(return_value=[]), AsyncMock(return_value=_revision_row(7)))
+    manager: Final = MCPServerManager()
+    respx_mock.get(_SPEC_URL).mock(side_effect=[outage, outage, _spec_response()])
+
+    await manager.load_servers_from_config(
+        {"api": {"server_id": "api-id", "url": "https://upstream.example", "spec_path": _SPEC_URL}}
+    )
+    assert await _served_tools(manager, "api-id") == []
+    async with asyncio.timeout(5):
+        while not isolated_tool_registry.list_tools():
+            await asyncio.sleep(0.01)
+
+    assert await _served_tools(manager, "api-id") == ["api-echo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [httpx.Response(404), httpx.Response(200, text="- not a spec")], ids=str)
+async def test_config_openapi_server_with_a_wrong_spec_still_stops_the_load(
+    respx_mock, isolated_tool_registry, answer
+):
+    respx_mock.get(_SPEC_URL).mock(side_effect=[answer])
+
+    with pytest.raises((httpx.HTTPStatusError, ValueError)):
+        await MCPServerManager().load_servers_from_config(
+            {"api": {"url": "https://upstream.example", "spec_path": _SPEC_URL}}
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["edit", "delete"])
 async def test_catalog_rejects_configuration_switch_before_client_creation(monkeypatch, change):

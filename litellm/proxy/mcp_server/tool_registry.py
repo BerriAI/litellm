@@ -3,6 +3,7 @@ import json
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
@@ -64,6 +65,7 @@ class MCPToolRegistry:
         handler: object,
         *,
         server_id: str | None = None,
+        server_updated_at: datetime | None = None,
     ) -> None:
         """
         Register a new tool in the registry
@@ -75,6 +77,7 @@ class MCPToolRegistry:
                 "input_schema": input_schema,
                 "handler": handler,
                 "server_id": server_id,
+                "server_updated_at": server_updated_at,
             }
         )
         verbose_logger.debug("Registered tool: %s", name)

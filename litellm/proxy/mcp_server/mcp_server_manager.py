@@ -381,6 +381,7 @@ _UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES: Final = UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPE
 _MCP_OAUTH_DISCOVERY_ON_STARTUP_ENV: Final = "LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP"
 _TRUE_ENV_VALUES: Final = frozenset(("1", "true", "yes", "on"))
 _OAUTH_DISCOVERY_RETRY_DELAYS_SECONDS: Final = (0.05, 0.15)
+_OPENAPI_SPEC_RETRY_SECONDS: Final = 30.0
 _OAUTH_DISCOVERY_RETRY_BASE_SECONDS: Final = 30.0
 _OAUTH_DISCOVERY_RETRY_MAX_SECONDS: Final = 900.0
 _OAUTH_TEMPORARY_DISCOVERY_TTL_SECONDS: Final = 300.0
@@ -2464,6 +2465,7 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self._openapi_spec_retries: Final[dict[str, asyncio.Task[None]]] = {}  # mutable-ok: keeps tasks alive
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3577,11 +3579,7 @@ class MCPServerManager:
             spec_path = server_config.get("spec_path", None)
             if spec_path:
                 verbose_logger.info("Loading OpenAPI spec from %s for server %s", spec_path, server_name)
-                await self._register_openapi_tools(
-                    spec_path=spec_path,
-                    server=new_server,
-                    base_url=server_config.get("url", ""),
-                )
+                await self._register_config_openapi_tools(spec_path, new_server, server_config.get("url", ""))
 
         verbose_logger.debug(
             "Loaded MCP Servers: %s", json.dumps(_redacted_registry_dump(self.config_mcp_servers), indent=4)
@@ -3604,6 +3602,40 @@ class MCPServerManager:
         return await hydrate_config_dcr_clients(
             servers if servers is not None else tuple(self.config_mcp_servers.values())
         )
+
+    async def _register_config_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str) -> None:
+        from litellm.proxy.mcp_server.openapi_to_mcp_generator import (  # noqa: PLC0415  # lazy: optional mcp dependency
+            is_spec_host_outage,
+        )
+
+        pending_retry: Final = self._openapi_spec_retries.pop(server.server_id, None)
+        if pending_retry is not None:
+            pending_retry.cancel()
+        try:
+            await self._register_openapi_tools(spec_path=spec_path, server=server, base_url=base_url)
+        except Exception as e:
+            if not is_spec_host_outage(e):
+                raise
+            verbose_logger.warning(
+                "MCP server %s has no tools until its OpenAPI spec can be fetched. Retrying every %s seconds",
+                server.name,
+                _OPENAPI_SPEC_RETRY_SECONDS,
+            )
+            self._openapi_spec_retries[server.server_id] = asyncio.create_task(
+                self._retry_config_openapi_tools(spec_path, server, base_url)
+            )
+
+    async def _retry_config_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str) -> None:
+        registered = False  # rebind-ok: retry loop state
+        while not registered:
+            await asyncio.sleep(_OPENAPI_SPEC_RETRY_SECONDS)
+            try:
+                await self._register_openapi_tools(spec_path=spec_path, server=server, base_url=base_url)
+                registered = True
+            except Exception as e:  # noqa: BLE001  # logged by _register_openapi_tools, and the next attempt may succeed
+                verbose_logger.debug("OpenAPI spec retry for MCP server %s failed: %s", server.name, e)
+        self._drop_listed_tools(server.server_id)
+        self.catalog.refresh_snapshot()
 
     async def _register_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str):
         """
@@ -3740,6 +3772,7 @@ class MCPServerManager:
                         input_schema=input_schema,
                         handler=tool_func,
                         server_id=server.server_id,
+                        server_updated_at=server.updated_at,
                     )
 
                     # Update tool name to server name mapping (for both prefixed and base names)
@@ -3785,6 +3818,40 @@ class MCPServerManager:
 
         for key in stale_mapping_keys:
             del self.tool_name_to_mcp_server_name_mapping[key]
+
+    def restore_published_openapi_tools(self, server: MCPServer) -> bool:
+        """Put back the published tools built from this version of ``server``. False when there are none."""
+        from litellm.proxy.mcp_server.tool_registry import (  # noqa: PLC0415  # lazy: optional mcp dependency
+            global_mcp_tool_registry,
+        )
+
+        published: Final = MappingProxyType(
+            {
+                name: tool
+                for name, tool in global_mcp_tool_registry.published_tools.items()
+                if tool.server_id == server.server_id and tool.server_updated_at == server.updated_at
+            }
+        )
+        if not published:
+            return False
+        global_mcp_tool_registry.tools.update(published)
+        owned: Final = self.owned_mapping_values(server)
+        self.tool_name_to_mcp_server_name_mapping.update(
+            {
+                name: owner
+                for name, owner in self.published_tool_routes.items()
+                if normalize_server_name(str(owner)) in owned
+            }
+        )
+        return True
+
+    def _drop_server_that_failed_to_load(self, server: MCPServer, previous_server: MCPServer) -> None:
+        registered: Final = self.registry.get(server.server_id)
+        if registered is not None and registered.updated_at == server.updated_at:
+            del self.registry[server.server_id]
+            self._cleanup_server_tool_routing_artifacts(previous_server)
+            self._cleanup_server_tool_routing_artifacts(server)
+        self.catalog.invalidate_snapshot()
 
     def owned_mapping_values(self, server: MCPServer) -> frozenset[str]:
         return frozenset(
@@ -4294,10 +4361,16 @@ class MCPServerManager:
                 )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
+                previous_server: Final = self.registry[mcp_server.server_id]
                 self.registry[mcp_server.server_id] = new_server
-                await self.maybe_register_openapi_tools(new_server)
+                try:
+                    await self.maybe_register_openapi_tools(new_server)
+                except Exception:
+                    self._drop_server_that_failed_to_load(new_server, previous_server)
+                    raise
                 if new_server.spec_path:
                     self._drop_listed_tools(mcp_server.server_id)
+                    self.catalog.refresh_snapshot()
                 self.prime_oauth_metadata_discovery(new_server)
                 verbose_logger.debug("Updated MCP Server: %s", new_server.name)
 
