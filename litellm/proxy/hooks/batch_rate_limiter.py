@@ -17,6 +17,7 @@ Quick summary:
 - async_log_success_event() fires on GET /v1/batches/{id} (batch completion)
 """
 
+import asyncio
 import itertools
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -306,6 +307,16 @@ def _read_through_the_batch_deployment(input_file_id: str, data: Mapping[str, ob
         and llm_router is not None
         and llm_router.registry().credentials(model, form="with_provider") is not None
     )
+
+
+def _raise_if_the_named_provider_is_not_a_string(input_file_id: str, data: Mapping[str, object]) -> None:
+    provider: Final = data.get("custom_llm_provider")
+    if provider is None or isinstance(provider, str):
+        return
+    if decode_model_from_file_id(input_file_id) is None and _batch_create_routing_model(data) is None:
+        raise HTTPException(
+            status_code=400, detail=f"custom_llm_provider must be a string, got {type(provider).__name__}"
+        )
 
 
 def _raise_if_the_routing_model_is_unknown(data: Mapping[str, object]) -> None:
@@ -1442,7 +1453,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         if readability != "never_served":
             downloaded: Final = await _downloaded_batch_input(provider_file_id, fetch_kwargs, user_api_key_dict)
             if not isinstance(downloaded, Exception):
-                return _summary_of_content(file_id, downloaded)
+                return await asyncio.to_thread(_summary_of_content, file_id, downloaded)
             if readability == "served":
                 raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
         return _size_estimate(
@@ -1630,7 +1641,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if _estimated_when_unread(readabilities):
                 return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
-        return _summary_of_content(file_id, file_content)
+        return await asyncio.to_thread(_summary_of_content, file_id, file_content)
 
     async def _batch_limits_apply(
         self,
@@ -1658,9 +1669,10 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         """The batch file's usage, or None to let the batch through uncounted.
 
         A file LiteLLM cannot read refuses the batch when a batch limit or pool applies to it. With no limit, which
-        leaves a key whose only batch rule is a model list, a file read through the deployment the batch is created
-        at (the model its id binds or the request names) goes ahead, and any other file is still refused, since its
-        rows' models are unchecked.
+        leaves a key whose only batch rule is a model list, a file the provider refused when it was read through the
+        deployment the batch is created at (the model its id binds or the request names) goes ahead, since that
+        provider will refuse the batch too. Any other file is still refused, since its rows' models are unchecked,
+        and so is a read that failed on a rate limit, an outage, or a LiteLLM error, which a retry may get past.
         """
         try:
             return await self.count_input_file_usage(
@@ -1670,10 +1682,13 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 data=data,
                 descriptors=descriptors,
             )
-        except UnreadableBatchInputFile:
-            if not _read_through_the_batch_deployment(input_file_id, data) or await self._batch_limits_apply(
-                data, user_api_key_dict, has_enqueued_scopes, descriptors
+        except UnreadableBatchInputFile as unreadable:
+            if (
+                unreadable.status_code != 400
+                or not _read_through_the_batch_deployment(input_file_id, data)
+                or await self._batch_limits_apply(data, user_api_key_dict, has_enqueued_scopes, descriptors)
             ):
+                _raise_if_the_named_provider_is_not_a_string(input_file_id, data)
                 _raise_if_the_routing_model_is_unknown(data)
                 raise
             verbose_proxy_logger.warning(

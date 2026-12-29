@@ -87,7 +87,7 @@ from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest
-from litellm.types.utils import CallTypes, LiteLLMBatch, LLMResponseTypes
+from litellm.types.utils import CallTypes, LiteLLMBatch, LlmProvidersSet, LLMResponseTypes
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable
@@ -347,7 +347,7 @@ async def create_batch(
         hook_provider: Final[object] = (
             provider or data.get("custom_llm_provider") or get_custom_llm_provider_from_request_headers(request=request)
         )
-        if hook_provider is not None:
+        if isinstance(hook_provider, str) and hook_provider in LlmProvidersSet:
             data["custom_llm_provider"] = hook_provider
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (

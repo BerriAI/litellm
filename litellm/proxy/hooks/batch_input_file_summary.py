@@ -1,7 +1,6 @@
-import functools
 import io
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -136,8 +135,11 @@ def _counted_row(raw_line: bytes, count_row: Callable[[Mapping[str, object]], in
     )
 
 
-def _tally_row(tallies: Mapping[str | None, _Tally], row: _CountedRow) -> Mapping[str | None, _Tally]:
-    return MappingProxyType({**tallies, row.row_model: tallies.get(row.row_model, _Tally()).plus(row)})
+def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally]:
+    tallies: Final[dict[str | None, _Tally]] = {}  # mutable-ok: one accumulator keeps the count linear in rows
+    for row in rows:
+        tallies[row.row_model] = tallies.get(row.row_model, _Tally()).plus(row)
+    return MappingProxyType(tallies)
 
 
 def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> BatchInputFileSummary:
@@ -148,10 +150,8 @@ def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> Bat
     model from the allowlist check, by crafting a row that raises.
     """
     count_row: Final = batch_row_counter(input_format)
-    tallies: Final[Mapping[str | None, _Tally]] = functools.reduce(
-        _tally_row,
-        (_counted_row(raw_line, count_row) for raw_line in iter_batch_input_lines(content)),
-        MappingProxyType({}),
+    tallies: Final = _tallies_by_model(
+        _counted_row(raw_line, count_row) for raw_line in iter_batch_input_lines(content)
     )
     return BatchInputFileSummary(
         row_groups=tuple(

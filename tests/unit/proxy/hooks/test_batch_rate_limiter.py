@@ -1465,28 +1465,28 @@ async def test_the_native_limiter_reads_a_raw_azure_batch_file_from_the_provider
     assert content_route.called
 
 
+def _gpt_batch_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-batch",
+                "litellm_params": {"model": "openai/gpt-5.5-mini", "api_key": "openai-test-key"},
+                "model_info": {"id": "gpt-batch-deployment", "mode": "batch"},
+            }
+        ]
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_status", [404, 503])
+@pytest.mark.parametrize("provider_status", [400, 404])
 @pytest.mark.parametrize("routed_by", ["file id", "request model"])
-async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_a_file_read_through_its_deployment_fails(
+async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_its_deployment_refuses_the_file(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider_status: int, routed_by: str
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
 
-    monkeypatch.setattr(
-        proxy_server,
-        "llm_router",
-        litellm.Router(
-            model_list=[
-                {
-                    "model_name": "gpt-batch",
-                    "litellm_params": {"model": "openai/gpt-5.5-mini", "api_key": "openai-test-key"},
-                    "model_info": {"id": "gpt-batch-deployment", "mode": "batch"},
-                }
-            ]
-        ),
-    )
+    monkeypatch.setattr(proxy_server, "llm_router", _gpt_batch_router())
     openai_files.get("https://api.openai.com/v1/files/file-unreadable/content").mock(
         return_value=httpx.Response(provider_status, json={"error": {"message": "cannot serve this file"}})
     )
@@ -1506,6 +1506,31 @@ async def test_a_model_list_key_with_no_limit_keeps_its_batch_when_a_file_read_t
 
     assert admitted is data
     assert "_batch_request_count" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", [429, 500, 503])
+async def test_a_model_list_key_with_no_limit_is_refused_when_its_deployment_fails_the_read_for_now(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider_status: int
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    monkeypatch.setattr(proxy_server, "llm_router", _gpt_batch_router())
+    openai_files.get("https://api.openai.com/v1/files/file-busy/content").mock(
+        return_value=httpx.Response(provider_status, json={"error": {"message": "try again later"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-model-list"), models=["gpt-4o-mini"]),
+            cache=DualCache(),
+            data={"input_file_id": encode_file_id_with_model("file-busy", "gpt-batch")},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -1550,6 +1575,28 @@ async def test_a_raw_file_routed_by_a_model_the_proxy_lacks_is_refused_as_an_inv
 
     assert refused.value.status_code == 400
     assert "Invalid model name passed in model=model-not-on-this-proxy" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_provider", [123, ["azure"]], ids=["number", "list"])
+async def test_a_batch_naming_a_provider_that_is_not_a_string_gets_the_endpoint_type_error(
+    openai_files: respx.MockRouter, named_provider: object
+):
+    openai_files.get("https://api.openai.com/v1/files/file-raw-upload/content").mock(
+        return_value=httpx.Response(404, json={"error": {"message": "no such file"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-typed-provider"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": "file-raw-upload", "custom_llm_provider": named_provider},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert f"custom_llm_provider must be a string, got {type(named_provider).__name__}" in str(refused.value.detail)
 
 
 _NEXT_PROXY_FILE: Final = "file-next123"

@@ -746,6 +746,23 @@ async def test_create__pre_call_hooks_see_the_provider_the_batch_is_created_at(
 
 
 @pytest.mark.asyncio
+async def test_create__pre_call_hooks_never_see_a_provider_name_litellm_does_not_know(harness):
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    harness.provider_from_headers.return_value = "not-a-provider-" + "x" * 64
+    seen_by_hooks: Dict[str, Any] = {}
+
+    def pre_call(**_: Any):
+        seen_by_hooks["provider"] = harness.body["body"].get("custom_llm_provider")
+        return harness.body["body"], MagicMock()
+
+    harness.pre_call.side_effect = pre_call
+
+    await call_create(harness)
+
+    assert seen_by_hooks["provider"] is None
+
+
+@pytest.mark.asyncio
 async def test_create__fallback_body_custom_llm_provider(harness):
     set_body(
         harness,

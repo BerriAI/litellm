@@ -1,5 +1,6 @@
 import io
 import json
+import time
 from typing import Final
 
 import pytest
@@ -171,3 +172,50 @@ def test_an_upload_over_the_counting_cap_is_left_uncounted(as_stream: bool):
         )
         is None
     )
+
+
+def test_a_file_whose_rows_each_name_a_different_model_is_counted_once_per_model():
+    rows: Final = tuple(
+        json.dumps(
+            {
+                "custom_id": str(index),
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {"model": f"model-{index % 500}", "messages": [{"role": "user", "content": "hi"}]},
+            }
+        )
+        for index in range(2000)
+    )
+
+    summary: Final = summarize_batch_input("\n".join(rows).encode(), BatchInputFormat.OPENAI)
+
+    assert len(summary.row_groups) == 500
+    assert {group.request_count for group in summary.row_groups} == {4}
+    assert sum(group.request_count for group in summary.row_groups) == 2000
+
+
+def _seconds_to_count(rows: int, distinct_models: bool) -> float:
+    content: Final = "\n".join(
+        json.dumps(
+            {
+                "custom_id": str(index),
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {
+                    "model": f"model-{index}" if distinct_models else "model-0",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            }
+        )
+        for index in range(rows)
+    ).encode()
+    started: Final = time.monotonic()
+    summarize_batch_input(content, BatchInputFormat.OPENAI)
+    return time.monotonic() - started
+
+
+def test_counting_a_file_costs_about_the_same_however_many_models_its_rows_name():
+    one_model: Final = _seconds_to_count(10_000, distinct_models=False)
+    every_row_its_own: Final = _seconds_to_count(10_000, distinct_models=True)
+
+    assert every_row_its_own < 2.5 * one_model
