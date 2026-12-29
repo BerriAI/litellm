@@ -75,6 +75,14 @@ pub struct OrganizationMembership {
     pub updated_at: Option<NaiveDateTime>,
 }
 
+/// Whether a user opted out of Lens, and whether an admin excluded them from it.
+#[macro_rules_attribute::apply(crate::db_row)]
+#[derive(Copy, Eq, Serialize)]
+pub struct LensPrivacy {
+    pub opted_out: bool,
+    pub excluded: bool,
+}
+
 /// The user whose id is `user_id`, else the one whose SSO id is `sso_user_id`
 pub(super) async fn find_user(
     executor: impl PgExecutor<'_>,
@@ -230,6 +238,64 @@ pub(super) async fn set_user_role(
     )
     .fetch_optional(executor)
     .await?)
+}
+
+/// The Lens privacy settings of `user_id`, or `None` when no row has that id.
+pub(super) async fn find_lens_privacy(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<LensPrivacy>, Error> {
+    Ok(sqlx::query_file_as!(
+        LensPrivacy,
+        "src/user/queries/find_lens_privacy.sql",
+        user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Sets the Lens privacy settings of `user_id` that are given and keeps the others; both as stored, or `None` when
+/// no row has that id.
+pub(super) async fn set_lens_privacy(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+    opted_out: Option<bool>,
+    excluded: Option<bool>,
+) -> Result<Option<LensPrivacy>, Error> {
+    Ok(sqlx::query_file_as!(
+        LensPrivacy,
+        "src/user/queries/set_lens_privacy.sql",
+        user_id,
+        opted_out,
+        excluded
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// The first `limit` users an admin excluded from Lens whose id comes after `cursor`, in id order.
+pub(super) async fn find_lens_exclusions(
+    executor: impl PgExecutor<'_>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/find_lens_exclusions.sql", cursor, limit)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+/// Those of `user_ids` who opted out of Lens or were excluded from it, in no particular order.
+pub(super) async fn find_blocked_lens_owners(
+    executor: impl PgExecutor<'_>,
+    user_ids: &[String],
+) -> Result<Vec<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/find_blocked_lens_owners.sql", user_ids)
+            .fetch_all(executor)
+            .await?,
+    )
 }
 
 /// Inserts `new_user`; the row as stored, or `None` when its id or SSO id is already taken
@@ -1341,6 +1407,101 @@ mod tests {
             (inserted, user_ids(before.clone()).as_deref(), users),
             (Inserted::Conflict(before), Some(winner), 1)
         );
+        Ok(())
+    }
+
+    async fn insert_lens_users(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        let result = sqlx::query(
+            r#"INSERT INTO "LiteLLM_UserTable"
+                   (user_id, lens_self_opted_out, lens_admin_excluded, updated_at)
+               VALUES ('lens-a', false, true, '2026-01-01'),
+                      ('lens-b', true, false, '2026-01-01'),
+                      ('lens-c/ü', true, true, '2026-01-01'),
+                      ('lens-d', DEFAULT, DEFAULT, '2026-01-01')"#,
+        )
+        .execute(&mut **tx)
+        .await;
+        result.map(|_| ())
+    }
+
+    #[rstest]
+    #[case::neither("lens-a", None, None, Some((false, true)))]
+    #[case::opts_out("lens-a", Some(true), None, Some((true, true)))]
+    #[case::opts_back_in("lens-b", Some(false), None, Some((false, false)))]
+    #[case::excludes("lens-d", None, Some(true), Some((false, true)))]
+    #[case::clears_the_exclusion_only("lens-c/ü", None, Some(false), Some((true, false)))]
+    #[case::both("lens-d", Some(true), Some(true), Some((true, true)))]
+    #[case::missing("lens-missing", Some(true), Some(true), None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn lens_privacy_changes_only_the_settings_given(
+        #[case] user_id: &str,
+        #[case] opted_out: Option<bool>,
+        #[case] excluded: Option<bool>,
+        #[case] expected: Option<(bool, bool)>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_lens_users(&mut tx).await?;
+
+        let updated = super::set_lens_privacy(&mut *tx, user_id, opted_out, excluded).await?;
+        let stored = super::find_lens_privacy(&mut *tx, user_id).await?;
+
+        let expected = expected.map(|(opted_out, excluded)| super::LensPrivacy {
+            opted_out,
+            excluded,
+        });
+        assert_eq!((&updated, &stored), (&expected, &expected));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::first_page(None, 1, &["lens-a"])]
+    #[case::past_the_cursor(Some("lens-a"), 5, &["lens-c/ü"])]
+    #[case::past_the_last(Some("lens-d"), 5, &[])]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn lens_exclusions_are_paged_by_id(
+        #[case] cursor: Option<&str>,
+        #[case] limit: i64,
+        #[case] expected: &[&str],
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_lens_users(&mut tx).await?;
+
+        assert_eq!(
+            super::find_lens_exclusions(&mut *tx, cursor, limit).await?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::every_reason(&["lens-a", "lens-b", "lens-c/ü", "lens-d", "lens-missing"], &["lens-a", "lens-b", "lens-c/ü"])]
+    #[case::none_asked(&[], &[])]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn blocked_lens_owners_opted_out_or_were_excluded(
+        #[case] user_ids: &[&str],
+        #[case] expected: &[&str],
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_lens_users(&mut tx).await?;
+        let user_ids: Vec<String> = user_ids.iter().map(|&id| id.to_owned()).collect();
+
+        let mut blocked = super::find_blocked_lens_owners(&mut *tx, &user_ids).await?;
+        blocked.sort();
+
+        assert_eq!(blocked, expected);
         Ok(())
     }
 }
