@@ -6321,24 +6321,35 @@ def _variables_read_by(references: Mapping[str, Mapping[str, object]]) -> frozen
     )
 
 
-def _log_config_credential_variable_change(credential_name: str, key: str, variable: str, was_stored: bool) -> None:
-    if variable not in os.environ:
-        verbose_proxy_logger.warning(
-            "Credential '%s' reads its %s from %s, which the database no longer stores, so calls that use it now "
-            "fall back to the provider's default, such as a key set in the proxy's own environment",
-            credential_name,
-            key,
-            variable,
-        )
-        return
-    if was_stored:
-        return
+@dataclass(frozen=True, slots=True)
+class _ConfigCredentialNotice:
+    credential_name: str
+    key: str
+    variable: str
+
+
+def _is_config_credential(credential_name: str) -> bool:
+    live: Final = CredentialAccessor.find_credential(credential_name)
+    return live is not None and live.source == "config"
+
+
+def _warn_config_credential_lost_variable(notice: _ConfigCredentialNotice) -> None:
+    verbose_proxy_logger.warning(
+        "Credential '%s' reads its %s from %s, which the database no longer stores, so calls that use it go out "
+        "without that value again, as they did before it was stored",
+        notice.credential_name,
+        notice.key,
+        notice.variable,
+    )
+
+
+def _warn_config_credential_took_variable(notice: _ConfigCredentialNotice) -> None:
     verbose_proxy_logger.warning(
         "Credential '%s' reads its %s from %s, which only the database stores, so calls that use it now send the "
-        "stored value instead of the provider's default, such as a key set in the proxy's own environment",
-        credential_name,
-        key,
-        variable,
+        "stored value instead of going out without it",
+        notice.credential_name,
+        notice.key,
+        notice.variable,
     )
 
 
@@ -6708,6 +6719,7 @@ class ProxyConfig:
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._config_credential_references: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_credential_db_values: Mapping[str, str] = MappingProxyType({})
+        self._config_credential_notices: tuple[_ConfigCredentialNotice, ...] = ()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
@@ -9740,18 +9752,57 @@ class ProxyConfig:
             key: _variables_read_by_value(key, reference) & changed for key, reference in references.items()
         }
         resolved: Final = {
-            key: self._resolved_config_value(
-                key=key, value=references[key], depth=0, max_depth=DEFAULT_MAX_RECURSE_DEPTH
-            )
+            key: self._reresolved_config_value(key, references[key], live.credential_values.get(key), changed)
             for key, variables in changed_by_key.items()
             if variables
         }
-        for key, variables in changed_by_key.items():
-            for variable in sorted(variables):
-                _log_config_credential_variable_change(credential_name, key, variable, variable in stored_before)
+        notices: Final = tuple(
+            _ConfigCredentialNotice(credential_name, key, variable)
+            for key, variable in itertools.chain.from_iterable(
+                ((key, variable) for variable in sorted(variables)) for key, variables in changed_by_key.items()
+            )
+        )
+        for notice in notices:
+            if notice.variable not in os.environ:
+                _warn_config_credential_lost_variable(notice)
+        self._config_credential_notices = (
+            *self._config_credential_notices,
+            *(n for n in notices if n.variable in os.environ and n.variable not in stored_before),
+        )
         values: Final = {**live.credential_values, **resolved}
         if values != live.credential_values:
             CredentialAccessor.upsert_credentials([live.model_copy(update={"credential_values": values})])
+
+    def _reresolved_config_value(self, key: str, unresolved: object, live: object, changed: frozenset[str]) -> object:
+        reference: Final = environment_reference(key, unresolved)
+        if reference:
+            if _environment_variable(reference) not in changed:
+                return live
+            return self._resolved_config_value(key=key, value=reference, depth=0, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+        if isinstance(unresolved, list):
+            items: Final = _CONFIG_SEQUENCE.validate_python(unresolved)
+            live_items: Final = _CONFIG_SEQUENCE.validate_python(live) if isinstance(live, list) else []
+            return [
+                self._reresolved_config_mapping(item, live_items[index] if index < len(live_items) else item, changed)
+                for index, item in enumerate(items)
+            ]
+        return self._reresolved_config_mapping(unresolved, live, changed)
+
+    def _reresolved_config_mapping(self, unresolved: object, live: object, changed: frozenset[str]) -> object:
+        if not isinstance(unresolved, dict):
+            return live
+        live_values: Final = _CONFIG_MAPPING.validate_python(live) if isinstance(live, dict) else {}
+        return {
+            key: self._reresolved_config_value(key, value, live_values.get(key), changed)
+            for key, value in _CONFIG_MAPPING.validate_python(unresolved).items()
+        }
+
+    def _warn_about_config_credentials_that_took_db_values(self) -> None:
+        notices: Final = self._config_credential_notices
+        self._config_credential_notices = ()
+        for notice in notices:
+            if _is_config_credential(notice.credential_name):
+                _warn_config_credential_took_variable(notice)
 
     def _environment_variables_owned_by_bucket_file(self, keys: frozenset[str]) -> frozenset[str]:
         if not ProxyStartupEvent.bucket_config_reload_enabled():
@@ -11572,6 +11623,7 @@ class ProxyConfig:
             await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
             credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
+            self._warn_about_config_credentials_that_took_db_values()
         except Exception as e:
             verbose_proxy_logger.exception(
                 "litellm.proxy_server.py::get_credentials() - Error getting credentials from DB - %s", e

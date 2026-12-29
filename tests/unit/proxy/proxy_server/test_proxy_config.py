@@ -2643,13 +2643,15 @@ async def test_bucket_config_reload_restores_the_environment_and_logs_one_error_
 
 
 @contextmanager
-def _luna_upstream(recorded_header: str = "authorization") -> Iterator[tuple[str, Sequence[str]]]:
+def _luna_upstream(*recorded_headers: str) -> Iterator[tuple[str, Sequence[str]]]:
     authorizations: Final[list[str]] = []  # mutable-ok: the server thread records each request's key
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             _ = self.rfile.read(int(self.headers.get("content-length") or 0))
-            authorizations.append(self.headers.get(recorded_header, ""))
+            authorizations.append(
+                ", ".join(self.headers.get(name, "") for name in recorded_headers or ("authorization",))
+            )
             message: Final = {"role": "assistant", "content": "hi"}
             usage: Final = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
             body: Final = json.dumps(
@@ -9485,7 +9487,14 @@ async def test_sso_key_the_environment_variables_row_drops_is_unset_when_sso_set
     assert os.environ.get("GOOGLE_CLIENT_ID") is None
 
 
-_CREDENTIAL_SYNC_KEYS: Final = ("LUNA_DB_ONLY_KEY", "LUNA_EDITED_KEY", "LUNA_POD_KEY", "LUNA_POD_BASE", "LUNA_DB_ONLY_TENANT")
+_CREDENTIAL_SYNC_KEYS: Final = (
+    "LUNA_DB_ONLY_KEY",
+    "LUNA_EDITED_KEY",
+    "LUNA_POD_KEY",
+    "LUNA_POD_BASE",
+    "LUNA_DB_ONLY_TENANT",
+    "LUNA_POD_REGION",
+)
 
 
 @pytest.fixture
@@ -9641,26 +9650,27 @@ async def test_a_config_file_credential_takes_only_the_db_only_variable_when_it_
 async def test_a_config_file_credential_sends_a_db_only_variable_read_inside_a_nested_value(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    with _luna_upstream("x-luna-tenant") as (api_base, tenants):
-        config: Final = _luna_vault_config_with_values(
-            {"api_base": api_base, "extra_headers": {"x-luna-tenant": "os.environ/LUNA_DB_ONLY_TENANT"}}
-        )
+    monkeypatch.setenv("LUNA_POD_REGION", "pod-region")
+    headers: Final = {"x-luna-tenant": "os.environ/LUNA_DB_ONLY_TENANT", "x-luna-region": "os.environ/LUNA_POD_REGION"}
+
+    with _luna_upstream("x-luna-tenant", "x-luna-region") as (api_base, sent):
+        config: Final = _luna_vault_config_with_values({"api_base": api_base, "extra_headers": headers})
         proxy_config, router = await _boot_from_config_file(monkeypatch, tmp_path / "config.yaml", config)
         for revision, tenant in enumerate(("tenant-one", "tenant-two"), start=1):
             await _sync_credentials_from_the_database(
-                monkeypatch, proxy_config, {"LUNA_DB_ONLY_TENANT": tenant}, revision
+                monkeypatch, proxy_config, {"LUNA_DB_ONLY_TENANT": tenant, "LUNA_POD_REGION": "stored-region"}, revision
             )
             await router.acompletion(model="luna-vault", messages=list(_HI))
 
-    assert tenants == ["tenant-one", "tenant-two"]
+    assert sent == ["tenant-one, pod-region", "tenant-two, pod-region"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("credential_sync_environment")
 async def test_a_db_credential_named_like_a_config_file_credential_keeps_its_key_when_db_env_vars_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with _luna_upstream() as (api_base, authorizations):
+    with _luna_upstream() as (api_base, authorizations), caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         stored_credential: Final = {
             "credential_name": "luna-vault",
             "credential_values": {
@@ -9679,6 +9689,7 @@ async def test_a_db_credential_named_like_a_config_file_credential_keeps_its_key
         await router.acompletion(model="luna-vault", messages=list(_HI))
 
     assert authorizations == ["Bearer stored-credential-key"]
+    assert _credential_warnings(caplog, "only the database stores") == ()
 
 
 @pytest.mark.asyncio
