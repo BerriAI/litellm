@@ -35,9 +35,7 @@ FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
 _SQUARE_RESOLUTION_SUFFIX: Final[str] = "sq"
-_PIXEL_AREA_PRICED_MODELS: Final[frozenset[str]] = frozenset(
-    {"blackforestlabs/flux-3/klein/text-to-image", "blackforestlabs/flux-3/klein/edit-image"}
-)
+_PIXEL_AREA_FLAG: Final[str] = "fal_ai_uses_pixel_area_image_tiers"
 _PIXEL_AREA_TIERS: Final[tuple[tuple[int, str], ...]] = (
     (768 * 768, "output_cost_per_image_768"),
     (1024 * 1024, "output_cost_per_image_1K"),
@@ -46,6 +44,7 @@ _PIXEL_AREA_TIERS: Final[tuple[tuple[int, str], ...]] = (
     (4096 * 4096, "output_cost_per_image_4K"),
 )
 _EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
+_PIXEL_AREA_OVERRIDE_FIELDS: Final[frozenset[str]] = _EVERY_REQUEST_PRICE_FIELDS | {"output_cost_per_pixel"}
 
 
 def fal_ai_queue_base() -> str:
@@ -205,13 +204,18 @@ def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: o
     return next((float(cost) for cost in costs if isinstance(cost, (int, float))), None)
 
 
+def _uses_pixel_area_tiers(entry: Mapping[str, object]) -> bool:
+    flags: Final = entry.get("provider_specific_entry")
+    return isinstance(flags, Mapping) and _OBJECT_MAP.validate_python(flags).get(_PIXEL_AREA_FLAG) is True
+
+
 def _pixel_area_cost_per_image(
     model: str, entry: Mapping[str, object] | None, dimensions: tuple[int, int] | None
 ) -> float | None:
-    if entry is None or dimensions is None or model not in _PIXEL_AREA_PRICED_MODELS:
+    if entry is None or dimensions is None or not _uses_pixel_area_tiers(entry):
         return None
     registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}"))
-    if registered & _EVERY_REQUEST_PRICE_FIELDS:
+    if registered & _PIXEL_AREA_OVERRIDE_FIELDS:
         return None
     area: Final = dimensions[0] * dimensions[1]
     rates: Final = (entry.get(field) for max_area, field in _PIXEL_AREA_TIERS if area <= max_area)
