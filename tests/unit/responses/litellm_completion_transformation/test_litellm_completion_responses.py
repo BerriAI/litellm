@@ -22,6 +22,7 @@ from openai.types.responses.response_function_web_search import (
     ResponseFunctionWebSearch,
 )
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic_core import to_json
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
@@ -6582,6 +6583,32 @@ class TestHostedWebSearchReplay:
         assert isinstance(content, str)
         assert json.loads(content.removeprefix("Hosted web search: "))["note"] == {"found": [{"text": "release notes"}]}
 
+    def test_replays_a_partial_search_holding_an_unbuilt_sdk_object_beside_json_nested_past_the_walk_depth(self) -> None:
+        class DeferredNote(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            text: str
+
+        deep: Final = reduce(lambda inner, _: {"next": inner}, range(100), cast(object, {"leaf": "release notes"}))
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "note": {"found": [DeferredNote.model_construct(text="release notes")], "deep": deep},
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: "))["note"] == {
+            "found": [{"text": "release notes"}],
+            "deep": deep,
+        }
+
     @pytest.mark.parametrize("shape", ("cycle", "deep-object", "deep-json"))
     def test_rejects_a_partial_search_holding_a_cyclic_or_deeply_nested_value_that_cannot_be_serialized(
         self, shape: str
@@ -6605,6 +6632,31 @@ class TestHostedWebSearchReplay:
 
         assert error.value.status_code == 400
         assert str(error.value.param).startswith("input[1].note")
+
+    def test_rejects_a_partial_search_nested_just_past_what_the_serializer_writes(self) -> None:
+        def nested(depth: int) -> object:
+            return reduce(lambda inner, _: {"next": inner}, range(depth), cast(object, {"leaf": "release notes"}))
+
+        def writes(value: object) -> bool:
+            try:
+                _ = to_json(value)
+            except ValueError:
+                return False
+            return True
+
+        deepest: Final = next(depth for depth in range(1, sys.getrecursionlimit()) if not writes(nested(depth)))
+
+        with pytest.raises(litellm.BadRequestError, match="Input should be JSON serializable") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "status": "completed", "note": nested(deepest + 8)},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.status_code == 400
+        assert error.value.param == "input[1].note"
 
     def test_replays_a_partial_search_holding_deeply_nested_json_the_serializer_can_write(self) -> None:
         note: Final = reduce(lambda inner, _: {"next": inner}, range(220), cast(object, {"leaf": "release notes"}))

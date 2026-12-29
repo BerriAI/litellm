@@ -737,12 +737,11 @@ class _UnserializableSearch:
 
 _MAX_REPLAY_DEPTH: Final = 64
 _SERIALIZATION_ERRORS: Final = (PydanticSerializationError, TypeError, ValueError, RecursionError)
-_JSON_VALUE: Final = TypeAdapter(object)
 
 
-def _json_leaf(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
+def _written_json(value: object, path: tuple[str | int, ...]) -> tuple[object, tuple[str | int, ...] | None]:
     try:
-        return _JSON_VALUE.validate_json(to_json(value)), None
+        return json.loads(to_json(value, exclude_none=True)), None
     except _SERIALIZATION_ERRORS:
         return value, path
 
@@ -762,6 +761,9 @@ def _json_safe(
         return value, None
     if id(value) in ancestors:
         return value, path
+    written, unwritten = _written_json(value, path)
+    if unwritten is None:
+        return written, None
     try:
         plain: Final = _without_sdk_model(value)
     except _SERIALIZATION_ERRORS:
@@ -774,7 +776,7 @@ def _json_safe(
     except ValidationError:
         parts: Final = () if isinstance(plain, (bytes, bytearray)) else parts_of(plain)
         if not parts:
-            return _json_leaf(plain, path)
+            return _written_json(plain, path)
         converted_parts, parts_bad = _json_entries(enumerate(parts), path, inner)
         return tuple(part for _, part in converted_parts), parts_bad
     entries, entries_bad = _json_entries(fields.items(), path, inner)
@@ -788,6 +790,19 @@ def _serialized_fields(fields: Mapping[str, object]) -> Mapping[str, object] | N
         return None
 
 
+def _writes_json(value: object) -> bool:
+    try:
+        _ = to_json(value, exclude_none=True, fallback=dict)
+    except _SERIALIZATION_ERRORS:
+        return False
+    return True
+
+
+def _too_deep_search(safe: Mapping[str, object]) -> _UnserializableSearch:
+    key: Final = next((key for key, value in safe.items() if not _writes_json(value)), None)
+    return _UnserializableSearch(safe, () if key is None else (key,))
+
+
 def _plain_web_search_call(item: object) -> Mapping[str, object] | _UnserializableSearch | None:
     try:
         fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
@@ -799,7 +814,10 @@ def _plain_web_search_call(item: object) -> Mapping[str, object] | _Unserializab
     safe, bad_path = _json_safe(fields)
     if bad_path is not None:
         return _UnserializableSearch(_INPUT_ITEM_FIELDS.validate_python(safe), bad_path)
-    return _INPUT_ITEM_FIELDS.validate_json(to_json(safe, exclude_none=True, fallback=dict))
+    try:
+        return _INPUT_ITEM_FIELDS.validate_python(json.loads(to_json(safe, exclude_none=True, fallback=dict)))
+    except _SERIALIZATION_ERRORS:
+        return _too_deep_search(_INPUT_ITEM_FIELDS.validate_python(safe))
 
 
 def _validated_fields(item: object, plain: Mapping[str, object] | _UnserializableSearch | None) -> object:
