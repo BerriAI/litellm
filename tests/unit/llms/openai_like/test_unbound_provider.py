@@ -12,26 +12,29 @@ MODEL = "deepseek-v4-1-flash-1214-uncensored"
 BASE_URL = "https://api.useunbound.ai/v1"
 
 
-def test_unbound_resolution_and_prices(monkeypatch: pytest.MonkeyPatch) -> None:
-    key = uuid.uuid4().hex
-    monkeypatch.setenv("UNBOUND_API_KEY", key)
+def _unbound_entries() -> tuple[tuple[str, dict], ...]:
     path = Path(litellm.__file__).parent / "model_prices_and_context_window_backup.json"
     prices = json.loads(path.read_text(encoding="utf-8"))
-    entries = {k: v for k, v in prices.items() if k.startswith("unbound/")}
-    assert "unbound/" + MODEL in entries
-    for name, row in entries.items():
-        model, provider, token, base = get_llm_provider(
-            model=name, custom_llm_provider=None, api_base=None, api_key=None
-        )
-        assert (model, provider, token, base) == (name.removeprefix("unbound/"), "unbound", key, BASE_URL)
-        assert row["litellm_provider"] == provider
-        assert row["mode"] == "chat"
-        assert 0 < row["max_output_tokens"] <= row["max_input_tokens"]
-        info = litellm.get_model_info(name)
-        assert info["input_cost_per_token"] == row["input_cost_per_token"]
-        assert info["output_cost_per_token"] == row["output_cost_per_token"]
-        assert info["supports_function_calling"] == row["supports_function_calling"]
-        assert info["supports_vision"] == row["supports_vision"]
+    assert "unbound/" + MODEL in prices
+    return tuple((name, row) for name, row in prices.items() if name.startswith("unbound/"))
+
+
+@pytest.mark.parametrize(("name", "row"), _unbound_entries())
+def test_unbound_resolution_and_prices(name: str, row: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = uuid.uuid4().hex
+    monkeypatch.setenv("UNBOUND_API_KEY", key)
+    model, provider, token, base = get_llm_provider(
+        model=name, custom_llm_provider=None, api_base=None, api_key=None
+    )
+    assert (model, provider, token, base) == (name.removeprefix("unbound/"), "unbound", key, BASE_URL)
+    assert row["litellm_provider"] == provider
+    assert row["mode"] == "chat"
+    assert 0 < row["max_output_tokens"] <= row["max_input_tokens"]
+    info = litellm.get_model_info(name)
+    assert info["input_cost_per_token"] == row["input_cost_per_token"]
+    assert info["output_cost_per_token"] == row["output_cost_per_token"]
+    assert info["supports_function_calling"] == row["supports_function_calling"]
+    assert info["supports_vision"] == row["supports_vision"]
 
 
 def test_unbound_chat_request(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,5 +56,8 @@ def test_unbound_chat_request(monkeypatch: pytest.MonkeyPatch) -> None:
     assert route.call_count == 1
     request = route.calls.last.request
     assert request.headers["authorization"] == "Bearer " + key
-    assert json.loads(request.content)["model"] == MODEL
+    assert json.loads(request.content) == {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
     assert result.choices[0].message.content == "OK"
