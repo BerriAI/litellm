@@ -2765,6 +2765,7 @@ def _regex_presidio_app(
     *patterns: re.Pattern[str],
     score: Callable[[re.Match[str]], float] = lambda _: 0.75,
     max_text_bytes: int | None = None,
+    other_types: Mapping[str, PiiEntityType] = MappingProxyType({}),
 ) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
@@ -2774,7 +2775,7 @@ def _regex_presidio_app(
         return web.json_response(
             [
                 PresidioAnalyzeResponseItem(
-                    entity_type=entity_type.value,
+                    entity_type=other_types.get(match.re.pattern, entity_type).value,
                     start=match.start(),
                     end=match.end(),
                     score=score(match),
@@ -4068,15 +4069,27 @@ async def test_a_value_several_detections_share_after_an_escape_is_masked_in_pla
 
 
 @pytest.mark.asyncio
-async def test_a_name_the_second_reading_finds_across_an_escape_is_masked():
+async def test_a_name_the_second_reading_finds_across_an_escape_is_masked_on_both_sides_of_it():
     async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile(r"Mary\s+John Smith"), PiiAction.MASK
+        PiiEntityType.PERSON, re.compile(r"Mary\s+John Smith|\bSmith"), PiiAction.MASK
     ) as guardrail:
         masked: Final = await guardrail.check_pii(
             text="Name: Mary\\nJohn Smith", output_parse_pii=False, presidio_config=None, request_data={}
         )
 
-    assert masked == "Name: <PERSON>"
+    assert masked == "Name: <PERSON>\\n<PERSON>"
+
+
+@pytest.mark.asyncio
+async def test_a_name_only_the_second_reading_finds_across_an_escape_in_code_is_not_added():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r'print\("Header\s+Returns'), PiiAction.BLOCK
+    ) as guardrail:
+        checked: Final = await guardrail.check_pii(
+            text='print("Header\\nReturns:")', output_parse_pii=False, presidio_config=None, request_data={}
+        )
+
+    assert checked == 'print("Header\\nReturns:")'
 
 
 @pytest.mark.asyncio
@@ -4110,7 +4123,7 @@ async def test_a_name_both_readings_find_with_one_end_is_listed_once():
             text="Name: Mary\\nJohn Smith", presidio_config=None, request_data={}
         )
 
-    assert [(item.get("start"), item.get("end")) for item in found] == [(6, 22)]
+    assert [(item.get("start"), item.get("end")) for item in found] == [(6, 10), (12, 22)]
 
 
 _NARROW_AND_WIDE_ID_PATTERNS: Final = (re.compile(r"EMP-\d{6}"), re.compile(r"[A-Z]{2,6}-EMP-\d{6}"))
@@ -4221,9 +4234,9 @@ async def test_a_value_right_after_an_escape_leaves_the_escape_whole(output_pars
     ("pattern", "text", "spans"),
     [
         (_EMAIL_PATTERN, "mail\\nAna@example.com", [(6, 21)]),
-        (re.compile(r"Jane\\nSmith|\bSmith"), "Signed by Jane\\nSmith", [(10, 21)]),
+        (re.compile(r"Jane\\nSmith|\bSmith"), "Signed by Jane\\nSmith", [(10, 14), (16, 21)]),
     ],
-    ids=["first-reading-starts-on-the-escape-letter", "first-reading-covers-the-second"],
+    ids=["first-reading-starts-on-the-escape-letter", "first-reading-runs-across-the-escape"],
 )
 async def test_a_value_both_readings_find_is_listed_once(pattern: re.Pattern[str], text: str, spans: list[tuple[int, int]]):
     async with _guardrail_over_regex_presidio(PiiEntityType.PERSON, pattern, PiiAction.MASK) as guardrail:
@@ -4327,6 +4340,58 @@ async def test_the_second_reading_of_a_long_text_reads_only_around_its_escape():
             await guardrail._close_http_session()
 
     assert [(item.get("start"), item.get("end"), item.get("score")) for item in found] == [(10_008, 10_020, 0.75)]
+
+
+@pytest.mark.asyncio
+async def test_the_second_reading_reads_every_escape_of_a_text_in_one_stretch():
+    text: Final = f"Phone:\\n{_PHONE}" + " x" * 3_000 + f" Fax:\\n{_PHONE}"
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PHONE_NUMBER,
+            _WHOLE_WORD_PHONE_PATTERN,
+            score=lambda match: 0.75 if match.string.count(_PHONE) == 2 else 0.1,
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            found: Final = await guardrail.analyze_text(text=text, presidio_config=None, request_data={})
+        finally:
+            await guardrail._close_http_session()
+
+    assert [item.get("score") for item in found] == [0.75, 0.75]
+
+
+@pytest.mark.asyncio
+async def test_a_link_before_an_escaped_line_break_keeps_its_own_placeholder_beside_the_name_after_it():
+    link: Final = re.compile(r"https://\S+")
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PERSON,
+            re.compile(r"(?<=\n)John Smith|\bSmith"),
+            link,
+            other_types={link.pattern: PiiEntityType.URL},
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK, PiiEntityType.URL: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="See https://example.com/path\\nJohn Smith called",
+                output_parse_pii=True,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "See <URL_1>\\n<PERSON_2> called"
 
 
 @pytest.mark.asyncio
