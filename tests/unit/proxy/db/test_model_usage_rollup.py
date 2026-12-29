@@ -217,6 +217,19 @@ async def test_a_background_response_billing_row_adds_spend_but_no_request() -> 
 
 
 @pytest.mark.asyncio
+async def test_flush_writes_rows_whose_payload_named_a_provider_that_is_not_a_string() -> None:
+    batcher = _FakeBatcher()
+    prisma = _prisma(MagicMock(return_value=batcher))
+    built = [build_model_usage_transaction(_payload(custom_llm_provider=provider)) for provider in ("openai", 123)]
+
+    await flush_model_usage_transactions(
+        prisma_client=prisma, transactions=[transaction for transaction in built if transaction is not None]
+    )
+
+    assert batcher.litellm_dailymodelusage.upsert.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_flush_with_no_transactions_touches_nothing() -> None:
     prisma = _prisma(MagicMock())
     await flush_model_usage_transactions(prisma_client=prisma, transactions=[])

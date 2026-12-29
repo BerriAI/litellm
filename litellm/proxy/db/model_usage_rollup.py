@@ -127,7 +127,7 @@ def build_model_usage_transaction(payload: SpendLogsPayload) -> ModelUsageTransa
             date=date,
             model_group=payload["model_group"] or model,
             model=model,
-            custom_llm_provider=payload["custom_llm_provider"] or "unknown",
+            custom_llm_provider=str(payload["custom_llm_provider"] or "unknown"),
             task_type=model_usage_task_type(payload["request_tags"]),
         ),
         spend=payload["spend"],
