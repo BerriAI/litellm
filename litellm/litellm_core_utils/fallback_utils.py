@@ -110,10 +110,17 @@ class _FallbackPlan:
     logging_obj: object
 
 
-def routes_through_a_prompt_manager(model: str | None) -> bool:
-    return model is not None and model.split("/", 1)[0] in prompt_management_callback_names(
-        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+def routes_through_a_prompt_manager(model: str | None, custom_llm_provider: object = None) -> bool:
+    from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+        LITELLM_AGENT_PREFIX,
+        routes_behind_the_agent_prefix,
     )
+
+    if model is None or model.split("/", 1)[0] not in prompt_management_callback_names(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+    ):
+        return False
+    return not model.startswith(LITELLM_AGENT_PREFIX) or routes_behind_the_agent_prefix(model, custom_llm_provider)
 
 
 def _provider_of(model: str, custom_llm_provider: object) -> str | None:

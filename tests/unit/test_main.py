@@ -10338,8 +10338,20 @@ async def test_a_litellm_agent_model_name_sent_to_a_named_provider_keeps_its_pre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    "prompt_manager", [_SyncOnlyPromptManager, _PromptManager], ids=["sync-only manager", "async manager"]
+)
+@pytest.mark.parametrize(
+    "fallback_params",
+    [{}, {"fallbacks": [{"model": "openai/gpt-4.1-mini", "api_key": "unused-key"}]}],
+    ids=["no fallbacks", "unused fallbacks"],
+)
 async def test_a_prompt_template_for_a_named_provider_keeps_the_full_litellm_agent_model_name(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    prompt_manager: type[CustomPromptManagement],
+    fallback_params: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
@@ -10354,7 +10366,8 @@ async def test_a_prompt_template_for_a_named_provider_keeps_the_full_litellm_age
         api_base="https://gateway.test/v1",
         api_key="gateway-key",
         prompt_id="one-word",
-        callbacks=[_SyncOnlyPromptManager()],
+        callbacks=[prompt_manager()],
+        **fallback_params,
     )
 
     assert [json.loads(call.request.content) for call in gateway_route.calls] == [
