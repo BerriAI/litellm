@@ -2463,6 +2463,12 @@
       }
     }
   },
+  "agent_discovery": {
+    "components": {
+      "schemas": {}
+    },
+    "paths": {}
+  },
   "agents": {
     "components": {
       "schemas": {
