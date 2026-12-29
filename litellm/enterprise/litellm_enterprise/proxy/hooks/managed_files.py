@@ -1677,6 +1677,28 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 detail=f"User {user_api_key_dict.user_id} does not have access to the file {file_id}",
             )
 
+    async def _rows_holding_any_spelling(self, spellings: Sequence[str]) -> tuple[_ManagedFileRow, ...]:
+        if self.prisma_client is None:
+            return ()
+        table: Final = _managed_file_table(self.prisma_client)
+        return (
+            *await find_many_in(table, "unified_file_id", spellings),
+            *chain.from_iterable(
+                [
+                    await table.find_many(
+                        where={"flat_model_file_ids": {"hasSome": spellings[start : start + IN_LIST_CHUNK_SIZE]}}
+                    )
+                    for start in range(0, len(spellings), IN_LIST_CHUNK_SIZE)
+                ]
+            ),
+        )
+
+    async def managed_file_rows_for_provider_file_id(self, file_id: str) -> tuple[LiteLLM_ManagedFileTable, ...]:
+        """Every ownership row that holds any spelling of ``file_id``, as an upload's own row or a managed file's
+        provider copy."""
+        rows: Final = await self._rows_holding_any_spelling(sorted(frozenset(provider_file_id_spellings(file_id))))
+        return tuple(LiteLLM_ManagedFileTable.model_validate(row.model_dump()) for row in rows)
+
     async def provider_file_ids_denied_to(
         self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
     ) -> Sequence[str]:
@@ -1687,18 +1709,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         spellings_by_id: Final = MappingProxyType(
             {file_id: frozenset(provider_file_id_spellings(file_id)) for file_id in dict.fromkeys(file_ids)}
         )
-        spellings: Final = sorted(frozenset(chain.from_iterable(spellings_by_id.values())))
-        table: Final = _managed_file_table(self.prisma_client)
-        managed_files: Final = (
-            *await find_many_in(table, "unified_file_id", spellings),
-            *chain.from_iterable(
-                [
-                    await table.find_many(
-                        where={"flat_model_file_ids": {"hasSome": spellings[start : start + IN_LIST_CHUNK_SIZE]}}
-                    )
-                    for start in range(0, len(spellings), IN_LIST_CHUNK_SIZE)
-                ]
-            ),
+        managed_files: Final = await self._rows_holding_any_spelling(
+            sorted(frozenset(chain.from_iterable(spellings_by_id.values())))
         )
         denied_files: Final = tuple(
             managed_file

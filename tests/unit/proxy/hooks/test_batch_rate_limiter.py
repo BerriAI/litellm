@@ -2680,3 +2680,61 @@ async def test_a_model_routed_file_that_cannot_be_read_is_refused_for_the_read_n
 
     assert refused.value.status_code == 400
     assert "could not read batch input file" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_the_owners_counted_gemini_file_sent_under_another_spelling_keeps_its_count(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorded_id: Final = f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}"
+    summary: Final = _uploaded_gemini_summary()
+    refused_download: Final = await _install_gemini_managed_file(
+        openai_files, monkeypatch, recorded_id, summary, model_mappings={"_provider_upload_gemini": recorded_id}
+    )
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = sum(group.input_tokens for group in summary.row_groups)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
+            cache=DualCache(),
+            data={"input_file_id": _GEMINI_PROVIDER_FILE, "custom_llm_provider": "gemini"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
+    assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_model_list_key_is_refused_a_raw_file_whose_rows_only_a_size_estimate_could_cover(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    _gemini_proxy_without_a_file_table(monkeypatch)
+    openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "name": _GEMINI_PROVIDER_FILE,
+                "uri": f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}",
+                "sizeBytes": "352",
+                "createTime": "2026-12-25T00:00:00Z",
+                "state": "ACTIVE",
+            },
+        )
+    )
+    openai_files.get(_GEMINI_DOWNLOAD_URL).mock(return_value=httpx.Response(400))
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-model-list-raw"), models=["gemini-batch"]),
+            cache=DualCache(),
+            data={"input_file_id": _GEMINI_PROVIDER_FILE, "custom_llm_provider": "gemini"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 400
+    assert "could not read batch input file" in str(refused.value.detail)

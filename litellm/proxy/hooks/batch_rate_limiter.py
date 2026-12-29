@@ -91,7 +91,7 @@ from litellm.proxy.hooks.rate_limiter_utils import io_limit_entries, resolve_llm
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, CounterIncrement, RateLimitScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
-from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader, ProviderFileAccessChecker
+from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader, ManagedFileRowsBySpelling
 from litellm.types.utils import LlmProvidersSet
 
 if TYPE_CHECKING:
@@ -267,14 +267,16 @@ def _ensure_recorded_owner(
         raise _file_access_denied(file_id, user_api_key_dict)
 
 
-async def _deny_another_owners_file(file_id: str, user_api_key_dict: UserAPIKeyAuth | None) -> None:
+async def _recorded_rows(file_id: str, parent_otel_span: "Span | None") -> Sequence[LiteLLM_ManagedFileTable]:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
+    exact: Final = await _managed_file_row(_canonical_file_id(file_id), parent_otel_span)
+    if exact is not None:
+        return (exact,)
     managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files") if proxy_logging_obj else None
-    if user_api_key_dict is None or not isinstance(managed_files_obj, ProviderFileAccessChecker):
-        return
-    if await managed_files_obj.provider_file_ids_denied_to((file_id,), user_api_key_dict):
-        raise _file_access_denied(file_id, user_api_key_dict)
+    if not isinstance(managed_files_obj, ManagedFileRowsBySpelling):
+        return ()
+    return await managed_files_obj.managed_file_rows_for_provider_file_id(file_id)
 
 
 def _estimated_when_unread(readabilities: Sequence[UploadReadability]) -> bool:
@@ -1464,16 +1466,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         )
         fetch_provider: Final = fetch_kwargs.get("custom_llm_provider")
         readability: Final = uploaded_file_readability(fetch_provider if isinstance(fetch_provider, str) else None)
-        row: Final = (
-            None
+        rows: Final = (
+            ()
             if readability == "served"
-            else await _managed_file_row(
-                _canonical_file_id(file_id), user_api_key_dict.parent_otel_span if user_api_key_dict else None
-            )
+            else await _recorded_rows(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None)
         )
-        _ensure_recorded_owner(row, file_id, user_api_key_dict)
-        if row is None and readability != "served":
-            await _deny_another_owners_file(file_id, user_api_key_dict)
+        for recorded in rows:
+            _ensure_recorded_owner(recorded, file_id, user_api_key_dict)
+        row: Final = next((recorded for recorded in rows if recorded.batch_input_summary is not None), None) or next(
+            iter(rows), None
+        )
         if row is not None and row.batch_input_summary is not None:
             return row.batch_input_summary
         if readability != "never_served":
@@ -1482,6 +1484,12 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 return await run_batch_create_count(_summary_of_content, file_id, downloaded)
             if readability == "served":
                 raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
+        if (
+            estimate_row_model is None
+            and user_api_key_dict is not None
+            and self._key_requires_batch_model_access_check(user_api_key_dict)
+        ):
+            raise _unreadable_batch_input_file(file_id, 400, _REUPLOAD_ADVICE)
         return _size_estimate(
             file_id,
             _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),

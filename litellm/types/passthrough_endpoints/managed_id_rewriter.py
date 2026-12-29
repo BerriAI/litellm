@@ -100,12 +100,10 @@ class ManagedFileIdReader(Protocol):
 
 
 @runtime_checkable
-class ProviderFileAccessChecker(Protocol):
-    """Owner check on the enterprise managed-files hook for provider file ids in any spelling."""
+class ManagedFileRowsBySpelling(Protocol):
+    """Ownership rows on the enterprise managed-files hook for a provider file id in any spelling."""
 
-    async def provider_file_ids_denied_to(
-        self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
-    ) -> Sequence[str]: ...
+    async def managed_file_rows_for_provider_file_id(self, file_id: str) -> Sequence[LiteLLM_ManagedFileTable]: ...
 
 
 @runtime_checkable
