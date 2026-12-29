@@ -92,6 +92,9 @@ _NOT_NAMED: Final = TraceNaming()
 _pending_naming: Final[ContextVar[TraceNaming | None]] = ContextVar("litellm_otel_pending_naming", default=None)
 _request_started_ns: Final[ContextVar[int | None]] = ContextVar("litellm_otel_request_started_ns", default=None)
 _ignored_caller_traces: Final[WeakKeyDictionary[Span, int]] = WeakKeyDictionary()
+_untraced_ignored_caller: Final[ContextVar[int | None]] = ContextVar(
+    "litellm_otel_untraced_ignored_caller", default=None
+)
 
 _TRACE_HEADER_PREFIX: Final = "langfuse_"
 _TRACE_KEY: Final = "trace_id"
@@ -299,17 +302,26 @@ def _server_span_context(kind: SpanKind, context: Context | None) -> Context | N
 
 
 def _remember_ignored_caller(kind: SpanKind, context: Context | None, span: Span) -> None:
-    if kind is not SpanKind.SERVER or not span.get_span_context().is_valid:
+    if kind is not SpanKind.SERVER or not ignores_context_propagation():
         return
     caller: Final = get_current_span(context).get_span_context()
-    if caller.is_valid and ignores_context_propagation():
+    if not caller.is_valid:
+        return
+    if span.get_span_context().is_valid:
         _ignored_caller_traces[span] = caller.trace_id
+    else:
+        _untraced_ignored_caller.set(caller.trace_id)
 
 
 def ignored_caller_trace_id(span: object) -> int | None:
-    """The trace id of the caller's context that ``span``, a server span started while the proxy ignores context
-    propagation, did not continue."""
-    return _ignored_caller_traces.get(span) if isinstance(span, Span) else None
+    """The trace id of the caller's context that the request's server span, started while the proxy ignores context
+    propagation, did not continue: the one remembered for ``span``, else for the server span whose trace ``span`` is
+    in, else, when ``span`` is no span tracing recorded, the one this request's untraced server span ignored."""
+    if not isinstance(span, Span) or not span.get_span_context().is_valid:
+        return _untraced_ignored_caller.get()
+    server: Final = get_current_span()
+    in_server_trace: Final = server.get_span_context().trace_id == span.get_span_context().trace_id
+    return _ignored_caller_traces.get(span, _ignored_caller_traces.get(server) if in_server_trace else None)
 
 
 def forget_named_trace() -> None:
@@ -580,7 +592,12 @@ async def _read_named_trace(
         decoded: Final = await anyio.to_thread.run_sync(_decoded, coding, sent, limit)
         if isinstance(decoded, str):
             return _unread(headers, route, decoded), replay
-        return await _body_named(kind, scope, headers, decoded), replay
+        body, whole = decoded
+        if whole:
+            from litellm.proxy.middleware.request_body_decompression_middleware import keep_decoded_ahead
+
+            keep_decoded_ahead(scope, sent, body)
+        return await _body_named(kind, scope, headers, body), replay
     finally:
         hold.budget.release(limit)
 
@@ -591,8 +608,9 @@ def _decoded_limit(sent: bytes, cap: int) -> int:
     return min(cap, len(sent) * MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
 
 
-def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
-    """A body sent with a ``Content-Encoding``, which the proxy only decodes further in, else why it was not read.
+def _decoded(coding: str, sent: bytes, limit: int) -> tuple[bytes, bool] | SkipReason:
+    """A body sent with a ``Content-Encoding``, which the proxy only decodes further in, and whether that decoding
+    can reuse it since it decoded whole with nothing after its end, else why it was not read.
 
     This runs ahead of the proxy's own decoding and the memory it budgets for it, so a body is decoded to at most
     ``limit``, which the caller holds in the lookahead budget. One that is larger, damaged or in a coding the proxy
@@ -607,7 +625,7 @@ def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
     name: Final = CODING_ALIASES.get(coding, coding)
     starts_encoded: Final = CODING_SIGNATURES.get(name)
     if starts_encoded is not None and not starts_encoded(sent):
-        return sent
+        return sent, False
     codec: Final = AVAILABLE_CODECS.get(name)
     if codec is None:
         return "unknown_encoding"
@@ -618,7 +636,7 @@ def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
         return "undecodable"
     if not decompressor.eof or len(decoded) > limit:
         return "decoded_too_large"
-    return decoded
+    return decoded, not decompressor.unused_data
 
 
 def _declared_length(headers: Mapping[str, str]) -> int:

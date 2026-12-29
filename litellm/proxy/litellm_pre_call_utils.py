@@ -335,8 +335,6 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
 def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
     """The caller's trace id the request's server span did not continue because the proxy ignores context
     propagation, so LiteLLM's trace id still follows the caller."""
-    if span is None:
-        return None
     try:
         from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
     except ImportError:
