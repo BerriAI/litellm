@@ -1668,6 +1668,8 @@ class LLMCachingHandler:
         if litellm.cache is None or litellm.cache.supported_call_types is None:
             return False
         call_type: Final = str(original_function.__name__)
+        if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value) and litellm.cache.is_semantic_cache():
+            return False
         covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
         return any(name in litellm.cache.supported_call_types for name in covering_call_types)
 

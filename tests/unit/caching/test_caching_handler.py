@@ -67,7 +67,10 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
 from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
 from litellm.utils import token_counter
-from types import MappingProxyType
+from dataclasses import dataclass, field
+from types import MappingProxyType, SimpleNamespace
+from redis.commands.search.query import Query
+from litellm.caching.valkey_semantic_cache import ValkeySemanticCache
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -4813,3 +4816,103 @@ def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original
         )
 
     assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)
+
+
+@dataclass
+class _NearestNeighbourStore:
+    """A vector store that finds its first document in the asked-for scope 95% similar to anything."""
+
+    docs: list[Mapping[str, object]] = field(default_factory=list)
+
+    def ft(self, _index_name: str) -> "_NearestNeighbourStore":
+        return self
+
+    def create_index(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def search(self, query: Query, query_params: Mapping[str, object]) -> object:
+        in_scope: Final = [doc for doc in self.docs if str(doc["litellm_cache_key"]) in query.query_string()]
+        return SimpleNamespace(
+            docs=[SimpleNamespace(response=doc["response"], vector_distance="0.05") for doc in in_scope[:1]]
+        )
+
+    def hset(self, _key: str, mapping: Mapping[str, object]) -> None:
+        self.docs.append(mapping)
+
+
+class _AsyncNearestNeighbourStore(_NearestNeighbourStore):
+    async def create_index(self, *args: object, **kwargs: object) -> None:
+        return super().create_index(*args, **kwargs)
+
+    async def search(self, query: Query, query_params: Mapping[str, object]) -> object:
+        return super().search(query, query_params)
+
+    async def hset(self, key: str, mapping: Mapping[str, object]) -> None:
+        return super().hset(key, mapping)
+
+
+def _embeddings_by_length(request: httpx.Request) -> httpx.Response:
+    texts: Final = json.loads(request.content)["input"]
+    vectors: Final = [[float(len(text)), 1.0] for text in ([texts] if isinstance(texts, str) else texts)]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "e",
+            "data": [{"object": "embedding", "index": i, "embedding": vector} for i, vector in enumerate(vectors)],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    )
+
+
+@pytest.fixture
+def semantic_cache_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    backend: Final = ValkeySemanticCache(
+        similarity_threshold=0.8,
+        embedding_model="openai/cache-embedder",
+        sync_client=_NearestNeighbourStore(),
+        async_client=_AsyncNearestNeighbourStore(),
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.VALKEY_SEMANTIC, _backend=backend))
+    with respx.mock(assert_all_called=False) as router:
+        router.post("https://example.com/v1/embeddings", name="embeddings").mock(side_effect=_embeddings_by_length)
+        router.post("https://example.com/v1/chat/completions", name="chat").mock(
+            return_value=httpx.Response(200, json=ModelResponse(choices=[Choices(message=Message(content="hi"))]).model_dump())
+        )
+        yield router
+
+
+@pytest.mark.asyncio
+async def test_a_semantic_cache_adds_no_embedding_calls_to_an_embedding_request(
+    semantic_cache_provider: respx.MockRouter,
+) -> None:
+    texts: Final = ["refunds within 30 days", "shipping", "returns policy"]
+
+    for _ in range(2):
+        response = await litellm.aembedding(model="openai/e", input=texts)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert [item["embedding"] for item in response.data] == [[float(len(text)), 1.0] for text in texts]
+
+    sent: Final = [json.loads(call.request.content) for call in semantic_cache_provider["embeddings"].calls]
+    assert [(body["model"], body["input"]) for body in sent] == [("e", texts), ("e", texts)]
+
+
+@pytest.mark.usefixtures("semantic_cache_provider")
+def test_a_semantic_cache_never_answers_an_embedding_with_a_similar_texts_vector() -> None:
+    first, second = (
+        litellm.embedding(model="openai/e", input=text).data[0]["embedding"] for text in ("30 days", "about 60 days")
+    )
+
+    assert (first, second) == ([7.0, 1.0], [13.0, 1.0])
+
+
+@pytest.mark.asyncio
+async def test_a_semantic_cache_still_answers_a_similar_chat_prompt(semantic_cache_provider: respx.MockRouter) -> None:
+    for prompt in ("what is litellm?", "what's litellm?"):
+        await litellm.acompletion(model="openai/m", messages=[{"role": "user", "content": prompt}])
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert semantic_cache_provider["chat"].call_count == 1
