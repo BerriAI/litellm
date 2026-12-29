@@ -132,6 +132,10 @@ impl MessagesAuth for VertexAiMessagesConfig {
 }
 
 impl MessagesDialect for VertexAiMessagesConfig {
+    fn supports_diagnostics(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

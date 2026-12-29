@@ -356,6 +356,7 @@ pub(crate) fn route_failure(
                 detail,
                 Some(
                     litellm_llms::ErrorDetail::UnsupportedParameter { .. }
+                        | litellm_llms::ErrorDetail::UnservedMessagesField { .. }
                         | litellm_llms::ErrorDetail::NonNumericThinkingBudget { .. }
                         | litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion { .. }
                         | litellm_llms::ErrorDetail::NonObjectVertexOutputFormat { .. }
@@ -382,10 +383,10 @@ pub(crate) fn route_failure(
             ) {
                 value.setattr(MESSAGES_UNRESOLVED_REJECTION, true)?;
             }
-            if let Some(litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion {
-                model,
-                ..
-            }) = detail
+            if let Some(
+                litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion { model, .. }
+                | litellm_llms::ErrorDetail::UnservedMessagesField { model, .. },
+            ) = detail
             {
                 value.setattr(MESSAGES_UNSUPPORTED_PARAM_MODEL, model.as_str())?;
             }
