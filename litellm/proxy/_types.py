@@ -2457,6 +2457,17 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    disable_spend_logs: bool = Field(
+        False,
+        strict=True,
+        description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
+    )
+    disable_error_logs: bool = Field(
+        False,
+        strict=True,
+        description="Do not persist request details for failed requests. Spend accounting remains enabled.",
+    )
+
     parse_request_body_like_route: bool = Field(
         True, strict=True, description="Parse request bodies consistently during authorization and routing."
     )
