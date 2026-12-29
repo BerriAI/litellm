@@ -870,6 +870,9 @@ class _DataLakeOverRest:
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
         self.create_reply_lost_once: Final[list[str]] = []
+        self.unreadable: Final[list[str]] = []
+        self.slow: Final[dict[str, Callable[[], Coroutine[object, object, None]]]] = {}
+        self.reply_never_comes: Final[list[str]] = []
         self.pending: Final[dict[str, bytes]] = {}
         self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
         self.hangs: Final = asyncio.Event()
@@ -879,6 +882,8 @@ class _DataLakeOverRest:
         file_path: Final = _file_a_url_names(url)
         request: Final = httpx.Request("PUT", url)
         self.created.append(file_path)
+        if file_path.rsplit("/", 1)[-1] in self.slow:
+            await self.slow[file_path.rsplit("/", 1)[-1]]()
         if file_path.rsplit("/", 1)[-1] in self.busy_once:
             self.busy_once.remove(file_path.rsplit("/", 1)[-1])
             return httpx.Response(503, request=request)
@@ -888,6 +893,8 @@ class _DataLakeOverRest:
             return httpx.Response(412, request=request)
         self.etags[file_path] = f'"created-{len(self.created)}"'
         self.files[file_path] = b""
+        if "create" in self.reply_never_comes:
+            await asyncio.Event().wait()
         if file_path.rsplit("/", 1)[-1] in self.create_reply_lost_once:
             self.create_reply_lost_once.remove(file_path.rsplit("/", 1)[-1])
             raise httpx.ReadTimeout("the reply to the create was lost", request=request)
@@ -900,6 +907,8 @@ class _DataLakeOverRest:
                 return httpx.Response(412, request=httpx.Request("PATCH", url))
             self.files[file_path] = self.pending.pop(file_path)
             self.etags[file_path] = f'"flushed-{len(self.created)}-{len(self.files[file_path])}"'
+            if "flush" in self.reply_never_comes:
+                await asyncio.Event().wait()
         elif file_path.rsplit("/", 1)[-1] in self.append_fails_once:
             self.append_fails_once.remove(file_path.rsplit("/", 1)[-1])
             return httpx.Response(503, request=httpx.Request("PATCH", url))
@@ -915,11 +924,10 @@ class _DataLakeOverRest:
             await self.hangs.wait()
         stored: Final = self.files.get(_file_a_url_names(url))
         request: Final = httpx.Request("GET", url)
-        return (
-            httpx.Response(404, request=request)
-            if stored is None
-            else httpx.Response(200, content=stored, request=request)
-        )
+        if stored is None or _file_a_url_names(url).rsplit("/", 1)[-1] in self.unreadable:
+            return httpx.Response(404 if stored is None else 403, request=request)
+        etag: Final = {"ETag": self.etags[_file_a_url_names(url)]} if _file_a_url_names(url) in self.etags else {}
+        return httpx.Response(200, content=stored, headers=etag, request=request)
 
 
 class _DataLakeOverSdk:
@@ -934,6 +942,9 @@ class _DataLakeOverSdk:
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
         self.create_reply_lost_once: Final[list[str]] = []
+        self.unreadable: Final[list[str]] = []
+        self.slow: Final[dict[str, Callable[[], Coroutine[object, object, None]]]] = {}
+        self.reply_never_comes: Final[list[str]] = []
         self.pending: Final[dict[str, bytes]] = {}
         self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
 
@@ -957,6 +968,8 @@ class _SdkFile:
         self, *, etag: str | None = None, match_condition: MatchConditions | None = None
     ) -> dict[str, str]:
         self.store.created.append(self.file_path)
+        if self.file_path.rsplit("/", 1)[-1] in self.store.slow:
+            await self.store.slow[self.file_path.rsplit("/", 1)[-1]]()
         if self.file_path.rsplit("/", 1)[-1] in self.store.busy_once:
             self.store.busy_once.remove(self.file_path.rsplit("/", 1)[-1])
             raise RuntimeError("503 ServerBusy")
@@ -966,6 +979,8 @@ class _SdkFile:
             raise ResourceModifiedError(self.file_path)
         self.files[self.file_path] = b""
         self.store.etags[self.file_path] = f'"created-{len(self.store.created)}"'
+        if "create" in self.store.reply_never_comes:
+            await asyncio.Event().wait()
         if self.file_path.rsplit("/", 1)[-1] in self.store.create_reply_lost_once:
             self.store.create_reply_lost_once.remove(self.file_path.rsplit("/", 1)[-1])
             raise TimeoutError("the reply to the create was lost")
@@ -986,6 +1001,8 @@ class _SdkFile:
             raise ResourceModifiedError(self.file_path)
         self.files[self.file_path] = self.store.pending.pop(self.file_path)
         self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}-{len(self.files[self.file_path])}"'
+        if "flush" in self.store.reply_never_comes:
+            await asyncio.Event().wait()
 
     async def download_file(self) -> "_SdkFile":
         if self.file_path not in self.files:
@@ -994,6 +1011,11 @@ class _SdkFile:
 
     async def readall(self) -> bytes:
         return self.files[self.file_path]
+
+    async def get_file_properties(self) -> SimpleNamespace:
+        if self.file_path.rsplit("/", 1)[-1] in self.store.unreadable:
+            raise PermissionError(self.file_path)
+        return SimpleNamespace(etag=self.store.etags[self.file_path], size=len(self.files[self.file_path]))
 
 
 @pytest.fixture(params=["entra", "account-key"])
@@ -1183,7 +1205,7 @@ async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_f
 
 
 @pytest.mark.asyncio
-async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_the_newest_queued_logs(
+async def test_failed_entra_sign_in_stops_the_flush_after_a_few_uploads_and_keeps_the_newest_queued_logs(
     mock_env_vars, monkeypatch
 ):
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
@@ -1196,8 +1218,52 @@ async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_the_ne
 
     await logger.flush_queue()
 
-    assert sign_in.call_count == 1
+    assert sign_in.call_count == 3
     assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[2:])
+
+
+class _LoggerWithItsOwnCredential(AzureBlobStorageLogger):
+    def __init__(self, stored: list[str], **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.stored: Final = stored
+
+    async def async_upload_payload_to_azure_blob_storage(
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
+    ) -> None:
+        self.stored.append(payload["id"])
+
+
+@pytest.mark.asyncio
+async def test_subclass_that_uploads_with_its_own_credential_is_never_signed_in_to_entra(mock_env_vars, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
+        monkeypatch.delenv(setting)
+    sign_in: Final = MagicMock(side_effect=RuntimeError("this deployment has no Entra ID identity"))
+    stored: Final[list[str]] = []
+    logger: Final = _LoggerWithItsOwnCredential(stored, build_credential_chain_token_provider=lambda: sign_in)
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert stored == ["chatcmpl-1", "chatcmpl-2", "chatcmpl-3"]
+    assert sign_in.call_count == 0
+
+
+class _LoggerWithItsOwnBatchLoop(AzureBlobStorageLogger):
+    async def async_send_batch(self) -> None:
+        for item in tuple(self.log_queue):
+            await self.async_upload_payload_to_azure_blob_storage(payload=item.payload, file_name=item.file_name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_account_key_upload_that_fails_does_not_raise_into_a_subclass_with_its_own_batch_loop(data_lake):
+    """As before, the account key upload logs its failure, so the loop goes on to the logs behind the failed one"""
+    logger: Final = _LoggerWithItsOwnBatchLoop()
+    data_lake.busy_once.append("chatcmpl-2.json")
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
 
 
 @pytest.mark.asyncio
@@ -1428,18 +1494,116 @@ async def test_retry_leaves_a_file_that_already_held_a_log_before_the_failed_try
 
 
 @pytest.mark.asyncio
-async def test_retry_after_a_create_whose_reply_was_lost_does_not_write_over_the_file_storage_holds(data_lake):
-    """Storage made the file but the worker never saw the reply, so it cannot tell that empty file from another
-    worker's upload in progress. The retry leaves the file alone and the log is dropped, as it was before the retry"""
+@pytest.mark.parametrize("file_held_a_log_before", [False, True])
+async def test_log_whose_create_reply_was_lost_is_written_into_the_empty_file_that_create_left(
+    data_lake, file_held_a_log_before: bool
+):
+    """Storage made the file empty but the worker never saw the reply. The retry is refused because a file is
+    there, finds it empty, and the retry after that replaces exactly that empty file"""
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    older, newer = _two_logs_of_one_file()
+    if file_held_a_log_before:
+        logger.log_queue.append(older)
+        await logger.flush_queue()
+    data_lake.create_reply_lost_once.append("call-1.json")
+    logger.log_queue.append(newer)
+
+    await logger.flush_queue()
+    now[0] += 5
+    await logger.flush_queue()
+    after_the_refused_retry: Final = (list(data_lake.files.values()), [item.payload for item in logger.log_queue])
+    now[0] += 5
+    await logger.flush_queue()
+
+    assert after_the_refused_retry == ([b""], [newer.payload])
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_retry_refused_over_a_file_it_cannot_read_leaves_the_file_alone_and_is_dropped(data_lake):
     logger: Final = _logger_holding_a_token()
     data_lake.create_reply_lost_once.append("chatcmpl-1.json")
+    data_lake.unreadable.append("chatcmpl-1.json")
     logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
 
     await logger.flush_queue()
     await logger.flush_queue()
 
-    assert list(data_lake.files.values()) == [b""]
     assert len(data_lake.created) == 2
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_log_whose_upload_fails_slowly_waits_as_long_as_that_try_took_before_its_retry(data_lake):
+    now: Final = [1_000.0]
+
+    async def answer_after_ninety_seconds() -> None:
+        now[0] += 90
+
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.slow["slow.json"] = answer_after_ninety_seconds
+    data_lake.busy_once.append("slow.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("slow"))
+
+    await logger.flush_queue()
+    now[0] += 89
+    await logger.flush_queue()
+    tries_before_ninety_seconds: Final = len(data_lake.created)
+    now[0] += 1
+    await logger.flush_queue()
+
+    assert tries_before_ninety_seconds == 1
+    assert len(data_lake.created) == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_that_storage_does_not_answer_is_cut_off_and_the_newer_logs_are_still_uploaded(
+    data_lake, monkeypatch
+):
+    monkeypatch.setattr(azure_storage_module, "_RETRY_TIME_LIMIT_SECONDS", 0.05)
+    logger: Final = _logger_holding_a_token()
+    never_answered: Final = asyncio.Event()
+    data_lake.busy_once.append("hangs.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("hangs"))
+    await logger.flush_queue()
+    data_lake.slow["hangs.json"] = never_answered.wait
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
+    assert [item.payload["id"] for item in logger.log_queue] == ["hangs"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["create", "flush"])
+async def test_retry_cut_off_after_storage_applied_a_step_ends_with_the_log_stored_once(
+    data_lake, monkeypatch, step: str
+):
+    """Storage made the file, or flushed the log into it, but the retry was cut off before the reply came"""
+    monkeypatch.setattr(azure_storage_module, "_RETRY_TIME_LIMIT_SECONDS", 0.05)
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.append("chatcmpl-1.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+    await logger.flush_queue()
+
+    data_lake.reply_never_comes.append(step)
+    now[0] += 10
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+    data_lake.reply_never_comes.clear()
+    for _ in range(3):
+        now[0] *= 2
+        await logger.flush_queue()
+
+    assert [json.loads(content)["id"] for content in data_lake.files.values()] == ["chatcmpl-1"]
+    assert data_lake.pending == {}
     assert logger.log_queue == []
 
 

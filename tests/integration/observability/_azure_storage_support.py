@@ -93,7 +93,8 @@ class RecordingDataLakeSink:
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
     held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
     token instead of SharedKey. Each step named in `throttled` (`file`, `append` or `flush`) is answered 429 once,
-    which neither the SDK nor the REST path retries by itself."""
+    which neither the SDK nor the REST path retries by itself, and `file-reply-lost` makes one file and then drops
+    the connection instead of answering. A file that was made and not flushed yet reads as empty."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
@@ -168,11 +169,14 @@ class RecordingDataLakeSink:
         if request.method == "HEAD":
             if path in self.directories:
                 return Reply(headers={**stamp, "x-ms-meta-hdi_isfolder": "true"}, body=b"", content_type=empty)
-            if path in self.files:
-                return Reply(headers=stamp, body=b"", content_type=empty)
+            if path in self.pending or path in self.files:
+                size: Final = b"" if path in self.pending else self.files[path]
+                return Reply(headers={**stamp, "etag": self.etags.get(path, '"0x1"')}, body=size, content_type=empty)
             return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
         if request.method == "GET":
             self.downloads.append(path)
+            if path in self.pending:
+                return Reply(headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
             if path not in self.files:
                 return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
             return _download_reply(request, self.files[path], stamp)
@@ -196,6 +200,9 @@ class RecordingDataLakeSink:
                 )
             self.pending[path] = bytearray()
             self.etags[path] = f'"0x{self.attempt_count:X}"'
+            if "file-reply-lost" in self.throttled:
+                self.throttled.remove("file-reply-lost")
+                return Reply(drop_connection=True)
             return Reply(status=201, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
         assert request.method == "PATCH", request.method
         if query.get("action") == "append":

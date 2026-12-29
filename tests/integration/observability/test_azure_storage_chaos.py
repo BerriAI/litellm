@@ -309,7 +309,7 @@ def retry_rig(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathF
             )
 
 
-@pytest.mark.parametrize("step", ("file", "append", "flush"))
+@pytest.mark.parametrize("step", ("file", "append", "flush", "file-reply-lost"))
 def test_log_whose_upload_fails_once_is_uploaded_once_by_a_later_flush_with_the_rest_of_its_batch(
     retry_rig: RetryRig, step: str
 ) -> None:
@@ -331,13 +331,12 @@ def test_log_whose_upload_fails_once_is_uploaded_once_by_a_later_flush_with_the_
     payloads: Final = eventually(
         lambda: tuple(rig.sink.payloads().values()),
         lambda stored: _present_count(stored, burst) == len(burst),
-        seconds=30,
+        seconds=60,
         return_last_on_timeout=True,
     )
     assert rig.sink.still_throttled() == (), f"no upload reached the {step} step, so none was failed"
     assert _present_count(payloads, burst) == len(burst), (
-        f"lost {len(burst) - _present_count(payloads, burst)} of {len(burst)} logs after one {step} request "
-        f"was answered 429"
+        f"lost {len(burst) - _present_count(payloads, burst)} of {len(burst)} logs after one {step} request failed"
     )
     assert rig.sink.duplicated() == (), rig.sink.duplicated()
     assert len(rig.sink.stored()) - files_before == len(burst), "a retried log must not land under a second name"
