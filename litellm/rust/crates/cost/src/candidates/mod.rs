@@ -610,9 +610,14 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     }
 
     fn priced_elsewhere(&self, name: &str) -> bool {
-        let lower = name.to_lowercase();
-        self.table.is_renamed_model(name) || OTHER_PATHS.iter().any(|path| lower.contains(path))
+        self.table.is_renamed_model(name) || names_another_path(name)
     }
+}
+
+/// Whether the name alone leaves a call to `model` to Python's pricing
+pub fn names_another_path(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    OTHER_PATHS.iter().any(|path| lower.contains(path))
 }
 
 /// `cost_per_token` keeps one `{provider}/` of a repeated chain such as `openai/openai/gpt-5.5`

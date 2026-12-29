@@ -57,6 +57,8 @@ pub struct DecisionsRequest {
     #[redact(with = "[REDACTED]")]
     pub provider_specific_header: Option<ProviderSpecificHeaders>,
     pub timeout: Option<Duration>,
+    /// How long opening the connection may take, for a call with a `timeout`. The HTTP client's own limit when `None`
+    pub connect_timeout: Option<Duration>,
     /// The caller's own `drop_params`, which a LiteLLM proxy hop passes on
     pub caller_drop_params: bool,
     /// `drop_params` from the caller or from the proxy's settings
@@ -112,6 +114,7 @@ mod tests {
             extra_headers: vec![("x-upstream-auth".to_owned(), "header-credential".to_owned())],
             provider_specific_header: None,
             timeout: None,
+            connect_timeout: None,
             caller_drop_params: false,
             drop_params: false,
             deployment: DeploymentCapabilities::default(),

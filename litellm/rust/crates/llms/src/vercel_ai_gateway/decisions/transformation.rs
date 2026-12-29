@@ -10,6 +10,7 @@ use litellm_llms_types::formats::decisions::{
     DecisionsIRRequest, DecisionsIRResponse, DecisionsIRUsage, OpenAIDecisionInputTokensDetails,
     OpenAIDecisionResponse,
 };
+use litellm_python_compat::pydantic::ValidatedU64;
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest, usage_reported_cost,
@@ -127,8 +128,10 @@ struct GatewayCharge {
     market_cost: Option<f64>,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct UpstreamUsage {
+    #[serde_as(deserialize_as = "ValidatedU64")]
     input_tokens: u64,
     input_tokens_details: OpenAIDecisionInputTokensDetails,
 }
@@ -238,10 +241,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::same_input(100, 40)]
-    #[case::different_input(99, 0)]
+    #[case::same_input(json!(100), 40)]
+    #[case::a_whole_float(json!(100.0), 40)]
+    #[case::text(json!("100"), 40)]
+    #[case::different_input(json!(99), 0)]
     fn the_serving_providers_cache_counts_apply_when_its_input_matches(
-        #[case] upstream_input: u64,
+        #[case] upstream_input: Value,
         #[case] cached: u64,
     ) {
         let usage = usage_after(json!({

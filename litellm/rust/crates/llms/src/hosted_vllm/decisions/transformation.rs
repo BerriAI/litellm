@@ -1,8 +1,4 @@
-use indexmap::IndexMap;
-use serde_json::Map;
-
 use litellm_env::Lookup;
-use litellm_llms_types::formats::decisions::{ChoiceQuestion, DecisionsJson, SystemOneQuestion};
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, resolve_api_key_without_placeholder,
@@ -31,17 +27,6 @@ impl BaseDecisionsConfig for HostedVllmDecisionsConfig {
 
     fn inlines_remote_images(&self) -> bool {
         true
-    }
-
-    fn health_check_questions(&self) -> IndexMap<String, SystemOneQuestion> {
-        IndexMap::from([(
-            "reachable".to_owned(),
-            SystemOneQuestion::Choice(ChoiceQuestion {
-                instructions: Some(DecisionsJson::from("Is the service reachable?")),
-                criteria: IndexMap::from([("yes".to_owned(), None), ("no".to_owned(), None)]),
-                extra: Map::new(),
-            }),
-        )])
     }
 
     fn resolve_api_key(&self, api_key: Option<&str>, secrets: &dyn Lookup) -> Option<String> {

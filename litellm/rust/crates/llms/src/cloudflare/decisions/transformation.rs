@@ -6,8 +6,9 @@ use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, UnsupportedDecisionsRequest,
 };
 use crate::cloudflare::common_utils::{
-    CLOUDFLARE_MISSING_API_BASE_MESSAGE, unwrap_workers_ai_result, workers_ai_canonical_model,
-    workers_ai_default_api_base, workers_ai_request_model, workers_ai_run_url,
+    CLOUDFLARE_ACCOUNT_ID_ENV, CLOUDFLARE_MISSING_API_BASE_MESSAGE, unwrap_workers_ai_result,
+    workers_ai_canonical_model, workers_ai_default_api_base, workers_ai_request_model,
+    workers_ai_run_url,
 };
 
 const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/jpg", "image/webp"];
@@ -23,6 +24,15 @@ impl BaseDecisionsConfig for CloudflareDecisionsConfig {
 
     fn api_base_env(&self) -> &'static [&'static str] {
         &["CLOUDFLARE_API_BASE"]
+    }
+
+    fn secret_names(&self) -> Vec<&'static str> {
+        [
+            self.api_key_env(),
+            self.api_base_env(),
+            &[CLOUDFLARE_ACCOUNT_ID_ENV],
+        ]
+        .concat()
     }
 
     fn supports_images(&self) -> bool {

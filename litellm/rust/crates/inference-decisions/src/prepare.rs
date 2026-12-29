@@ -57,6 +57,7 @@ pub(crate) struct PreparedCall {
     pub vertex: Option<VertexTarget>,
     pub headers: Vec<(String, String)>,
     pub timeout: Option<Duration>,
+    pub connect_timeout: Option<Duration>,
     pub drop_params: bool,
     pub pricing: Option<litellm_inference::pricing::PricingIdentity>,
 }
@@ -106,6 +107,7 @@ pub(crate) fn prepare(
         extra_headers,
         provider_specific_header,
         timeout,
+        connect_timeout,
         caller_drop_params,
         drop_params,
         deployment,
@@ -177,7 +179,7 @@ pub(crate) fn prepare(
             message: config.missing_api_base_message(provider_name),
         })
     })?;
-    if api_key.is_none() && config.mints_credential(&api_base, secrets) {
+    if api_key.is_none() && config.needs_host_credential(&api_base, secrets) {
         return Err(Error::Declined(Decline::new(
             "decisions credential minted by python",
         )));
@@ -209,6 +211,7 @@ pub(crate) fn prepare(
         vertex,
         headers,
         timeout,
+        connect_timeout,
         drop_params,
         pricing,
     })
@@ -506,8 +509,8 @@ fn without_malformed_images(
     drop_params: bool,
 ) -> Result<DecisionsIRRequest, RequestFault> {
     let malformed = input_images(&request.input)
-        .iter()
-        .filter(|image| !validate::is_well_formed_image(image))
+        .into_iter()
+        .filter(|image| !validate::is_well_formed_image(*image))
         .count();
     if malformed == 0 {
         return Ok(request);
@@ -628,6 +631,22 @@ pub(crate) fn supported_input(
     }
 }
 
+fn without_refused_safety_identifier(
+    request: DecisionsIRRequest,
+    config: &dyn BaseDecisionsConfig,
+) -> DecisionsIRRequest {
+    let takes = |identifier: &String| {
+        config.supports_safety_identifier()
+            && config
+                .safety_identifier_max_length()
+                .is_none_or(|most| identifier.chars().count() <= most)
+    };
+    DecisionsIRRequest {
+        safety_identifier: request.safety_identifier.filter(takes),
+        ..request
+    }
+}
+
 fn provider_ir(
     request: DecisionsIRRequest,
     config: &dyn BaseDecisionsConfig,
@@ -637,6 +656,11 @@ fn provider_ir(
     provider: &str,
     model: &str,
 ) -> Result<DecisionsIRRequest, DecisionsRefusal> {
+    let request = if drop_params {
+        without_refused_safety_identifier(request, config)
+    } else {
+        request
+    };
     let names = unsupported_params(&request, config, support, headers);
     if names.is_empty() {
         return Ok(request);
@@ -650,9 +674,6 @@ fn provider_ir(
     }
     let supported = DecisionsIRRequest {
         input: supported_input(&request.input, config, headers, support.pdf),
-        safety_identifier: request
-            .safety_identifier
-            .filter(|_| config.supports_safety_identifier()),
         prompt_cache_key: request
             .prompt_cache_key
             .filter(|_| config.supports_prompt_cache()),
@@ -691,6 +712,8 @@ fn provider_ir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use litellm_llms::base_llm::decisions::transformation::remote_image_urls;
 
     use litellm_llms::ErrorDetail;
     use rstest::rstest;
@@ -921,11 +944,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::dropped(true, Ok(vec![DecisionsMedia::Url("https://example.com/a.png".to_owned())]))]
+    #[case::dropped(true, Ok(vec!["https://example.com/a.png".to_owned()]))]
     #[case::refused(false, Err(RequestFault::MalformedImages { count: 1 }))]
     fn a_malformed_image_is_dropped_only_under_drop_params(
         #[case] drop_params: bool,
-        #[case] expected: Result<Vec<DecisionsMedia>, RequestFault>,
+        #[case] expected: Result<Vec<String>, RequestFault>,
     ) {
         let result = prepared(DecisionsRequest {
             drop_params,
@@ -937,7 +960,7 @@ mod tests {
 
         assert_eq!(
             result
-                .map(|call| input_images(&call.request.input))
+                .map(|call| remote_image_urls(&call.request.input))
                 .map_err(|error| match refusal(error) {
                     DecisionsRefusal::Invalid(fault) => fault,
                     other => panic!("expected an invalid request, got {other:?}"),

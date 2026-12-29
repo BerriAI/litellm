@@ -6,11 +6,12 @@ use litellm_env::Lookup;
 
 use crate::url_utils::join_api_base;
 
+pub const CLOUDFLARE_ACCOUNT_ID_ENV: &str = "CLOUDFLARE_ACCOUNT_ID";
 pub const CLOUDFLARE_MISSING_API_BASE_MESSAGE: &str =
     "Missing CLOUDFLARE_ACCOUNT_ID - set CLOUDFLARE_ACCOUNT_ID or pass api_base explicitly";
 
 pub fn workers_ai_default_api_base(secrets: &dyn Lookup) -> Option<String> {
-    let account_id = secrets.get("CLOUDFLARE_ACCOUNT_ID")?;
+    let account_id = secrets.get(CLOUDFLARE_ACCOUNT_ID_ENV)?;
     let account_id = account_id.trim();
     (!account_id.is_empty())
         .then(|| format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run"))

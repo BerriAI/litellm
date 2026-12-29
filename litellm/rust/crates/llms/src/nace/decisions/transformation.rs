@@ -9,8 +9,8 @@ use litellm_llms_types::formats::decisions::{
 };
 
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, UnsupportedDecisionsRequest, bearer_environment, ir_to_systemone_request,
-    remote_image_urls,
+    BaseDecisionsConfig, UnsupportedDecisionsRequest, bearer_environment, remote_image_urls,
+    systemone_body,
 };
 
 const CLIENT_HEADER: &str = "X-Nace-Client";
@@ -95,10 +95,7 @@ impl BaseDecisionsConfig for NaceDecisionsConfig {
             input: with_images_as_data_urls(&request.input),
             ..request.clone()
         };
-        Ok(
-            serde_json::to_value(ir_to_systemone_request(model, &request))
-                .expect("System One requests serialize"),
-        )
+        Ok(systemone_body(model, &request))
     }
 }
 

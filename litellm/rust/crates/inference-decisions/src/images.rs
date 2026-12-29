@@ -12,17 +12,15 @@ use litellm_http::media::{DownloadPolicy, MediaFetcher};
 use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, ImageFetchFault},
     transformation::{
-        image_media_type, input_images, remote_image_urls, with_inlined_images,
+        InputImage, image_media_type, input_images, remote_image_urls, with_inlined_images,
         with_request_images_where,
     },
 };
-use litellm_llms_types::formats::decisions::DecisionsMedia;
 use url::{Position, Url};
 
 use crate::{
     Error,
     prepare::{PreparedCall, leaves_no_input},
-    provider::DecisionsProvider,
     refuse,
     validate::{BASE64_MARKER, is_padded_base64},
 };
@@ -46,7 +44,7 @@ fn checked_types(mut call: PreparedCall) -> Result<PreparedCall, Error> {
         return Ok(call);
     };
     let unsupported: IndexSet<String> = input_images(&call.request.input)
-        .iter()
+        .into_iter()
         .filter_map(image_media_type)
         .filter(|media_type| !allowed.contains(&media_type.as_str()))
         .collect();
@@ -74,13 +72,13 @@ fn checked_encoding(mut call: PreparedCall) -> Result<PreparedCall, Error> {
     if !call.config.sends_images_as_assets() {
         return Ok(call);
     }
-    let fits = |image: &DecisionsMedia| match image {
-        DecisionsMedia::Base64(media) => is_padded_base64(&media.base64, true),
-        DecisionsMedia::Url(_) => true,
+    let fits = |image: InputImage<'_>| match image {
+        InputImage::Base64(media) => is_padded_base64(&media.base64, true),
+        InputImage::Url(_) => true,
     };
     let unfit = input_images(&call.request.input)
-        .iter()
-        .filter(|image| !fits(image))
+        .into_iter()
+        .filter(|image| !fits(*image))
         .count();
     if unfit == 0 {
         return Ok(call);
@@ -114,7 +112,7 @@ fn checked_sizes(call: PreparedCall) -> Result<PreparedCall, Error> {
 
 fn refused_sizes(call: &PreparedCall) -> Option<Error> {
     let sizes: Vec<usize> = input_images(&call.request.input)
-        .iter()
+        .into_iter()
         .map(decoded_bytes)
         .chain(
             call.request
@@ -147,32 +145,28 @@ fn refused_sizes(call: &PreparedCall) -> Option<Error> {
     None
 }
 
-/// What is left of Gemini's image budget for the images it fetches, once the inline ones are
-/// counted. Every other provider fetches each image up to the download limit
+/// What the inline images leave of the budget the fetched ones share, for a provider that has one
 fn remaining_image_bytes(call: &PreparedCall) -> Result<Option<u64>, Error> {
     let Some(total) = call.config.max_total_image_bytes() else {
         return Ok(None);
     };
-    if !matches!(
-        call.provider,
-        DecisionsProvider::Gemini | DecisionsProvider::VertexAi
-    ) {
+    if !call.config.fetches_within_total_image_bytes() {
         return Ok(None);
     }
     if let Some(refused) = refused_sizes(call) {
         return Err(refused);
     }
     let inline: usize = input_images(&call.request.input)
-        .iter()
+        .into_iter()
         .map(decoded_bytes)
         .sum();
     Ok(Some(total.saturating_sub(inline) as u64))
 }
 
-fn decoded_bytes(image: &DecisionsMedia) -> usize {
+fn decoded_bytes(image: InputImage<'_>) -> usize {
     let data = match image {
-        DecisionsMedia::Base64(media) => media.base64.as_str(),
-        DecisionsMedia::Url(url) => match url.to_ascii_lowercase().find(BASE64_MARKER) {
+        InputImage::Base64(media) => media.base64.as_str(),
+        InputImage::Url(url) => match url.to_ascii_lowercase().find(BASE64_MARKER) {
             Some(at) => &url[at + BASE64_MARKER.len()..],
             None => return 0,
         },
@@ -218,7 +212,7 @@ async fn budgeted_data_urls(
     let mut data_urls = HashMap::new();
     for url in urls {
         let data = data_url(fetcher, &url, remaining.min(MAX_DOWNLOAD_BYTES)).await?;
-        let fetched = decoded_bytes(&DecisionsMedia::Url(data.clone())) as u64;
+        let fetched = decoded_bytes(InputImage::Url(&data)) as u64;
         remaining = remaining.saturating_sub(fetched);
         data_urls.insert(url, data);
     }
@@ -315,7 +309,7 @@ mod tests {
     use super::*;
 
     use litellm_llms::ErrorDetail;
-    use litellm_llms_types::formats::decisions::DecisionsBase64Media;
+    use litellm_llms_types::formats::decisions::{DecisionsBase64Media, DecisionsMedia};
     use rstest::rstest;
     use serde_json::json;
 
@@ -525,6 +519,6 @@ mod tests {
         #[case] image: DecisionsMedia,
         #[case] bytes: usize,
     ) {
-        assert_eq!(decoded_bytes(&image), bytes);
+        assert_eq!(decoded_bytes((&image).into()), bytes);
     }
 }

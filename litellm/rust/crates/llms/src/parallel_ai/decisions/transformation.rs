@@ -11,7 +11,7 @@ use litellm_llms_types::formats::decisions::{DecisionsIRRequest, DecisionsIRResp
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest,
-    api_key_header_environment, ir_to_systemone_request, parse_systemone_response, unversioned_url,
+    api_key_header_environment, parse_systemone_response, systemone_body, unversioned_url,
 };
 
 const PARALLEL_API_BASE: &str = "https://api.parallel.ai";
@@ -113,9 +113,7 @@ impl BaseDecisionsConfig for ParallelAiDecisionsConfig {
             });
         }
         let mut body = Map::from_iter([("mode".to_owned(), Value::from("fast"))]);
-        if let Value::Object(fields) = serde_json::to_value(ir_to_systemone_request(model, request))
-            .expect("System One requests serialize")
-        {
+        if let Value::Object(fields) = systemone_body(model, request) {
             body.extend(fields.into_iter().filter(|(name, _)| name != "model"));
         }
         Ok(Value::Object(body))

@@ -3,14 +3,13 @@
 
 use serde_json::Value;
 
-use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{DecisionsIRRequest, DecisionsIRResponse};
 
 use crate::azure_ai::common_utils::{
     AZURE_API_BASE_ENV, AZURE_API_KEY_ENV, AZURE_OPENAI_API_KEY_ENV,
 };
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest,
+    BaseDecisionsConfig, DecisionsResponseError, HostCredential, UnsupportedDecisionsRequest,
     api_key_header_environment,
 };
 use crate::openai::decisions::transformation::OPENAI_DECISIONS_CONFIG;
@@ -38,6 +37,10 @@ impl BaseDecisionsConfig for AzureDecisionsConfig {
 
     fn supports_safety_identifier(&self) -> bool {
         OPENAI_DECISIONS_CONFIG.supports_safety_identifier()
+    }
+
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        OPENAI_DECISIONS_CONFIG.safety_identifier_max_length()
     }
 
     fn supports_prompt_cache(&self) -> bool {
@@ -68,8 +71,8 @@ impl BaseDecisionsConfig for AzureDecisionsConfig {
         OPENAI_DECISIONS_CONFIG.supports_pdf_input(deployment_flag, in_catalog)
     }
 
-    fn mints_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
-        true
+    fn host_credential(&self) -> Option<HostCredential> {
+        Some(HostCredential::AuthHeaders)
     }
 
     fn validate_environment(

@@ -4,4 +4,4 @@
 - Refusals before the send are `DecisionsRefusal`s in `llms/src/base_llm/decisions/error.rs`. A provider not ported yet is a `Decline`, so the gateway can forward the request to Python
 - The model catalog's answers (decisions mode, box, audio, video and PDF support) come in on the request, so this crate reads no catalog. `serves` takes the decisions mode because Python refuses a Vertex model that is no decisions model
 - `vertex.rs` signs a Vertex AI call in through the gateway's `VertexLoginService` once the request is checked, so a refused call mints no token
-- A call with no key that Python signs with a credential it mints (Azure Entra ID, Databricks OAuth, an AgentCore runtime's SigV4) is a `Decline` too
+- A call with no key may need a credential only Python makes, which its config's `host_credential` names: OpenAI's workload identity key, Databricks OAuth, Azure Entra ID headers, an AgentCore runtime's SigV4. Such a call is a `Decline`, except that OpenAI's is refused for its missing key

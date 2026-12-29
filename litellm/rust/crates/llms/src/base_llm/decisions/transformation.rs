@@ -99,6 +99,11 @@ pub trait BaseDecisionsConfig: Send + Sync {
         false
     }
 
+    /// The most characters the provider takes in a `safety_identifier`
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        None
+    }
+
     fn supports_prompt_cache(&self) -> bool {
         false
     }
@@ -135,6 +140,12 @@ pub trait BaseDecisionsConfig: Send + Sync {
         false
     }
 
+    /// Whether the images a call fetches share what its inline ones leave of
+    /// `max_total_image_bytes`. Otherwise each may take the download limit
+    fn fetches_within_total_image_bytes(&self) -> bool {
+        false
+    }
+
     /// Whether images go out as named assets, whose base64 has to be plain base64 text
     fn sends_images_as_assets(&self) -> bool {
         false
@@ -150,18 +161,6 @@ pub trait BaseDecisionsConfig: Send + Sync {
 
     fn confidence_optional(&self) -> bool {
         false
-    }
-
-    /// The questions a health check asks, as System One questions keyed by name
-    fn health_check_questions(&self) -> IndexMap<String, SystemOneQuestion> {
-        IndexMap::from([(
-            "reachable".to_owned(),
-            SystemOneQuestion::Noul(NoulQuestion {
-                instructions: Some(DecisionsJson::from("Is the service reachable?")),
-                criteria: None,
-                extra: Map::new(),
-            }),
-        )])
     }
 
     fn get_default_api_base(&self, _secrets: &dyn Lookup) -> Option<String> {
@@ -220,10 +219,20 @@ pub trait BaseDecisionsConfig: Send + Sync {
         bearer_environment(headers, api_key)
     }
 
-    /// A call with no key that only Python can authenticate, by a credential it mints or a
-    /// signature it makes, which the route declines so the host hands it to Python
-    fn mints_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
-        false
+    /// The credential Python makes for a call to this provider that has no key, and the route does
+    /// not
+    fn host_credential(&self) -> Option<HostCredential> {
+        None
+    }
+
+    /// Whether a call with no key needs that credential, which a route without a host then declines
+    fn needs_host_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
+        self.host_credential() == Some(HostCredential::AuthHeaders)
+    }
+
+    /// Every environment name the provider's connection reads
+    fn secret_names(&self) -> Vec<&'static str> {
+        [self.api_key_env(), self.api_base_env()].concat()
     }
 
     fn get_complete_url(&self, api_base: &str, _model: &str) -> String {
@@ -278,10 +287,7 @@ pub trait BaseDecisionsConfig: Send + Sync {
         model: &str,
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
-        Ok(
-            serde_json::to_value(ir_to_systemone_request(self.request_model(model), request))
-                .expect("System One requests serialize"),
-        )
+        Ok(systemone_body(self.request_model(model), request))
     }
 
     fn unwrap_response(&self, payload: Value) -> Value {
@@ -308,6 +314,15 @@ pub trait BaseDecisionsConfig: Send + Sync {
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
         read_decisions_response(self, body, request)
     }
+}
+
+/// A credential the route leaves to Python: a key or auth headers it mints, or a signature over the
+/// request
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostCredential {
+    ApiKey,
+    AuthHeaders,
+    Signature,
 }
 
 /// Where a call was sent, as Python's `transform_decisions_response` reads it from its arguments
@@ -432,15 +447,31 @@ pub fn systemone_request_to_ir(request: SystemOneRequest) -> DecisionsIRRequest 
     }
 }
 
-pub fn input_images(input: &DecisionsIRInput) -> Vec<DecisionsMedia> {
+/// One image of a request, where the caller put it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputImage<'a> {
+    Url(&'a str),
+    Base64(&'a DecisionsBase64Media),
+}
+
+impl<'a> From<&'a DecisionsMedia> for InputImage<'a> {
+    fn from(media: &'a DecisionsMedia) -> Self {
+        match media {
+            DecisionsMedia::Url(url) => Self::Url(url),
+            DecisionsMedia::Base64(media) => Self::Base64(media),
+        }
+    }
+}
+
+pub fn input_images(input: &DecisionsIRInput) -> Vec<InputImage<'_>> {
     match input {
-        DecisionsIRInput::State { images, .. } => images.clone(),
+        DecisionsIRInput::State { images, .. } => images.iter().map(InputImage::from).collect(),
         DecisionsIRInput::Messages(messages) => messages
             .iter()
             .flat_map(message_parts)
             .filter_map(|part| match part {
                 OpenAIDecisionContentPart::InputImage(image) => {
-                    Some(DecisionsMedia::Url(image.image_url.clone()))
+                    Some(InputImage::Url(&image.image_url))
                 }
                 _ => None,
             })
@@ -461,16 +492,20 @@ pub fn image_param(input: &DecisionsIRInput) -> Option<&'static str> {
 
 pub fn with_images_where(
     input: &DecisionsIRInput,
-    keep: impl Fn(&DecisionsMedia) -> bool,
+    keep: impl Fn(InputImage<'_>) -> bool,
 ) -> DecisionsIRInput {
     match input {
         DecisionsIRInput::State { state, images } => DecisionsIRInput::State {
             state: state.clone(),
-            images: images.iter().filter(|image| keep(image)).cloned().collect(),
+            images: images
+                .iter()
+                .filter(|image| keep((*image).into()))
+                .cloned()
+                .collect(),
         },
         DecisionsIRInput::Messages(messages) => messages_with_parts_where(messages, |part| {
             !matches!(part, OpenAIDecisionContentPart::InputImage(image)
-                if !keep(&DecisionsMedia::Url(image.image_url.clone())))
+                if !keep(InputImage::Url(&image.image_url)))
         }),
     }
 }
@@ -486,12 +521,12 @@ pub fn kept_image_positions(request: &DecisionsIRRequest) -> Vec<usize> {
 /// The request with only the images `keep` accepts, noting the positions of the others
 pub fn with_request_images_where(
     request: &DecisionsIRRequest,
-    keep: impl Fn(&DecisionsMedia) -> bool,
+    keep: impl Fn(InputImage<'_>) -> bool,
 ) -> DecisionsIRRequest {
     let dropped = input_images(&request.input)
-        .iter()
+        .into_iter()
         .zip(kept_image_positions(request))
-        .filter(|(image, _)| !keep(image))
+        .filter(|(image, _)| !keep(*image))
         .map(|(_, position)| position)
         .chain(request.dropped_image_positions.iter().copied())
         .collect();
@@ -536,10 +571,11 @@ pub fn remote_image_urls(input: &DecisionsIRInput) -> Vec<String> {
     input_images(input)
         .into_iter()
         .filter_map(|image| match image {
-            DecisionsMedia::Url(url) if is_remote(&url) => Some(url),
+            InputImage::Url(url) if is_remote(url) => Some(url),
             _ => None,
         })
-        .filter(|url| seen.insert(url.clone()))
+        .filter(|url| seen.insert(*url))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -593,14 +629,20 @@ pub fn without_prompt_cache_breakpoints(input: &DecisionsIRInput) -> DecisionsIR
 
 /// The media type of an embedded image, lowercased and without parameters. A URL that is not a
 /// data URL has none
-pub fn image_media_type(image: &DecisionsMedia) -> Option<String> {
+pub fn image_media_type(image: InputImage<'_>) -> Option<String> {
     match image {
-        DecisionsMedia::Base64(media) => Some(media_type(&media.content_type)),
-        DecisionsMedia::Url(url) => url
+        InputImage::Base64(media) => Some(media_type(&media.content_type)),
+        InputImage::Url(url) => url
             .get(..DATA_URL_PREFIX.len())
             .filter(|prefix| prefix.eq_ignore_ascii_case(DATA_URL_PREFIX))
             .map(|_| media_type(&url[DATA_URL_PREFIX.len()..])),
     }
+}
+
+/// The request as the JSON of the System One wire
+pub fn systemone_body(model: &str, request: &DecisionsIRRequest) -> Value {
+    serde_json::to_value(ir_to_systemone_request(model, request))
+        .expect("System One requests serialize")
 }
 
 pub fn ir_to_systemone_request(model: &str, request: &DecisionsIRRequest) -> SystemOneRequest {
@@ -615,7 +657,7 @@ pub fn ir_to_systemone_request(model: &str, request: &DecisionsIRRequest) -> Sys
             .into_iter()
             .zip(request.questions.iter().map(systemone_question))
             .collect(),
-        images: images.iter().map(systemone_image).collect(),
+        images: images.into_iter().map(systemone_image).collect(),
         assets: request.assets.clone(),
         extra: Map::new(),
     }
@@ -861,19 +903,19 @@ fn media_type(content_type: &str) -> String {
         .to_lowercase()
 }
 
-fn systemone_image(image: &DecisionsMedia) -> DecisionsMedia {
-    match (image, image_media_type(image)) {
-        (DecisionsMedia::Base64(media), Some(content_type)) => {
-            DecisionsMedia::Base64(DecisionsBase64Media {
-                content_type,
-                base64: media.base64.clone(),
-            })
-        }
-        (DecisionsMedia::Url(url), Some(media_type)) => {
-            let data = url.split_once(',').map_or("", |(_, data)| data);
-            DecisionsMedia::Url(format!("{DATA_URL_PREFIX}{media_type};base64,{data}"))
-        }
-        _ => image.clone(),
+fn systemone_image(image: InputImage<'_>) -> DecisionsMedia {
+    match image {
+        InputImage::Base64(media) => DecisionsMedia::Base64(DecisionsBase64Media {
+            content_type: media_type(&media.content_type),
+            base64: media.base64.clone(),
+        }),
+        InputImage::Url(url) => DecisionsMedia::Url(match image_media_type(image) {
+            Some(media_type) => {
+                let data = url.split_once(',').map_or("", |(_, data)| data);
+                format!("{DATA_URL_PREFIX}{media_type};base64,{data}")
+            }
+            None => url.to_owned(),
+        }),
     }
 }
 
@@ -1596,8 +1638,8 @@ mod tests {
         assert_eq!(
             input_images(&with_inlined_images(&input, &fetched)),
             [
-                DecisionsMedia::Url("data:image/png;base64,AAAA".to_owned()),
-                DecisionsMedia::Url("https://b.example/y.png".to_owned()),
+                InputImage::Url("data:image/png;base64,AAAA"),
+                InputImage::Url("https://b.example/y.png"),
             ]
         );
     }

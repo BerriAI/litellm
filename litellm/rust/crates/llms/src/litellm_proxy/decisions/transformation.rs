@@ -7,44 +7,58 @@ use serde_json::{Map, Value, json};
 use litellm_llms_types::formats::decisions::{
     DecisionsIRInput, DecisionsIRRequest, DecisionsIRResponse, OpenAIDecisionContent,
     OpenAIDecisionContentPart, OpenAIDecisionInputImage, OpenAIDecisionInputMessage,
-    OpenAIDecisionRequest, OpenAIDecisionResponse, SystemOneRequest,
+    OpenAIDecisionRequest, OpenAIDecisionResponse,
 };
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
-    ir_to_systemone_request, kept_image_positions, read_decisions_response,
+    kept_image_positions, parse_systemone_response, read_decisions_response, systemone_body,
 };
 use crate::bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG;
 use crate::openai::decisions::transformation::{
-    ir_to_openai_request, openai_request_json, openai_response_to_ir,
+    OPENAI_DECISIONS_CONFIG, ir_to_openai_request, openai_request_json, openai_response_to_ir,
 };
 
 const COST_HEADER: &str = "x-litellm-response-cost";
 const EVIDENCE_FIELDS: &[&str] = &["citations", "decision_id", "mode"];
 const MISSING_API_BASE: &str =
     "api_base is required for the LiteLLM proxy, set api_base or LITELLM_PROXY_API_BASE";
-const API_KEY_ENV: &[&str] = &["LITELLM_PROXY_API_KEY"];
-const API_BASE_ENV: &[&str] = &["LITELLM_PROXY_API_BASE"];
 
-pub struct LiteLlmProxyDecisionsConfig;
+/// The wire of the route a hop calls on the other proxy
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HopFormat {
+    OpenAi,
+    SystemOne,
+}
 
-pub const LITELLM_PROXY_DECISIONS_CONFIG: LiteLlmProxyDecisionsConfig = LiteLlmProxyDecisionsConfig;
+pub struct LiteLlmProxyDecisionsConfig {
+    format: HopFormat,
+}
 
-pub struct LiteLlmProxySystemOneConfig;
+pub const LITELLM_PROXY_DECISIONS_CONFIG: LiteLlmProxyDecisionsConfig =
+    LiteLlmProxyDecisionsConfig {
+        format: HopFormat::OpenAi,
+    };
 
-pub const LITELLM_PROXY_SYSTEMONE_CONFIG: LiteLlmProxySystemOneConfig = LiteLlmProxySystemOneConfig;
+pub const LITELLM_PROXY_SYSTEMONE_CONFIG: LiteLlmProxyDecisionsConfig =
+    LiteLlmProxyDecisionsConfig {
+        format: HopFormat::SystemOne,
+    };
 
 impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
     fn path(&self) -> &'static str {
-        "/v1/decisions"
+        match self.format {
+            HopFormat::OpenAi => "/v1/decisions",
+            HopFormat::SystemOne => "/v1/systemone",
+        }
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {
-        API_KEY_ENV
+        &["LITELLM_PROXY_API_KEY"]
     }
 
     fn api_base_env(&self) -> &'static [&'static str] {
-        API_BASE_ENV
+        &["LITELLM_PROXY_API_BASE"]
     }
 
     fn api_key_required(&self) -> bool {
@@ -55,12 +69,16 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         true
     }
 
+    fn safety_identifier_max_length(&self) -> Option<usize> {
+        OPENAI_DECISIONS_CONFIG.safety_identifier_max_length()
+    }
+
     fn supports_prompt_cache(&self) -> bool {
-        true
+        self.format == HopFormat::OpenAi
     }
 
     fn supports_developer_and_system_messages(&self) -> bool {
-        true
+        self.format == HopFormat::OpenAi
     }
 
     fn supports_images(&self) -> bool {
@@ -68,11 +86,14 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
     }
 
     fn supports_json_input(&self) -> bool {
-        true
+        self.format == HopFormat::OpenAi
     }
 
     fn openai_evidence_fields(&self) -> &'static [&'static str] {
-        EVIDENCE_FIELDS
+        match self.format {
+            HopFormat::OpenAi => EVIDENCE_FIELDS,
+            HopFormat::SystemOne => &[],
+        }
     }
 
     fn provider_request_fields(&self) -> &'static [&'static str] {
@@ -89,6 +110,10 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
 
     fn missing_api_base_message(&self, _custom_llm_provider: &str) -> String {
         MISSING_API_BASE.to_owned()
+    }
+
+    fn supports_assets(&self, _headers: &[(String, String)]) -> bool {
+        self.format == HopFormat::SystemOne
     }
 
     fn supports_box_questions(
@@ -121,20 +146,11 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         model: &str,
         request: &DecisionsIRRequest,
     ) -> Result<Value, UnsupportedDecisionsRequest> {
-        let without_media = DecisionsIRRequest {
-            input: with_dropped_image_parts(request),
-            audio: Vec::new(),
-            videos: Vec::new(),
-            documents: Vec::new(),
-            ..request.clone()
-        };
-        Ok(openai_request_json(OpenAIDecisionRequest {
-            audio: request.audio.clone(),
-            videos: request.videos.clone(),
-            documents: (!request.documents.is_empty()).then(|| json!(request.documents)),
-            extra: hop_fields(request),
-            ..ir_to_openai_request(self.request_model(model), &without_media)?
-        }))
+        let model = self.request_model(model);
+        match self.format {
+            HopFormat::OpenAi => openai_hop(model, request),
+            HopFormat::SystemOne => Ok(systemone_hop(model, request)),
+        }
     }
 
     fn parse_response(
@@ -142,12 +158,17 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         payload: Value,
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-        let mut response: OpenAIDecisionResponse = serde_json::from_value(payload)?;
-        let extra = std::mem::take(&mut response.extra);
-        Ok(DecisionsIRResponse {
-            extra,
-            ..openai_response_to_ir(response, request)?
-        })
+        match self.format {
+            HopFormat::OpenAi => {
+                let mut response: OpenAIDecisionResponse = serde_json::from_value(payload)?;
+                let extra = std::mem::take(&mut response.extra);
+                Ok(DecisionsIRResponse {
+                    extra,
+                    ..openai_response_to_ir(response, request)?
+                })
+            }
+            HopFormat::SystemOne => Ok(parse_systemone_response(payload, request)?),
+        }
     }
 
     fn transform_decisions_response(
@@ -157,111 +178,52 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         body: &[u8],
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-        read_with_reported_cost(self, headers, body, request)
+        Ok(DecisionsIRResponse {
+            reported_cost: response_cost(headers),
+            ..read_decisions_response(self, body, request)?
+        })
     }
 }
 
-impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
-    fn api_key_env(&self) -> &'static [&'static str] {
-        API_KEY_ENV
-    }
+fn openai_hop(
+    model: &str,
+    request: &DecisionsIRRequest,
+) -> Result<Value, UnsupportedDecisionsRequest> {
+    let without_media = DecisionsIRRequest {
+        input: with_dropped_image_parts(request),
+        audio: Vec::new(),
+        videos: Vec::new(),
+        documents: Vec::new(),
+        ..request.clone()
+    };
+    Ok(openai_request_json(OpenAIDecisionRequest {
+        audio: request.audio.clone(),
+        videos: request.videos.clone(),
+        documents: (!request.documents.is_empty()).then(|| json!(request.documents)),
+        extra: hop_fields(request),
+        ..ir_to_openai_request(model, &without_media)?
+    }))
+}
 
-    fn api_base_env(&self) -> &'static [&'static str] {
-        API_BASE_ENV
+fn systemone_hop(model: &str, request: &DecisionsIRRequest) -> Value {
+    let mut hop = systemone_body(model, request);
+    if let Some(fields) = hop.as_object_mut() {
+        fields.extend(
+            request
+                .safety_identifier
+                .clone()
+                .map(|identifier| ("safety_identifier".to_owned(), Value::String(identifier))),
+        );
+        fields.extend(hop_fields(request));
     }
-
-    fn api_key_required(&self) -> bool {
-        false
+    if let Some(images) = hop.get_mut("images").and_then(Value::as_array_mut) {
+        *images = std::mem::take(images)
+            .into_iter()
+            .zip(dropped_around_each_image(request))
+            .flat_map(|(image, dropped)| between_slots(image, dropped, Value::Null))
+            .collect();
     }
-
-    fn supports_safety_identifier(&self) -> bool {
-        true
-    }
-
-    fn supports_images(&self) -> bool {
-        true
-    }
-
-    fn provider_request_fields(&self) -> &'static [&'static str] {
-        BIVIA_DECISIONS_CONFIG.provider_request_fields()
-    }
-
-    fn confidence_optional(&self) -> bool {
-        true
-    }
-
-    fn provider_reported_cost(&self, response: &DecisionsIRResponse) -> Option<f64> {
-        response.reported_cost
-    }
-
-    fn missing_api_base_message(&self, _custom_llm_provider: &str) -> String {
-        MISSING_API_BASE.to_owned()
-    }
-
-    fn supports_assets(&self, _headers: &[(String, String)]) -> bool {
-        true
-    }
-
-    fn supports_box_questions(
-        &self,
-        deployment_flag: Option<bool>,
-        _in_catalog: bool,
-        _headers: &[(String, String)],
-    ) -> bool {
-        allowed_unless_turned_off(deployment_flag)
-    }
-
-    fn supports_audio_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
-        allowed_unless_turned_off(deployment_flag)
-    }
-
-    fn supports_video_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
-        allowed_unless_turned_off(deployment_flag)
-    }
-
-    fn supports_pdf_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
-        allowed_unless_turned_off(deployment_flag)
-    }
-
-    fn transform_decisions_request(
-        &self,
-        model: &str,
-        request: &DecisionsIRRequest,
-    ) -> Result<Value, UnsupportedDecisionsRequest> {
-        let body = ir_to_systemone_request(self.request_model(model), request);
-        let safety_identifier = request
-            .safety_identifier
-            .clone()
-            .map(|identifier| ("safety_identifier".to_owned(), Value::String(identifier)));
-        let mut hop = serde_json::to_value(SystemOneRequest {
-            extra: body
-                .extra
-                .into_iter()
-                .chain(safety_identifier)
-                .chain(hop_fields(request))
-                .collect(),
-            ..body
-        })
-        .expect("System One requests serialize");
-        if let Some(images) = hop.get_mut("images").and_then(Value::as_array_mut) {
-            *images = std::mem::take(images)
-                .into_iter()
-                .zip(dropped_around_each_image(request))
-                .flat_map(|(image, dropped)| between_slots(image, dropped, Value::Null))
-                .collect();
-        }
-        Ok(hop)
-    }
-
-    fn transform_decisions_response(
-        &self,
-        _sent: &SentRequest<'_>,
-        headers: &HeaderMap,
-        body: &[u8],
-        request: &DecisionsIRRequest,
-    ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-        read_with_reported_cost(self, headers, body, request)
-    }
+    hop
 }
 
 fn allowed_unless_turned_off(deployment_flag: Option<bool>) -> bool {
@@ -341,18 +303,6 @@ fn with_dropped_image_parts(request: &DecisionsIRRequest) -> DecisionsIRInput {
             })
             .collect(),
     )
-}
-
-fn read_with_reported_cost(
-    config: &dyn BaseDecisionsConfig,
-    headers: &HeaderMap,
-    body: &[u8],
-    request: &DecisionsIRRequest,
-) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-    Ok(DecisionsIRResponse {
-        reported_cost: response_cost(headers),
-        ..read_decisions_response(config, body, request)?
-    })
 }
 
 fn response_cost(headers: &HeaderMap) -> Option<f64> {

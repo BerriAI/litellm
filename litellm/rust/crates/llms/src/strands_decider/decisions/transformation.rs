@@ -16,8 +16,8 @@ use litellm_llms_types::formats::decisions::{DecisionsIRRequest, DecisionsIRResp
 use litellm_python_compat::urllib::quote;
 
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, DecisionsResponseError, SentRequest, read_decisions_response,
-    unversioned_url,
+    BaseDecisionsConfig, DecisionsResponseError, HostCredential, SentRequest,
+    read_decisions_response, unversioned_url,
 };
 
 const SESSION_HEADER: &str = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id";
@@ -48,7 +48,11 @@ impl BaseDecisionsConfig for StrandsDeciderDecisionsConfig {
         false
     }
 
-    fn mints_credential(&self, api_base: &str, _secrets: &dyn Lookup) -> bool {
+    fn host_credential(&self) -> Option<HostCredential> {
+        Some(HostCredential::Signature)
+    }
+
+    fn needs_host_credential(&self, api_base: &str, _secrets: &dyn Lookup) -> bool {
         AgentCoreRuntime::from_arn(api_base).is_some()
     }
 

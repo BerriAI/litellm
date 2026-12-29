@@ -3,7 +3,7 @@
 use litellm_llms::{
     azure::decisions::transformation::AZURE_DECISIONS_CONFIG,
     azure_ai::decisions::transformation::AZURE_AI_DECISIONS_CONFIG,
-    base_llm::decisions::transformation::BaseDecisionsConfig,
+    base_llm::decisions::transformation::{BaseDecisionsConfig, HostCredential},
     bespoke::decisions::transformation::BESPOKE_DECISIONS_CONFIG,
     bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG,
     cloudflare::decisions::transformation::CLOUDFLARE_DECISIONS_CONFIG,
@@ -26,7 +26,7 @@ use litellm_llms::{
     strands_decider::decisions::transformation::STRANDS_DECIDER_DECISIONS_CONFIG,
     typesafe::decisions::transformation::TYPESAFE_DECISIONS_CONFIG,
     vercel_ai_gateway::decisions::transformation::VERCEL_AI_GATEWAY_DECISIONS_CONFIG,
-    vertex_ai::decisions::transformation::{GOOGLE_CLOUD_PROJECT_ENV, VERTEX_AI_DECISIONS_CONFIG},
+    vertex_ai::decisions::transformation::VERTEX_AI_DECISIONS_CONFIG,
 };
 
 #[derive(
@@ -86,28 +86,9 @@ pub enum DecisionsProvider {
 }
 
 impl DecisionsProvider {
-    /// Every environment name the provider's connection reads
-    pub fn secret_names(self) -> Vec<&'static str> {
-        let config = self.config("");
-        let extra: &[&'static str] = match self {
-            Self::Bespoke => &["BESPOKE_API_BASE", "BESPOKE_API_KEY"],
-            Self::Cloudflare => &["CLOUDFLARE_ACCOUNT_ID"],
-            Self::Databricks => &["DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET"],
-            Self::Laya => &["LAYA_API_BASE", "LAYA_API_KEY"],
-            Self::VertexAi => &[GOOGLE_CLOUD_PROJECT_ENV],
-            _ => &[],
-        };
-        config
-            .api_key_env()
-            .iter()
-            .chain(config.api_base_env())
-            .chain(extra)
-            .chain(match self {
-                Self::VertexAi => litellm_auth_gcp::secret_names(),
-                _ => &[],
-            })
-            .copied()
-            .collect()
+    /// The credential Python makes for a call to this provider that has no key
+    pub fn host_credential(self) -> Option<HostCredential> {
+        self.config("").host_credential()
     }
 
     /// The config for an OpenAI-format call to `model`. A System One call uses its
@@ -154,30 +135,96 @@ impl DecisionsProvider {
 mod tests {
     use super::*;
 
+    use std::{collections::BTreeSet, sync::Mutex};
+
+    use litellm_cost::candidates::CostProvider;
+    use litellm_env::Lookup;
     use rstest::rstest;
+    use serde_json::json;
+    use strum::VariantArray;
+
+    use crate::{
+        prepare,
+        test_support::{request, systemone},
+        types::DecisionsRequest,
+    };
+
+    /// The names a call with no connection of its own looks up, where `answers` says which are set
+    fn read_names(provider: DecisionsProvider, answers: fn(&str) -> bool) -> BTreeSet<String> {
+        let read = Mutex::new(BTreeSet::new());
+        let secrets = |name: &str| {
+            read.lock().unwrap().insert(name.to_owned());
+            answers(name).then(|| "https://host.example".to_owned())
+        };
+        let secrets: &(dyn Lookup + Sync) = &secrets;
+        let model = match provider {
+            DecisionsProvider::Laya => "english",
+            DecisionsProvider::Bespoke => "nimble",
+            _ => "judge",
+        };
+        let call = DecisionsRequest {
+            api_base: None,
+            api_key: None,
+            ..request(
+                model,
+                systemone(json!({
+                    "model": model,
+                    "state": "s",
+                    "questions": {"q": {"type": "noul", "instructions": "?"}},
+                })),
+            )
+        };
+        let _ = prepare::prepare(call, provider, model.to_owned(), secrets);
+        read.into_inner().unwrap()
+    }
+
+    /// Python asks an Ollama server for its model's info, so a call to one is left unpriced
+    #[rstest]
+    fn every_provider_but_ollama_has_rows_the_cost_crate_reads() {
+        let unpriced: Vec<_> = DecisionsProvider::VARIANTS
+            .iter()
+            .copied()
+            .filter(|provider| <&str>::from(provider).parse::<CostProvider>().is_err())
+            .collect();
+
+        assert_eq!(unpriced, [DecisionsProvider::Ollama]);
+    }
 
     #[rstest]
-    #[case::openai(
-        DecisionsProvider::OpenAi,
-        &["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"]
-    )]
-    #[case::laya(DecisionsProvider::Laya, &["LAYA_API_BASE", "LAYA_API_KEY"])]
-    #[case::cloudflare(DecisionsProvider::Cloudflare, &["CLOUDFLARE_ACCOUNT_ID"])]
-    #[case::azure(
-        DecisionsProvider::Azure,
-        &["AZURE_OPENAI_API_KEY", "AZURE_API_KEY", "AZURE_API_BASE"]
-    )]
+    fn a_provider_names_every_secret_its_connection_reads() {
+        let unnamed: Vec<_> = DecisionsProvider::VARIANTS
+            .iter()
+            .flat_map(|provider| {
+                let names = provider.config("").secret_names();
+                let answers: [fn(&str) -> bool; 3] = [
+                    |_| false,
+                    |_| true,
+                    |name| name.ends_with("_BASE") || name.contains("CLIENT"),
+                ];
+                answers
+                    .into_iter()
+                    .flat_map(|answers| read_names(*provider, answers))
+                    .filter(move |name| !names.contains(&name.as_str()))
+                    .map(move |name| (*provider, name))
+            })
+            .collect();
+
+        assert_eq!(unnamed, []);
+    }
+
+    #[rstest]
+    #[case::cloudflare(DecisionsProvider::Cloudflare, |_: &str| false, &["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_BASE", "CLOUDFLARE_API_KEY"])]
+    #[case::laya(DecisionsProvider::Laya, |_: &str| true, &["LAYA_API_BASE", "LAYA_API_KEY"])]
     #[case::databricks(
         DecisionsProvider::Databricks,
-        &["DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_API_BASE", "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET"]
+        |name: &str| name.ends_with("_BASE") || name.contains("CLIENT"),
+        &["DATABRICKS_API_BASE", "DATABRICKS_API_KEY", "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET", "DATABRICKS_TOKEN"]
     )]
-    #[case::nace(DecisionsProvider::Nace, &["NACE_API_KEY", "NACE_API_BASE", "NACE_BASE_URL"])]
-    fn a_provider_fetches_every_secret_its_connection_reads(
+    fn a_call_reads_the_names_only_its_provider_has(
         #[case] provider: DecisionsProvider,
+        #[case] answers: fn(&str) -> bool,
         #[case] read: &[&str],
     ) {
-        let names = provider.secret_names();
-
-        assert!(read.iter().all(|name| names.contains(name)), "{names:?}");
+        assert!(read_names(provider, answers).iter().eq(read));
     }
 }
