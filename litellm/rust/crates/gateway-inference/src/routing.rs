@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Error, Gateway,
+    call_controls::RequestTimeouts,
     error::{Ended, NoDeployments},
     headers::Routing,
     hooks::{CallHooks, HeldStream},
@@ -251,7 +252,13 @@ pub(crate) fn route_failure(
             retry_after(route.upstream_headers()),
         )),
         None if route.timeout().is_some() => {
-            Some(AttemptError::new(FailureKind::Timeout, Some(408)))
+            // A call that ran out of the time its caller gave it does not cool its deployment down
+            // (`is_caller_timeout_408`).
+            Some(AttemptError {
+                outside_deployment: record::try_read(|entries| entries.timed_by_caller)
+                    .unwrap_or(false),
+                ..AttemptError::new(FailureKind::Timeout, Some(408))
+            })
         }
         None if route.is_missing_credential() => {
             Some(AttemptError::new(FailureKind::Authentication, Some(401)))
@@ -338,7 +345,12 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
     model: &str,
     route: &A,
 ) -> Result<RouterResponse<Attempted<A::Output>>, Ended> {
-    let request = caller_request(identity, gateway.host.allowed_models(identity), model);
+    let controls = record::read(|entries| entries.controls).unwrap_or_default();
+    let request = RouterRequest {
+        num_retries: controls.num_retries,
+        disable_fallbacks: controls.disable_fallbacks,
+        ..caller_request(identity, gateway.host.allowed_models(identity), model)
+    };
     if !is_known_model(gateway, &request) {
         return Err(Error::UnknownModel {
             route: path,
@@ -559,30 +571,59 @@ pub(crate) fn is_stream_requested(body: &Map<String, Value>) -> bool {
     body.get("stream").and_then(Value::as_bool) == Some(true)
 }
 
-/// `resolve_llm_passthrough_timeout` over the settings the gateway reads: a streamed call's
-/// `stream_timeout` on the deployment, then the deployment's `timeout` and `request_timeout`, then
-/// `router`'s, then `configured`, the process `request_timeout`. As the Python router does, a
+/// `resolve_llm_passthrough_timeout` over what the gateway reads: a streamed call's
+/// `stream_timeout`, `requested` by the request and then the deployment's, then the request's
+/// other timeout, then the deployment's `timeout` and `request_timeout`, then `router`'s, then `configured`, the process `request_timeout`. As the Python router does, a
 /// `configured` timeout stands in for the router's own, and a stream reads it right after the
 /// deployment's `stream_timeout`.
 pub(crate) fn timeout(
     deployment: &Deployment,
+    requested: RequestTimeouts,
     router: Option<Duration>,
     streamed: bool,
     configured: Option<Duration>,
 ) -> Option<Duration> {
-    let seconds =
-        |written: &Option<Spelled<f64>>| Duration::try_from_secs_f64(written.as_ref()?.lax()?).ok();
     let params = &deployment.params;
     let request_timeout = || {
         let seconds = params.extra.get("request_timeout")?.as_f64()?;
         Duration::try_from_secs_f64(seconds).ok()
     };
-    streamed
-        .then(|| seconds(&params.stream_timeout).or(router.and(configured)))
-        .flatten()
+    named_timeout(deployment, requested, router, streamed, configured)
+        .or_else(|| stream_timeout(deployment, router, streamed, configured))
         .or_else(|| seconds(&params.timeout))
         .or_else(request_timeout)
         .or(configured.or(router))
+}
+
+/// The timeout of `requested` that [`timeout`] gives the call, and `None` when the call runs under
+/// one the operator set. A stream's own timeout comes before the one the request names for any call.
+pub(crate) fn named_timeout(
+    deployment: &Deployment,
+    requested: RequestTimeouts,
+    router: Option<Duration>,
+    streamed: bool,
+    configured: Option<Duration>,
+) -> Option<Duration> {
+    requested.stream.filter(|_| streamed).or_else(|| {
+        requested
+            .whole
+            .filter(|_| stream_timeout(deployment, router, streamed, configured).is_none())
+    })
+}
+
+fn stream_timeout(
+    deployment: &Deployment,
+    router: Option<Duration>,
+    streamed: bool,
+    configured: Option<Duration>,
+) -> Option<Duration> {
+    streamed
+        .then(|| seconds(&deployment.params.stream_timeout).or(router.and(configured)))
+        .flatten()
+}
+
+fn seconds(written: &Option<Spelled<f64>>) -> Option<Duration> {
+    Duration::try_from_secs_f64(written.as_ref()?.lax()?).ok()
 }
 
 /// `deployment` with the timeout its attempt ran under, `configured` being the process
@@ -598,6 +639,7 @@ pub(crate) fn served_deployment<H: Host>(
         api_base: deployment.params.api_base.clone(),
         timeout: timeout(
             deployment,
+            record::try_read(|entries| entries.controls.timeouts).unwrap_or_default(),
             gateway.router.settings().timeout,
             streamed,
             configured,
@@ -698,11 +740,47 @@ mod tests {
         assert_eq!(
             timeout(
                 &attempt(params, router_timeout).deployment,
+                RequestTimeouts::default(),
                 router_timeout.map(Duration::from_secs),
                 streamed,
                 None
             ),
             expected.map(Duration::from_secs)
+        );
+    }
+
+    #[rstest]
+    #[case::before_the_deployments(json!({"model": "a/b", "timeout": 30}), Some(9), None, false, 9)]
+    #[case::before_the_configured_and_the_routers(json!({"model": "a/b"}), Some(9), None, false, 9)]
+    #[case::a_stream_timeout_for_a_stream(
+        json!({"model": "a/b", "stream_timeout": 5}), Some(9), Some(4), true, 4
+    )]
+    #[case::a_stream_timeout_is_not_read_for_a_unary_call(
+        json!({"model": "a/b", "timeout": 30}), None, Some(4), false, 30
+    )]
+    #[case::the_deployments_stream_timeout_before_the_requests_whole_one(
+        json!({"model": "a/b", "stream_timeout": 5}), Some(9), None, true, 5
+    )]
+    fn a_requests_own_timeout_is_read_where_python_reads_it(
+        #[case] params: Value,
+        #[case] whole: Option<u64>,
+        #[case] stream: Option<u64>,
+        #[case] streamed: bool,
+        #[case] expected: u64,
+    ) {
+        let requested = RequestTimeouts {
+            whole: whole.map(Duration::from_secs),
+            stream: stream.map(Duration::from_secs),
+        };
+        assert_eq!(
+            timeout(
+                &attempt(params, None).deployment,
+                requested,
+                None,
+                streamed,
+                Some(Duration::from_secs(2))
+            ),
+            Some(Duration::from_secs(expected))
         );
     }
 
@@ -732,6 +810,7 @@ mod tests {
         assert_eq!(
             timeout(
                 &attempt(params, router_timeout).deployment,
+                RequestTimeouts::default(),
                 router_timeout.map(Duration::from_secs),
                 streamed,
                 Some(Duration::from_secs(2))
