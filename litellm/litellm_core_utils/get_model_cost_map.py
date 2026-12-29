@@ -12,8 +12,8 @@ Invariant: the Rust core holds the logic every host shares, and each host owns i
 
 A rule the Rust gateway would also need does not belong in this file.
 
-``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off. The ``lite`` and ``litellm-proxy`` CLI
-entry points also serve the bundled map without fetching.
+``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off, though offline mode still reads a
+``file://`` URL. The ``lite`` and ``litellm-proxy`` CLI entry points also serve the bundled map without fetching.
 """
 
 import atexit
@@ -64,6 +64,8 @@ _BUNDLED_DOCUMENT_ADAPTER: Final = TypeAdapter(dict[str, object])
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 RESERVED_TOP_LEVEL_KEYS: Final = frozenset({"sample_spec", FALLBACK_GENERALIZATIONS_KEY})
 RETRYABLE_FETCH_STATUS_CODES: Final = frozenset({429, 500, 502, 503, 504})
+# Every uvicorn worker reads the file while importing litellm, before it answers uvicorn's 5 second worker healthcheck
+_IMPORT_FILE_READ_TIMEOUT_SECONDS: Final = 1.0
 _litellm_import_complete = threading.Event()
 
 model_cost_inputs: Final = ModelCostMap.from_bundled(
@@ -523,10 +525,12 @@ def get_model_cost_map(
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
     """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
-    uWSGI forks its workers without that thread, so there the import waits for one attempt instead."""
+    uWSGI forks its workers without that thread, and a local file needs no network, so there the import waits for one
+    attempt instead, a second at most for a local file outside uWSGI."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
-    if source is None:
-        return get_model_cost_map(url, max_attempts=1)
+    if source is None or source.reads_a_local_file:
+        import_timeout: Final = None if source is None else _IMPORT_FILE_READ_TIMEOUT_SECONDS
+        return get_model_cost_map(url, timeout=import_timeout, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     bundled: Final = model_cost_inputs.install_bundled()
@@ -543,11 +547,12 @@ def registration_rows(body: bytes) -> dict[str, dict[str, object]]:  # mutable-o
 
 def fetch_registration_document(url: str) -> dict[str, dict[str, object]] | None:
     """The document behind ``register_model(url)``, fetched in one attempt. ``None`` when offline mode forbids the
-    fetch or it failed."""
-    if is_offline_mode():
+    fetch or it failed. Offline mode still reads a ``file://`` URL, as it does for the cost map URL."""
+    source: Final = CostMapSource.remote(url, local_only=False, offline=is_offline_mode(), use_http_settings=False)
+    if source is None:
         verbose_logger.warning("LiteLLM: register_model did not fetch %s because LITELLM_OFFLINE_MODE is set", url)
         return None
-    fetched: Final = cost_map_source(url, use_http_settings=False).fetch_blocking(fetch_policy(5, 1))
+    fetched: Final = source.fetch_blocking(fetch_policy(5, 1))
     if isinstance(fetched, RustFetchFailed):
         verbose_logger.warning("LiteLLM: register_model could not fetch %s: %s", url, fetched.reason)
         return None

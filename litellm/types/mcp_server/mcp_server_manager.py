@@ -136,6 +136,20 @@ def resolve_configured_oauth2_flow(
     return None
 
 
+def resolve_test_oauth2_flow(
+    *,
+    oauth2_flow: Literal["client_credentials", "authorization_code"] | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """The grant a test of an unsaved server signs in with."""
+    flow: Final = oauth2_flow or ("client_credentials" if client_id and client_secret and token_url else None)
+    # client_credentials requires token_url to fetch a token; without it the
+    # incoming auth header would be dropped with nothing to replace it.
+    return None if flow == "client_credentials" and not token_url else flow
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -193,6 +207,10 @@ def parse_pinned_tools(value: object) -> dict[str, PinnedMCPTool] | None:
 
 def _is_empty(value: object) -> bool:
     return not value
+
+
+def _is_unset(value: object) -> bool:
+    return value is None
 
 
 class MCPServer(LiteLLMBaseModel):
@@ -381,7 +399,8 @@ class MCPServer(LiteLLMBaseModel):
     allow_sampling: bool = False
     allow_elicitation: bool = False
     events: MCPServerEventsConfig | None = None
-    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
+    # () survives a dump: a server whose accounts were all removed still has accounts to refuse by.
+    auth_profiles: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_unset)
     auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -453,7 +472,7 @@ class MCPServer(LiteLLMBaseModel):
     @field_validator("auth_profiles_unreadable")
     @classmethod
     def reject_unreadable_marker_beside_profiles(cls, unreadable: bool, info: ValidationInfo) -> bool:
-        if unreadable and info.data.get("additional_auth"):
+        if unreadable and info.data.get("auth_profiles"):
             raise ValueError("a server cannot carry readable auth profiles and report its stored ones as unreadable")
         return unreadable
 

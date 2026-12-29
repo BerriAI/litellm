@@ -18,7 +18,7 @@ const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
 vi.mock("./mcp_server_edit", () => ({ EDIT_OAUTH_UI_STATE_KEY: "litellm-mcp-oauth-edit-state" }));
 
-const ADMIN: McpPageAccess = { isAdmin: true, canViewLiveConnections: true };
+const ADMIN: McpPageAccess = { isAdmin: true, canViewLiveConnections: true, canReadSubmissions: true };
 const ROLE_LOADING: McpPageAccess = { isAdmin: false, canViewLiveConnections: false };
 
 const server = (server_id: string): MCPServer => ({
@@ -85,7 +85,7 @@ describe("visiblePageTabs", () => {
       ],
     ],
     [
-      { isAdmin: true, canViewLiveConnections: false },
+      { isAdmin: true, canViewLiveConnections: false, canReadSubmissions: true },
       ["servers", "toolsets", "connect", "semantic-filter", "tool-search", "network-settings", "submitted"],
     ],
     [ROLE_LOADING, ["servers", "toolsets", "connect"]],
