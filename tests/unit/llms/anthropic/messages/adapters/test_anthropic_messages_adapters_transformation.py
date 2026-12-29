@@ -3264,7 +3264,8 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
     except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
 
     The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
-    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse. The Responses bridge is off, as
+    on the sync path, because an unprefixed id that lists ``/v1/responses`` would otherwise bridge there."""
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.utils import get_optional_params
@@ -3296,7 +3297,12 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
             for key in ("reasoning_effort", "thinking", "output_config", "tools")
             if key in openai_request
         }
-        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        optional_params: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="bedrock",
+            _litellm_responses_api_bridge_allowed=False,
+            **request_kwargs,
+        )
         _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
         return additional_request_params
 

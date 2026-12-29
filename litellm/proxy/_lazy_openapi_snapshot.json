@@ -24958,7 +24958,7 @@
       },
       "/guardrails/submissions/{guardrail_id}/approve": {
         "post": {
-          "description": "Approve a pending guardrail submission: set status to active and initialize in memory.\n\nFor proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need\n``enable_roles``).",
+          "description": "Approve a pending guardrail submission: set status to active and initialize in memory.\n\nFor proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need\n``enable_custom_roles``).",
           "operationId": "approve_guardrail_submission_guardrails_submissions__guardrail_id__approve_post",
           "parameters": [
             {
@@ -25022,7 +25022,7 @@
       },
       "/guardrails/submissions/{guardrail_id}/reject": {
         "post": {
-          "description": "Reject a guardrail submission.\n\nFor proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need\n``enable_roles``).",
+          "description": "Reject a guardrail submission.\n\nFor proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need\n``enable_custom_roles``).",
           "operationId": "reject_guardrail_submission_guardrails_submissions__guardrail_id__reject_post",
           "parameters": [
             {
@@ -51256,7 +51256,7 @@
       },
       "/v1/mcp/logs": {
         "get": {
-          "description": "Everyone's MCP tool calls, newest first, without arguments or results\n\nBeta: answers 404 unless `general_settings.enable_roles` is true.",
+          "description": "Everyone's MCP tool calls, newest first, without arguments or results\n\nBeta: answers 404 unless `general_settings.enable_custom_roles` is true.",
           "operationId": "fetch_mcp_tool_calls_v1_mcp_logs_get",
           "parameters": [
             {
@@ -52198,7 +52198,7 @@
       },
       "/v1/mcp/server/{server_id}/approve": {
         "put": {
-          "description": "Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/approve.",
+          "description": "Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/approve.",
           "operationId": "approve_mcp_server_submission_v1_mcp_server__server_id__approve_put",
           "parameters": [
             {
@@ -52538,7 +52538,7 @@
       },
       "/v1/mcp/server/{server_id}/reject": {
         "put": {
-          "description": "Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/reject.",
+          "description": "Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/reject.",
           "operationId": "reject_mcp_server_submission_v1_mcp_server__server_id__reject_put",
           "parameters": [
             {
@@ -52614,7 +52614,7 @@
       },
       "/v1/mcp/server/{server_id}/tools": {
         "get": {
-          "description": "The tools a registered server serves, for callers who manage MCP rather than call it\n\nBeta: answers 404 unless `general_settings.enable_roles` is true.",
+          "description": "The tools a registered server serves, for callers who manage MCP rather than call it\n\nBeta: answers 404 unless `general_settings.enable_custom_roles` is true.",
           "operationId": "fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get",
           "parameters": [
             {

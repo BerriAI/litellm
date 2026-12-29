@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { claudeCodeConnectCall, userConnectionDeleteCall, userConnectionsListCall } from "@/components/networking";
 
+import { toast } from "@/lib/toast";
+
 import UserConnectionsPanel from "./UserConnectionsPanel";
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -132,4 +134,28 @@ it("keeps the one-time token on screen when another connection is disconnected",
   await user.click(screen.getAllByRole("button", { name: "Disconnect" })[0]);
   await vi.waitFor(() => expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "copilot"));
   expect(screen.getByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
+});
+
+it("shows the gateway's reason when Connect is refused", async () => {
+  const user = userEvent.setup();
+  const reason = "Sign in with your own LiteLLM user account.";
+  vi.mocked(userConnectionsListCall)
+    .mockReset()
+    .mockResolvedValue({
+      connections: [
+        {
+          credential_name: "personal",
+          provider: "anthropic",
+          auth_type: "claude_subscription_per_user",
+          connected: false,
+          github_login: null,
+          connected_at: null,
+        },
+      ],
+    });
+  vi.mocked(claudeCodeConnectCall).mockReset().mockRejectedValue(new Error(reason));
+  const error = vi.spyOn(toast, "error");
+  renderPanel();
+  await user.click(await screen.findByRole("button", { name: "Connect" }));
+  await vi.waitFor(() => expect(error).toHaveBeenCalledWith(`Could not enable Claude Code access. ${reason}`));
 });

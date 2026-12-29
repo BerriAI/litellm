@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { useCredentials } from "@/app/(dashboard)/hooks/credentials/useCredentials";
@@ -17,16 +17,21 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { toast } from "@/lib/toast";
 
+import { buildDiscoveredAgentPrefill, mapDiscoveredAgentCreateBody } from "./add-discovered-agent-form/mapper";
+import {
+  addDiscoveredAgentSchema,
+  defaultAddDiscoveredAgentValues,
+  type AddDiscoveredAgentFormValues,
+} from "./add-discovered-agent-form/schema";
 import { matchOf } from "./discoveryMatch";
 import { addAgentPrefill } from "./discoveryPrefill";
 import { CLOUDS } from "./discoveryRows";
 import type { DiscoveredAgent, Source } from "./discoveryTypes";
-import { buildDynamicAgentData } from "./dynamic_agent_form_fields";
-import { buildInitialValues } from "./mapper";
 
 const KNOWN_PROVIDERS = new Set(Object.values(provider_map));
 
@@ -53,43 +58,42 @@ interface Props {
 export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials, ...actions }: Props) {
   const { onClose, onAdded, onMoreOptions } = actions;
   const { t } = useTranslation();
-  const [name, setName] = useState(agent.name);
-  const [credential, setCredential] = useState<string | null>(null);
-  const [error, setError] = useState<{ name?: string; form?: string }>({});
-  const [busy, setBusy] = useState(false);
+  const form = useZodForm(addDiscoveredAgentSchema, {
+    defaultValues: defaultAddDiscoveredAgentValues(agent.name),
+  });
+  const { field: nameField } = useController({ control: form.control, name: "name" });
+  const { field: credentialField } = useController({ control: form.control, name: "credential" });
+  const { errors, isSubmitting: busy } = form.formState;
+  const nameError = errors.name?.message;
+  const formError = errors.root?.message;
   const { data } = useCredentials();
   const callCredentials = (data?.credentials ?? []).filter(
     (c) => !scanCredentials.has(c.credential_name) && isForCloud(c, source.provider),
   );
   const from = { name: agent.name, account: source.name };
   const names = agent.registration.agents.map((a) => a.name).join(t("agents.discovery.listSeparator"));
-  const prefill = () => addAgentPrefill({ ...agent, name }, source);
+  const prefill = () => buildDiscoveredAgentPrefill(agent, source, form.getValues());
 
-  async function create() {
+  async function create(values: AddDiscoveredAgentFormValues) {
     const isSameSession = captureProxySession();
-    const { agentType, values } = prefill();
+    const { agentType, values: prefillValues } = buildDiscoveredAgentPrefill(agent, source, values);
     const types = await getAgentCreateMetadata().catch(() => []);
     const type = types.find((info) => info.agent_type === agentType);
-    if (!type) return setError({ form: t("agents.discovery.typesUnavailable") });
-    const body = buildDynamicAgentData({ ...buildInitialValues(agentType), ...values }, type);
-    if (credential) body.litellm_params = { ...body.litellm_params, litellm_credential_name: credential };
+    if (!type) return form.setError("root", { message: t("agents.discovery.typesUnavailable") });
+    const body = mapDiscoveredAgentCreateBody(agentType, prefillValues, type, values.credential);
     if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
     onAdded(await createAgentCall(token, body));
   }
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError({});
+  const submit = form.handleSubmit(async (values) => {
+    form.clearErrors();
     try {
-      await create();
+      await create(values);
     } catch (failure) {
       if (!/already (exists|registered)/i.test(extractProxyErrorMessage(failure))) return void toast.fromError(failure);
-      setError({ name: t("agents.discovery.nameTaken", { name }) });
-    } finally {
-      setBusy(false);
+      form.setError("name", { message: t("agents.discovery.nameTaken", { name: values.name }) });
     }
-  }
+  });
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
@@ -102,18 +106,18 @@ export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials
               {matchOf(agent) === "possible" && <span className="block">{t("agents.discovery.mayBe", { names })}</span>}
             </DialogDescription>
           </DialogHeader>
-          <Field data-invalid={Boolean(error.name)}>
+          <Field data-invalid={Boolean(nameError)}>
             <FieldLabel htmlFor="discovered-name">{t("agents.discovery.name")}</FieldLabel>
             <Input
               id="discovered-name"
-              value={name}
-              aria-invalid={Boolean(error.name)}
+              value={nameField.value}
+              aria-invalid={Boolean(nameError)}
               onChange={(e) => {
-                setName(e.target.value);
-                setError({});
+                nameField.onChange(e.target.value);
+                form.clearErrors();
               }}
             />
-            <FieldError>{error.name}</FieldError>
+            <FieldError>{nameError}</FieldError>
           </Field>
           <Field>
             <FieldLabel htmlFor="discovered-credential">{t("agents.discovery.callKey")}</FieldLabel>
@@ -121,17 +125,17 @@ export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials
               inputId="discovered-credential"
               placeholder={t("agents.discovery.callKeyPlaceholder")}
               options={credentialOptions(callCredentials)}
-              value={credential ?? ""}
-              onValueChange={(value) => setCredential(value || null)}
+              value={credentialField.value ?? ""}
+              onValueChange={(value) => credentialField.onChange(value || null)}
             />
             <FieldDescription>
               {t("agents.discovery.callKeyHint", { cloud: CLOUDS[source.provider].name })}
             </FieldDescription>
           </Field>
-          <FieldError>{error.form}</FieldError>
+          <FieldError>{formError}</FieldError>
           <DialogFooter>
             {/* The full form has no credential field, so opening it would drop the picked one. */}
-            {credential === null && (
+            {credentialField.value === null && (
               <Button
                 type="button"
                 variant="ghost"
@@ -145,7 +149,7 @@ export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
               {t("agents.addForm.dialog.cancel")}
             </Button>
-            <Button type="submit" disabled={busy || !name.trim()}>
+            <Button type="submit" disabled={busy || !nameField.value.trim()}>
               {t("agents.discovery.addTitle")}
             </Button>
           </DialogFooter>
