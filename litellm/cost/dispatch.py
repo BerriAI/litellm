@@ -391,6 +391,7 @@ def _override_row_cost(
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
+            response=response,
         )
         if provider_priced is not None:
             return provider_priced
@@ -412,7 +413,7 @@ def _override_row_cost(
         model_info=row,
         completion_window=completion_window,
     )
-    if custom_llm_provider == "gemini":
+    if custom_llm_provider in ("gemini", "vertex_ai"):
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
 
@@ -429,6 +430,7 @@ def _deployment_row_cost(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    response: object | None = None,
 ) -> tuple[float, float] | None:
     """Price the call from the deployment's own row with the rule of its call type or provider.
     None sends the call on to the rules every override row gets."""
@@ -441,7 +443,7 @@ def _deployment_row_cost(
         return decisions_priced
     match custom_llm_provider:
         case "vertex_ai" if call_type not in ("embedding", "aembedding"):
-            return vertex_ai_pricing.cost_per_character(
+            prompt_cost, completion_cost = vertex_ai_pricing.cost_per_character(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 prompt_characters=prompt_characters,
@@ -451,6 +453,9 @@ def _deployment_row_cost(
                 vertex_location=vertex_location,
                 row=row,
             )
+            if call_type in _SPEECH_CALL_TYPES:
+                return prompt_cost, completion_cost
+            return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
         case "perplexity":
             return perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
         case "xai":
@@ -657,7 +662,7 @@ def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
         call_type=call.call_type,
     ):
         case "cost_per_character":
-            return vertex_ai_pricing.cost_per_character(
+            prompt_cost, completion_cost = vertex_ai_pricing.cost_per_character(
                 model=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
                 prompt_characters=call.prompt_characters,
@@ -667,13 +672,22 @@ def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
                 vertex_location=call.vertex_location,
             )
         case "cost_per_token":
-            return vertex_ai_pricing.cost_per_token(
+            prompt_cost, completion_cost = vertex_ai_pricing.cost_per_token(
                 model=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
                 usage=call.usage,
                 service_tier=call.service_tier,
                 vertex_location=call.vertex_location,
             )
+    if call.call_type in _SPEECH_CALL_TYPES:
+        return prompt_cost, completion_cost
+    row: Final = cast(
+        "ModelInfo",
+        litellm.model_cost.get(call.model)
+        or litellm.model_cost.get(f"vertex_ai/{call.model_without_prefix}")
+        or {},
+    )
+    return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(call.response, row)
 
 
 def _bedrock_cost(call: _PricedCall) -> tuple[float, float]:
