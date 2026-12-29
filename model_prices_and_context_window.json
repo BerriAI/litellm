@@ -163288,7 +163288,6 @@
         "output_cost_per_image": 0.06,
         "source": "https://fal.ai/models/krea/v2/large/image-to-image",
         "supported_endpoints": [
-            "/v1/images/edits",
             "/v1/images/generations"
         ],
         "supports_vision": true
@@ -163300,7 +163299,6 @@
         "output_cost_per_image": 0.03,
         "source": "https://fal.ai/models/krea/v2/medium/image-to-image",
         "supported_endpoints": [
-            "/v1/images/edits",
             "/v1/images/generations"
         ],
         "supports_vision": true
@@ -163312,7 +163310,6 @@
         "output_cost_per_image": 0.015,
         "source": "https://fal.ai/models/krea/v2/medium/turbo/image-to-image",
         "supported_endpoints": [
-            "/v1/images/edits",
             "/v1/images/generations"
         ],
         "supports_vision": true
