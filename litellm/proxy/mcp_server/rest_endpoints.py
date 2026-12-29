@@ -894,6 +894,7 @@ if MCP_AVAILABLE:
                     raw_headers=raw_headers,
                 ),
                 listed_generation,
+                proxy_logging_obj=proxy_logging_obj,
             )
 
         return _create_tool_response_objects(served_tools, server)
