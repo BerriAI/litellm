@@ -11,7 +11,8 @@ use litellm_callbacks::{
     BudgetReservation, HostException, HostFault, HostRequest, ReservationEntry, hosted_coroutine,
 };
 use litellm_callbacks_budgets::{
-    CounterError, CounterOutcome, CounterStep, CustomerScopeSpend, CustomerWindow, charge_counters,
+    BudgetCounterSpend, CounterError, CounterOutcome, CounterStep, CustomerScopeSpend,
+    CustomerWindow, EngineError, Plan, PlannedCounter, charge_counters, reserve,
 };
 use litellm_circuit_breaker::{State, Transition};
 use litellm_coroutine::CoroutineState;
@@ -806,7 +807,7 @@ async fn a_charge_on_the_request_rides_its_post_call_pipeline_and_reports_commit
 }
 
 #[tokio::test]
-async fn a_pipeline_that_fails_drops_every_counter_it_carried_and_reports_the_failure() {
+async fn a_pipeline_that_fails_keeps_the_charge_in_memory_and_reports_the_failure() {
     let server = RedisServer::start().await.unwrap();
     let store = redis(&server, None);
     store
@@ -833,6 +834,99 @@ async fn a_pipeline_that_fails_drops_every_counter_it_carried_and_reports_the_fa
         Some(CounterError::Store(_))
     ));
     assert!(!outcome.finalized);
+    assert_eq!(snapshot(&store), values(&[("spend:key:k", 3.0)]));
+}
+
+#[tokio::test]
+async fn a_post_call_pipeline_that_fails_keeps_the_charge_in_memory() {
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(1.0), None)
+        .await
+        .unwrap();
+    server.stop().await.unwrap();
+    let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
+    let charged = CounterStep {
+        token: Some("k".into()),
+        ..step(2.0)
+    };
+
+    let Run { outcome, .. } = run(
+        &store,
+        &Proxy::default(),
+        charged,
+        None,
+        Some(request.clone()),
+    )
+    .await;
+    assert!(outcome.error.is_none());
+    request.flush_post().await;
+
+    litellm_redis_testing::eventually(async || {
+        (snapshot(&store) == values(&[("spend:key:k", 3.0)])).then_some(())
+    })
+    .await;
+}
+
+fn outage_plan(fail_closed: bool) -> Plan {
+    Plan {
+        counters: vec![PlannedCounter {
+            counter_key: "spend:key:k".into(),
+            max_budget: 10.0,
+            fallback_spend: 0.0,
+            entity_type: "Key".into(),
+            entity_id: "k".into(),
+            spend_log_entity_id: None,
+        }],
+        reservation_cost: 1.0,
+        input_cost: 0.25,
+        input_tokens: None,
+        throttle_counter: None,
+        fail_closed,
+        status_code: 400,
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_redis_refuses_skips_the_hold_and_keeps_memory_when_failing_open() {
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(8.0), None)
+        .await
+        .unwrap();
+    server.stop().await.unwrap();
+    let observed = [BudgetCounterSpend {
+        counter_key: Some("spend:key:k".into()),
+        spend: Some(8.0),
+    }];
+
+    let reserved = reserve(&store, &outage_plan(false), &observed)
+        .await
+        .unwrap();
+
+    assert!(reserved.is_none());
+    assert_eq!(snapshot(&store), values(&[("spend:key:k", 8.0)]));
+}
+
+#[tokio::test]
+async fn a_reservation_redis_refuses_is_rejected_and_dropped_when_failing_closed() {
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(8.0), None)
+        .await
+        .unwrap();
+    server.stop().await.unwrap();
+    let observed = [BudgetCounterSpend {
+        counter_key: Some("spend:key:k".into()),
+        spend: Some(8.0),
+    }];
+
+    let refused = reserve(&store, &outage_plan(true), &observed).await;
+
+    assert!(matches!(refused, Err(EngineError::Unavailable)));
     assert!(snapshot(&store).is_empty());
 }
 

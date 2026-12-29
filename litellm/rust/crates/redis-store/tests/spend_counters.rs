@@ -636,7 +636,7 @@ fn a_local_increment_outlives_the_default_in_memory_ttl() {
 
 #[rstest]
 #[tokio::test]
-async fn a_failed_post_call_increment_drops_the_counter_from_memory() {
+async fn a_failed_post_call_increment_keeps_the_charge_in_memory_for_a_held_counter() {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let store = store(Some(connect(&deployment)));
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
@@ -653,7 +653,8 @@ async fn a_failed_post_call_increment_drops_the_counter_from_memory() {
 
     request.flush_post().await;
 
-    assert_eq!(store.get_local(&counter).unwrap(), None);
+    assert_eq!(store.get_local(&counter).unwrap(), Some(Number::Float(2.0)));
+    assert_eq!(store.get_local(&committed(counter)).unwrap(), None);
     assert!(request.tracked_writes_settled());
 }
 
