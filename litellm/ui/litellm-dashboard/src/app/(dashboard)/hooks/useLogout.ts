@@ -2,6 +2,7 @@ import { getUiPageUrl, sessionLogoutCall } from "@/components/networking";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { clearStoredReturnUrl } from "@/utils/returnUrlUtils";
 import useProxySettings from "@/app/(dashboard)/hooks/proxySettings/useProxySettings";
+import { holdLoginRedirectForLogout } from "./redirectToLogin";
 
 /**
  * Revokes the session key server-side, then clears client state. Exported for
@@ -11,6 +12,7 @@ import useProxySettings from "@/app/(dashboard)/hooks/proxySettings/useProxySett
  * still complete when the server is unreachable.
  */
 export async function revokeSessionAndClearClientState(accessToken: string | null): Promise<void> {
+  holdLoginRedirectForLogout();
   if (accessToken) {
     try {
       await sessionLogoutCall(accessToken);
