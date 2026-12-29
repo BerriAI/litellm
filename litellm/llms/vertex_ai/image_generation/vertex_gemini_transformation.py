@@ -16,7 +16,11 @@ from litellm.llms.gemini.common_utils import (
 )
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
-from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, pop_vertex_request_labels
+from litellm.llms.vertex_ai.common_utils import (
+    defs_inlining_errors_as_context_window_errors,
+    get_vertex_base_url,
+    pop_vertex_request_labels,
+)
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from litellm.llms.vertex_ai.gemini_image_params import (
     map_vertex_gemini_image_params,
@@ -97,10 +101,11 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model)
-        return map_gemini_image_tools_params(
-            requested,
-            {**({"n": params["n"]} if "n" in params else {}), **image_params},
-        )
+        with defs_inlining_errors_as_context_window_errors(model, "vertex_ai"):
+            return map_gemini_image_tools_params(
+                requested,
+                {**({"n": params["n"]} if "n" in params else {}), **image_params},
+            )
 
     def _resolve_vertex_project(self) -> str | None:
         return (

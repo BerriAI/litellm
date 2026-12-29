@@ -92,6 +92,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
+    defs_inlining_errors_as_context_window_errors,
     gemini_fetches_url_itself,
     gemini_rejects_part_media_resolution,
     gemini_row_flag,
@@ -102,6 +103,7 @@ from ..common_utils import (
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
+    has_ref,
     normalize_youtube_url,
     raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
@@ -1775,16 +1777,23 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
 
 
 def _tools_fit_for_caller_tool_config(
-    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str
 ) -> Tools:
     if tool_config is None:
         return tools
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
-    fitted: Final = with_integer_enums_that_fit(
-        partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-    )
+    with defs_inlining_errors_as_context_window_errors(model, custom_llm_provider):
+        fitted: Final = with_integer_enums_that_fit(
+            partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
+            gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+        )
     return cast(Tools, fitted)  # cast-ok: same shape back
+
+
+def _forced_tool_pass_inlines_defs(optional_params: Mapping[str, object]) -> bool:
+    return _caller_tool_config(optional_params.get("extra_body")) is not None and has_ref(
+        cast(JsonValue, optional_params.get("tools"))  # cast-ok: LiteLLM built these tools as JSON request data
+    )
 
 
 def _has_google_maps_tool(tools: object) -> bool:
@@ -2203,6 +2212,7 @@ async def async_transform_request_body(
     request_body: Final[RequestBody] = (
         await asyncify(transform)()
         if openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider, model)
+        or _forced_tool_pass_inlines_defs(optional_params)
         else transform()
     )
     return _with_default_output_budget(

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.gemini.realtime.transformation import GEMINI_LIVE_DOCUMENTED_VOICES, GeminiRealtimeConfig
 from litellm.types.llms.gemini import BidiGenerateContentServerMessage
@@ -2372,6 +2373,29 @@ def test_google_ai_studio_rejects_an_undocumented_voice_on_the_session_update(se
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", param)
 
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_session_update_whose_tool_defs_inline_past_the_budget_is_rejected_naming_the_tool(drop_params):
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    tool: Final = {
+        "type": "function",
+        "name": "annotate",
+        "parameters": {
+            "type": "object",
+            "properties": notes,
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        },
+    }
+
+    rejection: Final = GeminiRealtimeConfig(drop_params=drop_params).unbuildable_session_update_rejection(
+        {"tools": [tool]}
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.tools")
+    assert "tool 'annotate'" in rejection.message
 
 def _setup_speech_config(config: GeminiRealtimeConfig, model: str, session: dict[str, object]) -> object:
     messages: Final = config.transform_realtime_request(

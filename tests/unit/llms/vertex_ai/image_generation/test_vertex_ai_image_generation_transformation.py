@@ -14,6 +14,7 @@ import litellm
 from litellm.cost.image.providers.vertex_ai import cost_calculator
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
 from litellm.llms.vertex_ai.image_generation import (
@@ -65,6 +66,33 @@ def test_vertex_gemini_explicit_image_settings_override_size(size_first: bool, o
         model, "mountains", config.map_openai_params(params, {}, model, False), {}, {}
     )
     assert request["generationConfig"]["imageConfig"] == {"aspectRatio": "9:16", "imageSize": "2K"}
+
+
+
+@pytest.mark.parametrize(
+    ("config", "provider"), ((GoogleImageGenConfig(), "gemini"), (VertexAIGeminiImageGenerationConfig(), "vertex_ai"))
+)
+def test_image_tools_whose_defs_inline_past_the_budget_get_a_context_window_error(
+    config: GoogleImageGenConfig | VertexAIGeminiImageGenerationConfig, provider: str
+) -> None:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "annotate",
+            "parameters": {
+                "type": "object",
+                "properties": notes,
+                "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+            },
+        },
+    }
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'annotate'") as raised:
+        config.map_openai_params({"tools": [tool]}, {}, "gemini-2.5-flash-image", False)
+
+    assert raised.value.llm_provider == provider
 
 
 class TestVertexAIGeminiImageGenerationConfig:

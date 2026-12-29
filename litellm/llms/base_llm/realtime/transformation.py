@@ -121,6 +121,11 @@ class BaseRealtimeConfig(ABC):
     def setup_must_complete_before_content(self, setup_message: Mapping[str, object]) -> bool:
         return False
 
+    def unbuildable_session_update_rejection(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        return None
+
     def setup_session_update_rejection(
         self, model: str, session: Mapping[str, object], *, setup_sent: bool
     ) -> RealtimeSessionUpdateRejection | None:

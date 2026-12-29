@@ -3,9 +3,12 @@ import base64
 import contextlib
 import json
 import logging
+import threading
+import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import pairwise
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,6 +37,7 @@ from litellm.constants import (
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.realtime_streaming import (
     RealTimeStreaming,
@@ -44,7 +48,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.base_llm.realtime.transformation import (
+    BaseRealtimeConfig,
+    RealtimeBackend,
+    RealtimeSessionUpdateRejection,
+)
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
@@ -62,6 +70,7 @@ from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, Usage
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
+from tests.unit.conftest import event_loop_beats_until_done_with_gc_paused
 
 
 def _mock_logging() -> MagicMock:
@@ -1801,6 +1810,7 @@ async def test_client_ack_caches_setup_to_prevent_duplicate_session_update_setup
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
 
     def _transform(message: str, model: str, session_configuration_request=None):
         if session_configuration_request is None:
@@ -3063,6 +3073,7 @@ async def test_subsequent_session_update_cannot_reenable_vad_when_guardrails_act
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
     transformed_messages = []
 
     def mock_transform(msg, model, session_config):
@@ -3116,6 +3127,7 @@ async def test_follow_up_setup_updates_cached_session_configuration_request():
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
     follow_up_setup = json.dumps(
         {
             "setup": {
@@ -3155,6 +3167,7 @@ def _gemini_default_mode_streaming(
     model: str = "gemini-live-2.5-flash-native-audio",
     drop_params: bool = False,
     defer_setup: bool = False,
+    provider_config: BaseRealtimeConfig | None = None,
 ) -> tuple[RealTimeStreaming, MagicMock]:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
     from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
@@ -3168,7 +3181,7 @@ def _gemini_default_mode_streaming(
         client_ws,
         backend_ws,
         MagicMock(),
-        provider_config=GeminiRealtimeConfig(drop_params=drop_params),
+        provider_config=provider_config or GeminiRealtimeConfig(drop_params=drop_params),
         model=model,
     )
     return streaming, backend_ws
@@ -3402,6 +3415,77 @@ async def test_default_mode_drops_a_late_session_update_quietly_under_drop_param
     assert backend_ws.send.await_count == 2
 
 
+def _tools_update_inlining_past_the_defs_budget() -> str:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    tool: Final = {
+        "type": "function",
+        "name": "annotate",
+        "parameters": {
+            "type": "object",
+            "properties": notes,
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        },
+    }
+    return json.dumps({"type": "session.update", "event_id": "evt_late", "session": {"tools": [tool]}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (False, True))
+async def test_default_mode_answers_a_late_tools_update_past_the_defs_budget_with_an_error_and_stays_open(
+    monkeypatch, drop_params
+):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_TEXT_ITEM_CREATE, _tools_update_inlining_past_the_defs_budget(), _TEXT_ITEM_CREATE],
+        drop_params=drop_params,
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.tools", "evt_late")
+    ]
+    assert "tool 'annotate'" in errors[0]["message"]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent", "clientContent"]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_checks_whether_a_session_update_builds_a_setup_off_the_event_loop(monkeypatch):
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    started: Final = threading.Event()
+    released: Final = threading.Event()
+
+    class _CheckWaitingForTheEventLoop(GeminiRealtimeConfig):
+        def unbuildable_session_update_rejection(
+            self, session: Mapping[str, object]
+        ) -> RealtimeSessionUpdateRejection | None:
+            started.set()
+            if released.wait(timeout=5):
+                return None
+            return RealtimeSessionUpdateRejection(
+                code="session_update_not_applied", message="the check ran on the event loop", param="session"
+            )
+
+    async def release_once_started() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        released.set()
+
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [json.dumps({"type": "session.update", "session": {"instructions": "Be brief."}}), _TEXT_ITEM_CREATE],
+        provider_config=_CheckWaitingForTheEventLoop(),
+    )
+
+    await asyncio.gather(streaming.client_ack_messages(), asyncio.wait_for(release_once_started(), timeout=10))
+
+    assert [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "requested_output"),
@@ -3420,6 +3504,66 @@ async def test_default_mode_rejects_an_output_modality_the_model_cannot_produce(
     assert [(event["type"], event["error"]["code"]) for event in events] == [("error", "invalid_value")]
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert "systemInstruction" not in setup
+
+
+def _tool_whose_shared_defs_triple_at_every_level(depth: int) -> dict:
+    levels: Final = {
+        f"N{level}": {"type": "object", "properties": {key: {"$ref": f"#/$defs/N{level + 1}"} for key in "abc"}}
+        for level in range(depth)
+    }
+    return {
+        "type": "function",
+        "name": "submit_tree",
+        "parameters": {
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/N0"}},
+            "$defs": {**levels, f"N{depth}": {"type": "string"}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_default_mode_builds_the_setup_for_a_large_ref_tool_without_blocking_the_event_loop(monkeypatch):
+    update: Final = json.dumps(
+        {"type": "session.update", "session": {"tools": [_tool_whose_shared_defs_triple_at_every_level(depth=9)]}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(monkeypatch, [update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE])
+
+    started: Final = time.perf_counter()
+    acking: Final = asyncio.create_task(streaming.client_ack_messages())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(acking)])
+    await acking
+    finished: Final = time.perf_counter()
+
+    assert max(later - earlier for earlier, later in pairwise((started, *beats, finished))) < (finished - started) / 4
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
+    assert json.dumps(frames[0]["setup"]["tools"]).count('"submit_tree"') == 1
+
+
+@pytest.mark.asyncio
+async def test_default_mode_answers_a_bad_field_beside_a_malformed_ref_tool_with_the_fields_error(monkeypatch):
+    nameless_ref_tool: Final = {
+        "type": "function",
+        "parameters": {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"type": "string"}},
+        },
+    }
+    update: Final = json.dumps(
+        {"type": "session.update", "session": {"modalities": ["text"], "tools": [nameless_ref_tool]}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [update, _TEXT_ITEM_CREATE], model="gemini-live-2.5-flash-native-audio"
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"]) for error in errors] == [("invalid_value", "session.output_modalities")]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
 
 
 @pytest.mark.asyncio
@@ -4154,6 +4298,44 @@ async def test_deferred_setup_flushes_audio_on_backend_session_created(monkeypat
     assert streaming._backend_setup_complete is True
     assert streaming._pending_messages_until_setup == []
     assert backend_ws.send.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_deferred_setup_answers_a_buffered_tools_update_past_the_defs_budget_and_keeps_flushing_audio(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", True, raising=False)
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
+    logging_obj: Final = _mock_logging()
+    logging_obj.litellm_trace_id = "trace_defer"
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj,
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-live-2.5-flash-native-audio",
+    )
+    streaming.session_configuration_request = json.dumps({"setup": {"model": "models/gemini-live-2.5-flash"}})
+    audio: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AA=="})
+    streaming._pending_messages_until_setup.extend([audio, _tools_update_inlining_past_the_defs_budget(), audio])
+
+    await streaming.backend_to_client_send_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.tools", "evt_late")
+    ]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["realtimeInput", "realtimeInput"]
+    assert streaming._pending_messages_until_setup == []
 
 
 @pytest.mark.asyncio

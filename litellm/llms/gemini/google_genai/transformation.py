@@ -2,6 +2,7 @@
 Transformation for Calling Google models in their native format.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -15,8 +16,10 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
+    defs_inlining_errors_as_context_window_errors,
     gemini_row_flag,
     has_const,
+    raise_if_defs_expand_past_the_limit,
     supports_response_json_schema,
     with_enums_that_fit,
 )
@@ -335,22 +338,26 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
             if json_schema_key is not None:
                 generate_content_config_dict.pop(schema_key)
                 return
+            with defs_inlining_errors_as_context_window_errors(model, custom_llm_provider or "gemini"):
+                json_schema: Final = cast("Mapping[str, object]", value)  # cast-ok: a JSON schema object
+                raise_if_defs_expand_past_the_limit(json_schema, "the response schema")
             generate_content_config_dict.pop(schema_key)
             new_json_schema_key = "response_json_schema" if schema_key == "response_schema" else "responseJsonSchema"
             generate_content_config_dict[new_json_schema_key] = value
         else:
             if json_schema_key is not None:
                 generate_content_config_dict.pop(json_schema_key)
-            generate_content_config_dict[schema_key] = with_enums_that_fit(
-                lambda send_integer_enums, pin_consts: build_vertex_schema(
-                    parameters=deepcopy(value),
-                    add_property_ordering=True,
-                    send_integer_enums=send_integer_enums,
-                    pin_consts=pin_consts,
-                ),
-                gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-                has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
-            )
+            with defs_inlining_errors_as_context_window_errors(model, custom_llm_provider or "gemini"):
+                generate_content_config_dict[schema_key] = with_enums_that_fit(
+                    lambda send_integer_enums, pin_consts: build_vertex_schema(
+                        parameters=deepcopy(value),
+                        add_property_ordering=True,
+                        send_integer_enums=send_integer_enums,
+                        pin_consts=pin_consts,
+                    ),
+                    gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+                    has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
+                )
 
     def transform_generate_content_request(
         self,
