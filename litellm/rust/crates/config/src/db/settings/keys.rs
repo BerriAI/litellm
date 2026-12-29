@@ -61,6 +61,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "enable_claude_code_gateway",
     "enable_openai_websocket_passthrough",
     "enable_public_model_hub",
+    "enable_roles",
     "enforce_fallback_model_access",
     "fail_closed_rate_limit_enforcement",
     "fail_startup_on_invalid_guardrail",
