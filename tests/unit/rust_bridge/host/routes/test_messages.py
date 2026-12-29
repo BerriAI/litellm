@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import threading
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -726,6 +727,86 @@ def test_an_upstream_status_maps_through_the_provider_error_class() -> None:
     assert isinstance(mapped, litellm.RateLimitError)
     assert "slow down" in str(mapped)
     assert mapped.__context__ is upstream
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "bedrock_mantle"])
+@pytest.mark.parametrize("status", [400, 408, 413, 429, 500, 529])
+def test_an_upstream_failure_keeps_the_provider_reply_on_the_exception(status: int, provider: str) -> None:
+    body: Final = {"type": "error", "error": {"type": "api_error", "message": "caf\u00e9"}}
+    upstream: Final = ValueError(status, json.dumps(body, ensure_ascii=False))
+    upstream.headers = [  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+        ("content-type", "application/json"),
+        ("content-encoding", "gzip"),
+    ]
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS}, provider)
+
+    reply: Final = getattr(mapped, "response", None)
+    assert isinstance(reply, httpx.Response)
+    assert (reply.status_code, reply.json()) == (getattr(mapped, "status_code", None), body)
+
+
+def _provider_refusal(status: int, body: str, headers: Sequence[tuple[str, str]]) -> ValueError:
+    upstream: Final = ValueError(status, body)
+    upstream.headers = list(headers)  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+    return upstream
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        pytest.param("<h1>Bad gateway</h1>", [("content-type", "text/html")], id="html"),
+        pytest.param("caf\u00e9", [("content-type", "text/plain; charset=iso-8859-1")], id="latin-1"),
+        pytest.param("caf\u00e9", [("content-type", "text/plain; charset=utf-16")], id="utf-16"),
+        pytest.param("caf\u00e9", [], id="no-headers"),
+        pytest.param("x" * 2_000_000, [("content-type", "text/plain")], id="large"),
+    ],
+)
+@pytest.mark.parametrize("status", [429, 503, 529])
+def test_the_provider_reply_reads_as_the_provider_wrote_it(
+    status: int, body: str, headers: Sequence[tuple[str, str]]
+) -> None:
+    mapped: Final = messages_host.map_failure(
+        _provider_refusal(status, body, headers), {"model": _ADAPTIVE_OPUS}, "anthropic"
+    )
+
+    reply: Final = getattr(mapped, "response", None)
+    assert isinstance(reply, httpx.Response)
+    assert reply.text == body
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"])
+@pytest.mark.parametrize("status", [429, 503, 529])
+def test_the_provider_reply_keeps_retry_after_readable(status: int, provider: str) -> None:
+    from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
+
+    upstream: Final = _provider_refusal(status, "{}", [("content-type", "application/json"), ("retry-after", "7")])
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS}, provider)
+
+    assert (_get_response_headers(mapped) or {}).get("retry-after") == "7"
+
+
+def test_the_provider_reply_names_no_credential_of_the_call() -> None:
+    credential: Final = uuid.uuid4().hex
+    request: Final = {
+        "model": _ADAPTIVE_OPUS,
+        "api_base": f"https://user:{credential}@proxy.example/v1?key={credential}",
+        "api_key": credential,
+    }
+
+    mapped: Final = messages_host.map_failure(_provider_refusal(529, "{}", [("server", "x")]), request, "anthropic")
+
+    reply: Final = getattr(mapped, "response", None)
+    assert isinstance(reply, httpx.Response)
+    assert credential not in f"{reply.request.url}{reply.request.headers}{reply.headers}{reply.text}"
+
+
+@pytest.mark.parametrize("phase", ["Read", "Connection"])
+def test_a_timeout_carries_no_provider_reply(phase: str) -> None:
+    mapped: Final = messages_host.map_failure(_marked(phase), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic")
+
+    assert not getattr(getattr(mapped, "response", None), "text", "")
 
 
 @pytest.mark.parametrize(

@@ -40,6 +40,7 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS,
 )
+from litellm.exceptions import with_provider_reply
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import exception_mapping_utils
 from litellm.litellm_core_utils.core_helpers import (
@@ -1227,6 +1228,12 @@ def _provider_error(
     if transport is not None and isinstance(provider_error, BaseLLMException):
         # Python's `_handle_error` gives a failure without a response the status 500.
         provider_error.status_code_is_synthesized = True
+    if transport is not None or isinstance(getattr(error, "messages_timeout", None), str):
+        return provider_error
+    # Rust hands the body over decoded, whatever charset the provider's content-type names.
+    reply: Final = httpx.Response(status, headers=headers, content=text.encode())
+    reply.encoding = "utf-8"
+    with_provider_reply(provider_error, reply)
     return provider_error
 
 
