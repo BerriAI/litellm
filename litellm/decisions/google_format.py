@@ -379,6 +379,11 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
     )
 
 
+def google_as_sent_clips(value: object) -> frozenset[GoogleClip]:
+    carried: Final = google_carry(value)
+    return frozenset() if carried is None else carried.as_sent_clips
+
+
 def unchanged_google_carry(data: Mapping[str, object]) -> GoogleDecisionsCarry | None:
     carried: Final = google_carry(data.get(GOOGLE_REQUEST_KEY))
     if carried is None:

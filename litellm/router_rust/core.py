@@ -36,7 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    DEFAULT_COOLDOWN_TIME_SECONDS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    GOOGLE_DECISIONS_REQUEST_KWARG,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -3054,6 +3059,7 @@ class RustCore(
             or request.get("documents")
             or request_carries_json_input(request.get("input"))
             or request_carries_file_input(request.get("input"))
+            or _google_as_sent_clips(request)
         )
         return {
             **_request_narrowing(request),
@@ -3742,8 +3748,9 @@ class RustCore(
         group: Final = str(step.get("model_group"))
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         sent: Final = {**defaults, **request}
-        audio: Final = bool(request.get("audio"))
-        videos: Final = bool(request.get("videos"))
+        clips: Final = _google_as_sent_clips(request)
+        audio: Final = bool(request.get("audio")) or "audio" in clips
+        videos: Final = bool(request.get("videos")) or "video" in clips
         documents: Final = bool(request.get("documents"))
         decision_input: Final = routed_decision_input(request.get("input"))
         return [
@@ -4829,6 +4836,15 @@ def _is_batch_api_call(plan: Plan) -> bool:
         or plan.handler in _BATCH_API_HANDLERS
         or plan.endpoint in VECTOR_STORE_AND_CONTAINER_CALLS
     )
+
+
+def _google_as_sent_clips(request: Mapping[str, object]) -> frozenset[str]:
+    google_request: Final = request.get(GOOGLE_DECISIONS_REQUEST_KWARG)
+    if google_request is None:
+        return frozenset()
+    from litellm.decisions.google_format import google_as_sent_clips
+
+    return google_as_sent_clips(google_request)
 
 
 def _request_narrowing(request: Mapping[str, object]) -> Mapping[str, object]:
