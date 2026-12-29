@@ -5,14 +5,17 @@ spends the subscription first, and the API key while the subscription is rate li
 
 import hashlib
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
+from email.utils import mktime_tz, parsedate_tz
 from typing import Final, TypeVar
 
 import httpx
 
+from litellm._internal_context import resent_on
 from litellm.exceptions import RateLimitError, RateLimitErrorCategory
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 
 _DEFAULT_PAUSE_SECONDS: Final = 60.0
@@ -20,11 +23,29 @@ _DEFAULT_PAUSE_SECONDS: Final = 60.0
 T = TypeVar("T")
 
 
-def _seconds(headers: httpx.Headers, name: str, since: float = 0.0) -> float | None:
+def _number(value: str) -> float | None:
     try:
-        return float(headers[name]) - since if name in headers else None
+        return float(value)
     except ValueError:
         return None
+
+
+def _resume_times(headers: httpx.Headers, now: float) -> Iterator[float]:
+    retry_after: Final[str] = headers.get("retry-after", "")
+    seconds: Final = _number(retry_after)
+    date: Final = parsedate_tz(retry_after) if seconds is None else None
+    if seconds is not None:
+        yield now + seconds
+    if date is not None:
+        yield mktime_tz(date)
+    unified_reset: Final[str] = headers.get("anthropic-ratelimit-unified-reset", "")
+    reset: Final = _number(unified_reset)
+    if reset is not None:
+        yield reset
+
+
+def _is_vendor_limit(error: Exception) -> bool:
+    return isinstance(error, RateLimitError) and error.category == RateLimitErrorCategory.VENDOR_RATE_LIMIT.value
 
 
 class SubscriptionPauses:
@@ -37,12 +58,11 @@ class SubscriptionPauses:
 
     def pause(self, key: str, limited: RateLimitError) -> None:
         now: Final = self._clock()
-        headers: Final = limited.response.headers
-        waits: Final = (
-            _seconds(headers, "retry-after"),
-            _seconds(headers, "anthropic-ratelimit-unified-reset", since=now),
+        resumes: Final = next(
+            (moment for moment in _resume_times(limited.response.headers, now) if moment > now),
+            now + _DEFAULT_PAUSE_SECONDS,
         )
-        self._until[key] = now + next((wait for wait in waits if wait is not None and wait > 0), _DEFAULT_PAUSE_SECONDS)
+        self._until[key] = max(resumes, self._until.get(key, 0.0))
 
 
 _PAUSES: Final = SubscriptionPauses()
@@ -56,7 +76,7 @@ class SubscriptionWithApiKey:
     pauses: SubscriptionPauses
 
     def _pause(self, limited: RateLimitError) -> None:
-        if limited.category != RateLimitErrorCategory.VENDOR_RATE_LIMIT.value:
+        if not _is_vendor_limit(limited):
             raise limited
         self.pauses.pause(self.pause_key, limited)
 
@@ -64,7 +84,8 @@ class SubscriptionWithApiKey:
         if self.pauses.is_paused(self.pause_key):
             return call(self.metered)
         try:
-            return call(self.subscription)
+            with resent_on(_is_vendor_limit):
+                return call(self.subscription)
         except RateLimitError as limited:
             self._pause(limited)
             return call(self.metered)
@@ -73,14 +94,15 @@ class SubscriptionWithApiKey:
         if self.pauses.is_paused(self.pause_key):
             return await call(self.metered)
         try:
-            return await call(self.subscription)
+            with resent_on(_is_vendor_limit):
+                return await call(self.subscription)
         except RateLimitError as limited:
             self._pause(limited)
             return await call(self.metered)
 
 
 def subscription_with_api_key(
-    request: Mapping[str, object], pauses: SubscriptionPauses = _PAUSES
+    request: Mapping[str, object], model: object, pauses: SubscriptionPauses = _PAUSES
 ) -> SubscriptionWithApiKey | None:
     name: Final = request.get("litellm_credential_name")
     api_key: Final = request.get("api_key")
@@ -90,6 +112,9 @@ def subscription_with_api_key(
         return None
     credential: Final = CredentialAccessor.find_credential(name)
     if credential is None or credential.credential_values.get("anthropic_auth_type") != "claude_subscription":
+        return None
+    provider: Final = request.get("custom_llm_provider") or inferred_provider(model if isinstance(model, str) else None)
+    if provider != "anthropic":
         return None
     token: Final = str(credential.credential_values.get("api_key"))
     return SubscriptionWithApiKey(

@@ -2680,7 +2680,10 @@ def client(original_function):
         if named_request.get("litellm_credential_name"):
             from litellm.llms.claude_subscription_preference import subscription_with_api_key
 
-            subscription_first: Final = subscription_with_api_key(named_request)
+            positionals: Final = cast("tuple[object, ...]", args)  # cast-ok: args is the untyped request tuple
+            subscription_first: Final = subscription_with_api_key(
+                named_request, positionals[0] if positionals else named_request.get("model")
+            )
             if subscription_first is not None:
 
                 def attempt(request: Mapping[str, object]) -> object:
@@ -2975,7 +2978,10 @@ def client(original_function):
         if named_request.get("litellm_credential_name"):
             from litellm.llms.claude_subscription_preference import subscription_with_api_key
 
-            subscription_first: Final = subscription_with_api_key(named_request)
+            positionals: Final = cast("tuple[object, ...]", args)  # cast-ok: args is the untyped request tuple
+            subscription_first: Final = subscription_with_api_key(
+                named_request, positionals[0] if positionals else named_request.get("model")
+            )
             if subscription_first is not None:
 
                 async def attempt(request: Mapping[str, object]) -> object:

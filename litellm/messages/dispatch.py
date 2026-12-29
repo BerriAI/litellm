@@ -318,7 +318,7 @@ def anthropic_messages_handler(
             native=native_call_hook,
         )
 
-    subscription_first: Final = subscription_with_api_key(call_kwargs)
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
     return dispatched(call_kwargs) if subscription_first is None else subscription_first.run(dispatched)
 
 
@@ -335,7 +335,7 @@ async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:
             native=native_acall_hook,
         )
 
-    subscription_first: Final = subscription_with_api_key(call_kwargs)
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
     return await (dispatched(call_kwargs) if subscription_first is None else subscription_first.arun(dispatched))
 
 

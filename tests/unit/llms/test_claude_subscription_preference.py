@@ -207,6 +207,7 @@ class _Upstream:
         ({"retry-after": "120"}, 120),
         ({"anthropic-ratelimit-unified-reset": "1300"}, 300),
         ({"retry-after": "120", "anthropic-ratelimit-unified-reset": "1300"}, 120),
+        ({"retry-after": "Thu, 01 Jan 1970 00:21:40 GMT"}, 300),
         ({}, 60),
         ({"retry-after": "soon"}, 60),
     ],
@@ -220,7 +221,7 @@ def test_subscription_resumes_when_its_limit_resets(
     upstream: Final = _Upstream(_limited(headers, litellm.RateLimitErrorCategory.VENDOR_RATE_LIMIT))
 
     def send() -> str:
-        plan: Final = subscription_with_api_key(request, pauses)
+        plan: Final = subscription_with_api_key(request, f"anthropic/{MODEL}", pauses)
         assert plan is not None
         return plan.run(upstream)
 
@@ -236,7 +237,9 @@ def test_subscription_resumes_when_its_limit_resets(
 def test_a_litellm_rate_limit_does_not_spend_the_api_key(subscription: str) -> None:
     pauses: Final = SubscriptionPauses(clock=lambda: 1000.0)
     upstream: Final = _Upstream(_limited({}, litellm.RateLimitErrorCategory.LITELLM_RATE_LIMIT))
-    plan: Final = subscription_with_api_key({"api_key": API_KEY, "litellm_credential_name": subscription}, pauses)
+    plan: Final = subscription_with_api_key(
+        {"api_key": API_KEY, "litellm_credential_name": subscription}, f"anthropic/{MODEL}", pauses
+    )
     assert plan is not None
     with pytest.raises(litellm.RateLimitError):
         plan.run(upstream)
@@ -258,7 +261,62 @@ def test_a_litellm_rate_limit_does_not_spend_the_api_key(subscription: str) -> N
 def test_requests_without_both_a_subscription_and_an_api_key_are_left_alone(
     overrides: dict[str, object], subscription: str
 ) -> None:
-    assert subscription_with_api_key({"api_key": API_KEY, "litellm_credential_name": subscription, **overrides}) is None
+    request: Final = {"api_key": API_KEY, "litellm_credential_name": subscription, **overrides}
+    assert subscription_with_api_key(request, f"anthropic/{MODEL}") is None
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"), [("openai/gpt-6.2", None), (MODEL, "bedrock"), (f"vertex_ai/{MODEL}", None), (None, None)]
+)
+def test_other_providers_keep_their_own_api_key(model: str | None, provider: str | None, subscription: str) -> None:
+    request: Final = {"api_key": API_KEY, "litellm_credential_name": subscription, "custom_llm_provider": provider}
+    assert subscription_with_api_key(request, model) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["completion", "acompletion"])
+@pytest.mark.parametrize("first_failure", [None, 500])
+async def test_sdk_retries_do_not_resend_a_rate_limited_subscription(
+    entry: str,
+    first_failure: int | None,
+    subscription: str,
+    transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    mocked, client = transport
+    failures: Final = (
+        () if first_failure is None else (httpx.Response(first_failure, json={"error": {"message": "No"}}),)
+    )
+    upstream: Final = mocked.post(MESSAGES_URL).mock(
+        side_effect=[*failures, limited_response({"retry-after": "3600"}), message_response()]
+    )
+    await _call(entry, subscription, client)
+    assert used_credentials(upstream) == [*("subscription" for _ in failures), "subscription", "api_key"]
+
+
+@pytest.mark.asyncio
+async def test_a_positional_model_spends_the_subscription(
+    subscription: str, transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    mocked, client = transport
+    upstream: Final = mocked.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.acompletion(
+        f"anthropic/{MODEL}", MESSAGES, api_key=API_KEY, litellm_credential_name=subscription, client=client
+    )
+    assert used_credentials(upstream) == ["subscription"]
+
+
+def test_a_shorter_overlapping_limit_does_not_end_the_pause_early(subscription: str) -> None:
+    now: Final = [1000.0]
+    pauses: Final = SubscriptionPauses(clock=lambda: now[0])
+    vendor: Final = litellm.RateLimitErrorCategory.VENDOR_RATE_LIMIT
+    pauses.pause(subscription, _limited({"retry-after": "600"}, vendor))
+    pauses.pause(subscription, _limited({"retry-after": "10"}, vendor))
+    now[0] = 1500.0
+    assert pauses.is_paused(subscription)
+    now[0] = 1601.0
+    assert not pauses.is_paused(subscription)
 
 
 def test_an_api_key_credential_keeps_the_deployment_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,4 +331,5 @@ def test_an_api_key_credential_keeps_the_deployment_api_key(monkeypatch: pytest.
             )
         ],
     )
-    assert subscription_with_api_key({"api_key": API_KEY, "litellm_credential_name": "metered"}) is None
+    request: Final = {"api_key": API_KEY, "litellm_credential_name": "metered"}
+    assert subscription_with_api_key(request, f"anthropic/{MODEL}") is None
