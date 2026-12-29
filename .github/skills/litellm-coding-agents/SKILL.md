@@ -18,16 +18,16 @@ export OPENAI_API_KEY="<API_KEY>" # or any supported provider key / running Olla
 uvx 'litellm[proxy]' --local
 ```
 
-Launch any coding agent against that local proxy with `lite <agent> --local` (opens an interactive model picker across all discovered models, or pass `--model` for non-interactive runs):
+Launch any coding agent against that local proxy with `lite <agent> --local` (run via `uvx --from 'litellm[cli]'` if `lite` is not installed on your PATH; opens an interactive model picker across all discovered models, or pass `--model` for non-interactive runs):
 
 ```bash
 # Interactive NxN pairing (for example Claude Code on OpenAI, Codex on Claude, or offline Ollama)
-lite claude --local
-lite codex --local
-lite opencode --local
+uvx --from 'litellm[cli]' lite claude --local
+uvx --from 'litellm[cli]' lite codex --local
+uvx --from 'litellm[cli]' lite opencode --local
 
-# Non-interactive / scriptable launch
-lite claude --local --model openai/gpt-5.6
+# Non-interactive / scriptable launch (or bare `lite` after `uv tool install 'litellm[cli]'`)
+uvx --from 'litellm[cli]' lite claude --local --model openai/gpt-5.6
 ```
 
 `lite <agent> --local` automatically discovers the running local proxy's ephemeral token from `~/.litellm/local-proxy-<port>.json`. If no local proxy is running and `litellm[proxy]` is installed in the same Python environment, `lite` spawns and cleans it up automatically.
