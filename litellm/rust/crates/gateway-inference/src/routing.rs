@@ -10,7 +10,6 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use futures_util::StreamExt;
 use litellm_config::LitellmRole;
-use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
     AuthzDenial, Rows, StoredKey,
@@ -31,7 +30,7 @@ use crate::{
     Error, Gateway,
     error::{Ended, NoDeployments},
     headers::Routing,
-    hooks::{CallHooks, HeldStream},
+    hooks::CallHooks,
     observed_stream::{BlockWatcher, ObservedStream},
     record::{self, AttemptRecord, ServedDeployment},
     stream_event::Counts,
@@ -422,6 +421,7 @@ where
     A: RouteAttempt,
     RH: RouterHost<Response = Attempted<A::Output>, Failure = Error>,
 {
+    let client_left = record::read(|entries| entries.client_left.clone()).unwrap_or_default();
     let mut routed = routed;
     loop {
         if A::stream_chunks(&mut routed.output.response.0).is_none()
@@ -429,21 +429,13 @@ where
         {
             return Ok(routed);
         }
-        let (alive, held) = HeldStream::of(&routed);
         let Some(chunks) = A::stream_chunks(&mut routed.output.response.0) else {
             return Ok(routed);
         };
         let read = chunks.read();
-        let unsent = HeldStream::kept_alive(chunks.take().boxed(), alive);
-        record::write(|entries| entries.held = Some(held));
-        let mut seen = |block: &SseBlock| {
-            record::write(|entries| {
-                if let Some(held) = &mut entries.held {
-                    held.see(block, read, A::stream_response_id);
-                }
-            });
-        };
-        let failed = match stream_hold::hold(unsent, read, stream_hold::HELD, &mut seen).await {
+        let unsent = chunks.take().boxed();
+        let held = stream_hold::hold(unsent, read, stream_hold::HELD, client_left.cancelled());
+        let failed = match held.await {
             Held::Committed(sent, first_event) => {
                 if let Some(at) = first_event {
                     record::write(|entries| entries.first_event = Some(at));
@@ -451,10 +443,7 @@ where
                 *chunks = ObservedStream::new(sent, read);
                 return Ok(routed);
             }
-            Held::Failed(failed) => {
-                record::write(|entries| entries.held = None);
-                failed
-            }
+            Held::Failed(failed) => failed,
         };
         let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
