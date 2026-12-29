@@ -105381,6 +105381,18 @@
             "max"
         ]
     },
+    "fireworks_ai/accounts/fireworks/models/drex": {
+        "cache_read_input_token_cost": 7e-09,
+        "input_cost_per_token": 3.5e-08,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 262144,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://fireworks.ai/models/fireworks/drex",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
     "fireworks_ai/accounts/fireworks/models/rune": {
         "cache_read_input_token_cost": 8.4e-09,
         "input_cost_per_token": 4.2e-08,
@@ -155652,6 +155664,9 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fireworks_ai/accounts/fireworks/models/minimax-m4-1209": {
+        "alias_of": "fireworks_ai/accounts/fireworks/models/minimax-m4"
     },
     "databricks/system.ai.typesafeai-jev-1-16-0": {
         "cache_creation_input_token_cost": 2.1e-08,
