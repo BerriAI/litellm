@@ -1477,7 +1477,7 @@ class SpendLogCleanup:
         except Exception as e:  # noqa: BLE001  # an unrecorded day skips this group, it must not fail the other groups
             if self._clock() >= deadline:
                 return "budget_exhausted"
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Could not record the day the daily spend rollups are pruned before, deleting none of them: %s: %s",
                 type(e).__name__,
                 e,
