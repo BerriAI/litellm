@@ -33,6 +33,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
 from litellm.proxy.proxy_server import ProxyConfig
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories.database import Database
 from tests.integration.management._discovery import (
     AWS,
     credential,
@@ -98,8 +99,11 @@ class Replica:
 @asynccontextmanager
 async def database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Replica]:
     monkeypatch.setenv("LITELLM_SALT_KEY", "discovery-credential-tests")
-    prisma: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(DualCache()))
+    url: Final = os.environ["DATABASE_URL"]
+    reader_url: Final = os.environ.get("DATABASE_URL_READ_REPLICA")
+    prisma: Final = PrismaClient(url, ProxyLogging(DualCache()))
     await prisma.connect()
+    opened: Final = await Database.open(prisma, url, reader_url, writer_connections=2, reader_connections=2)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     app: Final = FastAPI()
     app.include_router(credential_router)
@@ -113,7 +117,7 @@ async def database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Replica]:
         finally:
             for made in tuple(replica.made):
                 await api.delete(f"/credentials/{made}")
-            await prisma.disconnect()
+            await opened.aclose()
 
 
 class Scans:

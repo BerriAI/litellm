@@ -682,9 +682,7 @@ async def _raise_on_invalid_credential_name(
         return
     if CredentialAccessor.find_credential(credential_name) is not None:
         return
-    stored_credential: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_by_name(
-        credential_name
-    )
+    stored_credential: Final = await CredentialsRepository().find_by_name(credential_name, use_writer=True)
     if stored_credential is not None:
         return
     raise ProxyException(

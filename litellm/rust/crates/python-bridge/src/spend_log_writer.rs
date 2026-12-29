@@ -168,7 +168,7 @@ impl RustSpendLogWriter {
     ) -> PyResult<Bound<'py, PyAny>> {
         let retention = retention.map(|(include, exclude)| Retention { include, exclude });
         let writer = Arc::clone(&self.writer);
-        let pass = Box::pin(crate::db::for_caller(
+        let pass = crate::db::for_caller(
             py,
             crate::logger::capture(py).instrument(async move {
                 Box::pin(writer.flush_with_policy(
@@ -180,7 +180,7 @@ impl RustSpendLogWriter {
                 .await
                 .map(|rows| guardrail_usage_rows(&rows))
             }),
-        )?);
+        )?;
         crate::execution::run_async(
             py,
             async move {

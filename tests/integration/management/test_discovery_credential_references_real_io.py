@@ -18,6 +18,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import hydrate_named_credential_authoritative
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories.database import Database
 
 pytestmark: Final = pytest.mark.asyncio
 
@@ -33,8 +34,10 @@ async def test_a_saved_reference_is_read_or_refused(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "proxy-own")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "proxy-own")
     monkeypatch.setattr(litellm, "credential_list", [])
-    prisma: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(DualCache()))
+    url: Final = os.environ["DATABASE_URL"]
+    prisma: Final = PrismaClient(url, ProxyLogging(DualCache()))
     await prisma.connect()
+    opened: Final = await Database.open(prisma, url, None, writer_connections=2, reader_connections=0)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     app: Final = FastAPI()
     app.include_router(credential_router)
@@ -68,4 +71,4 @@ async def test_a_saved_reference_is_read_or_refused(monkeypatch: pytest.MonkeyPa
                     await environment(source, lookup)
         finally:
             await api.delete(f"/credentials/{name}")
-            await prisma.disconnect()
+            await opened.aclose()
