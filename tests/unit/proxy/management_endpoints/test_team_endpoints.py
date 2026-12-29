@@ -9326,6 +9326,7 @@ async def test_update_team_guardrails_with_org_id(
             litellm_teamtable=mock_prisma.db.litellm_teamtable,
             query_raw=AsyncMock(side_effect=[[], [{"organization_id": None}], [], []]),
         )
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
         mock_prisma.writer_db.litellm_guardrailstable.find_many = AsyncMock(
             return_value=[
                 SimpleNamespace(guardrail_name="aporia-pre-call"),
@@ -21629,6 +21630,7 @@ def _wire_team_move(
     moved_tokens: Sequence[str] = (),
     rotated_tokens: Sequence[str] = (),
     key_write_error: Exception | None = None,
+    rotated_lookup_error: Exception | None = None,
     committed_after_read: Mapping[str, object] = MappingProxyType({}),
 ) -> _TeamRowStore:
     prisma = _wire_update_team(stack, {})
@@ -21647,7 +21649,9 @@ def _wire_team_move(
         store, prisma.db.litellm_teamtable, moved_tokens, key_write_error
     )
     prisma.tx.return_value.__aexit__.return_value = None
-    prisma.writer_db.query_raw = AsyncMock(return_value=[{"token": token} for token in rotated_tokens])
+    prisma.writer_db.query_raw = AsyncMock(
+        return_value=[{"token": token} for token in rotated_tokens], side_effect=rotated_lookup_error
+    )
     stack.enter_context(
         patch(  # test-quality-ok: update_team reads orgs through this module-level import; no seam to inject
             "litellm.proxy.management_endpoints.team_endpoints.get_org_object", AsyncMock(return_value=None)
@@ -21695,12 +21699,13 @@ async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ("key_write_error", "rotated_lookup_error"))
 async def test_a_team_stays_in_its_organization_when_its_keys_cannot_move(
-    disable_audit_logging_for_mocked_team: None,
+    disable_audit_logging_for_mocked_team: None, failing: str
 ):
     with ExitStack() as stack:
-        store = _wire_team_move(stack, key_write_error=RuntimeError("key write failed"))
-        with pytest.raises(ProxyException, match="key write failed"):
+        store = _wire_team_move(stack, **{failing: RuntimeError("database failed")})
+        with pytest.raises(ProxyException, match="database failed"):
             await update_team(
                 data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
                 http_request=_update_request_stub(),
