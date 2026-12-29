@@ -2,7 +2,7 @@ import functools
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import Mock, patch
@@ -1084,7 +1084,7 @@ def _discriminated(*branches: object) -> dict[str, object]:
     return {"discriminator": {"propertyName": "kind"}, "oneOf": list(branches)}
 
 
-def _bounded_schema(bound: int) -> dict[str, object]:
+def _bounded_schema(bound: float) -> dict[str, object]:
     text: Final = {"type": "string", "minLength": 1, "maxLength": bound}
     return {
         "type": "object",
@@ -1103,7 +1103,7 @@ def _bounded_schema(bound: int) -> dict[str, object]:
 
 class TestCapSchemaKeywords:
     @pytest.mark.parametrize("bound", [10_001, 20_000, 20_000.0])
-    def test_lowers_the_keywords_in_every_schema_position_and_keeps_names_and_data(self, bound):
+    def test_lowers_the_keywords_in_every_schema_position_and_keeps_names_and_data(self, bound: float) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         schema: Final = _bounded_schema(bound)
@@ -1122,7 +1122,9 @@ class TestCapSchemaKeywords:
             lambda body: {"components": {"schemas": {"Text": body}}},
         ],
     )
-    def test_lowers_the_only_limit_above_the_maximum_wherever_it_is(self, around):
+    def test_lowers_the_only_limit_above_the_maximum_wherever_it_is(
+        self, around: Callable[[Mapping[str, object]], Mapping[str, object]]
+    ) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         lowered: Final = cap_schema_keywords(around({"type": "string", "maxLength": 10_001}), _CAPPED_KEYWORDS, 10_000)
@@ -1144,7 +1146,9 @@ class TestCapSchemaKeywords:
             (lambda body: {"components": {"schemas": {"Long": body}}}, "#/components/schemas/Long"),
         ],
     )
-    def test_keeps_a_schema_as_sent_when_a_not_references_what_would_be_lowered(self, definitions, ref):
+    def test_keeps_a_schema_as_sent_when_a_not_references_what_would_be_lowered(
+        self, definitions: Callable[[Mapping[str, object]], Mapping[str, object]], ref: str
+    ) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         schema: Final = {
@@ -1231,7 +1235,9 @@ class TestCapSchemaKeywords:
             "contains",
         ],
     )
-    def test_keeps_a_limit_as_sent_where_lowering_it_would_allow_what_the_caller_ruled_out(self, union):
+    def test_keeps_a_limit_as_sent_where_lowering_it_would_allow_what_the_caller_ruled_out(
+        self, union: Callable[[Mapping[str, object]], Mapping[str, object]]
+    ) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         def schema(other_bound: int) -> dict[str, object]:
@@ -1301,13 +1307,15 @@ class TestCapSchemaKeywords:
             "number_and_boolean_tags",
         ],
     )
-    def test_lowers_a_one_of_whose_branches_cannot_both_match(self, schema):
+    def test_lowers_a_one_of_whose_branches_cannot_both_match(
+        self, schema: Callable[[int], Mapping[str, object]]
+    ) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
 
     @pytest.mark.parametrize("keyword", ["if", "not", "contains"])
-    def test_lowers_a_schema_whose_example_data_or_property_names_look_like_a_reference(self, keyword):
+    def test_lowers_a_schema_whose_example_data_or_property_names_look_like_a_reference(self, keyword: str) -> None:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
         def schema(bound: int) -> dict[str, object]:
