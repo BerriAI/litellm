@@ -83,6 +83,10 @@ async def test_fresh_install_api_and_role_checks(store: Store, monkeypatch: pyte
         assert (body["scope"], body["stale"], body["scanning"]) == (AWS.scope, "never_scanned", False)
         assert body["eligible"] is not None and body["retry_after"] is None
         assert body == await listed()
+        responses: Final = TypeAdapter(Mapping[str, object]).validate_python(
+            app.openapi()["paths"]["/v1/agents/discovery/sources"]["post"]["responses"]
+        )
+        assert set(responses) == {"201", "400", "409", "4XX", "503"}
         assert await refusal("POST", "sources", AWS.model_dump()) == (409, "duplicate_source")
         source_id: Final = TypeAdapter(UUID).validate_python(body["source_id"])
         path: Final = "sources/" + source_id.hex
