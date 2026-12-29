@@ -37,6 +37,7 @@ from litellm.caching.evicted_client_closer import running_loop_token
 from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
@@ -2513,11 +2514,13 @@ def _folded_scan(entry: StandardLoggingGuardrailInformation) -> ReplayedReasonin
     return entry["replayed_reasoning_scan"]
 
 
-def _scan_result(scan: StandardLoggingGuardrailInformation) -> ReplayedReasoningScanResult:
+def _scan_result(scan: StandardLoggingGuardrailInformation, *, applied: bool = True) -> ReplayedReasoningScanResult:
+    status: Final = _status(scan) or "success"
     return ReplayedReasoningScanResult(
-        guardrail_status=_status(scan) or "success",
+        guardrail_status=status,
         duration=_duration(scan),
         masked_entity_count=_masked_counts(scan),
+        **({"blocked_for_fallbacks": True} if not applied and status == "guardrail_intervened" else {}),
     )
 
 
@@ -2526,10 +2529,12 @@ def _merged_scan_result(
 ) -> ReplayedReasoningScanResult:
     if recorded is None:
         return scan
+    held: Final = recorded.get("blocked_for_fallbacks", False) or scan.get("blocked_for_fallbacks", False)
     return ReplayedReasoningScanResult(
         guardrail_status=_worse_status(recorded.get("guardrail_status"), scan.get("guardrail_status")) or "success",
         duration=_longer(recorded.get("duration"), scan.get("duration")),
         masked_entity_count=_summed_counts(recorded.get("masked_entity_count"), scan.get("masked_entity_count")),
+        **({"blocked_for_fallbacks": True} if held else {}),
     )
 
 
@@ -2552,7 +2557,7 @@ def _with_reasoning_scan(
             start_time=_earlier(_start_time(entry), _start_time(scan)),
             end_time=_longer(_end_time(entry), _end_time(scan)),
             duration=_longer(_duration(entry), _duration(scan)),
-            replayed_reasoning_scan=_merged_scan_result(_folded_scan(entry), _scan_result(scan)),
+            replayed_reasoning_scan=_merged_scan_result(_folded_scan(entry), _scan_result(scan, applied=applied)),
         )
         | (
             StandardLoggingGuardrailInformation(guardrail_status=status)
@@ -2608,8 +2613,46 @@ def _unapplied_view(scan: StandardLoggingGuardrailInformation, *, applied: bool)
     if applied:
         return scan
     return scan | StandardLoggingGuardrailInformation(
-        guardrail_status="success", replayed_reasoning_scan=_scan_result(scan)
+        guardrail_status="success", replayed_reasoning_scan=_scan_result(scan, applied=False)
     )
+
+
+def holds_fallback_block(entry: object) -> bool:
+    """A guardrail entry whose replayed reasoning scan blocked reasoning only fallbacks read, which counts as a block
+    once an attempt that would send it is refused or the request fails."""
+    fields: Final = as_str_mapping(entry)
+    scan: Final = None if fields is None else as_str_mapping(fields.get("replayed_reasoning_scan"))
+    return scan is not None and scan.get("blocked_for_fallbacks") is True
+
+
+def _uncounted_fallback_block(entry: object) -> bool:
+    fields: Final = as_str_mapping(entry)
+    return (
+        holds_fallback_block(entry) and fields is not None and fields.get("guardrail_status") != "guardrail_intervened"
+    )
+
+
+def _counted_block(entry: object) -> object:
+    if not _uncounted_fallback_block(entry):
+        return entry
+    recorded: Final = cast(StandardLoggingGuardrailInformation, entry)  # cast-ok: the check above read its fields
+    return _kept_proxy_recorded(
+        recorded | StandardLoggingGuardrailInformation(guardrail_status="guardrail_intervened"), (recorded,)
+    )
+
+
+def guardrail_entries_for_outcome(
+    entries: object, *, failed: bool
+) -> list[StandardLoggingGuardrailInformation] | None:  # mutable-ok: the payload's guardrail_information is a list
+    """The guardrail entries a request's outcome logs: a failed request counts the block a guardrail held back for
+    the fallbacks that would read the blocked reasoning, since the request needed its fallbacks."""
+    listed: Final = as_object_list(entries)
+    logged: Final = (
+        [_counted_block(entry) for entry in listed]
+        if failed and listed is not None and any(map(_uncounted_fallback_block, listed))
+        else entries
+    )
+    return cast("list[StandardLoggingGuardrailInformation] | None", logged)  # cast-ok: what the guardrails recorded
 
 
 def count_replayed_reasoning_block(request_data: Mapping[str, object], guardrail_name: str | None) -> None:

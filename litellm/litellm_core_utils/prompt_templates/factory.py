@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import cache, lru_cache
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import (
@@ -108,6 +109,7 @@ from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unr
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
+    from jinja2 import Template
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
@@ -492,6 +494,32 @@ def phind_codellama_pt(messages):
     return prompt
 
 
+@cache
+def _chat_template_environment() -> "ImmutableSandboxedEnvironment":
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import strftime_now
+
+    env: Final = ImmutableSandboxedEnvironment()
+    env.globals["raise_exception"] = lambda msg: Exception(f"Error message - {msg}")
+    env.globals["strftime_now"] = strftime_now
+    return env
+
+
+def _renders_a_system_message(template: "Template") -> bool:
+    try:
+        template.render(messages=[{"role": "system", "content": "test"}], eos_token="<eos>", bos_token="<bos>")
+    except Exception:  # noqa: BLE001  # a template that cannot place a system message raises from its own body
+        return False
+    return True
+
+
+@lru_cache(maxsize=64)
+def _compiled_chat_template(env: "ImmutableSandboxedEnvironment", chat_template: str) -> tuple["Template", bool]:
+    template: Final = env.from_string(chat_template)
+    return template, _renders_a_system_message(template)
+
+
 def _render_chat_template(
     env: "ImmutableSandboxedEnvironment",
     chat_template: str,
@@ -512,28 +540,12 @@ def _render_chat_template(
     Returns:
         Rendered template string
     """
-    try:
-        template: Final = env.from_string(chat_template)
-    except Exception as e:
-        raise e
-
-    def _is_system_in_template():
-        try:
-            # Try rendering the template with a system message
-            template.render(
-                messages=[{"role": "system", "content": "test"}],
-                eos_token="<eos>",
-                bos_token="<bos>",
-            )
-            return True
-        # This will be raised if Jinja attempts to render the system message and it can't
-        except Exception:
-            return False
+    template, system_in_template = _compiled_chat_template(env, chat_template)
 
     try:
         rendered_text = ""
         # Render the template with the provided values
-        if _is_system_in_template():
+        if system_in_template:
             rendered_text = template.render(
                 bos_token=bos_token,
                 eos_token=eos_token,
@@ -584,6 +596,7 @@ async def _afetch_and_extract_template(
     """
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         extract_token_value,
+        tokenizer_config_lookup_due,
     )
 
     bos_token = ""
@@ -591,7 +604,9 @@ async def _afetch_and_extract_template(
 
     if chat_template is None:
         # Fetch or retrieve cached tokenizer config
-        if model in litellm.known_tokenizer_config:
+        if model in litellm.known_tokenizer_config and not tokenizer_config_lookup_due(
+            model, litellm.known_tokenizer_config[model]
+        ):
             tokenizer_config = litellm.known_tokenizer_config[model]
         else:
             tokenizer_config = await get_config_fn(hf_model_name=model)
@@ -638,6 +653,7 @@ def _fetch_and_extract_template(
     """
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         extract_token_value,
+        tokenizer_config_lookup_due,
     )
 
     bos_token = ""
@@ -645,7 +661,9 @@ def _fetch_and_extract_template(
 
     if chat_template is None:
         # Fetch or retrieve cached tokenizer config
-        if model in litellm.known_tokenizer_config:
+        if model in litellm.known_tokenizer_config and not tokenizer_config_lookup_due(
+            model, litellm.known_tokenizer_config[model]
+        ):
             tokenizer_config = litellm.known_tokenizer_config[model]
         else:
             tokenizer_config = get_config_fn(hf_model_name=model)
@@ -684,17 +702,12 @@ def _fetch_and_extract_template(
 
 async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (async version)"""
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
-
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         aget_chat_template_file,
         aget_tokenizer_config,
-        strftime_now,
     )
 
-    env: Final = ImmutableSandboxedEnvironment()
-    env.globals["raise_exception"] = lambda msg: Exception(f"Error message - {msg}")
-    env.globals["strftime_now"] = strftime_now
+    env: Final = _chat_template_environment()
 
     template, bos_token, eos_token = await _afetch_and_extract_template(
         model=model,
@@ -713,17 +726,12 @@ async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]]
 
 def hf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (sync version)"""
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
-
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         get_chat_template_file,
         get_tokenizer_config,
-        strftime_now,
     )
 
-    env: Final = ImmutableSandboxedEnvironment()
-    env.globals["raise_exception"] = lambda msg: Exception(f"Error message - {msg}")
-    env.globals["strftime_now"] = strftime_now
+    env: Final = _chat_template_environment()
 
     template, bos_token, eos_token = _fetch_and_extract_template(
         model=model,

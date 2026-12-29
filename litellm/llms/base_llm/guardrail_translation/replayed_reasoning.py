@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextvars
 import copy
 import hashlib
@@ -6,6 +7,9 @@ import json
 import logging
 import re
 import sys
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -689,28 +693,158 @@ def _built_off_loop(
     return asyncio.run(_every_body_fetching(target, skeletons, request, body))
 
 
+@dataclass(frozen=True, slots=True)
+class _Observation:
+    markers: frozenset[int]
+    failure: Exception | None = None
+
+
+class _Observations:
+    """What a target's transform sent for one skeleton, set of params and cost map entry, kept for half a minute,
+    since identical inputs build the same body: every guardrail on a request and a burst of the same request then
+    probe once."""
+
+    def __init__(self, limit: int, seconds: float) -> None:
+        self._limit: Final = limit
+        self._seconds: Final = seconds
+        self._kept: Final[OrderedDict[str, tuple[_Observation, float]]] = OrderedDict()  # mutable-ok: an LRU cache
+        self._lock: Final = threading.Lock()
+
+    def get(self, key: str) -> _Observation | None:
+        with self._lock:
+            kept: Final = self._kept.get(key)
+            if kept is None or kept[1] < time.monotonic():
+                return None
+            self._kept.move_to_end(key)
+            return kept[0]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._kept.clear()
+
+    def put(self, key: str, observation: _Observation) -> None:
+        with self._lock:
+            self._kept[key] = (observation, time.monotonic() + self._seconds)
+            self._kept.move_to_end(key)
+            if len(self._kept) > self._limit:
+                self._kept.popitem(last=False)
+
+
+class _SingleFlight:
+    """One off-loop fetch per target at a time: a request that finds one running waits for it, then builds its own
+    body from what it fetched, instead of starting another fetch on another thread."""
+
+    def __init__(self) -> None:
+        self._running: Final[dict[str, concurrent.futures.Future[None]]] = {}  # mutable-ok: fetches in flight
+        self._lock: Final = threading.Lock()
+
+    def join(self, key: str) -> tuple["concurrent.futures.Future[None]", bool]:
+        with self._lock:
+            running: Final = self._running.get(key)
+            if running is not None:
+                return running, False
+            started: Final = concurrent.futures.Future[None]()
+            self._running[key] = started
+            return started, True
+
+    def finish(self, key: str, started: "concurrent.futures.Future[None]") -> None:
+        with self._lock:
+            self._running.pop(key, None)
+        started.set_result(None)
+
+
+_OBSERVATIONS: Final = _Observations(limit=512, seconds=30.0)
+
+
+def forget_probe_observations() -> None:
+    _OBSERVATIONS.clear()
+
+
+_TEMPLATE_FETCHES: Final = _SingleFlight()
+_UNKEYED_REQUEST_FIELDS: Final = _UNPROBED_PARAMS | frozenset(
+    {"input", "model", "litellm_parent_otel_span", "standard_logging_object", "user_api_key_dict"}
+)
+
+
+def _observation_key(
+    target: _Target, skeletons: Sequence[str], request: Mapping[str, object], body: _Body
+) -> str | None:
+    params: Final = {
+        key: value for key, value in filter_out_litellm_params(request).items() if key not in _UNKEYED_REQUEST_FIELDS
+    }
+    cost_map: Final = _live_cost_map()
+    priced: Final = [
+        cost_map.get(name) for name in (target.model, f"{target.provider}/{target.model}", target.base_model) if name
+    ]
+    try:
+        keyed: Final = json.dumps(
+            [body.__qualname__, target.probe_key, target.model_info, priced, list(skeletons), params],
+            sort_keys=True,
+            default=str,
+        )
+    except (TypeError, ValueError):
+        return None
+    return _digest(keyed)
+
+
+def _refused(built: Sequence[object]) -> bool:
+    return any(isinstance(error, NetworkFetchRefused) for error in built)
+
+
+async def _built_bodies(
+    target: _Target, skeletons: Sequence[str], request: Mapping[str, object], body: _Body
+) -> tuple[object, ...]:
+    on_loop: Final = tuple([await _built(target, skeleton_json, request, body) for skeleton_json in skeletons])
+    if not _refused(on_loop):
+        return on_loop
+    started, leads = _TEMPLATE_FETCHES.join(target.probe_key)
+    if leads:
+        try:
+            return await asyncio.to_thread(_built_off_loop, target, tuple(skeletons), request, body)
+        finally:
+            _TEMPLATE_FETCHES.finish(target.probe_key, started)
+    await asyncio.wrap_future(started)
+    rebuilt: Final = tuple([await _built(target, skeleton_json, request, body) for skeleton_json in skeletons])
+    if not _refused(rebuilt):
+        return rebuilt
+    return await asyncio.to_thread(_built_off_loop, target, tuple(skeletons), request, body)
+
+
+def _observation(built: Sequence[object]) -> _Observation:
+    failed: Final = next((error for error in built if isinstance(error, Exception)), None)
+    if failed is not None:
+        return _Observation(frozenset(), failed)
+    return _Observation(frozenset(map(int, _MARKER_PATTERN.findall(json.dumps(built, default=str)))))
+
+
+async def _observed(
+    target: _Target, skeletons: Sequence[str], request: Mapping[str, object], body: _Body
+) -> _Observation:
+    key: Final = _observation_key(target, skeletons, request, body)
+    kept: Final = None if key is None else _OBSERVATIONS.get(key)
+    if kept is not None:
+        return kept
+    observation: Final = _observation(await _built_bodies(target, skeletons, request, body))
+    if key is not None:
+        _OBSERVATIONS.put(key, observation)
+    return observation
+
+
 async def _probe(
     target: _Target, scannable: frozenset[int], skeletons: Sequence[str], request: Mapping[str, object], body: _Body
 ) -> frozenset[int]:
     if not target.resolved:
         return scannable
-    on_loop: Final = tuple([await _built(target, skeleton_json, request, body) for skeleton_json in skeletons])
-    built: Final = (
-        await asyncio.to_thread(_built_off_loop, target, tuple(skeletons), request, body)
-        if any(isinstance(error, NetworkFetchRefused) for error in on_loop)
-        else on_loop
-    )
-    failed: Final = next((error for error in built if isinstance(error, Exception)), None)
-    if failed is not None:
+    observation: Final = await _observed(target, skeletons, request, body)
+    if observation.failure is not None:
         verbose_logger.warning(
             "Scanned all replayed reasoning for %s on %s because its request body could not be built: %r",
             target.model,
             target.provider,
-            failed,
+            observation.failure,
         )
         return scannable
-    sent: Final = frozenset(map(int, _MARKER_PATTERN.findall(json.dumps(built, default=str))))
-    return scannable & sent
+    return scannable & observation.markers
 
 
 _Probed: TypeAlias = tuple[tuple[_Target, frozenset[int], tuple[str, ...]], ...]

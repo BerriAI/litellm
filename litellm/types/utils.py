@@ -3886,6 +3886,7 @@ class ReplayedReasoningScanResult(TypedDict, total=False):
     guardrail_status: ReadOnly[GuardrailStatus]
     duration: ReadOnly[float | None]
     masked_entity_count: ReadOnly[Mapping[str, int] | None]
+    blocked_for_fallbacks: ReadOnly[bool]
 
 
 class StandardLoggingGuardrailInformation(TypedDict, total=False):

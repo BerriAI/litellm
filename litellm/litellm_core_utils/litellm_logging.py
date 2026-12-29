@@ -121,7 +121,7 @@ from litellm.exceptions import (
 from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_entries_for_outcome
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
@@ -10604,6 +10604,9 @@ def get_standard_logging_object_payload(
             )
         )
 
+        guardrail_information: Final = guardrail_entries_for_outcome(
+            metadata.get("standard_logging_guardrail_information", None), failed=status == "failure"
+        )
         payload: Final[StandardLoggingPayload] = StandardLoggingPayload(
             **(
                 classifier_audit_fields(
@@ -10635,7 +10638,7 @@ def get_standard_logging_object_payload(
             status=status,
             status_fields=_get_status_fields(
                 status=status,
-                guardrail_information=metadata.get("standard_logging_guardrail_information", None),
+                guardrail_information=guardrail_information,
                 error_str=error_str,
             ),
             custom_llm_provider=custom_llm_provider,
@@ -10704,7 +10707,7 @@ def get_standard_logging_object_payload(
             error_information=error_information,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
-            guardrail_information=metadata.get("standard_logging_guardrail_information", None),
+            guardrail_information=guardrail_information,
             standard_built_in_tools_params=standard_built_in_tools_params,
         )
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting

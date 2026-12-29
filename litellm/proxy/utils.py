@@ -195,6 +195,7 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
+    holds_fallback_block,
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
@@ -3877,14 +3878,18 @@ class ProxyLogging:
                 guardrail_name or getattr(callback, "guardrail_name", callback.__class__.__name__) or "unknown"
             )
 
-            self.emit_guardrail_metrics(
-                guardrail_name=metrics_guardrail_name,
-                latency_seconds=latency_seconds,
-                status=status,
-                error_type=error_type,
-                hook_type="pre_call",
+            held: Final = completed and ProxyLogging._holds_fallback_block(
+                data, metrics_guardrail_name, recorded_before
             )
-            if completed or caught_exc is not None:
+            if not held:
+                self.emit_guardrail_metrics(
+                    guardrail_name=metrics_guardrail_name,
+                    latency_seconds=latency_seconds,
+                    status=status,
+                    error_type=error_type,
+                    hook_type="pre_call",
+                )
+            if not held and (completed or caught_exc is not None):
                 self.emit_guardrail_action_metrics(
                     guardrail_name=metrics_guardrail_name,
                     hook_type=event_type.value,
@@ -4639,6 +4644,14 @@ class ProxyLogging:
         return data
 
     @staticmethod
+    def _holds_fallback_block(request_data: Mapping[str, object], guardrail_name: str, recorded_before: int) -> bool:
+        """The run's block on reasoning only fallbacks read counts at the request's outcome, so it is not counted now."""
+        return any(
+            holds_fallback_block(entry) and entry.get("guardrail_name") == guardrail_name
+            for entry in recorded_guardrail_information(request_data)[recorded_before:]
+        )
+
+    @staticmethod
     def emit_guardrail_metrics(
         guardrail_name: str,
         latency_seconds: float,
@@ -4934,14 +4947,18 @@ class ProxyLogging:
             completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
             return result
         finally:
-            ProxyLogging.emit_guardrail_metrics(
-                guardrail_name=guardrail_name,
-                latency_seconds=time.perf_counter() - start_time,
-                status=status,
-                error_type=error_type,
-                hook_type=hook_type,
+            held: Final = completed and ProxyLogging._holds_fallback_block(
+                request_data, guardrail_name, recorded_before
             )
-            if completed or caught_exc is not None:
+            if not held:
+                ProxyLogging.emit_guardrail_metrics(
+                    guardrail_name=guardrail_name,
+                    latency_seconds=time.perf_counter() - start_time,
+                    status=status,
+                    error_type=error_type,
+                    hook_type=hook_type,
+                )
+            if not held and (completed or caught_exc is not None):
                 ProxyLogging.emit_guardrail_action_metrics(
                     guardrail_name=guardrail_name,
                     hook_type=action_hook_type or hook_type,

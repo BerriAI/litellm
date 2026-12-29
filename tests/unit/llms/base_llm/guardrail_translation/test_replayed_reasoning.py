@@ -3,9 +3,9 @@ import hashlib
 import json
 import logging
 import threading
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from itertools import chain
-from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -19,13 +19,13 @@ from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.guardrails import GuardrailEventHooks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -2653,8 +2653,8 @@ async def test_the_stored_request_body_never_carries_the_unscanned_reasoning_rec
 
 
 class TimedCanaryGuardrail(CustomGuardrail):
-    def __init__(self, *, reasoning_logs_first: bool, blocks: bool = False) -> None:
-        super().__init__(guardrail_name="timed-canary")
+    def __init__(self, *, reasoning_logs_first: bool, blocks: bool = False, **options: object) -> None:
+        super().__init__(guardrail_name="timed-canary", **options)
         self.reasoning_logs_first: Final = reasoning_logs_first
         self.blocks: Final = blocks
 
@@ -3259,3 +3259,254 @@ async def test_a_guardrail_that_logs_only_its_reasoning_scans_logs_one_entry_tha
     (entry,) = guardrail_log_entries(data)
     assert entry["guardrail_status"] == "success"
     assert entry["replayed_reasoning_scan"]["guardrail_status"] == "guardrail_intervened"
+
+
+def _template_hub(
+    fetched: list[str], *, tokenizer_template: str | None, template_file: str | None
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        fetched.append(request.url.path)
+        if request.url.path.endswith("tokenizer_config.json"):
+            if tokenizer_template is None and template_file is None:
+                return httpx.Response(404)
+            if tokenizer_template is None:
+                return httpx.Response(200, json={"bos_token": "", "eos_token": ""})
+            return httpx.Response(200, json={"chat_template": tokenizer_template, "bos_token": "", "eos_token": ""})
+        if template_file is not None and request.url.path.endswith("chat_template.jinja"):
+            return httpx.Response(200, text=template_file)
+        return httpx.Response(404)
+
+    return answer
+
+
+def _shaped_request(group: str, earlier_turns: int) -> dict[str, object]:
+    earlier: Final = chain.from_iterable(
+        ({"role": "user", "content": f"Question {turn}"}, {"role": "assistant", "content": "Done."})
+        for turn in range(earlier_turns)
+    )
+    request: Final = _chat_request(group, deepcopy(REASONING_CONTENT))
+    return {**request, "messages": [*earlier, *request["messages"]]}
+
+
+TEMPLATE_SOURCES: Final = [
+    pytest.param(
+        {
+            "model": "watsonx_text/openai/gpt-oss-120b",
+            "project_id": "project-1",
+            "api_base": "https://us-south.ml.cloud.ibm.com",
+        },
+        None,
+        CONTENT_ONLY_TEMPLATE,
+        id="watsonx-gpt-oss-template-file",
+    ),
+    pytest.param(
+        {"model": "sagemaker/acme-chat-endpoint", "hf_model_name": "acme/missing-chat", "aws_region_name": "us-east-1"},
+        None,
+        None,
+        id="sagemaker-missing-template",
+    ),
+    pytest.param(
+        {
+            "model": "sagemaker/acme-chat-endpoint",
+            "hf_model_name": "acme/reasoning-chat",
+            "aws_region_name": "us-east-1",
+        },
+        REASONING_TEMPLATE,
+        None,
+        id="sagemaker-tokenizer-template",
+    ),
+]
+
+
+@pytest.fixture
+def fresh_template_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "known_tokenizer_config", dict(litellm.known_tokenizer_config))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("litellm_params", "tokenizer_template", "template_file"), TEMPLATE_SOURCES)
+async def test_concurrent_requests_of_new_shapes_fetch_a_later_order_targets_template_once(
+    litellm_params: dict[str, object],
+    tokenizer_template: str | None,
+    template_file: str | None,
+    httpx_transport: None,
+    fresh_template_caches: None,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-then-templated", "litellm_params": {**DEPLOYMENTS["claude"], "order": 1}},
+            {"model_name": "claude-then-templated", "litellm_params": {**litellm_params, "order": 2}},
+        ]
+    )
+    fetched: Final[list[str]] = []
+    hub: Final = _template_hub(fetched, tokenizer_template=tokenizer_template, template_file=template_file)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(host="huggingface.co").mock(side_effect=hub)
+        await asyncio.gather(
+            *(
+                _chat_handler(router).process_input_messages(
+                    data=_shaped_request("claude-then-templated", turns), guardrail_to_apply=CanaryMaskingGuardrail()
+                )
+                for turns in range(8)
+            )
+        )
+        fetched_by_the_burst: Final = tuple(fetched)
+        for turns in range(8, 12):
+            await _chat_handler(router).process_input_messages(
+                data=_shaped_request("claude-then-templated", turns), guardrail_to_apply=CanaryMaskingGuardrail()
+            )
+
+    assert fetched_by_the_burst
+    assert len(set(fetched_by_the_burst)) == len(fetched_by_the_burst)
+    assert tuple(fetched) == fetched_by_the_burst
+
+
+@pytest.mark.asyncio
+async def test_a_missing_template_is_looked_up_again_once_its_miss_expires(
+    httpx_transport: None, fresh_template_caches: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates import huggingface_template_handler
+
+    monkeypatch.setattr(huggingface_template_handler, "HF_CHAT_TEMPLATE_MISS_TTL_SECONDS", 0, raising=False)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "templated",
+                "litellm_params": {
+                    "model": "sagemaker/acme-chat-endpoint",
+                    "hf_model_name": "acme/missing-chat",
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ]
+    )
+    fetched: Final[list[str]] = []
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(host="huggingface.co").mock(
+            side_effect=_template_hub(fetched, tokenizer_template=None, template_file=None)
+        )
+        for turns in range(2):
+            await _chat_handler(router).process_input_messages(
+                data=_shaped_request("templated", turns), guardrail_to_apply=CanaryMaskingGuardrail()
+            )
+
+    assert len(fetched) == 2 * len(set(fetched))
+
+
+class PreCallTimedCanaryGuardrail(TimedCanaryGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            reasoning_logs_first=False, blocks=True, event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+
+
+class OutcomeCapture(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: list[tuple[str, str, list[str]]] = []
+
+    def _capture(self, kind: str, kwargs: dict[str, object]) -> None:
+        payload: Final = kwargs.get("standard_logging_object") or {}
+        entries: Final = [
+            entry["guardrail_status"]
+            for entry in payload.get("guardrail_information") or []
+            if entry.get("guardrail_name") == "timed-canary"
+        ]
+        self.outcomes.append((kind, (payload.get("status_fields") or {}).get("guardrail_status"), entries))
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._capture("failure", kwargs)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._capture("success", kwargs)
+
+
+@pytest.fixture
+def prometheus() -> Iterator[CustomLogger]:
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    def unregister_all() -> None:
+        for collector in tuple(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # prometheus_client has no public reset
+            REGISTRY.unregister(collector)
+
+    unregister_all()
+    yield PrometheusLogger()
+    unregister_all()
+
+
+def _guardrail_requests(status: str) -> float:
+    from prometheus_client import REGISTRY
+
+    return (
+        REGISTRY.get_sample_value(
+            "litellm_guardrail_requests_total",
+            {"guardrail_name": "timed-canary", "status": status, "hook_type": "pre_call"},
+        )
+        or 0.0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "outcome", "status", "counted"),
+    [
+        pytest.param("claude", "failure", "guardrail_intervened", "intervened", id="the-fallback-attempt-is-refused"),
+        pytest.param("claude-healthy", "success", "success", "success", id="the-primary-serves"),
+    ],
+)
+async def test_the_logged_payload_and_prometheus_agree_on_a_block_held_for_the_fallbacks(
+    model: str, outcome: str, status: str, counted: str, prometheus: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    router: Final = _hop_router("deepseek")
+    capture: Final = OutcomeCapture()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [PreCallTimedCanaryGuardrail(), capture, prometheus])
+    processing: Final = ProxyBaseLLMRequestProcessing(data=_chat_request(model, deepcopy(REASONING_CONTENT)))
+    user: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-1")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    try:
+        await processing.base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=user,
+            route_type="acompletion",
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=proxy_server.ProxyConfig(),
+            llm_router=router,
+        )
+    except Exception as error:  # noqa: BLE001  # the route answers a failed request through its own handler
+        with pytest.raises(ProxyException):
+            await processing.handle_llm_api_exception(error, user, proxy_logging)
+    await asyncio.sleep(0.2)
+
+    assert (outcome, status, [status]) in capture.outcomes
+    assert (
+        _guardrail_requests(counted),
+        _guardrail_requests("success" if counted == "intervened" else "intervened"),
+    ) == (
+        1.0,
+        0.0,
+    )
