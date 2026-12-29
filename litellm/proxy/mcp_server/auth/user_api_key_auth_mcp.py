@@ -756,9 +756,7 @@ def _open_own_permission_reads() -> _EntitlementReads[LiteLLM_ObjectPermissionTa
 
 @contextmanager
 def shared_own_permission_reads() -> Generator[None]:
-    """Read a credential's own permission row once per MCP operation, as a row loaded at auth rides the auth object
-    for the whole request. A read that finds no row is shared too, so the server and tool checks of one operation agree
-    and wait on it once. A task started inside the operation keeps its context, so the reads close with it."""
+    """Read a credential's own permission row once per MCP operation."""
     if _open_own_permission_reads() is not None:
         yield
         return
