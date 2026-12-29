@@ -2668,10 +2668,7 @@ def _responses_ws_frame_guard(
 
         frame_end_user: Final = _frame_end_user_id(selection_sources) if frames_name_end_user else None
         turn_end_user: Final = frame_end_user or user_api_key_dict.end_user_id
-        requested_model: Final = next(
-            (name for name in (*map(_frame_model_name, reversed(selection_sources)), opened_model) if name is not None),
-            model,
-        )
+        requested_model: Final = opened_model or model
         try:
             turn_auth: Final = (
                 rejected_frame_auth
@@ -2752,11 +2749,6 @@ def _frame_end_user_id(sources: tuple[Mapping[str, object], ...]) -> str | None:
         (end_user for end_user in map(get_end_user_id_from_request_body, reversed(sources)) if end_user is not None),
         None,
     )
-
-
-def _frame_model_name(source: Mapping[str, object]) -> str | None:
-    name: Final = source.get("model")
-    return name if isinstance(name, str) and name != "" else None
 
 
 class _HeldCounter(LiteLLMBaseModel):
@@ -2854,6 +2846,17 @@ async def _turn_auth_for_end_user(
     )
     if end_user_id is None:
         return user_api_key_dict
+    settings: Final = general_settings_view()
+    runs_common_checks: Final = not is_no_auth_dev_mode(master_key, settings) and (
+        user_custom_auth is None or bool(settings.get("custom_auth_run_common_checks", False))
+    )
+    runs_post_custom_auth_checks: Final = (
+        user_custom_auth is not None
+        and end_user_id == user_api_key_dict.end_user_id
+        and bool(getattr(litellm, "enable_post_custom_auth_checks", False))
+    )
+    if not (runs_common_checks or runs_post_custom_auth_checks):
+        return user_api_key_dict.model_copy(update={"end_user_id": end_user_id})
     looked_up, end_user_object = await lookup_end_user_and_apply_budget(
         valid_token=user_api_key_dict.model_copy(update={"end_user_id": end_user_id}),
         route=route,
@@ -2868,16 +2871,7 @@ async def _turn_auth_for_end_user(
         if looked_up.end_user_max_budget is not None or own_budget is None
         else looked_up.model_copy(update={"end_user_max_budget": own_budget.max_budget})
     )
-    settings: Final = general_settings_view()
-    runs_common_checks: Final = not is_no_auth_dev_mode(master_key, settings) and (
-        user_custom_auth is None or bool(settings.get("custom_auth_run_common_checks", False))
-    )
-    runs_post_custom_auth_checks: Final = (
-        user_custom_auth is not None
-        and end_user_id == user_api_key_dict.end_user_id
-        and bool(getattr(litellm, "enable_post_custom_auth_checks", False))
-    )
-    if not isinstance(model, str) or not (runs_common_checks or runs_post_custom_auth_checks):
+    if not isinstance(model, str):
         return turn_auth
     if runs_common_checks and end_user_object is not None and end_user_object.models:
         can_customer_access_model(

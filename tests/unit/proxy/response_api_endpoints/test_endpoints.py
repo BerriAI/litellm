@@ -3979,7 +3979,7 @@ class TestResponsesWSFirstFrameModelAuth:
         ("socket_end_user", "frame_user", "billed_as"),
         [(None, "eu-frame", "eu-frame"), ("eu-query", "eu-frame", "eu-query"), ("eu-query", "eu-query", "eu-query")],
     )
-    @pytest.mark.parametrize(("frame_model", "checked_model"), [(None, "alias-native"), ("alias-other", "alias-other")])
+    @pytest.mark.parametrize(("frame_model", "checked_model"), [(None, "alias-native"), ("free-model", "alias-native")])
     async def test_endpoint_lets_frames_name_their_end_user_only_on_a_socket_opened_without_one(
         self,
         socket_end_user: str | None,
@@ -4399,16 +4399,19 @@ class TestResponsesWSFirstFrameModelAuth:
                     await _turn_auth_for_end_user(request, over_budget_key, "eu-other-models", "gpt-4o-mini", None)
             kept_caps = await _turn_auth_for_end_user(request, bound_with_auth_caps, "eu-auth-capped", "gpt-4o-mini", None)
             if auth_mode == "custom auth":
-                assert (
-                    await _turn_auth_for_end_user(request, bound_to_over_budget, "eu-over", "gpt-4o-mini", None)
-                ).end_user_id == "eu-over"
+                unchecked_bound = await _turn_auth_for_end_user(
+                    request, bound_to_over_budget, "eu-over", "gpt-4o-mini", None
+                )
+                assert (unchecked_bound.end_user_id, unchecked_bound.end_user_max_budget) == ("eu-over", None)
+                assert unchecked_bound.end_user_model_max_budget is None
             else:
                 with pytest.raises(litellm.BudgetExceededError, match="End User=eu-over over budget"):
                     await _turn_auth_for_end_user(request, bound_to_over_budget, "eu-over", "gpt-4o-mini", None)
 
-        assert (admitted.end_user_id, admitted.end_user_model_max_budget) == ("eu-within", caps)
+        assert (admitted.end_user_id, admitted.end_user_model_max_budget, admitted.end_user_max_budget) == (
+            ("eu-within", caps, 1.0) if end_user_checks_run else ("eu-within", None, None)
+        )
         assert kept_caps.end_user_model_max_budget == auth_set_caps
-        assert admitted.end_user_max_budget == 1.0
         assert (admitted.token, admitted.spend, admitted.max_budget) == ("socket-key-hash", 10.0, 1.0)
         assert over_budget_key.end_user_id is None
         assert (unknown is over_budget_key) is validate_end_user_id_in_db

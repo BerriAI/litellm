@@ -4617,6 +4617,9 @@ async def enforce_key_and_fallback_model_access(
 _enforce_key_and_fallback_model_access: Final = enforce_key_and_fallback_model_access  # pyright: ignore[reportUnknownVariableType]  # existing tests use this alias
 
 
+_lookup_end_user_and_apply_budget: Final = lookup_end_user_and_apply_budget
+
+
 async def _run_post_custom_auth_checks(
     valid_token: UserAPIKeyAuth,
     request: Request,
