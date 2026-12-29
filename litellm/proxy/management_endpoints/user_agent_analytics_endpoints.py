@@ -145,7 +145,10 @@ _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
 # A tag row has no user of its own when an older release wrote it or when several users shared its key.
 # A batch of a key without a user is billed to "key:<hash of the key>", which is nobody either.
-_SENDER: Final = "CASE WHEN dts.user_id NOT LIKE 'key:%' THEN NULLIF(dts.user_id, '') END"
+_SENDER: Final = (
+    "CASE WHEN dts.user_id LIKE 'key:%' AND dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$' THEN NULL"
+    " ELSE NULLIF(dts.user_id, '') END"
+)
 _USER_ID: Final = f"COALESCE({_SENDER}, NULLIF(vt.user_id, ''))"
 _KEY_OWNER_JOIN: Final = 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = dts.api_key'
 

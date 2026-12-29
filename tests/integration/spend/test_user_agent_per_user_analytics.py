@@ -315,18 +315,40 @@ def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: 
         assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
 
 
-def test_a_batch_billed_to_a_key_without_a_user_is_not_listed_as_a_person(gateway: Gateway, scenario: Scenario) -> None:
+@pytest.mark.parametrize(
+    "billed_to",
+    [
+        pytest.param("key:{key}", id="key"),
+        pytest.param("key:{rotated_key}", id="rotated_key"),
+        pytest.param("key:hashed-jwt-{key}", id="jwt_without_a_user"),
+    ],
+)
+def test_a_batch_billed_to_a_key_without_a_user_is_not_listed_as_a_person(
+    gateway: Gateway, scenario: Scenario, billed_to: str
+) -> None:
     api_key: Final = sha256(scenario.key().encode()).hexdigest()
-    billed_to: Final = f"key:{api_key}"
+    user: Final = billed_to.format(key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest())
     with _usage_of_key(api_key) as usage:
-        usage.tagged(billed_to, 2)
-        usage.of_user(billed_to, 2)
+        usage.tagged(user, 2)
+        usage.of_user(user, 2)
 
-        assert _requests_per_user(gateway, frozenset({billed_to})) == {}
-        assert _requests_per_user(gateway, frozenset({billed_to}), tag_filters=usage.tag) == {}
-        assert _requests_per_user(gateway, frozenset({billed_to}), tag_filter=usage.tag) == {}
+        assert _requests_per_user(gateway, frozenset({user})) == {}
+        assert _requests_per_user(gateway, frozenset({user}), tag_filters=usage.tag) == {}
+        assert _requests_per_user(gateway, frozenset({user}), tag_filter=usage.tag) == {}
         assert _active_users(gateway, usage.tag) == {"/tag/dau": [], "/tag/wau": [], "/tag/mau": []}
         assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 0, 2)]
+
+
+def test_a_person_whose_user_id_starts_like_a_key_is_listed(gateway: Gateway) -> None:
+    user: Final = f"key:{uuid4().hex}"
+    with _usage_of_key(f"partner-{uuid4().hex}") as usage:
+        usage.tagged(user, 2)
+        usage.of_user(user, 2)
+
+        assert _requests_per_user(gateway, frozenset({user})) == {user: 2}
+        assert _requests_per_user(gateway, frozenset({user}), tag_filters=usage.tag) == {user: 2}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [1], "/tag/wau": [1], "/tag/mau": [1]}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
 
 
 def test_requests_on_somebody_elses_key_are_listed_under_the_user_who_sent_them(
