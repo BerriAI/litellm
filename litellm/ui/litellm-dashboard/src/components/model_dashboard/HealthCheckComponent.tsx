@@ -171,14 +171,22 @@ const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
 
 const checkTime = (checkedAt: string): number => Date.parse(checkedAt) || 0;
 
+const knownStoredCheckTime = (current: HealthStatus): number =>
+  checkTime(current.replacedStoredCheck ?? current.lastCheck);
+
+const isSupersededBy = (current: HealthStatus, storedCheck: string): boolean =>
+  !current.loading && checkTime(storedCheck) > knownStoredCheckTime(current);
+
+const recordStoredCheck = (current: HealthStatus, storedCheck: string): HealthStatus =>
+  checkTime(storedCheck) >= knownStoredCheckTime(current) ? { ...current, replacedStoredCheck: storedCheck } : current;
+
 const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus => {
   if (!current) return stored;
-  if (current.replacedStoredCheck === STORED_CHECK_UNKNOWN)
-    return { ...current, replacedStoredCheck: stored.lastCheck };
-
-  const knownStoredCheck = current.replacedStoredCheck ?? current.lastCheck;
-  const hasNewStoredCheck = checkTime(stored.lastCheck) > checkTime(knownStoredCheck);
-  return current.loading || !hasNewStoredCheck ? current : stored;
+  const isFirstStoredCheck = current.replacedStoredCheck === STORED_CHECK_UNKNOWN;
+  if (isFirstStoredCheck || !isSupersededBy(current, stored.lastCheck)) {
+    return recordStoredCheck(current, stored.lastCheck);
+  }
+  return stored;
 };
 
 interface HealthCheckComponentProps {
@@ -345,7 +353,10 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           if (checkData) {
             const fullError = checkData.error_message || undefined;
             setModelHealthStatuses((prev) => {
-              if (prev[modelId]?.loading) return prev;
+              const storedCheck = checkedAtOr(checkData.checked_at, "None");
+              if (prev[modelId] && !isSupersededBy(prev[modelId], storedCheck)) {
+                return { ...prev, [modelId]: recordStoredCheck(prev[modelId], storedCheck) };
+              }
               return {
                 ...prev,
                 [modelId]: {
@@ -472,7 +483,10 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           setModelHealthStatuses((prev) => {
             const currentStatus = prev[modelId];
-            if (currentStatus?.loading) return prev;
+            const storedCheck = checkedAtOr(checkData.checked_at, "None");
+            if (currentStatus && !isSupersededBy(currentStatus, storedCheck)) {
+              return { ...prev, [modelId]: recordStoredCheck(currentStatus, storedCheck) };
+            }
             return {
               ...prev,
               [modelId]: {
