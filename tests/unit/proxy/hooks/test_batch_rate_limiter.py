@@ -24,7 +24,7 @@ import litellm
 from litellm import DualCache
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.constants import BATCH_TPD_WINDOW_SECONDS
-from litellm.models.managed_files import BatchInputFileSummary
+from litellm.models.managed_files import BatchInputFileSummary, BatchInputRowGroup
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.batch_input_file_summary import MAX_BATCH_ROW_MODELS
 from litellm.proxy.hooks.batch_rate_limiter import (
@@ -2738,3 +2738,47 @@ async def test_a_model_list_key_is_refused_a_raw_file_whose_rows_only_a_size_est
 
     assert refused.value.status_code == 400
     assert "could not read batch input file" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serves_content", [True, False], ids=["next proxy serves the rows", "next proxy cannot"])
+async def test_a_counted_file_behind_another_litellm_proxy_is_charged_from_its_read_back_copy_when_served(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, serves_content: bool
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    rows: Final = _batch_rows(("Hello", "Hi there"))
+    _next_proxy_serves(openai_files, _rows_jsonl(rows), serves_content)
+    file_id: Final = encode_file_id_with_model(_NEXT_PROXY_FILE, "chain-alias")
+    stored_tokens: Final = 5000
+    await _install_gemini_managed_file(
+        openai_files,
+        monkeypatch,
+        file_id,
+        BatchInputFileSummary(
+            row_groups=(
+                BatchInputRowGroup(
+                    row_model="gpt-batch",
+                    request_count=2,
+                    input_tokens=stored_tokens,
+                    capped_output_tokens=0,
+                    uncapped_outputs=0,
+                ),
+            )
+        ),
+        model_mappings={"chain-deployment": _NEXT_PROXY_FILE},
+        model_list=_NEXT_PROXY_DEPLOYMENTS,
+    )
+    _, _, batch_limiter = _make_limiters()
+    charged: Final = _token_counter_total(rows) if serves_content else stored_tokens
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(charged - 1),
+            cache=DualCache(),
+            data={"input_file_id": file_id, "model": "chain-alias"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {charged} tokens" in str(refused.value.detail)

@@ -3,8 +3,10 @@ import base64
 import http.server
 import io
 import json
+import tempfile
 import threading
 import time
+import tracemalloc
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
@@ -396,3 +398,34 @@ def test_counting_an_upload_never_fetches_the_images_its_rows_link(
     assert summary is not None
     assert [group.request_count for group in summary.row_groups] == [1]
     assert requested == []
+
+
+def _padded_row(index: int) -> bytes:
+    return json.dumps(
+        {
+            "custom_id": str(index),
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "model-0", "messages": [{"role": "user", "content": "hi"}]},
+            "padding": "x" * 10_000,
+        }
+    ).encode()
+
+
+def test_counting_an_upload_handle_reads_it_a_line_at_a_time():
+    content: Final = b"\n".join(_padded_row(index) for index in range(2_000))
+    with tempfile.TemporaryFile() as handle:
+        handle.write(content)
+        handle.seek(0)
+
+        tracemalloc.start()
+        try:
+            summary: Final = summarize_uploaded_batch_input(("rows.jsonl", handle, "application/jsonl"))
+            peak: Final = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        assert summary is not None
+        assert sum(group.request_count for group in summary.row_groups) == 2_000
+        assert peak < len(content) // 4
+        assert handle.tell() == 0

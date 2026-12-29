@@ -4,7 +4,7 @@ import functools
 import io
 import json
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -187,6 +187,12 @@ def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally
 def summarize_batch_input(
     content: bytes, input_format: BatchInputFormat, measure_images: bool = True
 ) -> BatchInputFileSummary:
+    return _summarize_lines(iter_batch_input_lines(content), input_format, measure_images)
+
+
+def _summarize_lines(
+    lines: Iterable[bytes], input_format: BatchInputFormat, measure_images: bool
+) -> BatchInputFileSummary:
     """Count every row of a batch input file in one streaming pass, grouped by the model the row names.
 
     One bad row never aborts the pass: a malformed line is still a request, counted by its size, and a row the
@@ -194,9 +200,7 @@ def summarize_batch_input(
     model from the allowlist check, by crafting a row that raises.
     """
     count_row: Final = batch_row_counter(input_format, measure_images=measure_images)
-    tallies: Final = _tallies_by_model(
-        _counted_row(raw_line, count_row) for raw_line in iter_batch_input_lines(content)
-    )
+    tallies: Final = _tallies_by_model(_counted_row(raw_line, count_row) for raw_line in lines)
     if tallies is None:
         return BatchInputFileSummary(row_groups=(), too_many_row_models=True)
     return BatchInputFileSummary(
@@ -329,6 +333,18 @@ def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary | N
     if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
         return None
     content: Final = file[1] if isinstance(file, tuple) else file
-    if isinstance(content, (io.IOBase, tempfile.SpooledTemporaryFile)):
+    if not isinstance(content, (io.IOBase, tempfile.SpooledTemporaryFile)):
+        return summarize_batch_input(extract_file_data(file)["content"], BatchInputFormat.OPENAI, measure_images=False)
+    content.seek(0)
+    try:
+        return _summarize_lines(_handle_lines(content), BatchInputFormat.OPENAI, measure_images=False)
+    finally:
         content.seek(0)
-    return summarize_batch_input(extract_file_data(file)["content"], BatchInputFormat.OPENAI, measure_images=False)
+
+
+def _handle_lines(handle: "io.IOBase | tempfile.SpooledTemporaryFile[bytes]") -> Iterator[bytes]:
+    for line in handle:
+        raw: bytes = line.encode() if isinstance(line, str) else line
+        stripped: bytes = raw.strip()
+        if stripped:
+            yield stripped

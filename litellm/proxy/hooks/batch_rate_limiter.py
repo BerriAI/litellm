@@ -1478,14 +1478,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         row: Final = next((recorded for recorded in rows if recorded.batch_input_summary is not None), None) or next(
             iter(rows), None
         )
-        if row is not None and row.batch_input_summary is not None:
-            return row.batch_input_summary
         if readability != "never_served":
             downloaded: Final = await _downloaded_batch_input(provider_file_id, fetch_kwargs, user_api_key_dict)
             if not isinstance(downloaded, Exception):
                 return await run_batch_create_count(_summary_of_content, file_id, downloaded)
             if readability == "served":
                 raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
+        if row is not None and row.batch_input_summary is not None:
+            return row.batch_input_summary
         if (
             estimate_row_model is None
             and user_api_key_dict is not None
@@ -1657,13 +1657,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         await self._check_managed_file_ownership(managed_files_obj, file_id, user_api_key_dict)
 
         row: Final = await _managed_file_row(file_id, user_api_key_dict.parent_otel_span)
-        if row is not None and row.batch_input_summary is not None:
-            return row.batch_input_summary
         readabilities: Final = (
             copy_readabilities(llm_router, tuple(row.model_mappings))
             if row is not None and not row.storage_backend
             else ()
         )
+        stored: Final = row.batch_input_summary if row is not None else None
+        if stored is not None and (not readabilities or all(r == "never_served" for r in readabilities)):
+            return stored
         if readabilities and all(readability == "never_served" for readability in readabilities):
             return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
 
@@ -1674,6 +1675,8 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 llm_router=llm_router,
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch or, for copies no provider surely serves, estimates
+            if stored is not None:
+                return stored
             if _estimated_when_unread(readabilities):
                 return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
