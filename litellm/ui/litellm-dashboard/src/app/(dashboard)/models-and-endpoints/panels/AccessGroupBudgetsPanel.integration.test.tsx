@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -40,14 +41,18 @@ const FREE_GROUP = {
   budget: null,
 };
 
-const renderPanel = () => {
+const renderPanel = (searchParams = "") => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={queryClient}>
-      <AccessGroupBudgetsPanel />
-    </QueryClientProvider>,
+    <NuqsTestingAdapter searchParams={searchParams} hasMemory>
+      <QueryClientProvider client={queryClient}>
+        <AccessGroupBudgetsPanel />
+      </QueryClientProvider>
+    </NuqsTestingAdapter>,
   );
 };
+
+const USAGE_TITLE = 'Teams and keys with "premium"';
 
 const openActions = async (accessGroup: string) => {
   await userEvent.click(await screen.findByTestId(`access-group-actions-${accessGroup}`));
@@ -210,5 +215,24 @@ describe("AccessGroupBudgetsPanel", () => {
         params: { path: { access_group: "premium" } },
       }),
     );
+  });
+
+  it.each(["Admin", "Admin Viewer"])("opens and closes the teams and keys of a group for %s", async (role) => {
+    userRole.current = role;
+    renderPanel();
+    await openActions("premium");
+    await userEvent.click(await screen.findByRole("menuitem", { name: "View teams and keys" }));
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: USAGE_TITLE })).not.toBeInTheDocument());
+  });
+
+  it("reopens the group named in the URL, so Back from a team page returns to it", async () => {
+    renderPanel("?access_group_usage=premium");
+
+    expect(await screen.findByRole("dialog", { name: USAGE_TITLE })).toBeInTheDocument();
   });
 });

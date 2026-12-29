@@ -3,7 +3,7 @@
 import { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { MoreHorizontal, Trash2, Wallet } from "lucide-react";
+import { MoreHorizontal, Trash2, Users, Wallet } from "lucide-react";
 
 import { getBudgetDurationLabel } from "@/components/common_components/budget_duration_dropdown";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
@@ -42,11 +42,18 @@ const writeBlockedReason = (
 interface AccessGroupRowActionsProps {
   accessGroup: ModelAccessGroup;
   canWrite: boolean;
+  onViewUsage: (accessGroup: ModelAccessGroup) => void;
   onSetBudget: (accessGroup: ModelAccessGroup) => void;
   onClearBudget: (accessGroup: ModelAccessGroup) => void;
 }
 
-function AccessGroupRowActions({ accessGroup, canWrite, onSetBudget, onClearBudget }: AccessGroupRowActionsProps) {
+function AccessGroupRowActions({
+  accessGroup,
+  canWrite,
+  onViewUsage,
+  onSetBudget,
+  onClearBudget,
+}: AccessGroupRowActionsProps) {
   const { t } = useTranslation();
   const hasBudget = accessGroup.budget != null;
   const blocked = writeBlockedReason(accessGroup, canWrite, t);
@@ -63,6 +70,10 @@ function AccessGroupRowActions({ accessGroup, canWrite, onSetBudget, onClearBudg
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuItem onClick={() => onViewUsage(accessGroup)}>
+          <Users />
+          {t("modelsAndEndpoints.accessGroupBudgetColumns.actions.viewUsage")}
+        </DropdownMenuItem>
         <DropdownMenuItem
           disabled={blocked !== undefined}
           title={blocked}
@@ -93,12 +104,13 @@ function AccessGroupRowActions({ accessGroup, canWrite, onSetBudget, onClearBudg
 
 interface AccessGroupBudgetColumnsDeps {
   canWrite: boolean;
+  onViewUsage: (accessGroup: ModelAccessGroup) => void;
   onSetBudget: (accessGroup: ModelAccessGroup) => void;
   onClearBudget: (accessGroup: ModelAccessGroup) => void;
 }
 
 export const getAccessGroupBudgetColumns = (
-  { canWrite, onSetBudget, onClearBudget }: AccessGroupBudgetColumnsDeps,
+  { canWrite, onViewUsage, onSetBudget, onClearBudget }: AccessGroupBudgetColumnsDeps,
   t: TFunction = i18n.t.bind(i18n),
 ): ColumnDef<ModelAccessGroup>[] => [
   {
@@ -185,6 +197,7 @@ export const getAccessGroupBudgetColumns = (
         <AccessGroupRowActions
           accessGroup={row.original}
           canWrite={canWrite}
+          onViewUsage={onViewUsage}
           onSetBudget={onSetBudget}
           onClearBudget={onClearBudget}
         />

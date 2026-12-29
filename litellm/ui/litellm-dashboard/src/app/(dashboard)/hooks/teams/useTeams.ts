@@ -36,6 +36,7 @@ export interface DeletedTeamsResponse {
 
 export interface TeamListCallOptions {
   organizationID?: string | null;
+  accessGroup?: string | null;
   teamID?: string | null;
   team_alias?: string | null;
   search?: string | null;
@@ -62,6 +63,7 @@ export const teamListCall = async (
       Object.entries({
         team_id: options.teamID,
         organization_id: options.organizationID,
+        access_group: options.accessGroup,
         team_alias: options.team_alias,
         search: options.search,
         search_team_id_match: options.searchTeamIdMatch,
@@ -298,6 +300,7 @@ const deletedTeamListCall = async (
       Object.entries({
         team_id: options.teamID,
         organization_id: options.organizationID,
+        access_group: options.accessGroup,
         team_alias: options.team_alias,
         search: options.search,
         search_team_id_match: options.searchTeamIdMatch,

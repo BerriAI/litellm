@@ -21529,6 +21529,7 @@
         "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
+        "viewUsage": "View teams and keys",
         "open": "Open budget actions for {{accessGroup}}",
         "editBudget": "Edit budget",
         "setBudget": "Set budget",
@@ -21542,6 +21543,27 @@
         "sharedSpend": "Shared Spend",
         "resets": "Resets",
         "actions": "Actions"
+      }
+    },
+    "accessGroupUsageSheet": {
+      "title": "Teams and keys with \"{{accessGroup}}\"",
+      "description": "Everything here has this group in its models. Teams and keys that reach the group's models another way, such as all-proxy-models or a key that inherits from its team, aren't listed.",
+      "tabs": {
+        "teams": "Teams",
+        "keys": "Keys"
+      },
+      "columns": {
+        "team": "Team",
+        "key": "Key",
+        "owner": "Owner"
+      },
+      "empty": {
+        "teams": "No team has this group in its models",
+        "keys": "No key has this group in its models"
+      },
+      "error": {
+        "teams": "Teams could not be loaded",
+        "keys": "Keys could not be loaded"
       }
     },
     "accessGroupBudgetsPanel": {

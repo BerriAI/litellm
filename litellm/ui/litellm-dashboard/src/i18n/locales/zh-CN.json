@@ -21111,6 +21111,7 @@
         "unsafePathSegment": "名称含不安全路径段的访问组无法设置预算"
       },
       "actions": {
+        "viewUsage": "查看团队和密钥",
         "open": "打开 {{accessGroup}} 的预算操作",
         "editBudget": "编辑预算",
         "setBudget": "设置预算",
@@ -21124,6 +21125,27 @@
         "sharedSpend": "共享用量费用",
         "resets": "重置时间",
         "actions": "操作"
+      }
+    },
+    "accessGroupUsageSheet": {
+      "title": "拥有“{{accessGroup}}”的团队和密钥",
+      "description": "此处仅列出模型列表中包含此访问组的团队和密钥。通过其他方式访问组内模型的团队和密钥（例如 all-proxy-models，或从团队继承模型的密钥）不会列出。",
+      "tabs": {
+        "teams": "团队",
+        "keys": "密钥"
+      },
+      "columns": {
+        "team": "团队",
+        "key": "密钥",
+        "owner": "所有者"
+      },
+      "empty": {
+        "teams": "没有团队的模型列表包含此访问组",
+        "keys": "没有密钥的模型列表包含此访问组"
+      },
+      "error": {
+        "teams": "无法加载团队",
+        "keys": "无法加载密钥"
       }
     },
     "accessGroupBudgetsPanel": {
