@@ -35,6 +35,16 @@ FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
 _SQUARE_RESOLUTION_SUFFIX: Final[str] = "sq"
+_PIXEL_AREA_PRICED_MODELS: Final[frozenset[str]] = frozenset(
+    {"blackforestlabs/flux-3/klein/text-to-image", "blackforestlabs/flux-3/klein/edit-image"}
+)
+_PIXEL_AREA_TIERS: Final[tuple[tuple[int, str], ...]] = (
+    (768 * 768, "output_cost_per_image_768"),
+    (1024 * 1024, "output_cost_per_image_1K"),
+    (1536 * 1536, "output_cost_per_image_1.5K"),
+    (2048 * 2048, "output_cost_per_image_2K"),
+    (4096 * 4096, "output_cost_per_image_4K"),
+)
 _EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
 
 
@@ -195,6 +205,29 @@ def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: o
     return next((float(cost) for cost in costs if isinstance(cost, (int, float))), None)
 
 
+def _pixel_area_cost_per_image(
+    model: str, entry: Mapping[str, object] | None, dimensions: tuple[int, int] | None
+) -> float | None:
+    if entry is None or dimensions is None or model not in _PIXEL_AREA_PRICED_MODELS:
+        return None
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}"))
+    if registered & _EVERY_REQUEST_PRICE_FIELDS:
+        return None
+    area: Final = dimensions[0] * dimensions[1]
+    rates: Final = (entry.get(field) for max_area, field in _PIXEL_AREA_TIERS if area <= max_area)
+    return next((float(rate) for rate in rates if isinstance(rate, (int, float))), None)
+
+
+def _sized_cost_per_image(
+    model: str, entry: Mapping[str, object] | None, image: object, optional_params: Mapping[str, object]
+) -> float | None:
+    dimensions: Final = _image_dimensions(image) or _parse_keyed_dimensions(_keyed_size(optional_params))
+    area_cost: Final = _pixel_area_cost_per_image(model, entry, dimensions)
+    if area_cost is not None:
+        return area_cost
+    return _keyed_cost_per_image(model=model, image=image, optional_params=optional_params)
+
+
 def _header_billable_units(headers: Mapping[str, str] | None) -> float | None:
     raw_units: Final = None if headers is None else headers.get(FAL_BILLABLE_UNITS_HEADER)
     if raw_units is None:
@@ -230,10 +263,15 @@ def _requested_image_count(request_body: Mapping[str, object]) -> int:
     return num_images if type(num_images) is int and num_images > 0 else 1
 
 
-def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mapping[str, object]) -> float | None:
+def _passthrough_cost_per_image(
+    model: str, entry: Mapping[str, object], request_body: Mapping[str, object]
+) -> float | None:
     resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"))
     if resolution_cost is not None:
         return resolution_cost
+    area_cost: Final = _pixel_area_cost_per_image(model, entry, _parse_keyed_dimensions(_keyed_size(request_body)))
+    if area_cost is not None:
+        return area_cost
     cost: Final = entry.get("output_cost_per_image")
     return float(cost) if isinstance(cost, (int, float)) else None
 
@@ -291,7 +329,7 @@ def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> f
     cost_per_video: Final = entry.get("output_cost_per_video")
     if isinstance(cost_per_video, (int, float)):
         return float(cost_per_video)
-    cost_per_image: Final = _passthrough_cost_per_image(entry, request_body)
+    cost_per_image: Final = _passthrough_cost_per_image(model, entry, request_body)
     if cost_per_image is None:
         return None
     return cost_per_image * _requested_image_count(request_body)
@@ -327,13 +365,9 @@ def cost_calculator(
     resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
     if resolution_cost_per_image is not None:
         return resolution_cost_per_image * len(images)
+    catalog_entry: Final = entry if deployment_prices is None else None
     keyed_costs: Final = tuple(
-        _keyed_cost_per_image(
-            model=normalized_model,
-            image=image,
-            optional_params=params,
-        )
-        for image in images
+        _sized_cost_per_image(normalized_model, catalog_entry, image, params) for image in images
     )
     if not any(cost is None for cost in keyed_costs):
         return sum(cost for cost in keyed_costs if cost is not None)

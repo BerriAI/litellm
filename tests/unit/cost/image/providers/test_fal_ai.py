@@ -377,6 +377,73 @@ def test_square_and_fractional_resolutions_charge_their_own_tier_on_every_route(
     assert fal_ai_passthrough_cost("acme/sized-model", params) == expected
 
 
+PIXEL_AREA_MODELS: Final = (
+    "blackforestlabs/flux-3/klein/text-to-image",
+    "blackforestlabs/flux-3/klein/edit-image",
+)
+
+
+@pytest.mark.parametrize("model", PIXEL_AREA_MODELS)
+@pytest.mark.parametrize(
+    ("width", "height", "tier"),
+    (
+        (512, 512, "768"),
+        (768, 768, "768"),
+        (784, 784, "1K"),
+        (1024, 1024, "1K"),
+        (1040, 1040, "1.5K"),
+        (2048, 1024, "1.5K"),
+        (1536, 1536, "1.5K"),
+        (1552, 1552, "2K"),
+        (4096, 1024, "2K"),
+        (2048, 2048, "2K"),
+        (2064, 2064, "4K"),
+        (4096, 4096, "4K"),
+    ),
+)
+def test_pixel_area_priced_models_charge_the_tier_covering_the_image_on_every_route(
+    model: str, width: int, height: int, tier: str
+) -> None:
+    entry: Final = litellm.model_cost[f"fal_ai/{model}"]
+    rate: Final = entry[f"output_cost_per_image_{tier}"]
+    image_size: Final = {"width": width, "height": height}
+    assert rate > 0
+    assert cost_calculator(model=model, image_response=_image_response_with_dimensions(((width, height),))) == rate
+    assert (
+        cost_calculator(model=model, image_response=_image_response(), optional_params={"image_size": image_size})
+        == rate
+    )
+    assert fal_ai_passthrough_cost(model, {"image_size": image_size, "num_images": 2}) == 2 * rate
+
+
+@pytest.mark.parametrize("model", PIXEL_AREA_MODELS)
+def test_pixel_area_tiers_rise_with_size_and_each_image_is_priced_by_its_own(model: str) -> None:
+    sizes: Final = ((768, 768), (1024, 1024), (1536, 1536), (2048, 2048), (4096, 4096))
+    costs: Final = tuple(
+        cost_calculator(model=model, image_response=_image_response_with_dimensions((size,))) for size in sizes
+    )
+    assert costs == tuple(sorted(costs)) and len(set(costs)) == len(costs)
+    assert cost_calculator(model=model, image_response=_image_response_with_dimensions(sizes)) == pytest.approx(
+        sum(costs)
+    )
+
+
+@pytest.mark.parametrize("body", ({}, {"image_size": "square_hd"}, {"image_size": "auto"}, {"image_size": "unknown"}))
+def test_pixel_area_priced_passthrough_without_a_known_size_charges_the_default_rate(body: dict[str, str]) -> None:
+    model: Final = PIXEL_AREA_MODELS[0]
+    assert fal_ai_passthrough_cost(model, body) == litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_image"] > 0
+
+
+def test_operator_price_replaces_the_pixel_area_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = PIXEL_AREA_MODELS[0]
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    large: Final = _image_response_with_dimensions(((4096, 4096),))
+    assert cost_calculator(model=model, image_response=large, model_info={"output_cost_per_image": 0.5}) == 0.5
+    litellm.register_model({f"fal_ai/{model}": {"litellm_provider": "fal_ai", "output_cost_per_image": 0.7}})
+    assert cost_calculator(model=model, image_response=large) == 0.7
+    assert fal_ai_passthrough_cost(model, {"image_size": {"width": 4096, "height": 4096}}) == 0.7
+
+
 def test_passthrough_cost_is_none_only_when_no_price_applies_to_the_request(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(
         litellm.model_cost,
