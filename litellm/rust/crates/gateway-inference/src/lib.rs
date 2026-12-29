@@ -8,6 +8,7 @@ mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
+mod decisions;
 mod error;
 mod group_usage;
 mod headers;
@@ -36,8 +37,12 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
 use litellm_cost::adjust::CostConfig;
-use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
+use litellm_http::{
+    ClientVariant, HttpClientConfig,
+    media::{MediaFetcher, UrlPolicy},
+};
 use litellm_inference::resources::CoreResources;
+use litellm_inference_decisions::DecisionsRoute;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
 use litellm_inference_ocr::OcrRoute;
 use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
@@ -71,6 +76,7 @@ pub struct Gateway<H> {
     messages_settings: MessagesSettings,
     pub messages: MessagesRoute,
     pub ocr: OcrRoute,
+    pub decisions: DecisionsRoute,
     pub router: litellm_router_core::Router,
     pub secrets: Arc<dyn SecretSource>,
     pub resources: CoreResources,
@@ -225,10 +231,15 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
-            messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
+            messages: MessagesRoute::new(provider.clone(), auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
             cost_map,
             pricing,
+            decisions: DecisionsRoute::new(
+                provider.clone(),
+                MediaFetcher::new(&resources.pool, &http, UrlPolicy::default())?,
+                secrets.clone(),
+            ),
             ocr: OcrRoute::new(OcrClient::new(
                 &resources.pool,
                 &http,
@@ -254,6 +265,22 @@ pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
         .route("/v1/messages", post(messages::create::<H>))
         .route("/ocr", post(ocr::create::<H>))
         .route("/v1/ocr", post(ocr::create::<H>))
+        .route(
+            "/decisions",
+            post(decisions::create::<H, decisions::OpenAi>),
+        )
+        .route(
+            "/v1/decisions",
+            post(decisions::create::<H, decisions::OpenAi>),
+        )
+        .route(
+            "/systemone",
+            post(decisions::create::<H, decisions::SystemOne>),
+        )
+        .route(
+            "/v1/systemone",
+            post(decisions::create::<H, decisions::SystemOne>),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(
             request::MAX_BODY_BYTES,
         ))
