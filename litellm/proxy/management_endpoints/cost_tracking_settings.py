@@ -19,7 +19,8 @@ from fastapi import APIRouter, Depends, HTTPException
 import litellm
 from litellm._internal_context import current_billing_time, pinned_billing_time
 from litellm._logging import verbose_proxy_logger
-from litellm.cost_calculator import base_model_for_pricing, completion_cost
+from litellm.cost.entry import completion_cost
+from litellm.cost.shared.model_resolution import base_model_for_pricing
 from litellm.litellm_core_utils.cost_discount import parse_cost_discount_key
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -29,6 +30,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints.prompt_cache_prediction import router as prompt_cache_prediction_router
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.spend_tracking.customer_cost_margin import CUSTOMER_MARGIN_KEY, is_valid_customer_margin
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
@@ -574,6 +576,7 @@ async def update_block_requests_for_models_without_pricing(
 
 @router.post(
     "/cost/estimate",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["Cost Tracking"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=CostEstimateResponse,

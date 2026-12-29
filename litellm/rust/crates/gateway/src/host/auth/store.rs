@@ -15,22 +15,22 @@ use std::{
 };
 
 use litellm_auth_store::{
-    AliasMatch, EndUserDatabase, Error, KeyDatabase, OrganizationDatabase, ProjectDatabase,
-    SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
+    AliasMatch, AppDefinitionDatabase, EndUserDatabase, Error, KeyDatabase, OrganizationDatabase,
+    ProjectDatabase, SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
 };
 use litellm_gateway_auth_core::{KeyHash, authn::jwt::MappedClaim};
 use litellm_redis_store::{
     FromValue, IntoValue,
     auth_cache::{
-        AuthCache, AuthObject, EndUserEntry, KeyEntry, OrganizationEntry, ProjectEntry,
-        RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry, TeamMembershipReservation,
-        UserEntry,
+        AppDefinitionEntry, AuthCache, AuthObject, EndUserEntry, KeyEntry, OrganizationEntry,
+        ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
+        TeamMembershipReservation, UserEntry,
     },
 };
 use litellm_repositories::{
-    Database, EndUserRepository, Inserted, JwtKeyMappingRepository, KeyRepository, NewUserDefaults,
-    ObjectPermissionRepository, OrganizationRepository, ProjectRepository, Side, SignIn,
-    TeamMembershipRepository, TeamRepository, UserRepository,
+    ConfigRepository, Database, EndUserRepository, Inserted, JwtKeyMappingRepository,
+    KeyRepository, NewUserDefaults, ObjectPermissionRepository, OrganizationRepository,
+    ProjectRepository, Side, SignIn, TeamMembershipRepository, TeamRepository, UserRepository,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -64,6 +64,7 @@ pub struct AuthStore {
     /// The users and emails a backfill was tried for within [`EMAIL_BACKFILL_TTL`].
     email_backfills_tried: moka::future::Cache<(String, String), ()>,
     end_users: EndUserDatabase,
+    apps: AppDefinitionDatabase,
     /// Lets one request at a time load the restricted end-user ids (`_END_USER_REGISTRY_LOAD_LOCK`).
     restricted_ids_loading: Mutex<()>,
     lookup_deadline: Duration,
@@ -75,7 +76,7 @@ pub enum EndUserRead {
     /// No row, or a row that restricts nothing.
     NoRow,
     /// The database did not give the row.
-    Unread,
+    Unread(litellm_gateway_auth_core::Error),
 }
 
 impl AuthStore {
@@ -105,6 +106,7 @@ impl AuthStore {
                 .max_capacity(EMAIL_BACKFILLS_KEPT)
                 .time_to_live(EMAIL_BACKFILL_TTL)
                 .build(),
+            apps: AppDefinitionDatabase::new(Arc::new(ConfigRepository::new(database.clone()))),
             end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database))),
             restricted_ids_loading: Mutex::new(()),
             lookup_deadline: LOOKUP_DEADLINE,
@@ -405,13 +407,28 @@ impl AuthStore {
         }
         let row = self.end_users.find_end_user(end_user_id);
         match self.bounded_db_lookup("end_user", row).await {
-            Some(Some(end_user)) => {
+            Ok(Some(end_user)) => {
                 self.write(&object, end_user.clone(), None).await;
                 EndUserRead::Row(Box::new(end_user))
             }
-            Some(None) => EndUserRead::NoRow,
-            None => EndUserRead::Unread,
+            Ok(None) => EndUserRead::NoRow,
+            Err(error) => EndUserRead::Unread(error),
         }
+    }
+
+    /// `AppStore.definition`: the cached customer app definition, else the database's, cached.
+    /// `None` when the database did not give it.
+    pub async fn app_definition(&self) -> Option<AppDefinitionEntry> {
+        let object = AuthObject::CustomerAppDefinition;
+        if let Some(definition) = self.read(&object).await {
+            return Some(definition);
+        }
+        let definition = self
+            .bounded_db_lookup("app_definition", self.apps.read())
+            .await
+            .ok()?;
+        self.write(&object, definition.clone(), None).await;
+        Some(definition)
     }
 
     /// `_load_end_user_restricted_registry`: the ids of the end users whose row restricts
@@ -436,7 +453,11 @@ impl AuthStore {
         };
         let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
         let listing = self.end_users.find_restricted_ids(limit);
-        match self.bounded_db_lookup("end_user_registry", listing).await {
+        match self
+            .bounded_db_lookup("end_user_registry", listing)
+            .await
+            .ok()
+        {
             Some(ids) if ids.len() > RESTRICTED_IDS_MAX => {
                 self.write(&object, RestrictedEndUsers::Overflow, None)
                     .await;
@@ -461,16 +482,16 @@ impl AuthStore {
         &self,
         lookup: &'static str,
         read: impl Future<Output = Result<T, Error>>,
-    ) -> Option<T> {
+    ) -> Result<T, litellm_gateway_auth_core::Error> {
         match tokio::time::timeout(self.lookup_deadline, read).await {
-            Ok(Ok(read)) => Some(read),
+            Ok(Ok(read)) => Ok(read),
             Ok(Err(error)) => {
                 tracing::warn!(
                     error = %litellm_error::Report::new(&error),
                     lookup,
                     "an auth object was not read from the database"
                 );
-                None
+                Err(super::database_failure(&error))
             }
             Err(_) => {
                 tracing::warn!(
@@ -478,7 +499,7 @@ impl AuthStore {
                     deadline = ?self.lookup_deadline,
                     "the database did not answer an auth read in time"
                 );
-                None
+                Err(litellm_gateway_auth_core::Error::DatabaseUnavailable)
             }
         }
     }
@@ -688,7 +709,7 @@ mod tests {
         match store.find_end_user(end_user_id).await {
             EndUserRead::Row(end_user) => Ok(Some(end_user.spend)),
             EndUserRead::NoRow => Ok(None),
-            EndUserRead::Unread => Err(()),
+            EndUserRead::Unread(_) => Err(()),
         }
     }
 

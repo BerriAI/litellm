@@ -4,14 +4,15 @@ import asyncio
 import hashlib
 import html
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from pydantic import AliasPath, BaseModel, ConfigDict, Field
 
 from litellm._logging import verbose_proxy_logger
-from litellm.models.alert import AlertSummary
+from litellm.models.alert import AlertSummary, AlertSummaryGroup
 from litellm.repositories.alert_repository import AlertRepository
 from litellm.repositories.config_repository import ConfigRepository
 
@@ -34,14 +35,23 @@ class _Delivery(BaseModel):
     lease_until: datetime
 
 
+SUMMARY_TITLES: Final[Mapping[AlertSummaryGroup, str]] = MappingProxyType(
+    {"all": "New performance alerts", "service": "New service alerts", "spend": "New spend alerts"}
+)
+
+
 def _description(alert: AlertSummary) -> str:
+    metric: Final = alert.evidence
+    if metric is None:
+        return (
+            f"Prompt cache misses for {alert.resource_name}: {alert.misses or 0:,} requests with no cache read or write"
+        )
     labels: Final = {
         "spend": "Spend spike",
         "traffic": "Traffic spike",
         "latency": "Slower responses",
         "reliability": "More failed requests",
     }
-    metric: Final = alert.evidence
 
     def amount(value: float) -> str:
         match metric.unit:
@@ -54,15 +64,16 @@ def _description(alert: AlertSummary) -> str:
             case "requests":
                 return f"{value:,.0f} requests"
 
-    return f"{labels[alert.type]} for {alert.resource_name}: {amount(metric.value)} vs {amount(metric.baseline)}"
+    label: Final = labels.get(alert.type, alert.type)
+    return f"{label} for {alert.resource_name}: {amount(metric.value)} vs {amount(metric.baseline)}"
 
 
-def slack_text(alerts: Sequence[AlertSummary], base_url: str) -> str:
+def slack_text(alerts: Sequence[AlertSummary], base_url: str, group: AlertSummaryGroup = "all") -> str:
     rows: Final = tuple(
         f"<{base_url}/ui/alerts?alert={alert.id}|{html.escape(_description(alert), quote=False)}>"
         for alert in alerts[:5]
     )
-    return "New performance alerts\n\n" + "\n".join(rows) + f"\n\n<{base_url}/ui/alerts|See all alerts>"
+    return f"{SUMMARY_TITLES[group]}\n\n" + "\n".join(rows) + f"\n\n<{base_url}/ui/alerts|See all alerts>"
 
 
 def email_body(alerts: Sequence[AlertSummary], base_url: str) -> tuple[str, str]:
@@ -71,12 +82,12 @@ def email_body(alerts: Sequence[AlertSummary], base_url: str) -> tuple[str, str]
         for alert in alerts[:5]
     )
     text: Final = (
-        "New performance alerts\n\n"
+        f"{SUMMARY_TITLES['all']}\n\n"
         + "\n".join(f"{_description(alert)}\n{base_url}/ui/alerts?alert={alert.id}" for alert in alerts[:5])
         + f"\n\nSee all alerts: {base_url}/ui/alerts"
     )
     return (
-        f'<h2>New performance alerts</h2><ul>{"".join(rows)}</ul><p><a href="{html.escape(base_url, quote=True)}/ui/alerts">See all alerts</a></p>',
+        f'<h2>{SUMMARY_TITLES["all"]}</h2><ul>{"".join(rows)}</ul><p><a href="{html.escape(base_url, quote=True)}/ui/alerts">See all alerts</a></p>',
         text,
     )
 
@@ -91,8 +102,10 @@ class PerformanceAlertNotifier:
         destination: str,
         send: Callable[[Sequence[AlertSummary], str], Awaitable[bool]],
         now: datetime,
+        group: AlertSummaryGroup = "all",
     ) -> None:
-        key: Final = "performance_alert_digest:" + hashlib.sha256(destination.encode()).hexdigest()
+        subscription: Final = destination if group == "all" else f"{group}:{destination}"
+        key: Final = "performance_alert_digest:" + hashlib.sha256(subscription.encode()).hexdigest()
         row: Final = await self.config.get_param(key)
         previous: Final = (
             _Delivery.model_validate(row.param_value)
@@ -108,7 +121,7 @@ class PerformanceAlertNotifier:
         if previous.next_send_at > now or previous.lease_until > now:
             return
         through: Final = await self.alerts.latest_id()
-        found: Final = await self.alerts.summaries(previous.cursor, through)
+        found: Final = await self.alerts.summaries(previous.cursor, through, group)
         alerts: Final = (
             found
             if previous.cursor
@@ -143,12 +156,17 @@ class PerformanceAlertNotifier:
         if not base_url:
             return
         if slack is not None:
-            for webhook in slack.performance_alert_webhooks():
+            for group, webhook in slack.alert_summary_webhooks():
 
-                async def send_slack(alerts: Sequence[AlertSummary], receipt: str, webhook: str = webhook) -> bool:
-                    return await slack.send_performance_alert_summary(webhook, slack_text(alerts, base_url))
+                async def send_slack(
+                    alerts: Sequence[AlertSummary],
+                    receipt: str,
+                    webhook: str = webhook,
+                    group: AlertSummaryGroup = group,
+                ) -> bool:
+                    return await slack.send_performance_alert_summary(webhook, slack_text(alerts, base_url, group))
 
-                await self._try_deliver("slack:" + webhook, send_slack, now or datetime.now(timezone.utc))
+                await self._try_deliver("slack:" + webhook, send_slack, now or datetime.now(timezone.utc), group)
         if not os.getenv("SMTP_HOST") or not os.getenv("SMTP_SENDER_EMAIL"):
             return
         settings: Final = await self.config.get_param("general_settings")
@@ -164,7 +182,7 @@ class PerformanceAlertNotifier:
                     body, text = email_body(alerts, base_url)
                     return await send_email(
                         receiver_email=address,
-                        subject="New performance alerts",
+                        subject=SUMMARY_TITLES["all"],
                         html=body,
                         text=text,
                         message_id=f"<{receipt}@alerts.litellm.ai>",
@@ -175,9 +193,13 @@ class PerformanceAlertNotifier:
             await asyncio.sleep(0.1)
 
     async def _try_deliver(
-        self, destination: str, send: Callable[[Sequence[AlertSummary], str], Awaitable[bool]], now: datetime
+        self,
+        destination: str,
+        send: Callable[[Sequence[AlertSummary], str], Awaitable[bool]],
+        now: datetime,
+        group: AlertSummaryGroup = "all",
     ) -> None:
         try:
-            await asyncio.wait_for(self.deliver(destination, send, now), timeout=60)
+            await asyncio.wait_for(self.deliver(destination, send, now, group), timeout=60)
         except Exception as exc:  # noqa: BLE001  # one unavailable destination must not stop the other recipients
             verbose_proxy_logger.warning("Performance alert summary delivery failed (%s)", type(exc).__name__)

@@ -27,6 +27,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import forget_missing_user
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pass_through
@@ -233,8 +234,8 @@ async def _reply(call: Call, failure_hook: AsyncMock) -> Served | Refused:
     return Served(auth.user_id, auth.team_id, user_email=auth.user_email, end_user_id=auth.end_user_id)
 
 
-async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
-    users: Final = UserTable() if call.database_up else _UnreachableUsers()
+def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tuple[RustAuthStores, AsyncMock]:
+    """Points the proxy at `users` and the profile's JWT settings, returning its stores and failure hook."""
     failure_hook: Final = AsyncMock(return_value=None)
     stores: Final = install_rust_auth_stores(monkeypatch, _stores(users, call.database_up))
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", JWKS_URL)
@@ -254,6 +255,12 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
         "litellm_jwtauth": LiteLLM_JWTAuth(**{**JWT_AUTH, **call.jwt_auth}),
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
+    return stores, failure_hook
+
+
+async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
+    users: Final = UserTable() if call.database_up else _UnreachableUsers()
+    stores, failure_hook = _deploy(monkeypatch, call, users)
     await pass_through.initialize_pass_through_endpoints(
         [{"path": SOLVER, "target": "https://host-005.invalid/solver/solution", "auth": True, "include_subpath": True}]
     )
@@ -391,3 +398,26 @@ async def test_a_jwt_request_is_served_or_refused(
     monkeypatch: pytest.MonkeyPatch, call: Call, expected: Outcome
 ) -> None:
     assert await _outcome(monkeypatch, call) == expected
+
+
+@pytest.mark.asyncio
+async def test_repeated_jwt_requests_for_a_subject_with_no_user_row_read_the_user_table_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
+    call: Final = Call(claims={**MEMBER, "roles": ["team-a"]}, jwt_auth={"user_id_upsert": False})
+    stores, failure_hook = _deploy(monkeypatch, call, UserTable())
+    forget_missing_user("new-oid")
+    try:
+        replies: Final = [await _reply(call, failure_hook) for _ in range(2)]
+    finally:
+        forget_missing_user("new-oid")
+
+    refused: Final = Refused(
+        "401",
+        "auth_error",
+        "Exception",
+        "Authentication Error, User doesn't exist in db. 'user_id'=new-oid. Create user via `/user/new` call.",
+    )
+    assert replies == [refused, refused]
+    assert len(stores.user.sign_ins) == 1

@@ -36,6 +36,7 @@ from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.sambanova.chat import SambanovaConfig
 from litellm.llms.vertex_ai.vertex_gemma_models.transformation import VertexGemmaConfig
+from tests.thinking_after_text import FORWARDED_TURN, assistant_turn_sent_upstream
 
 
 class TestOpenAIGPTConfig:
@@ -1379,13 +1380,8 @@ async def test_openai_media_download_preserves_supported_chat_fields(
 
 
 _PDF_BYTES: Final = b"%PDF-1.7\nmock-pdf"
-_DOWNLOADED_PDF_PART: Final = {
-    "type": "file",
-    "file": {
-        "file_data": f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}",
-        "filename": "my_file.pdf",
-    },
-}
+_PDF_DATA_URL: Final = f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}"
+_DOWNLOADED_PDF_PART: Final = {"type": "file", "file": {"file_data": _PDF_DATA_URL, "filename": "my_file.pdf"}}
 
 
 def _pdf_url_part(url: str) -> dict[str, object]:
@@ -2008,6 +2004,236 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
         "messages": messages,
         "max_tokens": 10,
     }
+
+
+@pytest.mark.parametrize("model", ["custom_openai/gemini-3.8-flash", "openai/gemini-3.8-flash"])
+@pytest.mark.parametrize(
+    ("api_base", "sent_pdf_part"),
+    [
+        pytest.param(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="gemini_openai_compatible",
+        ),
+        pytest.param(
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_global_openai_compatible",
+        ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_regional_openai_compatible",
+        ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_tuned_model_endpoint",
+        ),
+        pytest.param(
+            "https://gateway.example.test/v1beta/openai",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="gateway_in_front_of_gemini",
+        ),
+    ],
+)
+def test_completion_sends_a_gemini_tool_result_pdf_as_an_image_url_on_google_and_gateway_hosts(
+    respx_mock: respx.MockRouter, model: str, api_base: str, sent_pdf_part: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["role"] == "user"
+    assert sent_turn["content"][-1] == sent_pdf_part
+
+
+@pytest.mark.asyncio
+async def test_messages_tool_result_pdf_reaches_gemini_behind_a_gateway_as_an_image_url(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    gateway_base: Final = "https://gateway.example.test/v1beta/openai"
+    route: Final = respx_mock.post(f"{gateway_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    await litellm.anthropic_messages(
+        model="openai/gemini-3.8-flash",
+        api_base=gateway_base,
+        api_key="fake-key",
+        max_tokens=64,
+        messages=[
+            {"role": "user", "content": "Read a.pdf"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "a.pdf"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": "PDF file read"},
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": base64.b64encode(_PDF_BYTES).decode("utf-8"),
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+        ],
+        tools=[{"name": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["role"] == "user"
+    assert sent_turn["content"][-1] == {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        pytest.param("openai/gpt-4.1-mini", "https://gateway.example.test/v1", id="openai_model_behind_a_gateway"),
+        pytest.param("custom_openai/my-model", "https://gateway.example.test/v1", id="custom_model_behind_a_gateway"),
+    ],
+)
+def test_completion_keeps_a_tool_result_pdf_as_a_file_for_other_models_behind_a_gateway(
+    respx_mock: respx.MockRouter, model: str, api_base: str
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][-1]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
+def test_completion_keeps_a_user_turn_pdf_as_a_file_for_gemini_behind_a_gateway(respx_mock: respx.MockRouter) -> None:
+    gateway_base: Final = "https://gateway.example.test/v1beta/openai"
+    route: Final = respx_mock.post(f"{gateway_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gateway_base,
+        api_key="fake-key",
+        messages=[{"role": "user", "content": [_SUMMARIZE, _DOWNLOADED_PDF_PART]}],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
+def test_hosted_vllm_keeps_sending_videos_as_video_url_on_a_vertex_ai_host(respx_mock: respx.MockRouter) -> None:
+    vertex_endpoint: Final = (
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890"
+    )
+    video_data_url: Final = f"data:video/mp4;base64,{base64.b64encode(b'not really a video').decode()}"
+    route: Final = respx_mock.post(f"{vertex_endpoint}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="hosted_vllm/qwen3-vl",
+        api_base=vertex_endpoint,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where was this clip filmed?"},
+                    {"type": "file", "file": {"file_data": video_data_url}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"][-1] == {
+        "type": "video_url",
+        "video_url": {"url": video_data_url},
+    }
+
+
+def test_transform_request_does_not_take_a_schemeless_api_base_for_googles_endpoint() -> None:
+    transformed: Final = OpenAIGPTConfig().transform_request(
+        model="gemini-3.8-flash",
+        messages=[{"role": "user", "content": [_SUMMARIZE, _DOWNLOADED_PDF_PART]}],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "generativelanguage.googleapis.com/v1beta/openai"},
+        headers={},
+    )
+
+    assert transformed["messages"][0]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
+def test_completion_finds_googles_endpoint_through_openai_base_url(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    monkeypatch.setenv("OPENAI_BASE_URL", gemini_base)
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["content"][-1] == {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+
+
+def test_completion_sends_every_inline_file_to_googles_endpoint_as_an_image_url(respx_mock: respx.MockRouter) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    csv_data_url: Final = f"data:text/csv;base64,{base64.b64encode(b'codeword,HERON-4410').decode()}"
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gemini_base,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is the codeword?"},
+                    {"type": "file", "file": {"file_data": csv_data_url, "filename": "codes.csv"}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"] == [
+        {"type": "text", "text": "What is the codeword?"},
+        {"type": "image_url", "image_url": {"url": csv_data_url}},
+    ]
 
 
 class TestToolMessageImageHoisting:
@@ -3035,12 +3261,14 @@ def _local_chat_completion() -> Response:
     )
 
 
-def _assistant_message_sent_for(respx_mock: respx.MockRouter, assistant_message: dict[str, object]) -> object:
+def _assistant_message_sent_for(
+    respx_mock: respx.MockRouter, assistant_message: dict[str, object], model: str = "openai/qwen3"
+) -> object:
     route: Final = respx_mock.post("http://llama.invalid/v1/chat/completions").mock(
         return_value=_local_chat_completion()
     )
     litellm.completion(
-        model="openai/qwen3",
+        model=model,
         api_base="http://llama.invalid/v1",
         api_key="none",
         messages=[_REPLAY_QUESTION, assistant_message, _REPLAY_FOLLOW_UP],
@@ -3083,6 +3311,112 @@ def test_a_reasoning_only_assistant_turn_reaches_the_server_with_empty_content(
 
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
+    ("model", "api_base", "expected_url"),
+    [
+        pytest.param("openai/gpt-4o", None, "https://api.openai.com/v1/chat/completions", id="openai-default"),
+        pytest.param(
+            "openai/gpt-4o",
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions",
+            id="openai-explicit-host",
+        ),
+        pytest.param(
+            "publicai/qwen3",
+            "http://llama.invalid/v1",
+            "http://llama.invalid/v1/chat/completions",
+            id="openai-like-provider",
+        ),
+        pytest.param(
+            "streamlake/qwen3",
+            "http://llama.invalid/v1",
+            "http://llama.invalid/v1/chat/completions",
+            id="openai-like-provider-that-keeps-cache-control",
+        ),
+    ],
+)
+def test_litellm_reply_fields_are_stripped_from_openai_chat_messages_while_preserving_reasoning_content(
+    respx_mock: respx.MockRouter,
+    model: str,
+    api_base: str | None,
+    expected_url: str,
+) -> None:
+    tool_calls: Final = [
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+    ]
+    route: Final = respx_mock.post(expected_url).mock(return_value=_local_chat_completion())
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="none",
+        messages=[
+            _REPLAY_QUESTION,
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": _REPLAYED_REASONING,
+                "thinking_blocks": [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}],
+                "reasoning_items": [{"type": "reasoning", "id": "rs_1", "summary": []}],
+                "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                "tool_calls": [
+                    {
+                        **tool_calls[0],
+                        "index": 2,
+                        "caller": {"type": "direct"},
+                        "provider_specific_fields": {"thought_signature": "sig-two"},
+                    }
+                ],
+            },
+            _REPLAY_FOLLOW_UP,
+        ],
+    )
+    sent: Final = json.loads(route.calls[0].request.content)["messages"][1]
+
+    assert sent == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": _REPLAYED_REASONING,
+        "tool_calls": tool_calls,
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("model", ["openai/qwen3", "custom_openai/qwen3", "litellm_proxy/claude-sonnet-4-6"])
+def test_custom_api_base_preserves_litellm_reply_fields_for_proxy_forwarding(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
+    tool_calls: Final = [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+            "index": 2,
+            "caller": {"type": "direct"},
+        }
+    ]
+    sent: Final = _assistant_message_sent_for(
+        respx_mock,
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": _REPLAYED_REASONING,
+            "thinking_blocks": blocks,
+            "tool_calls": tool_calls,
+        },
+        model,
+    )
+
+    assert sent == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": _REPLAYED_REASONING,
+        "thinking_blocks": blocks,
+        "tool_calls": tool_calls,
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
     "assistant_message",
     [
         pytest.param(
@@ -3113,3 +3447,256 @@ def test_an_assistant_turn_with_an_answer_or_tool_call_reaches_the_server_as_sen
     respx_mock: respx.MockRouter, assistant_message: dict[str, object]
 ) -> None:
     assert _assistant_message_sent_for(respx_mock, assistant_message) == assistant_message
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_url"),
+    [
+        (None, "https://api.openai.com/v1/models"),
+        ("", "https://api.openai.com/v1/models"),
+        ("https://third-party.example", "https://third-party.example/v1/models"),
+        ("http://gw.test:8317/subpath/v1", "http://gw.test:8317/subpath/v1/models"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        ),
+        ("http://gw.test:8317/subpath/v1/chat/completions", "http://gw.test:8317/subpath/v1/models"),
+        ("http://gw.test:8317/subpath/v1?api-version=2025-01", "http://gw.test:8317/subpath/v1/models?api-version=2025-01"),
+    ],
+)
+def test_openai_discover_models_preserves_subpath_and_query_params(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str | None,
+    expected_url: str,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    route: Final = respx_mock.get(expected_url).mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models(
+        {
+            "api_base": api_base,
+            "api_key": "gw-key",
+            "extra_headers": {"X-Custom-Tenant": "tenant-1"},
+        }
+    )
+
+    assert models == ["gemini-4-example"]
+    assert route.called
+    assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+    assert route.calls.last.request.headers["x-custom-tenant"] == "tenant-1"
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
+def test_openai_discover_models_sends_the_gateway_token_set_in_extra_headers(
+    respx_mock: respx.MockRouter, header_name: str
+) -> None:
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "http://gw.test:8317/gw/v1",
+            "api_key": "sk-deploy",
+            "extra_headers": {header_name: "Bearer gw-token"},
+        }
+    )
+
+    assert models == ["gemini-4-example"]
+    assert route.calls.last.request.headers.get_list("authorization") == ["Bearer gw-token"]
+
+
+def test_openai_discover_models_sends_both_headers_and_extra_headers(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "http://gw.test:8317/gw/v1",
+            "api_key": "gw-key",
+            "headers": {"X-Tenant": "t1"},
+            "extra_headers": {"X-Other": "o1"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent["x-tenant"], sent["x-other"], sent["authorization"]) == ("t1", "o1", "Bearer gw-key")
+
+
+def test_openai_discover_models_sends_the_oauth_token_instead_of_static_key_headers(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://idp.example.com/oauth/token").mock(
+        return_value=Response(200, json={"access_token": "oauth-access-token", "expires_in": 300})
+    )
+    route: Final = respx_mock.get("https://gw.example.com/openai/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "https://gw.example.com/openai/v1",
+            "oauth_client_credentials": True,
+            "oauth_token_url": "https://idp.example.com/oauth/token",
+            "oauth_client_id": "discovery-client",
+            "oauth_client_secret": "discovery-secret",
+            "extra_headers": {"api-key": "stale-static-key", "X-Tenant": "t1"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert models == ["gemini-4-example"]
+    assert (sent["authorization"], sent.get("api-key"), sent["x-tenant"]) == ("Bearer oauth-access-token", None, "t1")
+
+
+def test_openai_discover_models_sends_the_global_api_key_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", "proxy-global-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models({"api_base": "http://gw.test:8317/gw/v1"})
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer proxy-global-key"
+
+
+def test_openai_discover_models_lets_extra_headers_override_headers_of_any_case(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "http://gw.test:8317/gw/v1",
+            "headers": {"Authorization": "Bearer stale-token", "X-Tenant": "t1"},
+            "extra_headers": {"authorization": "Bearer gw-token"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get_list("authorization"), sent["x-tenant"]) == (["Bearer gw-token"], "t1")
+
+
+def test_openai_discover_models_sends_the_global_headers_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"X-Tenant": "global-tenant"})
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models({"api_base": "http://gw.test:8317/gw/v1", "api_key": "gw-key"})
+
+    assert route.calls.last.request.headers["x-tenant"] == "global-tenant"
+
+
+def test_openai_discover_models_skips_the_global_headers_when_the_deployment_sets_extra_headers_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"X-Global-Secret": "global-only"})
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models(
+        {"api_base": "http://gw.test:8317/gw/v1", "api_key": "gw-key", "extra_headers": {"X-Tenant": "t1"}}
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent["x-tenant"], "x-global-secret" in sent) == ("t1", False)
+
+
+def test_openai_discover_models_sends_no_oauth_token_without_an_explicit_api_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://gw.example.com/openai/v1")
+    token_route: Final = respx_mock.post("https://idp.example.com/oauth/token").mock(
+        return_value=Response(200, json={"access_token": "oauth-access-token", "expires_in": 300})
+    )
+    models_route: Final = respx_mock.get("https://gw.example.com/openai/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    with pytest.raises(litellm.AuthenticationError):
+        OpenAIGPTConfig().discover_models(
+            {
+                "oauth_client_credentials": True,
+                "oauth_token_url": "https://idp.example.com/oauth/token",
+                "oauth_client_id": "discovery-client",
+                "oauth_client_secret": "discovery-secret",
+            }
+        )
+
+    assert (token_route.called, models_route.called) == (False, False)
+
+
+@pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_openai_discover_models_asks_the_gateway_set_in_the_env(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, env_var: str
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setenv(env_var, "http://gw.test:8317/gw/v1")
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models({"api_key": "gw-key"})
+
+    assert models == ["gemini-4-example"]
+    assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+
+
+@pytest.mark.parametrize("model", ["openai/claude", "custom_openai/claude"])
+def test_custom_openai_endpoint_gets_the_thinking_order_outside_the_blocks(model: str) -> None:
+    assert assistant_turn_sent_upstream(model) == FORWARDED_TURN
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_part_type"),
+    [
+        pytest.param("gemini-3.8-flash", "image_url", id="gemini_in_the_cost_map"),
+        pytest.param("google/gemini-unlisted-preview", "image_url", id="gemini_name_missing_from_the_cost_map"),
+        pytest.param("gpt-4.1-mini", "file", id="openai_model_in_the_cost_map"),
+        pytest.param("my-team-alias", "file", id="alias_missing_from_the_cost_map"),
+        pytest.param("team-pdf-reader", "image_url", id="alias_without_the_name_listed_as_gemini"),
+        pytest.param("vertex_ai/gemini-3-pro-preview", "image_url", id="gemini_name_listed_under_vertex_ai"),
+    ],
+)
+def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_model_name(
+    model: str, expected_part_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "team-pdf-reader", {"litellm_provider": "gemini"})
+    sent: Final = OpenAIGPTConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Read a.pdf"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "file", "file": {"file_data": _PDF_DATA_URL}}],
+            },
+        ],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "https://gateway.example.test/v1"},
+        headers={},
+    )
+
+    assert sent["messages"][-1]["content"][-1]["type"] == expected_part_type

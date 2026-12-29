@@ -3,6 +3,8 @@
 import json
 import logging
 import re
+from collections.abc import Callable, Iterable, Mapping
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -20,13 +22,16 @@ from litellm.llms.bedrock.chat.chat_completions.transformation import (
 )
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ONLY_REQUEST_KEYS,
+    BedrockError,
     BedrockModelInfo,
+    bedrock_request_bridges_to_responses,
     bedrock_request_needs_converse,
     bedrock_route_for_request,
     bedrock_runtime_chat_completions_is_default,
     get_bedrock_chat_config,
+    is_bedrock_responses_project_access_denial,
 )
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 APPLICATION_INFERENCE_PROFILE_ARN = "arn:aws:bedrock:us-west-2:123412341234:application-inference-profile/a1b2c3"
 
@@ -358,6 +363,16 @@ def _recording_client(**response_kwargs):
         return httpx.Response(200, **response_kwargs)
 
     return requests, HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle)))
+
+
+def _async_recording_client(**response_kwargs):
+    requests: list[httpx.Request] = []
+
+    async def handle(request):
+        requests.append(request)
+        return httpx.Response(200, **response_kwargs)
+
+    return requests, AsyncHTTPHandler(transport=httpx.MockTransport(handle))
 
 
 @pytest.mark.parametrize(
@@ -875,20 +890,145 @@ def test_bearer_api_key_is_sent_as_the_authorization_header(monkeypatch):
     assert headers["Authorization"] == "Bearer bedrock-api-key"
 
 
+FILE_SEARCH_TOOL = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+
+
+def _weather_tool_named(name):
+    return {**GET_WEATHER_TOOL, "function": {**GET_WEATHER_TOOL["function"], "name": name}}
+
+
 @pytest.mark.parametrize(
     "request_params, expected_route",
     [
-        ({"tools": [GET_WEATHER_TOOL]}, "converse"),
-        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low"}, "converse"),
-        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": None}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL]}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low"}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": None}, "responses"),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "none"}, "chat_completions"),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "guardrailConfig": {"guardrailIdentifier": "gr-1"},
+            },
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL, FILE_SEARCH_TOOL], "reasoning_effort": "low"}, "converse"),
+        ({"tools": GET_WEATHER_TOOL, "reasoning_effort": "low"}, "converse"),
+        ({"tools": ["get_weather"], "reasoning_effort": "low"}, "converse"),
+        ({"tools": [{"type": "function"}], "reasoning_effort": "low"}, "converse"),
+        ({"tools": [_weather_tool_named("get weather!")], "reasoning_effort": "low"}, "converse"),
+        ({"tools": [_weather_tool_named("weather.get")], "reasoning_effort": "low"}, "converse"),
+        ({"tools": [_weather_tool_named("w" * 65)], "reasoning_effort": "low"}, "converse"),
+        ({"tools": [_weather_tool_named("w" * 64)], "reasoning_effort": "low"}, "responses"),
+        ({"tools": [_weather_tool_named("get-weather_2")], "reasoning_effort": "low"}, "responses"),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"tools": [FILE_SEARCH_TOOL]}},
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"store": False}}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"store": None}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"store": "false"}}, "converse"),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"previous_response_id": "resp_1"}},
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "previous_response_id": "resp_1"}, "converse"),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"instructions": "Be terse."}},
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "instructions": "Be terse."}, "converse"),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"prompt": {"id": "pmpt_1"}}},
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"top_k": 5}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": "store=false"}, "converse"),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "include": ["file_search_call.results"]},
+            "responses",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "include": "file_search_call.results"}, "converse"),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"include": ["file_search_call.results"]},
+            },
+            "responses",
+        ),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"include": "file_search_call.results"},
+            },
+            "converse",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "extra_body": {"include": {"a": 1}}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "seed": 7}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "logit_bias": {"50256": -100}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "web_search_options": {}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "n": 2}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "n": 1}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "presence_penalty": 0.5}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "presence_penalty": 0}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "logprobs": True}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "logprobs": False}, "responses"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "prompt_cache_key": "k"}, "responses"),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "prompt_cache_options": {"comparison_response_id": "resp_other_team"},
+            },
+            "converse",
+        ),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"prompt_cache_options": {"comparison_response_id": "resp_other_team"}},
+            },
+            "converse",
+        ),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "prompt_cache_options": {"mode": "implicit"}},
+            "responses",
+        ),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"prompt_cache_options": {"mode": "implicit"}},
+            },
+            "responses",
+        ),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": {"effort": "low", "summary": "auto"}}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "store": "false"}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "store": 0}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "foo_bar": 1}, "converse"),
+        ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "foo_bar": None}, "responses"),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "model": "global.openai.gpt-6-sol",
+                "messages": [{"role": "user", "content": "hi"}],
+                "drop_params": True,
+                "aws_region_name": "us-east-1",
+                "metadata": {"team": "a"},
+                "reasoning_summary": "auto",
+            },
+            "responses",
+        ),
         ({"reasoning_effort": "low"}, "chat_completions"),
         ({"tools": None, "reasoning_effort": "low"}, "chat_completions"),
         ({"tools": [], "reasoning_effort": "low"}, "chat_completions"),
         ({}, "chat_completions"),
     ],
 )
-def test_gpt56_tools_need_reasoning_none_on_chat_completions(local_cost_map, request_params, expected_route):
+def test_gpt56_tools_with_reasoning_bridge_to_responses(local_cost_map, request_params, expected_route):
     assert (
         BedrockModelInfo.get_bedrock_route("chat_completions/global.openai.gpt-5.6-sol", request_params)
         == expected_route
@@ -927,6 +1067,21 @@ def test_gpt56_legacy_functions_route_like_tools(local_cost_map, request_params,
         BedrockModelInfo.get_bedrock_route("chat_completions/openai.gpt-oss-120b-1:0", request_params)
         == "chat_completions"
     )
+
+
+def test_gpt56_tools_with_reasoning_stay_on_converse_without_a_responses_endpoint(local_cost_map, monkeypatch):
+    model = "global.openai.gpt-6-sol"
+    monkeypatch.setitem(
+        litellm.model_cost, model, {**litellm.model_cost[model], "supported_endpoints": ["/v1/chat/completions"]}
+    )
+    params = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low"}
+    assert BedrockModelInfo.get_bedrock_route(model, params) == "converse"
+    assert BedrockModelInfo.get_bedrock_route(model, {**params, "reasoning_effort": "none"}) == "chat_completions"
+
+
+def test_gpt56_region_path_tools_with_reasoning_stay_on_converse(local_cost_map):
+    params = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low"}
+    assert BedrockModelInfo.get_bedrock_route("bedrock/us-west-2/global.openai.gpt-6-sol", params) == "converse"
 
 
 def test_thinking_block_goes_to_converse(local_cost_map):
@@ -982,7 +1137,7 @@ def _assert_remote_images_inlined(content):
 
 
 def test_transform_request_inlines_remote_image_urls(local_cost_map, monkeypatch):
-    import litellm.litellm_core_utils.prompt_templates.image_handling as image_handling
+    from litellm.litellm_core_utils.prompt_templates import image_handling
 
     monkeypatch.setattr(image_handling, "convert_url_to_base64", lambda url: f"data:image/png;base64,{url}")
     body = AmazonBedrockRuntimeChatCompletionsConfig().transform_request(
@@ -997,7 +1152,7 @@ def test_transform_request_inlines_remote_image_urls(local_cost_map, monkeypatch
 
 
 async def test_async_transform_request_inlines_remote_image_urls(local_cost_map, monkeypatch):
-    import litellm.litellm_core_utils.prompt_templates.image_handling as image_handling
+    from litellm.litellm_core_utils.prompt_templates import image_handling
 
     async def fake_convert(url, timeout=None):
         return f"data:image/png;base64,{url}"
@@ -1152,6 +1307,36 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "logprobs", "reasoning_effort"),
         ),
+        (
+            "bedrock/chat_completions/global.amazon.ergo-1.0",
+            ("stop", "n"),
+            ("max_tokens", "reasoning_effort", "tools", "temperature", "top_p"),
+        ),
+        (
+            "qwen.qwen3-32b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.mistral-large-3-675b-instruct",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "us.qwen.qwen3-coder-30b-a3b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "qwen.qwen3-235b-a22b-2507-v1:0",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.devstral-2-123b",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
     ],
 )
 def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, model, refused, kept):
@@ -1161,10 +1346,50 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
 
 
 @pytest.mark.parametrize(
+    "model, row_supports_sampling, sampling_kept",
+    [
+        ("us.amazon.ergo-1.0", True, True),
+        ("us.amazon.ergo-1.0", False, False),
+        ("us.example.reasoner-1", False, False),
+        ("us.anthropic.claude-opus-5-5", False, True),
+        ("us.openai.gpt-daybreak-blue-6-sol", False, True),
+    ],
+)
+def test_sampling_params_follow_the_cost_map_row(
+    local_cost_map: None, fake_aws_env: None, model: str, row_supports_sampling: bool, sampling_kept: bool
+) -> None:
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "supports_sampling_params": row_supports_sampling,
+    }
+    litellm.register_model({model: row})
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.2,
+        top_p=0.9,
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent.get("temperature"), sent.get("top_p")) == ((0.2, 0.9) if sampling_kept else (None, None))
+
+
+@pytest.mark.parametrize(
     "model, param",
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"temperature": 0.2}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"top_p": 0.9}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"stop": ["7"]}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "minimal"}),
+        ("bedrock/chat_completions/us.openai.gpt-6.1-sol", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/qwen.qwen3-32b-v1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/mistral.mistral-large-3-675b-instruct", {"logit_bias": {"1": 1}}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )
@@ -1180,6 +1405,99 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
 
     assert str(requests[0].url).endswith("/openai/v1/chat/completions")
     assert param.keys().isdisjoint(json.loads(requests[0].content))
+
+
+@pytest.mark.parametrize(
+    "model_id, reasoning_effort",
+    [
+        ("us.openai.gpt-5.4", "minimal"),
+        ("global.openai.gpt-5.5", "minimal"),
+        ("us.openai.gpt-6-sol", "none"),
+        ("us.amazon.ergo-1.0", "low"),
+    ],
+)
+def test_effort_levels_aws_takes_reach_it_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, model_id: str, reasoning_effort: str
+) -> None:
+    """AWS's native endpoint takes GPT 5.4's and 5.5's ``minimal`` and GPT 6 Sol's ``none`` (checked live on
+    2026-12-05), so those levels are sent as is, even without drop_params."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning_effort,
+        client=client,
+    )
+    assert json.loads(requests[0].content)["reasoning_effort"] == reasoning_effort
+
+
+@pytest.mark.parametrize("row_takes_minimal_natively", [True, False])
+def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
+    local_cost_map: None, fake_aws_env: None, row_takes_minimal_natively: bool
+) -> None:
+    """A row that turns ``minimal`` off for Converse lets it through on the native route only when it sets
+    ``supports_bedrock_chat_completions_minimal_reasoning_effort``, whatever the model is called."""
+    model_id: Final = "us.example.reasoner-2"
+    litellm.register_model(
+        {
+            model_id: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_minimal_reasoning_effort": False,
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": row_takes_minimal_natively,
+            }
+        }
+    )
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="minimal",
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert sent.get("reasoning_effort") == ("minimal" if row_takes_minimal_natively else None)
+
+
+def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None
+) -> None:
+    """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
+    through while any other is refused before sending."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    litellm.completion(
+        model="bedrock/chat_completions/us.amazon.ergo-1.0",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=1,
+        top_p=0.99,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("reasoning_effort", ["ultra", "HIGH"])
+def test_amazon_ergo_refuses_an_effort_level_that_does_not_exist_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, reasoning_effort: str, drop_params: bool
+) -> None:
+    """The native route refuses an unknown level the way Converse does, listing the levels the row takes, with or
+    without drop_params, so the typo never reaches AWS."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"reasoning_effort={reasoning_effort!r}") as refused:
+        litellm.completion(
+            model="bedrock/chat_completions/us.amazon.ergo-1.0",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning_effort,
+            drop_params=drop_params,
+            client=client,
+        )
+    assert refused.value.status_code == 400
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+    assert requests == []
 
 
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])
@@ -1265,6 +1583,7 @@ def test_split_reasoning_tag_drops_an_empty_tag():
         "<reas",
         "Hello <reasoning>later</reasoning>",
         "<reasoning></reasoning>",
+        "<reasoning>91 is 7</reasoning><reasoning> times 1</reasoning>\n<reasoning>3</reasoning>\n\nNo.",
     ],
 )
 @pytest.mark.parametrize("chunk_size", [1, 3, 7])
@@ -1298,6 +1617,16 @@ def _run_splitter(chunks):
 
 def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
     assert _run_splitter(["<reas", "oning>I think", " so</reas", "oning>\n\nHel", "lo"]) == ("I think so", "Hello")
+
+
+def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
+    chunks = [
+        "<reasoning>91 is 7</reasoning>",
+        "<reasoning> times 1</reasoning>",
+        "<reasoning>3</reasoning>",
+        "\n\nNo.",
+    ]
+    assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 
 def test_reasoning_tag_splitter_passes_plain_content_through():
@@ -1400,19 +1729,564 @@ def test_gpt_oss_completion_hits_chat_completions_and_splits_reasoning(local_cos
     assert response.choices[0].message.content == "Hi"
 
 
-def test_gpt56_tools_with_reasoning_effort_go_to_converse(local_cost_map, fake_aws_env):
-    requests, client = _recording_client(json=CONVERSE_JSON)
-    response = litellm.completion(
-        model="bedrock/chat_completions/global.openai.gpt-5.6-sol",
-        messages=[{"role": "user", "content": "hello"}],
+RESPONSES_TOOL_CALL_JSON = {
+    "id": "resp_test",
+    "object": "response",
+    "created_at": 1733529600,
+    "status": "completed",
+    "output": [
+        {
+            "type": "function_call",
+            "id": "fc_0",
+            "call_id": "call_0",
+            "name": "get_weather",
+            "arguments": '{"city": "Paris"}',
+            "status": "completed",
+        }
+    ],
+    "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+}
+
+
+@pytest.mark.parametrize(
+    "model", ["bedrock/chat_completions/global.openai.gpt-5.6-sol", "bedrock/global.openai.gpt-6-sol"]
+)
+async def test_gpt56_and_newer_tools_with_reasoning_effort_bridge_to_runtime_responses(
+    local_cost_map, fake_aws_env, model
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": model})
+    response = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        temperature=0.2,
+        drop_params=True,
+        client=client,
+    )
+
+    assert str(requests[0].url) == "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/responses"
+    body = json.loads(requests[0].content)
+    assert body["model"] == model.removeprefix("bedrock/").removeprefix("chat_completions/")
+    assert body["reasoning"] == {"effort": "low"}
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+    assert "temperature" not in body
+    assert body["store"] is False
+    assert body["include"] == ["reasoning.encrypted_content"]
+    assert response.object == "chat.completion"
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+    assert response._hidden_params["response_cost"] > 0
+
+
+async def test_a_provider_specific_param_keeps_converse_and_reaches_the_model(local_cost_map, fake_aws_env):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        foo_bar=1,
+        client=client,
+    )
+
+    assert [request.url.raw_path for request in requests] == [b"/model/global.openai.gpt-6-sol/converse"]
+    assert json.loads(requests[0].content)["additionalModelRequestFields"]["foo_bar"] == 1
+
+
+@pytest.mark.parametrize("store_param", [{"store": True}, {"extra_body": {"store": True}}])
+async def test_tools_with_reasoning_bridge_stores_only_when_the_caller_asks(local_cost_map, fake_aws_env, store_param):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+        **store_param,
+    )
+
+    body = json.loads(requests[0].content)
+    assert body["store"] is True
+    assert "include" not in body
+
+
+@pytest.mark.parametrize(
+    "store_param",
+    [{}, {"store": False}, {"extra_body": {"store": False}}, {"store": True, "extra_body": {"store": False}}],
+)
+async def test_tools_with_reasoning_bridge_asks_for_encrypted_reasoning_whenever_store_is_off(
+    local_cost_map, fake_aws_env, store_param
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+        **store_param,
+    )
+
+    body = json.loads(requests[0].content)
+    assert body["store"] is False
+    assert body["include"] == ["reasoning.encrypted_content"]
+
+
+@pytest.mark.parametrize(
+    "include_param",
+    [
+        {"include": ["file_search_call.results"]},
+        {"extra_body": {"include": ["file_search_call.results"]}},
+    ],
+)
+async def test_tools_with_reasoning_bridge_keeps_encrypted_reasoning_beside_a_requested_include(
+    local_cost_map, fake_aws_env, include_param
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+        **include_param,
+    )
+
+    body = json.loads(requests[0].content)
+    assert body["store"] is False
+    assert body["include"] == ["file_search_call.results", "reasoning.encrypted_content"]
+
+
+async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_tool_name_like_converse(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[
+            {"role": "user", "content": "find a web tool"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "tool_reference", "tool_name": "WebSearch"}],
+            },
+        ],
         tools=[GET_WEATHER_TOOL],
         reasoning_effort="low",
         client=client,
     )
 
-    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-5.6-sol/converse")
-    assert json.loads(requests[0].content)["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
-    assert response.choices[0].message.content == "ok"
+    body = json.loads(requests[0].content)
+    tool_output = next(item for item in body["input"] if item["type"] == "function_call_output")
+    assert tool_output["output"] == [{"type": "input_text", "text": "WebSearch"}]
+
+
+@pytest.mark.parametrize(
+    ("history", "path"),
+    [
+        (
+            {"role": "assistant", "content": [{"type": "text", "text": "which day?"}]},
+            b"/openai/v1/responses",
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "which day?"}, {"type": "custom_note", "note": "field-value"}],
+            },
+            b"/model/global.openai.gpt-6-sol/converse",
+        ),
+        (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what colour is this?"},
+                    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+                ],
+            },
+            b"/model/global.openai.gpt-6-sol/converse",
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "which day?"}, {"type": ["custom_note"], "note": "field-value"}],
+            },
+            b"/model/global.openai.gpt-6-sol/converse",
+        ),
+    ],
+    ids=["text", "unknown", "video_url", "type_is_a_list"],
+)
+async def test_a_content_part_the_responses_bridge_has_no_shape_for_keeps_converse(
+    local_cost_map, fake_aws_env, history, path
+):
+    requests, client = _async_recording_client(
+        json=CONVERSE_JSON
+        if path.endswith(b"/converse")
+        else {**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"}
+    )
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}, history, {"role": "user", "content": "tomorrow"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+    )
+
+    assert [request.url.raw_path for request in requests] == [path]
+    assert b"field-value" not in requests[0].content
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+async def test_tools_with_reasoning_bridge_returns_the_provider_response_headers(local_cost_map, fake_aws_env, stream):
+    reply_kwargs: Final = (
+        {
+            "content": _responses_stream_with_reasoning("bedrock-minted", "global.openai.gpt-6-sol"),
+            "headers": {"content-type": "text/event-stream", "x-amzn-requestid": "req-1"},
+        }
+        if stream
+        else {
+            "json": _responses_reply_with_reasoning("bedrock-minted", "global.openai.gpt-6-sol"),
+            "headers": {"x-amzn-requestid": "req-1"},
+        }
+    )
+    _, response = await _bedrock_turn([{"role": "user", "content": "weather in Paris"}], **reply_kwargs)
+
+    assert response._hidden_params["additional_headers"]["llm_provider-x-amzn-requestid"] == "req-1"
+
+
+async def test_tools_with_reasoning_and_a_param_the_bridge_drops_fail_like_converse_without_drop_params(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    with pytest.raises(litellm.UnsupportedParamsError, match="seed"):
+        await litellm.acompletion(
+            model="bedrock/global.openai.gpt-6-sol",
+            messages=[{"role": "user", "content": "weather in Paris"}],
+            tools=[GET_WEATHER_TOOL],
+            reasoning_effort="low",
+            seed=7,
+            client=client,
+        )
+
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    "runtime_endpoint_param, runtime_endpoint_env, expected_host",
+    [
+        ("https://vpce-param.example.com", None, "vpce-param.example.com"),
+        (None, "https://vpce-env.example.com", "vpce-env.example.com"),
+        (None, None, "proxy.example.com"),
+    ],
+)
+async def test_tools_with_reasoning_bridge_goes_to_the_host_converse_would(
+    local_cost_map, fake_aws_env, monkeypatch, runtime_endpoint_param, runtime_endpoint_env, expected_host
+):
+    if runtime_endpoint_env:
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", runtime_endpoint_env)
+    params = {
+        "model": "bedrock/global.openai.gpt-6-sol",
+        "messages": [{"role": "user", "content": "weather in Paris"}],
+        "reasoning_effort": "low",
+        "api_base": "https://proxy.example.com",
+        "aws_bedrock_runtime_endpoint": runtime_endpoint_param,
+    }
+    converse_requests, converse_client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(**params, tools=[_weather_tool_named("get weather!")], client=converse_client)
+    bridge_requests, bridge_client = _async_recording_client(
+        json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"}
+    )
+    await litellm.acompletion(**params, tools=[GET_WEATHER_TOOL], client=bridge_client)
+
+    assert converse_requests[0].url.raw_path.endswith(b"/converse")
+    assert bridge_requests[0].url.path == "/openai/v1/responses"
+    assert bridge_requests[0].url.host == converse_requests[0].url.host == expected_host
+
+
+async def test_tools_with_reasoning_and_a_name_openai_rejects_keep_converse_and_its_name_mapping(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[_weather_tool_named("get weather!")],
+        reasoning_effort="low",
+        client=client,
+    )
+
+    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
+    assert json.loads(requests[0].content)["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather_"
+
+
+async def test_a_caller_param_named_like_the_bridge_flag_neither_crashes_nor_steers_the_route(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    response = await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        _litellm_responses_api_bridge_allowed=False,
+        client=client,
+    )
+
+    assert str(requests[0].url) == "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/responses"
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+async def test_tools_with_reasoning_bridge_keeps_the_reasoning_summary_alias(local_cost_map, fake_aws_env):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        extra_body={"reasoningSummary": "auto"},
+        client=client,
+    )
+
+    assert json.loads(requests[0].content)["reasoning"] == {"effort": "low", "summary": "auto"}
+
+
+def test_sync_tools_with_reasoning_stay_on_converse(local_cost_map, fake_aws_env):
+    requests, client = _recording_client(json=CONVERSE_JSON)
+    litellm.completion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+    )
+
+    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
+
+
+async def test_tools_with_an_object_reasoning_effort_stay_on_converse_like_main(local_cost_map, fake_aws_env):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort={"effort": "low", "summary": "auto"},
+        client=client,
+    )
+
+    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
+
+
+def _responses_reply_with_reasoning(encrypted_content: str, model: str) -> dict:
+    return {
+        **RESPONSES_TOOL_CALL_JSON,
+        "model": model,
+        "output": [
+            {"type": "reasoning", "id": "rs_0", "encrypted_content": encrypted_content, "summary": []},
+            *RESPONSES_TOOL_CALL_JSON["output"],
+        ],
+    }
+
+
+def _responses_stream_with_reasoning(encrypted_content: str, model: str) -> bytes:
+    completed: Final = {
+        "type": "response.completed",
+        "response": _responses_reply_with_reasoning(encrypted_content, model),
+    }
+    return f"event: response.completed\ndata: {json.dumps(completed)}\n\n".encode()
+
+
+async def _bedrock_turn(
+    history: list, model: str = "global.openai.gpt-6-sol", **response_kwargs
+) -> tuple[list[httpx.Request], object]:
+    requests, client = _async_recording_client(**response_kwargs)
+    response = await litellm.acompletion(
+        model=f"bedrock/{model}",
+        messages=history,
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        stream="text/event-stream" in response_kwargs.get("headers", {}).values(),
+        client=client,
+    )
+    return requests, response
+
+
+async def _openai_turn(history: list, reply: dict) -> tuple[list[httpx.Request], object]:
+    requests, client = _async_recording_client(json=reply)
+    response = await litellm.acompletion(
+        model="openai/gpt-5.5-pro",
+        api_key="x",
+        api_base="http://127.0.0.1:9",
+        messages=history,
+        tools=[GET_WEATHER_TOOL],
+        client=client,
+    )
+    return requests, response
+
+
+def _history_after(reasoning_items: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "weather in Paris"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_items": [dict(item) for item in reasoning_items],
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "14C, light rain"},
+    ]
+
+
+def _replayed_reasoning(request: httpx.Request) -> list:
+    return [
+        item.get("encrypted_content")
+        for item in json.loads(request.content)["input"]
+        if item.get("type") == "reasoning"
+    ]
+
+
+async def _streamed_reasoning_items(response) -> list:
+    deltas: Final = [chunk.choices[0].delta async for chunk in response if chunk.choices]
+    return [item for delta in deltas for item in getattr(delta, "reasoning_items", None) or ()]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+async def test_reasoning_bedrock_minted_replays_to_bedrock_but_never_to_openai(local_cost_map, fake_aws_env, stream):
+    reply_kwargs: Final = (
+        {
+            "content": _responses_stream_with_reasoning("bedrock-minted", "global.openai.gpt-6-sol"),
+            "headers": {"content-type": "text/event-stream"},
+        }
+        if stream
+        else {"json": _responses_reply_with_reasoning("bedrock-minted", "global.openai.gpt-6-sol")}
+    )
+    _, first = await _bedrock_turn([{"role": "user", "content": "weather in Paris"}], **reply_kwargs)
+    reasoning_items: Final = (
+        await _streamed_reasoning_items(first) if stream else list(first.choices[0].message.reasoning_items)
+    )
+    history: Final = _history_after(reasoning_items)
+
+    to_bedrock, _ = await _bedrock_turn(history, json=RESPONSES_TOOL_CALL_JSON)
+    to_openai, _ = await _openai_turn(history, {**RESPONSES_TOOL_CALL_JSON, "model": "gpt-5.5-pro"})
+
+    assert len(reasoning_items) == 1
+    assert _replayed_reasoning(to_bedrock[0]) == ["bedrock-minted"]
+    assert _replayed_reasoning(to_openai[0]) == []
+
+
+async def test_reasoning_one_bedrock_model_minted_never_replays_to_another(local_cost_map, fake_aws_env):
+    _, first = await _bedrock_turn(
+        [{"role": "user", "content": "weather in Paris"}],
+        json=_responses_reply_with_reasoning("gpt-6-minted", "global.openai.gpt-6-sol"),
+    )
+    history: Final = _history_after(first.choices[0].message.reasoning_items)
+
+    to_same_model, _ = await _bedrock_turn(history, json=RESPONSES_TOOL_CALL_JSON)
+    to_same_model_us_profile, _ = await _bedrock_turn(
+        history, model="us.openai.gpt-6-sol", json=RESPONSES_TOOL_CALL_JSON
+    )
+    to_other_model, _ = await _bedrock_turn(history, model="us.openai.gpt-5.6-sol", json=RESPONSES_TOOL_CALL_JSON)
+
+    assert _replayed_reasoning(to_same_model[0]) == ["gpt-6-minted"]
+    assert _replayed_reasoning(to_same_model_us_profile[0]) == ["gpt-6-minted"]
+    assert _replayed_reasoning(to_other_model[0]) == []
+
+
+async def test_reasoning_openai_minted_replays_to_openai_but_never_to_bedrock(local_cost_map, fake_aws_env):
+    _, first = await _openai_turn(
+        [{"role": "user", "content": "weather in Paris"}],
+        _responses_reply_with_reasoning("openai-minted", "gpt-5.5-pro"),
+    )
+    history: Final = _history_after(first.choices[0].message.reasoning_items)
+
+    to_openai, _ = await _openai_turn(history, {**RESPONSES_TOOL_CALL_JSON, "model": "gpt-5.5-pro"})
+    to_bedrock, _ = await _bedrock_turn(history, json=RESPONSES_TOOL_CALL_JSON)
+
+    assert _replayed_reasoning(to_openai[0]) == ["openai-minted"]
+    assert _replayed_reasoning(to_bedrock[0]) == []
+
+
+async def test_async_tools_with_reasoning_bridge_uses_the_supplied_client(local_cost_map, fake_aws_env):
+    requests: Final[list[httpx.Request]] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+
+    response = await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(handle)),
+    )
+
+    assert str(requests[0].url) == "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/responses"
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+class _FrozenCredentials:
+    access_key = "AKIDLEGACYCLIENT"
+    secret_key = "legacy-secret"
+    token = None
+
+
+class _LegacyCredentials:
+    def get_frozen_credentials(self):
+        return _FrozenCredentials()
+
+
+class _LegacyBedrockClient:
+    class meta:
+        region_name = "eu-west-1"
+
+    def _get_credentials(self):
+        return _LegacyCredentials()
+
+
+async def test_tools_with_reasoning_and_a_legacy_aws_bedrock_client_stay_on_converse(local_cost_map, fake_aws_env):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        aws_bedrock_client=_LegacyBedrockClient(),
+        client=client,
+    )
+
+    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
+    assert requests[0].url.host == "bedrock-runtime.eu-west-1.amazonaws.com"
+    assert "Credential=AKIDLEGACYCLIENT/" in requests[0].headers["Authorization"]
+
+
+def test_responses_forced_onto_chat_completions_serves_tools_with_reasoning_on_converse(local_cost_map, fake_aws_env):
+    requests, client = _recording_client(json=CONVERSE_JSON)
+    litellm.responses(
+        model="bedrock/global.openai.gpt-6-sol",
+        input="weather in Paris",
+        tools=[{"type": "function", "name": "get_weather", "parameters": GET_WEATHER_TOOL["function"]["parameters"]}],
+        reasoning={"effort": "low"},
+        use_chat_completions_api=True,
+        client=client,
+    )
+
+    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
+    body = json.loads(requests[0].content)
+    assert body["additionalModelRequestFields"] == {"reasoning": {"effort": "low"}}
+    assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
 
 
 def test_gpt56_tools_with_reasoning_none_stay_on_chat_completions(local_cost_map, fake_aws_env):
@@ -1456,23 +2330,6 @@ def test_gpt_56_and_newer_completion_without_the_prefix_posts_runtime_chat_compl
     assert "inferenceConfig" not in body
     assert response.choices[0].message.content == "ok"
     assert response._hidden_params["response_cost"] > 0
-
-
-def test_gpt6_without_the_prefix_tools_with_reasoning_effort_go_to_converse(local_cost_map, fake_aws_env):
-    requests, client = _recording_client(json=CONVERSE_JSON)
-    response = litellm.completion(
-        model="bedrock/global.openai.gpt-6-sol",
-        messages=[{"role": "user", "content": "hello"}],
-        tools=[GET_WEATHER_TOOL],
-        reasoning_effort="low",
-        client=client,
-    )
-
-    assert requests[0].url.raw_path.endswith(b"/model/global.openai.gpt-6-sol/converse")
-    body = json.loads(requests[0].content)
-    assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
-    assert body["additionalModelRequestFields"]["reasoning"] == {"effort": "low"}
-    assert response.choices[0].message.content == "ok"
 
 
 def test_gpt6_without_the_prefix_guardrail_config_goes_to_converse(local_cost_map, fake_aws_env):
@@ -1805,12 +2662,211 @@ def test_capability_flags_are_read_from_the_cost_map(monkeypatch, capability_fla
     assert (route == "chat_completions") is (not needs_converse)
 
 
+@pytest.mark.parametrize("deployment_mapping", [dict, MappingProxyType])
+@pytest.mark.parametrize("provider_kwargs", [{}, {"custom_llm_provider": "bedrock"}])
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_tools_with_reasoning_controls_wire_route(
+    local_cost_map: None,
+    fake_aws_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_kwargs: dict[str, str],
+    catalog_flag: bool,
+    deployment_mapping: Callable[[Mapping[str, bool]], Mapping[str, bool]],
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model: Final = f"chat_completions/{model_id}" if provider_kwargs else f"bedrock/chat_completions/{model_id}"
+    openai_reply: Final = _chat_completion_json("ok", model_id)
+    reply: Final = {**CONVERSE_JSON, **openai_reply, "usage": {**CONVERSE_JSON["usage"], **openai_reply["usage"]}}
+    requests, client = _recording_client(json=reply)
+    for deployment, native in (({flag: True}, True), ({}, catalog_flag), ({flag: False}, False)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Weather?"}],
+            model_info=deployment_mapping(deployment),
+            reasoning_effort="high",
+            tools=[GET_WEATHER_TOOL],
+            client=client,
+            **provider_kwargs,
+        )
+        request: Final = requests[-1]
+        body: Final = json.loads(request.content)
+        assert "model_info" not in body
+        if native:
+            assert request.url.path == "/openai/v1/chat/completions"
+            assert body["reasoning_effort"] == "high"
+            assert body["tools"] == [GET_WEATHER_TOOL]
+        else:
+            assert request.url.path == f"/model/{model_id}/converse"
+            assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize(
+    "route, extra",
+    [
+        ("converse", {}),
+        ("chat_completions", {"response_format": {"type": "json_object"}}),
+        ("chat_completions", {"extra_body": {"performanceConfig": {"latency": "standard"}}}),
+    ],
+)
+def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(
+    local_cost_map: None, route: str, extra: dict[str, object]
+) -> None:
+    model: Final = f"{route}/us.moonshotai.kimi-k3.1"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    assert bedrock_route_for_request(model, params, None, model_info) == "converse"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"extra_body": {"performanceConfig": {"latency": "optimized"}}}, {"extra_body": {"top_k": 5}}],
+)
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_flag_matching_the_catalog_routes_like_no_flag(
+    local_cost_map: None, monkeypatch: pytest.MonkeyPatch, catalog_flag: bool, extra: dict[str, object]
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    assert bedrock_route_for_request(model, params, None, {flag: catalog_flag}) == bedrock_route_for_request(
+        model, params, None, {}
+    )
+
+
+@pytest.mark.parametrize("tool_field", ["tools", "functions"])
+def test_deployment_reasoning_ignores_dropped_nested_fields_on_wire(
+    local_cost_map: None, fake_aws_env: None, monkeypatch: pytest.MonkeyPatch, tool_field: str
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: False})
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    tool_params: Final = {tool_field: [GET_WEATHER_TOOL if tool_field == "tools" else GET_WEATHER_TOOL["function"]]}
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "Weather?"}],
+        model_info={flag: True},
+        reasoning_effort="high",
+        extra_body={"performanceConfig": {"latency": "standard"}, "user": "nested-drop-control"},
+        additional_drop_params=["extra_body.performanceConfig"],
+        client=client,
+        **tool_params,
+    )
+    request: Final = requests[0]
+    body: Final = json.loads(request.content)
+    assert request.url.path == "/openai/v1/chat/completions"
+    assert "performanceConfig" not in body
+    assert body["user"] == "nested-drop-control"
+    assert body[tool_field] == tool_params[tool_field]
+    assert body["reasoning_effort"] == "high"
+
+
 def test_route_for_request_ignores_dropped_params(local_cost_map):
     params = {"response_format": RESPONSE_FORMAT_JSON_SCHEMA, "guardrailConfig": {"guardrailIdentifier": "gr-1"}}
     model = "chat_completions/openai.gpt-oss-20b-1:0"
     assert bedrock_route_for_request(model, params, None) == "converse"
     assert bedrock_route_for_request(model, params, ["guardrailConfig"]) == "converse"
     assert bedrock_route_for_request(model, params, ["guardrailConfig", "response_format"]) == "chat_completions"
+
+
+@pytest.mark.parametrize("malformed", [5, None])
+def test_route_for_request_skips_non_string_drop_entries(local_cost_map: None, malformed: object) -> None:
+    params: Final = {
+        "tools": [GET_WEATHER_TOOL],
+        "reasoning_effort": "high",
+        "extra_body": {"performanceConfig": {"latency": "standard"}},
+    }
+    model: Final = "chat_completions/us.moonshotai.kimi-k3.1"
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    drops: Final = [malformed, "extra_body.performanceConfig"]
+    assert bedrock_route_for_request(model, params, drops, model_info) == "chat_completions"
+
+
+@pytest.mark.parametrize("model_id", ["us.moonshotai.kimi-k3.1", "openai.gpt-oss-120b-1:0"])
+@pytest.mark.parametrize("written, parsed", [("true", True), ("false", False)])
+def test_deployment_flag_written_as_string_routes_like_the_boolean(
+    local_cost_map: None, model_id: str, written: str, parsed: bool
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high"}
+    assert bedrock_route_for_request(model, params, None, {flag: written}) == bedrock_route_for_request(
+        model, params, None, {flag: parsed}
+    )
+
+
+@pytest.mark.parametrize(
+    "reasoning_effort, deployment_levels, route",
+    [
+        ("minimal", None, "converse"),
+        ({"effort": "minimal"}, None, "converse"),
+        ("low", None, "chat_completions"),
+        ({"effort": "low"}, None, "converse"),
+        ({"effort": "none"}, None, "converse"),
+        ("minimal", ["minimal", "low"], "chat_completions"),
+        ({"effort": "low"}, ["minimal", "low"], "converse"),
+        ("minimal", [], "converse"),
+        ("minimal", ["not-a-level"], "converse"),
+    ],
+)
+def test_deployment_flag_keeps_effort_the_catalog_leaves_out_on_converse(
+    local_cost_map: None, reasoning_effort: object, deployment_levels: list[str] | None, route: str
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    levels: Final = {} if deployment_levels is None else {"reasoning_effort_levels": deployment_levels}
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": reasoning_effort}
+    model_info: Final = {flag: True, **levels}
+    assert bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, model_info) == route
+
+
+@pytest.mark.parametrize(
+    ("declared", "bridge_allowed", "route"),
+    [
+        pytest.param(None, True, "responses", id="catalog-rejects-bridges"),
+        pytest.param(False, True, "responses", id="deployment-rejects-bridges"),
+        pytest.param(True, True, "chat_completions", id="deployment-serves-stays-native"),
+        pytest.param(False, False, "converse", id="deployment-rejects-sync-keeps-converse"),
+    ],
+)
+def test_deployment_flag_decides_whether_function_tools_bridge_to_responses(
+    local_cost_map: None, declared: bool | None, bridge_allowed: bool, route: str
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    params: Final = {
+        "tools": [GET_WEATHER_TOOL],
+        "reasoning_effort": "low",
+        "_litellm_responses_api_bridge_allowed": bridge_allowed,
+    }
+    model_info: Final = None if declared is None else {flag: declared}
+    assert bedrock_route_for_request("us.openai.gpt-5.6-sol", params, None, model_info) == route
+    assert bedrock_request_bridges_to_responses("bedrock", "us.openai.gpt-5.6-sol", params, None, model_info) is (
+        route == "responses"
+    )
+
+
+def test_deployment_flag_route_ignores_effort_levels_another_deployment_lists(local_cost_map: None) -> None:
+    flagged_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "kimi-flagged",
+                "litellm_params": {"model": "bedrock/chat_completions/us.moonshotai.kimi-k3.1"},
+                "model_info": flagged_info,
+            },
+            {
+                "model_name": "kimi-own-levels",
+                "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3.1"},
+                "model_info": {"reasoning_effort_levels": ["minimal", "low", "medium", "high"]},
+            },
+        ]
+    )
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "minimal"}
+    route: Final = bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, flagged_info)
+    assert route == "converse"
 
 
 def test_gpt_oss_response_format_goes_to_converse_with_json_tool_call(local_cost_map, fake_aws_env):
@@ -2049,3 +3105,224 @@ def test_positional_tool_call_ids_are_minted_for_gpt_too(local_cost_map, fake_aw
     ids = [tool_call.id for tool_call in response.choices[0].message.tool_calls]
     assert len(set(ids)) == 2
     assert all(re.fullmatch(r"call_[0-9a-f]{32}", tool_call_id) for tool_call_id in ids)
+
+
+def test_native_chat_completions_keeps_default_service_tier(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "default"},
+        optional_params={},
+        model="us.openai.gpt-5.6-terra",
+        drop_params=False,
+    )
+
+    assert result["service_tier"] == "default"
+
+
+def _bedrock_openai_chat_models(priced_ultrafast: bool) -> list[str]:
+    return sorted(
+        key
+        for key, entry in litellm.model_cost.items()
+        if ".openai.gpt-" in key
+        and entry.get("litellm_provider") == "bedrock_converse"
+        and ("input_cost_per_token_ultrafast" in entry) is priced_ultrafast
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_native_chat_completions_sends_ultrafast_for_models_priced_for_it(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch, drop_params: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    models: Final = _bedrock_openai_chat_models(priced_ultrafast=True)
+
+    sent: Final = {
+        model: config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=drop_params
+        ).get("service_tier")
+        for model in models
+    }
+
+    assert models
+    assert sent == dict.fromkeys(models, "ultrafast")
+
+
+def test_native_chat_completions_refuses_ultrafast_for_models_not_priced_for_it(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    models: Final = _bedrock_openai_chat_models(priced_ultrafast=False)
+
+    assert models
+    for model in models:
+        dropped = config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=True
+        )
+        assert "service_tier" not in dropped
+        with pytest.raises(litellm.UnsupportedParamsError) as error:
+            config.map_openai_params(
+                non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=False
+            )
+        assert error.value.status_code == 400
+        assert "ultrafast" not in error.value.message.split("one of")[1]
+
+
+_PROJECT_DENIAL: Final = (
+    "User: arn:aws:sts::123456789012:assumed-role/scoped/session is not authorized to perform: bedrock:InvokeModel"
+    " on resource: arn:aws:bedrock:us-east-1:123456789012:project/default"
+)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message", "denied"),
+    [
+        pytest.param(401, _PROJECT_DENIAL, True, id="project-denial-401"),
+        pytest.param(403, _PROJECT_DENIAL, True, id="project-denial-403"),
+        pytest.param(
+            403,
+            _PROJECT_DENIAL.replace("bedrock:InvokeModel ", "bedrock:InvokeModelWithResponseStream "),
+            True,
+            id="streamed-project-denial",
+        ),
+        pytest.param(
+            403,
+            _PROJECT_DENIAL.replace("project/default", "inference-profile/us.openai.gpt-5.6-sol"),
+            False,
+            id="profile-denial",
+        ),
+        pytest.param(401, "The security token included in the request is invalid", False, id="bad-credentials"),
+        pytest.param(500, _PROJECT_DENIAL, False, id="server-error-quoting-the-denial"),
+    ],
+)
+def test_only_a_responses_project_denial_is_retried_on_converse(status_code: int, message: str, denied: bool) -> None:
+    error: Final = BedrockError(status_code=status_code, message=message)
+    assert is_bedrock_responses_project_access_denial(error) is denied
+
+
+@pytest.mark.parametrize(
+    "store_param,dropped",
+    [
+        ({"store": True}, ["store"]),
+        ({"extra_body": {"store": True}}, ["store"]),
+        ({"extra_body": {"store": True}}, ["extra_body.store"]),
+        ({"extra_body": {"store": True}}, ["extra_body"]),
+    ],
+)
+async def test_tools_with_reasoning_bridge_never_stores_when_the_deployment_drops_store(
+    local_cost_map, fake_aws_env, store_param, dropped
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        additional_drop_params=dropped,
+        client=client,
+        **store_param,
+    )
+
+    assert [request.url.raw_path for request in requests] == [b"/openai/v1/responses"]
+    assert json.loads(requests[0].content)["store"] is False
+
+
+@pytest.mark.parametrize("output_cap", [{"max_output_tokens": 8192}, {"extra_body": {"max_output_tokens": 8192}}])
+async def test_a_responses_output_cap_keeps_converse_so_it_cannot_exceed_the_reserved_max_tokens(
+    local_cost_map, fake_aws_env, output_cap
+):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        max_tokens=16,
+        client=client,
+        **output_cap,
+    )
+
+    assert [request.url.raw_path for request in requests] == [b"/model/global.openai.gpt-6-sol/converse"]
+    assert json.loads(requests[0].content)["inferenceConfig"]["maxTokens"] == 16
+
+
+_SOL_REASONING: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-sol-reasoning"}
+_MESSAGES_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+async def _bridged_messages_turn(model: str, messages: list[dict[str, object]], output: list[dict[str, object]]):
+    requests, client = _async_recording_client(
+        json={**RESPONSES_TOOL_CALL_JSON, "model": model.split("/", 1)[1], "output": output}
+    )
+    response = await litellm.anthropic.messages.acreate(
+        model=model,
+        messages=messages,
+        max_tokens=4000,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        thinking={"type": "enabled", "budget_tokens": 2000},
+        client=client,
+    )
+    return response, requests
+
+
+async def _sol_turn_one_history() -> list[dict[str, object]]:
+    turn_one, _ = await _bridged_messages_turn(
+        "bedrock/us.openai.gpt-5.6-sol",
+        [{"role": "user", "content": "weather in Oslo"}],
+        [_SOL_REASONING, RESPONSES_TOOL_CALL_JSON["output"][0]],
+    )
+    tool_use_id: Final = next(block["id"] for block in turn_one["content"] if block["type"] == "tool_use")
+    return [
+        {"role": "user", "content": "weather in Oslo"},
+        {"role": "assistant", "content": turn_one["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "sunny"}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    "target_model,replayed",
+    [
+        ("bedrock/us.openai.gpt-5.6-sol", ["gAAAA-sol-reasoning"]),
+        ("bedrock/us.openai.gpt-5.6-terra", []),
+        ("openai/gpt-5.4-mini", []),
+    ],
+)
+async def test_messages_replay_sends_bedrock_reasoning_only_to_the_model_that_minted_it(
+    local_cost_map, fake_aws_env, monkeypatch, target_model, replayed
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-your-key")
+    history: Final = await _sol_turn_one_history()
+
+    _, requests = await _bridged_messages_turn(target_model, history, RESPONSES_TOOL_CALL_JSON["output"])
+
+    assert len(requests) == 1
+    assert requests[0].url.path.endswith("/v1/responses")
+    assert [
+        item["encrypted_content"]
+        for item in json.loads(requests[0].content)["input"]
+        if item.get("type") == "reasoning"
+    ] == replayed
+    assert b"litellm_reasoning_origin" not in requests[0].content
+
+
+@pytest.mark.parametrize("output", [[_SOL_REASONING], []])
+async def test_bridged_turn_that_ends_with_reasoning_and_no_answer_returns_an_empty_answer(
+    local_cost_map, fake_aws_env, output
+):
+    response, _ = await _bridged_messages_turn(
+        "bedrock/us.openai.gpt-5.6-sol", [{"role": "user", "content": "weather in Oslo"}], output
+    )
+
+    assert response["stop_reason"] == "end_turn"
+    assert [block["type"] for block in response["content"] if block["type"] != "text"] == [
+        "redacted_thinking" for _ in output
+    ]
