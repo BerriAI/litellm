@@ -770,8 +770,28 @@ async def test_escaped_json_is_read_before_detection(monkeypatch):
     assert [m["content"] for m in sent["messages"]] == [
         '{"to": "[PERSON_1]"}',
         '{"path": "C:\\\\users"}',
-        "{not json \\u00e3",
+        "{not json \u00e3",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "typed, forwarded",
+    [
+        ('{"name":"Ana Silva","name":"ok \\u00e3"}', '{"name": "ok \u00e3"}'),
+        ('{"a":1,"a":2}', '{"a":1,"a":2}'),
+        ('{ "note" :  "ok" }', '{ "note" :  "ok" }'),
+        ("print(a)  \n\n", "print(a)  \n\n"),
+    ],
+    ids=["repeated_key", "no_escape_kept", "spacing_kept", "plain_kept"],
+)
+async def test_the_text_sent_on_is_the_text_that_was_checked(monkeypatch, typed, forwarded):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat(typed))
+
+    assert sent["messages"][0]["content"] == forwarded == api.texts[0]
 
 
 @pytest.mark.asyncio
@@ -2140,7 +2160,7 @@ async def test_a_signed_thinking_block_goes_back_unchanged_and_the_tool_loop_goe
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/messages")
     first = await proxy.hide({**_chat("Write to Ana Silva")}, "anthropic_messages")
-    thought = {"type": "thinking", "thinking": "[PERSON_1] reports to Bruno Costa.", "signature": "c2ln" * 12}
+    thought = {"type": "thinking", "thinking": "[PERSON_1] reports to Bruno Costa in S\\u00e3o.", "signature": "c2ln" * 12}
     call = {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {"to": "[PERSON_1]"}}
     answered = await proxy.restore(first, {"content": [dict(thought), call]})
 
