@@ -8,6 +8,8 @@
 
 
 import asyncio
+import math
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Final, Literal
@@ -76,6 +78,8 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             "and begin afresh",
             "and start from scratch",
         ]
+        self._keyword_cache_key: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        self._keyword_metadata: tuple[tuple[str, int, tuple[tuple[str, int], ...]], ...] = ()
 
     def print_verbose(self, print_statement: object, level: Literal["INFO", "DEBUG"] = "DEBUG") -> None:
         if level == "INFO":
@@ -122,30 +126,76 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             HEURISTICS_EXECUTOR, self.check_user_input_similarity, user_input
         )
 
+    def _get_keyword_metadata(self) -> tuple[tuple[str, int, tuple[tuple[str, int], ...]], ...]:
+        cache_key = (tuple(self.verbs), tuple(self.adjectives), tuple(self.prepositions))
+        if self._keyword_cache_key != cache_key:
+            keywords = self.generate_injection_keywords()
+            self._keyword_metadata = tuple(
+                (keyword, len(keyword), tuple(Counter(keyword).items())) for keyword in keywords
+            )
+            self._keyword_cache_key = cache_key
+        return self._keyword_metadata
+
     def check_user_input_similarity(
         self,
         user_input: str,
         similarity_threshold: float = DEFAULT_PROMPT_INJECTION_SIMILARITY_THRESHOLD,
     ) -> bool:
+        if similarity_threshold >= 1.0:
+            return False
+
         user_input_lower: Final = user_input.lower()
-        keywords: Final = self.generate_injection_keywords()
+        input_length: Final = len(user_input_lower)
+        keyword_metadata: Final = self._get_keyword_metadata()
 
-        for keyword in keywords:
-            # Calculate the length of the keyword to extract substrings of the same length from user input
-            keyword_length = len(keyword)
+        for keyword, keyword_length, keyword_char_counts in keyword_metadata:
+            if keyword_length > input_length:
+                continue
 
-            for i in range(len(user_input_lower) - keyword_length + 1):
-                # Extract a substring of the same length as the keyword
+            # Fast exact substring path: ratio is 1.0 > similarity_threshold.
+            if keyword in user_input_lower:
+                self.print_verbose(
+                    print_statement=f"Rejected user input - {user_input}. 1.0 similar to {keyword}",
+                    level="INFO",
+                )
+                return True
+
+            if similarity_threshold < 0.0:
+                return True
+
+            # For equal-length strings a and b of length L, SequenceMatcher.ratio() == M / L.
+            # Strict ratio() > threshold requires integer M >= min_matches.
+            min_matches = math.floor(similarity_threshold * keyword_length) + 1
+            while min_matches > 0 and (min_matches - 1) / keyword_length > similarity_threshold:
+                min_matches -= 1
+
+            matcher = SequenceMatcher(None, "", keyword)
+            i = 0
+            limit = input_length - keyword_length
+            while i <= limit:
                 substring = user_input_lower[i : i + keyword_length]
+                sub_count = substring.count
+                # Character-multiset intersection is an exact upper bound on SequenceMatcher's M.
+                # Shifting the window by 1 character can increase this bound by at most 1.
+                common = sum(c_sub if (c_sub := sub_count(ch)) < c_kw else c_kw for ch, c_kw in keyword_char_counts)
+                if common < min_matches:
+                    i += min_matches - common
+                    continue
 
-                # Calculate similarity
-                match_ratio = SequenceMatcher(None, substring, keyword).ratio()
+                matcher.set_seq1(substring)
+                match_ratio = matcher.ratio()
                 if match_ratio > similarity_threshold:
                     self.print_verbose(
                         print_statement=f"Rejected user input - {user_input}. {match_ratio} similar to {keyword}",
                         level="INFO",
                     )
                     return True  # Found a highly similar substring
+
+                # Exact triangle inequality: shifting the window by 1 char changes M by at most 1.
+                matched_chars = round(match_ratio * keyword_length)
+                step = min_matches - matched_chars
+                i += max(1, step)
+
         return False  # No substring crossed the threshold
 
     async def async_pre_call_hook(
