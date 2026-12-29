@@ -159,26 +159,11 @@ def _params_left_behind(
     return (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
 
 
-def _picks_another_prompt(plan: _FallbackPlan, overrides: Mapping[str, object]) -> bool:
-    return any(key in overrides and overrides[key] != plan.base_kwargs.get(key) for key in _PROMPT_SELECTORS)
-
-
 def _renders_its_own_prompt(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
-    return _picks_another_prompt(plan, overrides) or routes_through_a_prompt_manager(model)
-
-
-def _routed_model(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> str:
-    applied: Final = plan.applied_prompt_template
-    if applied is None or routes_through_a_prompt_manager(model) or not _picks_another_prompt(plan, overrides):
-        return model
-    first_prompt_id: Final = plan.base_kwargs.get("prompt_id")
-    keeps_the_first_prompt: Final = overrides.get("prompt_id", first_prompt_id) == first_prompt_id
-    through_the_first_integration: Final = f"{applied.rendered_by}/{model}"
-    return (
-        through_the_first_integration
-        if keeps_the_first_prompt and routes_through_a_prompt_manager(through_the_first_integration)
-        else model
+    picks_another_prompt: Final = any(
+        key in overrides and overrides[key] != plan.base_kwargs.get(key) for key in _PROMPT_SELECTORS
     )
+    return picks_another_prompt or routes_through_a_prompt_manager(model)
 
 
 def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
@@ -205,12 +190,7 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
     request: Final = filter_internal_params(safe_deep_copy(_attempt_request(plan, model, overrides)))
     return _FallbackAttempt(
         model=model,
-        kwargs={
-            **request,
-            "model": _routed_model(plan, model, overrides),
-            "litellm_logging_obj": plan.logging_obj,
-            FALLBACK_ATTEMPT_KWARG: True,
-        },
+        kwargs={**request, "model": model, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
     )
 
 
