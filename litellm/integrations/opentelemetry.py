@@ -56,6 +56,7 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
 from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -1743,6 +1744,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
+        if is_redacted_no_log_call(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+            return
         metadata: Final = litellm_params.get("metadata") or {}
         generation_name: Final = metadata.get("generation_name")
 
@@ -2846,7 +2849,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             # The Generative AI Provider: Azure, OpenAI, etc.
-            provider_name: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            provider_name: Final = litellm_params.get("custom_llm_provider") or "Unknown"
             # Latest-experimental semconv replaced gen_ai.system with
             # gen_ai.provider.name; emit only the conformant key in that mode.
             if self._gen_ai_semconv_latest_experimental:
@@ -3315,7 +3318,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             litellm_params: Final = require_attributes(
                 kwargs.get("litellm_params", {}) or {}, _SupportsGetWithDefault, "get"
             )
-            custom_llm_provider: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            custom_llm_provider: Final = litellm_params.get("custom_llm_provider") or "Unknown"
 
             _raw_response = kwargs.get("original_response")
             _additional_args: Final = require_attributes(

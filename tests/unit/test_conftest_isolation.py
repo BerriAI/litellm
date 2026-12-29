@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.thread_pool_executor import executor as sync_logging_executor
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
 from tests.unit import conftest as unit_harness
 
 CANARY_MODEL = "conftest-isolation-canary-model"
@@ -200,6 +201,31 @@ def test_live_router_membership_is_scoped_to_this_test():
 def test_live_router_membership_was_rolled_back():
     assert _CanaryRouterHolder.router is not None
     assert _CanaryRouterHolder.router._core._hosted not in unit_harness.live_router_registries
+
+
+def _prompt_caching_router() -> Router:
+    return Router(model_list=[], optional_pre_call_checks=["prompt_caching"])
+
+
+def _prompt_caching_check_is_listed() -> bool:
+    return any(isinstance(callback, PromptCachingDeploymentCheck) for callback in litellm.callbacks)
+
+
+@pytest.fixture(scope="module")
+def router_outliving_its_test() -> Iterator[Router]:
+    router: Final = _prompt_caching_router()
+    yield router
+    router.retire()
+
+
+@pytest.mark.usefixtures("router_outliving_its_test")
+def test_a_router_kept_alive_by_an_earlier_test_does_not_keep_a_pre_call_check_listed() -> None:
+    router: Final = _prompt_caching_router()
+    assert _prompt_caching_check_is_listed()
+
+    router.set_optional_pre_call_checks([])
+
+    assert not _prompt_caching_check_is_listed()
 
 
 def test_known_logger_wipe_is_scoped_to_this_test():

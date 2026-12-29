@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.messages.utils import proxy_sub_call_logging_kwargs
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
@@ -20,6 +21,7 @@ from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+_RESPONSE_CACHE_CONTROLS: Final = ("cache", "caching")
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -31,6 +33,20 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.mark_logging_complete(event_type="sync_failure")
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
+
+
+def _parent_logging_controls(
+    parent_kwargs: Mapping[str, object], completion_kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The inner completion call writes the log, so it gets the request's message-logging, callback and
+    ``no-log`` settings, which the proxy stamps on the outer call from the team's or key's settings."""
+    controls: Final = {
+        **{key: value for key, value in proxy_sub_call_logging_kwargs(parent_kwargs).items() if value is not None},
+        **({"no-log": parent_kwargs["no-log"]} if "no-log" in parent_kwargs else {}),
+    }
+    return {
+        key: value for key, value in controls.items() if key != "proxy_server_request" and key not in completion_kwargs
+    }
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
@@ -97,6 +113,13 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            # The inner completion call is the one the response cache serves, so it keeps the caller's
+            # cache controls, such as the namespace that keeps one tenant's replies from another's
+            completion_kwargs.update(
+                {key: extra_kwargs[key] for key in _RESPONSE_CACHE_CONTROLS if key in extra_kwargs}
+            )
+            if extra_kwargs.get("timeout") is not None:
+                completion_kwargs.update({"timeout": extra_kwargs["timeout"]})
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj
@@ -104,6 +127,9 @@ class GenerateContentToCompletionHandler:
             completion_kwargs.update(
                 {key: value for key, value in (extra_kwargs or {}).items() if key in CUSTOM_PRICING_PARAMS}
             )
+
+        else:
+            completion_kwargs.update(_parent_logging_controls(extra_kwargs or {}, completion_kwargs))
 
         if stream:
             completion_kwargs["stream"] = stream

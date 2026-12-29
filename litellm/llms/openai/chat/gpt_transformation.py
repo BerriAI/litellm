@@ -35,6 +35,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    message_with_file_parts_as_image_urls,
+    messages_with_file_parts_as_image_urls,
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
@@ -123,18 +125,80 @@ def _pdf_data_url(url: str) -> str:
     return prefetched if prefetched is not None else convert_url_to_base64(url)
 
 
+def _resolved_openai_api_base(api_base: str | None) -> str | None:
+    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+
+
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider != "openai":
         return False
-    resolved_api_base: Final = (
-        api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
-    )
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return True
     hostname: Final = urlparse(resolved_api_base).hostname
     if hostname is None:
         return True
     return hostname == "openai.com" or hostname.endswith(".openai.com")
+
+
+GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
+VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
+VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
+GENERIC_OPENAI_COMPATIBLE_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
+
+
+def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
+    if not resolved_api_base:
+        return False
+    hostname: Final = urlparse(resolved_api_base).hostname
+    if hostname is None:
+        return False
+    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
+
+
+_GEMINI_COST_MAP_PROVIDERS: Final = frozenset({"gemini", "vertex_ai-language-models"})
+
+
+def _mapping_or_empty(node: object) -> Mapping[str, object]:
+    return node if isinstance(node, Mapping) else {}  # pyright: ignore[reportUnknownVariableType]  # read per key
+
+
+def _untyped_cost_map() -> object:
+    return litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # loaded untyped
+
+
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    return _mapping_or_empty(_mapping_or_empty(_untyped_cost_map()).get(model))
+
+
+def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    if _cost_map_entry(model).get("litellm_provider") in _GEMINI_COST_MAP_PROVIDERS:
+        return True
+    return "gemini" in model.lower()
+
+
+def _tool_result_file_parts_as_image_urls(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        cast(AllMessageValues, message_with_file_parts_as_image_urls(message))  # cast-ok: same message, image parts
+        if message["role"] == "tool"
+        else message
+        for message in messages
+    )
+
+
+def _messages_for_endpoint(
+    messages: Sequence[AllMessageValues], custom_llm_provider: str | None, api_base: str | None, model: str
+) -> Sequence[AllMessageValues]:
+    if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base):
+        return messages_with_file_parts_as_image_urls(messages)
+    if _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider, model):
+        return _tool_result_file_parts_as_image_urls(messages)
+    return messages
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -849,19 +913,20 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        endpoint_messages: Final = list(_messages_for_endpoint(messages, custom_llm_provider, api_base, model))
         raw_transformed_messages: Final = self._transform_messages(
             messages=list(
                 self._prompt_cache_breakpoints_as_cache_control(
                     model,
-                    self._prompt_cache_ordered_messages(messages, request_litellm_params),
+                    self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
                     request_params,
                     request_litellm_params,
                 )
             ),
             model=model,
         )
-        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
-        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
         cleaned_messages: Final = (
             [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
             if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
