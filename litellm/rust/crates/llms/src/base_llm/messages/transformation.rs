@@ -122,6 +122,14 @@ pub trait MessagesDialect {
     fn filters_beta_headers(&self) -> bool {
         true
     }
+    /// Whether the provider keeps a message `thread` on its side.
+    fn supports_message_threads(&self) -> bool {
+        false
+    }
+    /// Whether the provider takes the `diagnostics` field.
+    fn supports_diagnostics(&self) -> bool {
+        true
+    }
     fn shape_request(
         &self,
         request: MessagesRequest,
