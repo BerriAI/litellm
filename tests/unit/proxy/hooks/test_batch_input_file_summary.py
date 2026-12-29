@@ -1,8 +1,11 @@
 import asyncio
+import base64
+import http.server
 import io
 import json
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
@@ -332,3 +335,64 @@ async def test_an_upload_count_that_fails_leaves_the_file_uncounted_instead_of_f
     )
 
     assert counted is None
+
+
+_ONE_PIXEL_PNG: Final = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+@pytest.fixture
+def image_host() -> Iterator[tuple[str, list[str]]]:
+    requested: Final[list[str]] = []  # mutable-ok: the handler thread records every image request it serves
+
+    class ImageHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(_ONE_PIXEL_PNG)))
+            self.end_headers()
+            self.wfile.write(_ONE_PIXEL_PNG)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ImageHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", requested
+    finally:
+        server.shutdown()
+
+
+def test_counting_an_upload_never_fetches_the_images_its_rows_link(
+    monkeypatch: pytest.MonkeyPatch, image_host: tuple[str, list[str]]
+):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    host, requested = image_host
+    row: Final = json.dumps(
+        {
+            "custom_id": "0",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "what is this"},
+                            {"type": "image_url", "image_url": {"url": f"{host}/photo.png", "detail": "high"}},
+                        ],
+                    }
+                ],
+            },
+        }
+    ).encode()
+
+    summary: Final = summarize_uploaded_batch_input(("rows.jsonl", row, "application/jsonl"))
+
+    assert summary is not None
+    assert [group.request_count for group in summary.row_groups] == [1]
+    assert requested == []

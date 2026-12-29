@@ -184,14 +184,16 @@ def _tallies_by_model(rows: Iterable[_CountedRow]) -> Mapping[str | None, _Tally
     return MappingProxyType(tallies)
 
 
-def summarize_batch_input(content: bytes, input_format: BatchInputFormat) -> BatchInputFileSummary:
+def summarize_batch_input(
+    content: bytes, input_format: BatchInputFormat, measure_images: bool = True
+) -> BatchInputFileSummary:
     """Count every row of a batch input file in one streaming pass, grouped by the model the row names.
 
     One bad row never aborts the pass: a malformed line is still a request, counted by its size, and a row the
     token counter cannot measure is estimated by its size. So a caller cannot zero the count, or hide a later row's
     model from the allowlist check, by crafting a row that raises.
     """
-    count_row: Final = batch_row_counter(input_format)
+    count_row: Final = batch_row_counter(input_format, measure_images=measure_images)
     tallies: Final = _tallies_by_model(
         _counted_row(raw_line, count_row) for raw_line in iter_batch_input_lines(content)
     )
@@ -321,11 +323,12 @@ def summarize_uploaded_batch_input(file: FileTypes) -> BatchInputFileSummary | N
     """Count a batch input file from the bytes sent to the provider, which /v1/files has checked are OpenAI rows.
 
     A file over the counting cap is left uncounted and held to the size estimate at batch create, since counting one
-    takes seconds per megabyte, more for many short rows, and would outlast the caller's upload timeout.
+    takes seconds per megabyte, more for many short rows, and would outlast the caller's upload timeout. Images count as
+    the default image token count, since an upload must not wait on a fetch of every image URL its rows link.
     """
     if _upload_size(file) > _COUNT_AT_UPLOAD_MAX_BYTES:
         return None
     content: Final = file[1] if isinstance(file, tuple) else file
     if isinstance(content, (io.IOBase, tempfile.SpooledTemporaryFile)):
         content.seek(0)
-    return summarize_batch_input(extract_file_data(file)["content"], BatchInputFormat.OPENAI)
+    return summarize_batch_input(extract_file_data(file)["content"], BatchInputFormat.OPENAI, measure_images=False)

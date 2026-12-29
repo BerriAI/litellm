@@ -1,3 +1,4 @@
+import functools
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -822,31 +823,35 @@ def estimate_batch_entry_tokens(raw_line: bytes) -> int:
 _estimate_batch_entry_tokens = estimate_batch_entry_tokens
 
 
-def _count_vertex_row(entry: Mapping[str, object]) -> int | None:
+def _count_vertex_row(entry: Mapping[str, object], measure_images: bool) -> int | None:
     request: Final = as_str_mapping(entry.get("request"))
     body: Final = vertex_batch_input(request) if request is not None else None
-    return _count_batch_body(body) if body is not None else None
+    return _count_batch_body(body, measure_images=measure_images) if body is not None else None
 
 
-def _count_bedrock_row(entry: Mapping[str, object]) -> int | None:
+def _count_bedrock_row(entry: Mapping[str, object], measure_images: bool) -> int | None:
     request: Final = as_str_mapping(entry.get("modelInput"))
     body: Final = bedrock_batch_input(request) if request is not None else None
-    return _count_batch_body(body) if body is not None else None
+    return _count_batch_body(body, measure_images=measure_images) if body is not None else None
 
 
-def _count_openai_row(entry: Mapping[str, object]) -> int | None:
+def _count_openai_row(entry: Mapping[str, object], measure_images: bool) -> int | None:
     body: Final = as_str_mapping(entry.get("body"))
-    return _count_batch_body(body) if body is not None else None
+    return _count_batch_body(body, measure_images=measure_images) if body is not None else None
 
 
-def batch_row_counter(input_format: BatchInputFormat) -> Callable[[Mapping[str, object]], int | None] | None:
+def batch_row_counter(
+    input_format: BatchInputFormat, measure_images: bool = True
+) -> Callable[[Mapping[str, object]], int | None] | None:
+    """A row token counter for ``input_format``. With ``measure_images`` False every image counts as the default image
+    token count, so counting a file never fetches an image URL a row links."""
     match input_format:
         case BatchInputFormat.VERTEX:
-            return _count_vertex_row
+            return functools.partial(_count_vertex_row, measure_images=measure_images)
         case BatchInputFormat.BEDROCK:
-            return _count_bedrock_row
+            return functools.partial(_count_bedrock_row, measure_images=measure_images)
         case BatchInputFormat.OPENAI:
-            return _count_openai_row
+            return functools.partial(_count_openai_row, measure_images=measure_images)
         case BatchInputFormat.UNKNOWN:
             return None
 
@@ -856,12 +861,16 @@ def count_entry_tokens(entry: Mapping[str, object], model_name: str | None = Non
     return _count_batch_body(body, model_name)
 
 
-def _count_batch_body(body: Mapping[str, object], model_name: str | None = None) -> int:
+def _count_batch_body(body: Mapping[str, object], model_name: str | None = None, measure_images: bool = True) -> int:
     model: Final = cast(str, body.get("model", model_name or ""))  # cast-ok: provider batch model names are strings
 
     messages: Final = body.get("messages")
     if messages:
-        return token_counter(model=model, messages=cast(list[dict[str, object]], messages))
+        return token_counter(
+            model=model,
+            messages=cast(list[dict[str, object]], messages),
+            use_default_image_token_count=not measure_images,
+        )
 
     prompt: Final = body.get("prompt")
     if prompt:
