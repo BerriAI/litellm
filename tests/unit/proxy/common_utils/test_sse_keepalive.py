@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import weakref
 from collections.abc import AsyncGenerator
 from typing import Final, cast
 
@@ -112,6 +114,62 @@ async def test_the_first_ping_waits_while_the_caller_holds_it_and_later_pings_do
     assert await anext(wrapped) == ANTHROPIC_PING_SSE_CHUNK
     later_ping_was_sent.set()
     assert [chunk async for chunk in wrapped if chunk != ANTHROPIC_PING_SSE_CHUNK] == [TEXT_DELTA_CHUNK]
+
+
+class _RequestState:
+    awaits_fallback: Final = False
+
+
+@pytest.mark.asyncio
+async def test_finished_stream_frees_what_the_first_ping_check_holds_without_a_cleanup_pass():
+    async def stream() -> AsyncGenerator[str, None]:
+        yield MESSAGE_START_CHUNK
+
+    async def drain() -> weakref.ref[_RequestState]:
+        state: Final = _RequestState()
+        wrapped: Final = wrap_sse_stream_with_keepalive_pings(
+            stream=stream(), ping_interval_seconds=10, holds_first_ping=lambda: state.awaits_fallback
+        )
+        assert [chunk async for chunk in wrapped] == [MESSAGE_START_CHUNK]
+        return weakref.ref(state)
+
+    collector_was_enabled: Final = gc.isenabled()
+    gc.disable()
+    try:
+        held: Final = await drain()
+        assert held() is None
+    finally:
+        if collector_was_enabled:
+            gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_closing_a_stream_whose_cleanup_fails_reports_no_unread_task_failure():
+    reported: Final[list[dict[str, object]]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+
+    async def stream() -> AsyncGenerator[str, None]:
+        yield MESSAGE_START_CHUNK
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("upstream cleanup failed")
+
+    async def open_then_close() -> None:
+        wrapped: Final = wrap_sse_stream_with_keepalive_pings(stream=stream(), ping_interval_seconds=10)
+        assert await anext(wrapped) == MESSAGE_START_CHUNK
+        reading: Final = asyncio.ensure_future(anext(wrapped))
+        await asyncio.sleep(0)
+        reading.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        await wrapped.aclose()
+
+    await open_then_close()
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert reported == []
 
 
 @pytest.mark.asyncio

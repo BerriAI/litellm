@@ -258,7 +258,11 @@ if MCP_AVAILABLE:
         DEFAULT_SKILL_SEARCH_TOP_K,
     )
     from litellm.mcp_client.client import MCPClient, as_mcp_read_timeout
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+        MCPRequestHandler,
+        shares_additive_entitlement_reads,
+    )
+    from litellm.proxy.mcp_server.auth_profile_store import refuse_accounts
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legacy module exports
         _UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,
@@ -890,13 +894,14 @@ if MCP_AVAILABLE:
                     raw_headers=raw_headers,
                 ),
                 listed_generation,
+                proxy_logging_obj=proxy_logging_obj,
             )
 
         return _create_tool_response_objects(served_tools, server)
 
     async def list_server_tools_for_management(
         registered: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth, include_disabled_tools: bool
-    ) -> Sequence[object]:
+    ) -> Sequence[ListMCPToolsRestAPIResponseObject]:
         """The tools a server serves, whatever the caller's own grants, for someone who manages servers.
 
         Built-in servers narrow their definitions to a caller's grants, so they are asked for no caller. Looking at a
@@ -1139,6 +1144,7 @@ if MCP_AVAILABLE:
 
     @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
     @catalog_operation(global_manager)
+    @shares_additive_entitlement_reads
     async def list_tool_rest_api(
         request: Request,
         server_id: str | None = Query(None, description="The server id to list tools for"),
@@ -1750,6 +1756,9 @@ if MCP_AVAILABLE:
         from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
             MCPRequestHandler,
         )
+
+        # A test on the default credential would look like it tried the accounts.
+        refuse_accounts(new_mcp_server_request.auth_profiles)
 
         saved_server: Final = (
             global_mcp_server_manager.get_mcp_server_by_id(new_mcp_server_request.server_id)

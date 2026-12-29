@@ -304,7 +304,7 @@ async def test_workers_racing_past_a_deleted_deployments_caller_pin_agree_on_one
             ttl_seconds=60,
             enable_user_key_affinity=True,
             enable_responses_api_affinity=False,
-            registered_deployment_ids=lambda model_group: ("replacement", "other"),
+            registered_deployment_ids=lambda model_group, team_id: ("replacement", "other"),
         ).async_pre_call_deployment_hook(
             kwargs={
                 "metadata": {"user_api_key_hash": "caller", "deployment_model_name": session_id},

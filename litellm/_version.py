@@ -18,4 +18,6 @@ if _legacy_version is not None and _core_version is not None:
         "Install them in separate environments."
     )
 
-version = _legacy_version or _core_version or "unknown"
+UNKNOWN: Final = "unknown"
+
+version = _legacy_version or _core_version or UNKNOWN

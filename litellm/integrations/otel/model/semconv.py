@@ -390,6 +390,9 @@ class MetricBuckets:
     https://github.com/open-telemetry/semantic-conventions/blob/v1.36.0/docs/gen-ai/gen-ai-metrics.md
     The conventions stop at 81.92 s for a request and 10 s for the first token. Both lists
     go on past that, so long reasoning and streaming calls do not all share the overflow bucket.
+    ``TOKEN_USAGE`` keeps every edge the conventions list and adds the powers of two between them
+    up to about a million tokens, since a percentile read from a bucket that spans a factor of four
+    can be off by that much.
     ``RESPONSE_DURATION`` and ``TOKEN_COST`` are litellm metrics with no convention.
     The first measures the same kind of latency as ``OPERATION_DURATION`` and shares
     its boundaries. The second spans a millionth of a dollar to a hundred dollars.
@@ -400,7 +403,8 @@ class MetricBuckets:
         163.84, 327.68, 655.36, 1310.72, 2621.44, 5242.88,
     )  # fmt: skip
     TOKEN_USAGE: Final = (
-        1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864,
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
+        1048576, 4194304, 16777216, 67108864,
     )  # fmt: skip
     TIME_TO_FIRST_TOKEN: Final = (
         0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,

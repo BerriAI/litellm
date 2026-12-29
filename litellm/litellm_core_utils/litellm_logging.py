@@ -122,7 +122,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -221,6 +221,7 @@ from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
     call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    is_redacted_no_log_call,
     keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -235,6 +236,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
+    served_output_texts,
     with_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
@@ -266,7 +268,6 @@ from litellm.types.interactions import (
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
 from litellm.types.llms.openai import (
     AllMessageValues,
-    Batch,
     ChatCompletionSystemMessage,
     FineTuningJob,
     HttpxBinaryResponseContent,
@@ -304,6 +305,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     RawRequestTypedDict,
+    RebuiltStreamLogprobs,
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
@@ -329,6 +331,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 from litellm.utils import (
     get_base_model_from_metadata,
+    get_base_model_info_for_call,
     get_model_info_for_call,
     model_info_lookup_api_key,
     print_verbose,
@@ -501,7 +504,8 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
+COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -546,7 +550,6 @@ in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
 
 _ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
 _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
-_FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 
 def _attribute_defined_on(owner: object, name: str) -> object:
@@ -554,7 +557,7 @@ def _attribute_defined_on(owner: object, name: str) -> object:
 
 
 def _is_first_party_module_name(module_name: str) -> bool:
-    return module_name.partition(".")[0] in _FIRST_PARTY_PACKAGES
+    return module_name.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _is_defined_by_litellm(definition: object) -> bool:
@@ -1251,6 +1254,22 @@ def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
     return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
 
 
+def _masked_reply_without_stream_logprobs(run: _GuardrailHookRun) -> object:
+    """A stream's rebuilt logprobs spell the reply as the model sent it, so they leave the log with the text a
+    guardrail masked."""
+    unmasked: Final = run.hook_input.unhooked_result
+    masked: Final = run.result
+    if not (
+        isinstance(masked, ModelResponse)
+        and isinstance(unmasked, ModelResponse)
+        and any(isinstance(getattr(choice, "logprobs", None), RebuiltStreamLogprobs) for choice in unmasked.choices)
+    ):
+        return masked
+    return masked.model_copy(
+        update={"choices": [choice.model_copy(update={"logprobs": None}) for choice in masked.choices]}
+    )
+
+
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
     try:
         return _LOGGABLE_MESSAGES.validate_python(messages)
@@ -1266,8 +1285,14 @@ class _LoggedReply:
 def _with_logged_reply(
     details: Mapping[str, object], logged: _LoggedReply
 ) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
+    # Handlers that log this call later rebuild the reply from the provider's chunks, so they still need the text
+    # the caller was served, as the guardrail left it
+    masked_served_texts: Final = (
+        served_output_texts(logged.reply) if details.get(SERVED_OUTPUT_TEXTS_KEY) is not None else None
+    )
     return {
         **{key: value for key, value in details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **({} if masked_served_texts is None else {SERVED_OUTPUT_TEXTS_KEY: masked_served_texts}),
         **{
             key: logged.reply
             for key in (*_SYNC_STREAMED_REPLY_KEYS, *_ASYNC_STREAMED_REPLY_KEYS)
@@ -1728,6 +1753,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.truncated_messages_for_logging: str | list | dict | None = None  # mutable-ok: logged messages shape
         ## TIME TO FIRST TOKEN LOGGING ##
         self.completion_start_time: datetime.datetime | None = None
+        self._first_streamed_token_recorded: bool = False
         # The model the proxy shows the client on streamed chunks. The logged streamed response carries it
         # once that response is priced, the same way a non-streamed response is logged
         self.client_facing_stream_model: str | None = None
@@ -1794,6 +1820,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._sync_success_scheduled: bool = False
         self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
+        self.settle_unfinished_background_response: Callable[[object], Awaitable[bool]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
@@ -1806,6 +1833,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
+        self._owes_discarded_success: bool = False
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
@@ -1840,6 +1868,7 @@ class Logging(LiteLLMLoggingBaseClass):
             "current_attempt_api_call_start_time": None,
             "litellm_params": litellm_params,
         }
+        new_call._first_streamed_token_recorded = False
         new_call.finalized_cost = None
         new_call.prepared_cost = None
         new_call.cost_allowance_discount = None
@@ -3192,8 +3221,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if run.hook_input.content is None:
             return run.details, run.result
         masked_reply: Final = _guardrail_masked_reply(run)
-        hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
-        logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
+        hooked_result: Final = (
+            _masked_reply_without_stream_logprobs(run) if masked_reply else run.hook_input.unhooked_result
+        )
+        logged_reply: Final = self._loggable_reply(hooked_result) if masked_reply else None
         logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)
         payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
         if payload is None or (not logged_messages and logged_reply is None):
@@ -3985,36 +4016,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(result, ModelResponse) or not isinstance(result, (BaseModel, dict)):
             return None
         try:
-            import httpx
-
             completion_response = result.model_dump(by_alias=True) if isinstance(result, BaseModel) else dict(result)
-            return litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-                completion_response=completion_response,
-                model_response=ModelResponse(),
-                model=self.model or "",
-                logging_obj=self,
-                raw_response=httpx.Response(status_code=200, headers={}),
-                keeps_requested_audio_format=True,
-            )
+            return self._generate_content_model_response(completion_response)
         except Exception as e:  # noqa: BLE001 - cost normalization must never break the response path
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
-
-    async def _response_cost_calculator_async(
-        self,
-        result: ModelResponse
-        | ModelResponseStream
-        | EmbeddingResponse
-        | ImageResponse
-        | TranscriptionResponse
-        | TextCompletionResponse
-        | HttpxBinaryResponseContent
-        | RerankResponse
-        | Batch
-        | FineTuningJob,
-        cache_hit: bool | None = None,
-    ) -> float | None:
-        return self.response_cost_calculator(result=result, cache_hit=cache_hit)
 
     @staticmethod
     def is_sync_litellm_request(litellm_params: _ParamsLookup) -> bool:
@@ -4358,12 +4364,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         return dispatch()
 
-    def carry_failed_attempt_usage(self) -> None:
+    def carry_failed_attempt_usage(self, *, content_policy_fallback: bool = False) -> None:
         """Move what a failed earlier attempt stashed off the retry sharing this logging object, so the retry logs its
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        if self._carry_parked_success():
+        if self._carry_parked_success(content_policy_fallback):
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
@@ -4389,13 +4395,17 @@ class Logging(LiteLLMLoggingBaseClass):
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
-    def _carry_parked_success(self) -> bool:
+    def _carry_parked_success(self, content_policy_fallback: bool) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
         back from) is owed by whichever attempt ends the request, instead of being logged in its place."""
         parked: Final = self.deferred_success_result
         if parked is None or not self.unpark_success_log():
             return False
         served: Final = self.served_round(parked[0])
+        if content_policy_fallback:
+            self.bridged_model_response = None
+            self._route_priced_cost = None
+            self._owes_discarded_success = True
         if served is None:
             return True
         self.model_call_details["failed_attempts_usage"] = (
@@ -4585,14 +4595,23 @@ class Logging(LiteLLMLoggingBaseClass):
             sum(cost for _, cost in served_rounds),
         )
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
-        """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, *, bill: float | None = None) -> None:
+        """Bill a streamed response on the failure log when a post-call hook rejects it, at bill when litellm already
+        priced it, since pricing it again would add the configured margin and discount a second time."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(
                 usage_with_service_tier(usage, served_service_tier(assembled, None)),
-                self.response_cost_calculator(result=assembled) or 0.0,
+                self._failure_bill(assembled, bill),
             )
+
+    def _failure_bill(self, assembled: ModelResponse, bill: float | None) -> float:
+        if self._served_from_cache():
+            return 0.0
+        return bill if bill is not None else self.response_cost_calculator(result=assembled) or 0.0
+
+    def _served_from_cache(self) -> bool:
+        return self.caching_details is not None and self.caching_details.get("cache_hit") is True
 
     async def dispatch_failure_handlers(
         self,
@@ -4680,13 +4699,6 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         return
 
-    def has_run_logging(
-        self,
-        event_type: Literal["async_success", "sync_success", "async_failure", "sync_failure"],
-    ) -> None:
-        """Deprecated alias of mark_logging_complete, kept for callers of the old name"""
-        self.mark_logging_complete(event_type=event_type)
-
     def should_run_callback(self, callback: object, litellm_params: object, event_hook: str) -> bool:
         if litellm.global_disable_no_log_param:
             return True
@@ -4719,7 +4731,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.v2_scope is not None or litellm.global_disable_no_log_param:
             return self.v2_scope
         litellm_params: Final[object] = self._model_call_details_view.get("litellm_params", {})
-        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get("no-log", False) is True
+        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get(
+            "no-log", False
+        ) is True or is_redacted_no_log_call(litellm_params)
         opt_outs: Final = self._v2_caller_opt_outs(litellm_params)
         if not (no_log or opt_outs):
             return None
@@ -4745,9 +4759,18 @@ class Logging(LiteLLMLoggingBaseClass):
 
     _update_completion_start_time = update_completion_start_time
 
+    def record_first_streamed_token(self, arrived_at: datetime.datetime) -> None:
+        """Stamp when the request's chat stream produced its first token. A later stream of the same request,
+        such as the round after a tool call or a fallback that continues a cut stream, leaves it in place."""
+        if self._first_streamed_token_recorded:
+            return
+        self.update_completion_start_time(completion_start_time=arrived_at)
+        self._first_streamed_token_recorded = True
+
     def clear_completion_start_time(self) -> None:
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
+        self._first_streamed_token_recorded = False
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type
@@ -4921,7 +4944,8 @@ class Logging(LiteLLMLoggingBaseClass):
             # Preserve response_cost if already calculated (e.g., by pass-through
             # handlers like Gemini/Vertex which call completion_cost directly).
             # Do not preserve 0 from failure_handler on intermediate router retries.
-            pass
+            if self._owes_discarded_success and not self.failed_attempts_billed_on_success:
+                self._add_failed_attempts_spend(_billed_usage(logging_result))
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
             self._add_failed_attempts_spend(_billed_usage(logging_result))
@@ -7866,24 +7890,34 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Handles logging for Google GenAI generate content responses.
         """
-        import httpx
-
         httpx_response: Final[Response | None] = self.model_call_details.get("httpx_response", None)
         if httpx_response is None:
             raise ValueError("Google GenAI Generate Content: httpx_response is None")
-        decoded_body: Final = _DECODED_BODY.validate_python(httpx_response.json())
-        result = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-            completion_response=require_attributes(decoded_body, dict[str, object], "get"),
-            model_response=litellm.ModelResponse(),
-            model=self.model,
+        return self._generate_content_model_response(
+            require_attributes(_DECODED_BODY.validate_python(httpx_response.json()), dict[str, object], "get")
+        )
+
+    def _generate_content_model_response(
+        self,
+        body: dict[str, object],  # mutable-ok: the Gemini transformation takes a dict
+    ) -> ModelResponse:
+        import httpx
+
+        model_response: Final = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
+            completion_response=body,
+            model_response=ModelResponse(),
+            model=self.model or "",
             logging_obj=self,
-            raw_response=httpx.Response(
-                status_code=200,
-                headers={},
-            ),
+            raw_response=httpx.Response(status_code=200, headers={}),
             keeps_requested_audio_format=True,
         )
-        return result
+        set_response_cost_in_hidden_params(
+            model_response,
+            native_messages_reported_cost(
+                body.get("usageMetadata"), self.model_call_details.get("custom_llm_provider")
+            ),
+        )
+        return model_response
 
     def _handle_a2a_response_logging(self, result: object) -> object:
         """
@@ -8407,14 +8441,20 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                server_span_metadata_keys_from_yaml,
             )
 
             yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
+            yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
+                    if yaml_server_span_keys is not None:
+                        callback.config.server_span_metadata_keys = yaml_server_span_keys
                     return callback
             otel_settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
             otel_logger_v2: Final = build_otel_v2_logger(
@@ -9663,8 +9703,10 @@ class StandardLoggingPayloadSetup:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
             try:
-                _model_cost_information: Final = get_model_info_for_call(
-                    model=pricing_model_name or model_cost_name,
+                lookup_model: Final = pricing_model_name or model_cost_name
+                look_up: Final = get_base_model_info_for_call if lookup_model == base_model else get_model_info_for_call
+                _model_cost_information: Final = look_up(
+                    model=lookup_model,
                     custom_llm_provider=custom_llm_provider,
                     api_base=api_base,
                     api_key=api_key,

@@ -23,6 +23,7 @@ from .health import DiscoverySourceHealth, DiscoveryStatus, health
 from .inventory import DiscoveryInventory, inventory
 from .records import Conflict, DiscoverySwitch, Unavailable, Unconfigured
 from .sources import DiscoverySourceEdit, create, edit, stop, sync
+from .targets import model_deployments
 
 _REFUSALS: Final[Mapping[str, tuple[int, str]]] = MappingProxyType(
     {
@@ -173,5 +174,9 @@ async def read_inventory(
     cursor: str | None = Query(default=None, min_length=1, max_length=8192),
 ) -> DiscoveryInventory:
     """Read up to 100 agents and their registration matches from a consistent inventory snapshot."""
+    from litellm.proxy.proxy_server import llm_router
+
+    # Before the transaction, which holds one of the few database slots.
+    models: Final = model_deployments(llm_router)
     async with store.transaction(read=True) as tx:
-        return await inventory(tx, source_id, state == "missing", cursor)
+        return await inventory(tx, source_id, state == "missing", cursor, models)

@@ -11,7 +11,8 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     ObjectPermissionUpsert,
     prepare_object_permission_upsert,
 )
-from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile
+from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
+from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, NewKeyPermission
@@ -65,6 +66,8 @@ class GrantedKeyWriter:
             raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
 
 
+# Reads the servers as a tool call does, so a save on another worker is seen at once.
+@catalog_operation(global_manager)
 async def granted_key_writer(
     client: "PrismaClient | None",
     data: GenerateKeyRequest,
@@ -114,14 +117,13 @@ async def granted_key_writer(
     allowed: Final = await global_mcp_server_manager.get_allowed_mcp_servers(holder, access=access)
 
     def profile_id(server_id: str) -> str:
-        server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
-        if server is None or server_id in global_mcp_server_manager.registry or server_id not in allowed:
-            raise HTTPException(status_code=400, detail="MCP grants require an accessible config server ID.")
+        server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
+        if server is None or server_id not in allowed:
+            raise HTTPException(status_code=400, detail="MCP grants require an accessible server ID.")
         selected: Final = select_auth_profile(server, (grants,))
         if selected is None:
             return RESERVED_PROFILE_ID
-        # The YAML loader accepts only client credentials. Static profiles belong to stored servers.
-        if isinstance(selected, ClientCredentialsAuthProfile):
+        if isinstance(selected, (ClientCredentialsAuthProfile, StaticAuthProfile)):
             return selected.id
         raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
 
