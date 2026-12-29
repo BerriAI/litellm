@@ -1,5 +1,6 @@
 import uuid
 from collections.abc import Iterator
+from itertools import product
 from typing import Final
 
 import httpx
@@ -15,7 +16,7 @@ pytestmark = pytest.mark.timeout(240)
 SUCCESSES: Final = tuple(
     pytest.param(surface, stream, id=f"{surface}-{'stream' if stream else 'json'}")
     for surface, stream in (
-        *((surface, stream) for surface in STREAMING_SURFACES for stream in (False, True)),
+        *product(STREAMING_SURFACES, (False, True)),
         ("embedding", False),
         ("speech", False),
         ("transcription", False),
