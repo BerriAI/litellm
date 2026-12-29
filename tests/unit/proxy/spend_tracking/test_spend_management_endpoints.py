@@ -338,8 +338,13 @@ def make_ui_spend_logs_mock_prisma(
             if "COUNT(*)" in sql_query:
                 cap_plus_one = params[-1]
                 return [{"total_count": min(total, cap_plus_one)}]
-            if sql_query.rstrip().endswith("LIMIT 1"):
-                return filtered[:1]
+            if "AS session_logs" in sql_query:
+                session_rows, caller_filters = sql_query.split("AS session_logs", 1)
+                probe_where = {
+                    **_reconstruct_ui_where_from_sql(session_rows, params),
+                    **_reconstruct_ui_where_from_sql(caller_filters, params),
+                }
+                return filter_fn(probe_where)[:1]
             if "unnest(" in sql_query:
                 return [
                     row

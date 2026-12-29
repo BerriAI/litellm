@@ -2603,6 +2603,9 @@ def _build_spend_log_search_condition(
     return _SpendLogSearchCondition(sql=sql, params=(search, start_date, end_date))
 
 
+_SESSION_ID_PROBE_ROWS: Final = 1000
+
+
 async def _build_spend_log_session_condition(
     prisma_client: PrismaClient,
     session_id: str,
@@ -2611,7 +2614,10 @@ async def _build_spend_log_session_condition(
     next_param_index: int,
 ) -> _SpendLogSearchCondition:
     exact_sql: Final = f"session_id = ${next_param_index}"
-    exact_probe: Final = f'SELECT 1 FROM "LiteLLM_SpendLogs" WHERE {" AND ".join((*sql_conditions, exact_sql))} LIMIT 1'
+    exact_probe: Final = (
+        f'SELECT 1 FROM (SELECT * FROM "LiteLLM_SpendLogs" WHERE {exact_sql} LIMIT {_SESSION_ID_PROBE_ROWS}) '
+        f"AS session_logs WHERE {' AND '.join(sql_conditions) or 'TRUE'} LIMIT 1"
+    )
     if session_id and await _query_spend_logs(prisma_client, exact_probe, *sql_params, session_id):
         return _SpendLogSearchCondition(sql=exact_sql, params=(session_id,))
     like_escaped_session_id: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
