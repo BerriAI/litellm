@@ -1961,8 +1961,9 @@ async def test_execute_search_falls_back_through_the_catch_all_router_fallback_e
     assert [call.kwargs["api_key"] for call in mock_asearch.await_args_list] == ["key-of-search-a", "key-of-search-b"]
 
 
+@pytest.mark.parametrize("providerless_params", [{"api_key": "key-of-search-b"}, None, "not-a-mapping"])
 @pytest.mark.asyncio
-async def test_execute_search_skips_a_fallback_tool_that_names_no_search_provider(monkeypatch):
+async def test_execute_search_skips_a_fallback_tool_that_names_no_search_provider(monkeypatch, providerless_params):
     import litellm
     from litellm.proxy import proxy_server
 
@@ -1970,7 +1971,7 @@ async def test_execute_search_skips_a_fallback_tool_that_names_no_search_provide
     router.settings.return_value = RouterSettings(
         search_tools=[
             _search_tool("search-a", "tavily"),
-            {"search_tool_name": "search-b", "litellm_params": {"api_key": "key-of-search-b"}},
+            {"search_tool_name": "search-b", "litellm_params": providerless_params},
             _search_tool("search-c", "exa_ai"),
         ],
         fallbacks=[{"search-a": ["search-b", "search-c"]}],

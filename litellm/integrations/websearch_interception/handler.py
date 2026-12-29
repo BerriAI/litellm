@@ -339,6 +339,11 @@ _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _THINKING: Final = TypeAdapter(AnthropicThinkingParam)
 
 
+def _names_a_search_provider(search_tool: Mapping[str, object]) -> bool:
+    params: Final = _as_str_mapping(search_tool.get("litellm_params"))
+    return params is not None and bool(params.get("search_provider"))
+
+
 def _agentic_loop_setting(kwargs: Mapping[str, object], key: str) -> object:
     top_level: Final = kwargs.get(key)
     if top_level is not None:
@@ -2201,7 +2206,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         listed_tools: Final = (
             tools_by_name[name] for name in map(fallback_target_name, targets) if name in tools_by_name
         )
-        return tuple(tool for tool in listed_tools if (tool.get("litellm_params") or {}).get("search_provider"))
+        return tuple(tool for tool in listed_tools if _names_a_search_provider(tool))
 
     async def _search_with_fallback_tools(
         self,
