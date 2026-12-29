@@ -1350,7 +1350,7 @@ class PrometheusLogger(CustomLogger):
 
             self.litellm_deployment_attempts_total: _MetricLike[PrometheusCounter] = self._counter_factory(
                 name="litellm_deployment_attempts_total",
-                documentation="Routed non-streaming Chat Completions provider call attempts, counted at completion",
+                documentation="Routed Chat Completions provider call attempts, counted at completion",
                 labelnames=self.get_labels_for_metric("litellm_deployment_attempts_total"),
             )
 
