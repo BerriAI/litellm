@@ -4916,6 +4916,13 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
                 ],
             }
         },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
     ),
     ids=(
         "own api_key",
@@ -4927,6 +4934,7 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
         "user_config deployment key",
         "user_config defaults key",
         "user_config fallback target key",
+        "user_config fallback target inherits the defaults key",
     ),
 )
 def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(
