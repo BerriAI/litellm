@@ -33,6 +33,8 @@ AWS_CREDENTIAL_KWARGS_KEYS: Final = frozenset(
     }
 )
 
+DATABRICKS_OAUTH_KWARGS_KEYS: Final = frozenset({"databricks_client_id", "databricks_client_secret"})
+
 PROVIDER_AFFINITY_HEADER_KWARG_KEY: Final = "provider_affinity_header"
 AGENTIC_LOOP_TOOL_CHOICE_KEY: Final = "_agentic_loop_tool_choice"
 AGENTIC_LOOP_CONTROL_KWARGS_KEYS: Final = frozenset(
@@ -108,6 +110,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
         }
     )
     | AWS_CREDENTIAL_KWARGS_KEYS
+    | DATABRICKS_OAUTH_KWARGS_KEYS
     | ANTHROPIC_WIF_KWARGS_KEYS
     | OPENAI_WIF_KWARGS_KEYS
     | OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS

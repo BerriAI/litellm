@@ -1074,7 +1074,7 @@ def _strip_client_callback_credentials(
         )
 
 
-_CLIENT_OAUTH_PAIR_FIELDS: Final = ("client_id", "client_secret")
+_CLIENT_OAUTH_PAIR_FIELDS: Final = ("databricks_client_id", "databricks_client_secret")
 
 
 def _drop_blank_client_oauth_pair(

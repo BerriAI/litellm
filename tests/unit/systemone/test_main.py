@@ -101,8 +101,8 @@ async def test_should_authenticate_databricks_systemone_with_deployment_oauth_m2
         "state": _STATE,
         "questions": _SYSTEMONE_QUESTIONS,
         "api_base": "https://workspace.example/serving-endpoints",
-        "client_id": "sysone-dep-client",
-        "client_secret": f"sysone-dep-secret-{uuid4().hex}",
+        "databricks_client_id": "sysone-dep-client",
+        "databricks_client_secret": f"sysone-dep-secret-{uuid4().hex}",
     }
 
     for _ in range(2):
@@ -146,8 +146,8 @@ async def test_systemone_router_multi_deployment_oauth(
                 "litellm_params": {
                     "model": "databricks/ai_decide",
                     "api_base": "https://workspace-a.example/serving-endpoints",
-                    "client_id": "client-a",
-                    "client_secret": "secret-a",
+                    "databricks_client_id": "client-a",
+                    "databricks_client_secret": "secret-a",
                 },
             },
             {
@@ -155,8 +155,8 @@ async def test_systemone_router_multi_deployment_oauth(
                 "litellm_params": {
                     "model": "databricks/ai_decide",
                     "api_base": "https://workspace-b.example/serving-endpoints",
-                    "client_id": "client-b",
-                    "client_secret": "secret-b",
+                    "databricks_client_id": "client-b",
+                    "databricks_client_secret": "secret-b",
                 },
             },
         ]

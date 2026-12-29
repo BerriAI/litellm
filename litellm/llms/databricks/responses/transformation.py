@@ -47,8 +47,8 @@ class DatabricksResponsesAPIConfig(DatabricksBase, OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams | None,
     ) -> dict[str, str]:
         litellm_params = litellm_params or GenericLiteLLMParams()
-        client_id: Final = litellm_params.client_id
-        client_secret: Final = litellm_params.client_secret
+        client_id: Final = litellm_params.databricks_client_id
+        client_secret: Final = litellm_params.databricks_client_secret
         api_key: Final = litellm_params.api_key or (
             None if deployment_oauth_credentials(client_id, client_secret) else os.getenv("DATABRICKS_API_KEY")
         )

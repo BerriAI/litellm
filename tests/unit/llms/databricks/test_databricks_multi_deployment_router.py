@@ -2,6 +2,8 @@ import base64
 from typing import Final
 from uuid import uuid4
 
+import httpx
+import openai
 import pytest
 import responses
 import respx
@@ -103,8 +105,8 @@ async def test_multi_deployment_router_chat_completions(respx_mock: respx.MockRo
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_A,
-                    "client_id": "client-a-id",
-                    "client_secret": "client-a-secret",
+                    "databricks_client_id": "client-a-id",
+                    "databricks_client_secret": "client-a-secret",
                 },
             },
             {
@@ -112,8 +114,8 @@ async def test_multi_deployment_router_chat_completions(respx_mock: respx.MockRo
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_B,
-                    "client_id": "client-b-id",
-                    "client_secret": "client-b-secret",
+                    "databricks_client_id": "client-b-id",
+                    "databricks_client_secret": "client-b-secret",
                 },
             },
         ]
@@ -161,8 +163,8 @@ async def test_multi_deployment_router_embeddings(respx_mock: respx.MockRouter) 
                 "litellm_params": {
                     "model": "databricks/bge-large-en",
                     "api_base": _BASE_A,
-                    "client_id": "client-emb-a",
-                    "client_secret": "secret-emb-a",
+                    "databricks_client_id": "client-emb-a",
+                    "databricks_client_secret": "secret-emb-a",
                 },
             },
             {
@@ -170,8 +172,8 @@ async def test_multi_deployment_router_embeddings(respx_mock: respx.MockRouter) 
                 "litellm_params": {
                     "model": "databricks/bge-large-en",
                     "api_base": _BASE_B,
-                    "client_id": "client-emb-b",
-                    "client_secret": "secret-emb-b",
+                    "databricks_client_id": "client-emb-b",
+                    "databricks_client_secret": "secret-emb-b",
                 },
             },
         ]
@@ -216,8 +218,8 @@ async def test_multi_deployment_router_agents_cached_tokens(respx_mock: respx.Mo
                 "litellm_params": {
                     "model": "databricks_agent/my-agent",
                     "api_base": _BASE_A,
-                    "client_id": cid_a,
-                    "client_secret": "secret-agent-a",
+                    "databricks_client_id": cid_a,
+                    "databricks_client_secret": "secret-agent-a",
                 },
             },
             {
@@ -225,8 +227,8 @@ async def test_multi_deployment_router_agents_cached_tokens(respx_mock: respx.Mo
                 "litellm_params": {
                     "model": "databricks_agent/my-agent",
                     "api_base": _BASE_B,
-                    "client_id": cid_b,
-                    "client_secret": "secret-agent-b",
+                    "databricks_client_id": cid_b,
+                    "databricks_client_secret": "secret-agent-b",
                 },
             },
         ]
@@ -281,8 +283,8 @@ async def test_multi_deployment_router_decisions_apis(respx_mock: respx.MockRout
                 "litellm_params": {
                     "model": "databricks/ai_decide",
                     "api_base": _BASE_A,
-                    "client_id": cid_a,
-                    "client_secret": "secret-dec-a",
+                    "databricks_client_id": cid_a,
+                    "databricks_client_secret": "secret-dec-a",
                 },
             },
             {
@@ -290,8 +292,8 @@ async def test_multi_deployment_router_decisions_apis(respx_mock: respx.MockRout
                 "litellm_params": {
                     "model": "databricks/ai_decide",
                     "api_base": _BASE_B,
-                    "client_id": cid_b,
-                    "client_secret": "secret-dec-b",
+                    "databricks_client_id": cid_b,
+                    "databricks_client_secret": "secret-dec-b",
                 },
             },
         ]
@@ -332,8 +334,8 @@ async def test_multi_deployment_router_static_api_key_precedence(respx_mock: res
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_A,
-                    "client_id": "oauth-client-id",
-                    "client_secret": "oauth-client-secret",
+                    "databricks_client_id": "oauth-client-id",
+                    "databricks_client_secret": "oauth-client-secret",
                 },
             },
             {
@@ -342,8 +344,8 @@ async def test_multi_deployment_router_static_api_key_precedence(respx_mock: res
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_B,
                     "api_key": "static-pat-key-b",
-                    "client_id": "ignored-client-id",
-                    "client_secret": "ignored-client-secret",
+                    "databricks_client_id": "ignored-client-id",
+                    "databricks_client_secret": "ignored-client-secret",
                 },
             },
         ]
@@ -376,8 +378,8 @@ async def test_multi_deployment_router_credential_rotation(respx_mock: respx.Moc
                 "litellm_params": {
                     "model": "databricks_agent/my-agent",
                     "api_base": _BASE_A,
-                    "client_id": cid,
-                    "client_secret": "secret-v1",
+                    "databricks_client_id": cid,
+                    "databricks_client_secret": "secret-v1",
                 },
             }
         ]
@@ -396,8 +398,8 @@ async def test_multi_deployment_router_credential_rotation(respx_mock: respx.Moc
                 "litellm_params": {
                     "model": "databricks_agent/my-agent",
                     "api_base": _BASE_A,
-                    "client_id": cid,
-                    "client_secret": "secret-v2-rotated",
+                    "databricks_client_id": cid,
+                    "databricks_client_secret": "secret-v2-rotated",
                 },
             }
         ]
@@ -422,8 +424,8 @@ async def test_multi_deployment_router_incomplete_credentials_isolated_failure(
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_A,
-                    "client_id": "valid-id",
-                    "client_secret": "valid-secret",
+                    "databricks_client_id": "valid-id",
+                    "databricks_client_secret": "valid-secret",
                 },
             },
             {
@@ -431,7 +433,7 @@ async def test_multi_deployment_router_incomplete_credentials_isolated_failure(
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_B,
-                    "client_id": "lone-id-without-secret",
+                    "databricks_client_id": "lone-id-without-secret",
                 },
             },
         ]
@@ -467,8 +469,8 @@ async def test_multi_deployment_router_os_environ_resolution(
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_A,
-                    "client_id": "os.environ/ENV_CLIENT_ID_A",
-                    "client_secret": "os.environ/ENV_CLIENT_SECRET_A",
+                    "databricks_client_id": "os.environ/ENV_CLIENT_ID_A",
+                    "databricks_client_secret": "os.environ/ENV_CLIENT_SECRET_A",
                 },
             }
         ]
@@ -502,8 +504,8 @@ async def test_multi_deployment_router_deployment_oauth_overrides_ambient_global
                 "litellm_params": {
                     "model": "databricks/dbrx-instruct",
                     "api_base": _BASE_A,
-                    "client_id": "dep-client-id",
-                    "client_secret": "dep-client-secret",
+                    "databricks_client_id": "dep-client-id",
+                    "databricks_client_secret": "dep-client-secret",
                 },
             }
         ]
@@ -538,6 +540,28 @@ def _oauth_router(litellm_params: dict[str, str]) -> Router:
 
 @responses.activate
 @pytest.mark.asyncio
+async def test_router_default_azure_pair_never_reaches_databricks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "global-id")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "global-secret")
+    _token_endpoint_accepting(("global-id", "global-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "oauth-model", "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _BASE_A}}
+        ],
+        default_litellm_params={"client_id": "azure-app-id", "client_secret": "azure-app-secret"},
+    )
+
+    response: Final = await router.acompletion(model="oauth-model", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert b"azure-app-secret" not in chat.calls.last.request.content
+
+
+@responses.activate
+@pytest.mark.asyncio
 @pytest.mark.parametrize("configured_in", ["deployment", "environment"])
 async def test_caller_oauth_pair_rejection_leaves_the_shared_deployment_routable(
     configured_in: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -548,17 +572,57 @@ async def test_caller_oauth_pair_rejection_leaves_the_shared_deployment_routable
     _token_endpoint_accepting(("configured-id", "configured-secret"))
     respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
     router: Final = _oauth_router(
-        {"client_id": "configured-id", "client_secret": "configured-secret"} if configured_in == "deployment" else {}
+        {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
+        if configured_in == "deployment"
+        else {}
     )
 
     with pytest.raises(litellm.AuthenticationError):
         await router.acompletion(
             model="oauth-model",
             messages=[{"role": "user", "content": "hi"}],
-            client_id="caller-id",
-            client_secret="caller-secret",
+            databricks_client_id="caller-id",
+            databricks_client_secret="caller-secret",
         )
 
+    response: Final = await router.acompletion(model="oauth-model", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "from workspace a"
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_status", [401, 403, 429])
+async def test_caller_oauth_pair_inference_failure_leaves_the_shared_deployment_routable(
+    caller_status: int, respx_mock: respx.MockRouter
+) -> None:
+    tokens: Final = {("configured-id", "configured-secret"): "token-a", ("caller-id", "caller-secret"): "token-caller"}
+
+    def mint(request: object) -> tuple[int, dict[str, str], str]:
+        token: Final = tokens[_decode_basic_auth(getattr(request, "headers")["Authorization"])]
+        return 200, {}, f'{{"access_token": "{token}", "expires_in": 3600}}'
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.headers["Authorization"] == "Bearer token-caller":
+            return httpx.Response(caller_status, json={"error_code": "CALLER_REJECTED", "message": "caller rejected"})
+        return httpx.Response(200, json=_CHAT_RESPONSE_A)
+
+    responses.add_callback(responses.POST, _TOKEN_URL_A, callback=mint)
+    respx_mock.post(_CHAT_URL_A).mock(side_effect=serve)
+    router: Final = _oauth_router(
+        {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
+    )
+
+    with pytest.raises(openai.APIStatusError) as caught:
+        await router.acompletion(
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            databricks_client_id="caller-id",
+            databricks_client_secret="caller-secret",
+            num_retries=0,
+        )
+
+    assert caught.value.status_code == caller_status
     response: Final = await router.acompletion(model="oauth-model", messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "from workspace a"
@@ -569,7 +633,9 @@ async def test_caller_oauth_pair_rejection_leaves_the_shared_deployment_routable
 async def test_configured_oauth_pair_rejection_cools_down_the_deployment(respx_mock: respx.MockRouter) -> None:
     _token_endpoint_accepting(("configured-id", "rotated-secret"))
     respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
-    router: Final = _oauth_router({"client_id": "configured-id", "client_secret": "revoked-secret"})
+    router: Final = _oauth_router(
+        {"databricks_client_id": "configured-id", "databricks_client_secret": "revoked-secret"}
+    )
 
     with pytest.raises(litellm.AuthenticationError):
         await router.acompletion(model="oauth-model", messages=[{"role": "user", "content": "hi"}])

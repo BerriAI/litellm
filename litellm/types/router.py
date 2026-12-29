@@ -442,6 +442,9 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     azure_scope: str | None = None
     azure_username: str | None = None
     azure_password: str | None = None
+    ## DATABRICKS OAUTH M2M ##
+    databricks_client_id: str | None = None
+    databricks_client_secret: str | None = Field(default=None, repr=False)
     ## VERTEX AI ##
     vertex_project: str | None = None
     vertex_location: str | None = None

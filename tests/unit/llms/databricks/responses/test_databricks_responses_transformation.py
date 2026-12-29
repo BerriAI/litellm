@@ -108,8 +108,8 @@ class TestDatabricksResponsesAPIConfig:
             headers={},
             model="databricks-gpt-5-nano",
             litellm_params=GenericLiteLLMParams(
-                client_id="resp-client-id",
-                client_secret="resp-client-secret",
+                databricks_client_id="resp-client-id",
+                databricks_client_secret="resp-client-secret",
                 api_base="https://my-workspace.cloud.databricks.com/serving-endpoints",
             ),
         )
@@ -124,8 +124,8 @@ class TestDatabricksResponsesAPIConfig:
             model="databricks-gpt-5-nano",
             litellm_params=GenericLiteLLMParams(
                 api_key="static-responses-key",
-                client_id="resp-client-id",
-                client_secret="resp-client-secret",
+                databricks_client_id="resp-client-id",
+                databricks_client_secret="resp-client-secret",
                 api_base="https://my-workspace.cloud.databricks.com/serving-endpoints",
             ),
         )
@@ -158,12 +158,12 @@ class TestDatabricksResponsesAPIConfig:
                 headers={},
                 model="databricks-gpt-5-nano",
                 litellm_params=GenericLiteLLMParams(
-                    client_id="only-client-id",
+                    databricks_client_id="only-client-id",
                     api_base="https://my-workspace.cloud.databricks.com/serving-endpoints",
                 ),
             )
         assert exc_info.value.status_code == 400
-        assert "client_secret" in str(exc_info.value.message)
+        assert "databricks_client_secret" in str(exc_info.value.message)
 
 
 class TestProviderConfigManagerDatabricks:

@@ -166,7 +166,7 @@ def test_should_resolve_deployment_oauth_credentials_in_litellm_params(
 
     assert (
         DatabricksDecisionsConfig().resolve_credential(
-            None, _BASE, {"client_id": "dep-dec-client", "client_secret": "dep-dec-secret"}
+            None, _BASE, {"databricks_client_id": "dep-dec-client", "databricks_client_secret": "dep-dec-secret"}
         )
         == "deploy-token"
     )
@@ -185,7 +185,7 @@ def test_deployment_oauth_overrides_global_env_oauth(
 
     assert (
         DatabricksDecisionsConfig().resolve_credential(
-            None, _BASE, {"client_id": "override-client", "client_secret": "override-secret"}
+            None, _BASE, {"databricks_client_id": "override-client", "databricks_client_secret": "override-secret"}
         )
         == "override-token"
     )
@@ -206,7 +206,7 @@ def test_deployment_oauth_overrides_global_pat(
     _, key = config.resolve_connection(_BASE, None)
 
     result: Final = config.resolve_credential(
-        key, _BASE, {"client_id": "pat-override-client", "client_secret": "pat-override-secret"}
+        key, _BASE, {"databricks_client_id": "pat-override-client", "databricks_client_secret": "pat-override-secret"}
     )
     assert result == "oauth-over-pat"
     assert token.call_count == 1
@@ -217,7 +217,7 @@ def test_deployment_static_api_key_takes_precedence_over_deployment_oauth() -> N
     result: Final = DatabricksDecisionsConfig().resolve_credential(
         "deployment-pat-wins",
         _BASE,
-        {"client_id": "unused-client", "client_secret": "unused-secret"},
+        {"databricks_client_id": "unused-client", "databricks_client_secret": "unused-secret"},
     )
     assert result == "deployment-pat-wins"
     assert len(responses.calls) == 0
@@ -230,7 +230,7 @@ def test_deployment_incomplete_oauth_credentials_raises_400(
 
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "global-secret")
     with pytest.raises(DatabricksException, match="Incomplete Databricks OAuth credentials") as exc_info:
-        DatabricksDecisionsConfig().resolve_credential(None, _BASE, {"client_id": "lone-client"})
+        DatabricksDecisionsConfig().resolve_credential(None, _BASE, {"databricks_client_id": "lone-client"})
     assert exc_info.value.status_code == 400
 
 
@@ -241,14 +241,14 @@ def test_deployment_oauth_token_cache_isolation() -> None:
     )
     config: Final = DatabricksDecisionsConfig()
 
-    t1: Final = config.resolve_credential(None, _BASE, {"client_id": "dec-client-1", "client_secret": "dec-secret-1"})
+    t1: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"})
     assert t1 == "cached-dec-token"
     assert token.call_count == 1
 
-    t2: Final = config.resolve_credential(None, _BASE, {"client_id": "dec-client-1", "client_secret": "dec-secret-1"})
+    t2: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"})
     assert t2 == "cached-dec-token"
     assert token.call_count == 1
 
-    t3: Final = config.resolve_credential(None, _BASE, {"client_id": "dec-client-2", "client_secret": "dec-secret-1"})
+    t3: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-2", "databricks_client_secret": "dec-secret-1"})
     assert t3 == "cached-dec-token"
     assert token.call_count == 2

@@ -85,7 +85,7 @@ class DatabricksDecisionsConfig(BaseDecisionsConfig):
         if api_key:
             return api_key
         deployment_credentials: Final = deployment_oauth_credentials(
-            litellm_params.get("client_id"), litellm_params.get("client_secret")
+            litellm_params.get("databricks_client_id"), litellm_params.get("databricks_client_secret")
         )
         if deployment_credentials:
             return DatabricksBase().get_cached_oauth_m2m_token(api_base, *deployment_credentials)

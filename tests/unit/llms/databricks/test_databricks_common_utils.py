@@ -283,9 +283,9 @@ def test_should_propagate_oauth_failure_and_retry_the_next_request() -> None:
 @pytest.mark.parametrize(
     ("deployment_credentials", "missing"),
     [
-        ({"client_id": "only-id"}, "client_secret"),
-        ({"client_secret": "only-secret"}, "client_id"),
-        ({"client_id": "only-id", "client_secret": ""}, "client_secret"),
+        ({"databricks_client_id": "only-id"}, "databricks_client_secret"),
+        ({"databricks_client_secret": "only-secret"}, "databricks_client_id"),
+        ({"databricks_client_id": "only-id", "databricks_client_secret": ""}, "databricks_client_secret"),
     ],
 )
 @responses.activate
@@ -311,7 +311,7 @@ def test_chat_validate_environment_rejects_half_deployment_pair_instead_of_mixin
     assert len(responses.calls) == 0
 
 
-_DEPLOYMENT_PAIR: Final = MappingProxyType({"client_id": "deployment-id", "client_secret": "deployment-secret"})
+_DEPLOYMENT_PAIR: Final = MappingProxyType({"databricks_client_id": "deployment-id", "databricks_client_secret": "deployment-secret"})
 
 
 @pytest.mark.parametrize(
@@ -335,7 +335,8 @@ _DEPLOYMENT_PAIR: Final = MappingProxyType({"client_id": "deployment-id", "clien
                 endpoint_type="embeddings",
                 custom_endpoint=False,
                 headers={},
-                **_DEPLOYMENT_PAIR,
+                client_id=_DEPLOYMENT_PAIR["databricks_client_id"],
+                client_secret=_DEPLOYMENT_PAIR["databricks_client_secret"],
             ),
             id="embeddings",
         ),
@@ -393,8 +394,8 @@ def test_chat_validate_environment_deployment_oauth() -> None:
         messages=[],
         optional_params={},
         litellm_params={
-            "client_id": "chat-client-id",
-            "client_secret": "chat-client-secret",
+            "databricks_client_id": "chat-client-id",
+            "databricks_client_secret": "chat-client-secret",
         },
         api_base=f"{SDK_HOST}/serving-endpoints",
     )
@@ -411,8 +412,8 @@ def test_chat_validate_environment_static_api_key_precedence() -> None:
         messages=[],
         optional_params={},
         litellm_params={
-            "client_id": "chat-client-id",
-            "client_secret": "chat-client-secret",
+            "databricks_client_id": "chat-client-id",
+            "databricks_client_secret": "chat-client-secret",
         },
         api_key="static-test-api-key",
         api_base=f"{SDK_HOST}/serving-endpoints",
@@ -494,8 +495,8 @@ def test_messages_validate_environment_deployment_oauth() -> None:
         messages=[],
         optional_params={},
         litellm_params={
-            "client_id": "messages-client",
-            "client_secret": "messages-secret",
+            "databricks_client_id": "messages-client",
+            "databricks_client_secret": "messages-secret",
         },
         api_base=f"{SDK_HOST}/serving-endpoints",
     )
@@ -512,8 +513,8 @@ def test_messages_validate_environment_static_api_key_precedence() -> None:
         messages=[],
         optional_params={},
         litellm_params={
-            "client_id": "messages-client",
-            "client_secret": "messages-secret",
+            "databricks_client_id": "messages-client",
+            "databricks_client_secret": "messages-secret",
         },
         api_key="messages-static-key",
         api_base=f"{SDK_HOST}/serving-endpoints",

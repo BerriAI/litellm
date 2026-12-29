@@ -6,7 +6,8 @@ for the Databricks LLM provider integration.
 
 Authentication priority:
 1. PAT (api_key, else DATABRICKS_API_KEY when the deployment sets no OAuth credentials)
-2. OAuth M2M (client_id + client_secret on the deployment, else DATABRICKS_CLIENT_ID + DATABRICKS_CLIENT_SECRET)
+2. OAuth M2M (databricks_client_id + databricks_client_secret on the deployment, else DATABRICKS_CLIENT_ID +
+   DATABRICKS_CLIENT_SECRET)
 3. Databricks SDK automatic auth - Fallback (uses unified auth)
 """
 
@@ -55,7 +56,10 @@ def caused_by_databricks_oauth_rejection(error: BaseException) -> bool:
 
 def databricks_oauth_environment_defaults() -> Mapping[str, object]:
     return MappingProxyType(
-        {"client_id": os.getenv("DATABRICKS_CLIENT_ID"), "client_secret": os.getenv("DATABRICKS_CLIENT_SECRET")}
+        {
+            "databricks_client_id": os.getenv("DATABRICKS_CLIENT_ID"),
+            "databricks_client_secret": os.getenv("DATABRICKS_CLIENT_SECRET"),
+        }
     )
 
 
@@ -89,12 +93,12 @@ def deployment_oauth_credentials(client_id: object, client_secret: object) -> tu
     resolved_secret: Final = client_secret if isinstance(client_secret, str) else ""
     if resolved_id and resolved_secret:
         return resolved_id, resolved_secret
-    missing: Final = "client_secret" if resolved_id else "client_id"
+    missing: Final = "databricks_client_secret" if resolved_id else "databricks_client_id"
     raise DatabricksException(
         status_code=400,
         message=(
             f"Incomplete Databricks OAuth credentials: missing {missing}. "
-            "Set both client_id and client_secret, or neither"
+            "Set both databricks_client_id and databricks_client_secret, or neither"
         ),
     )
 
@@ -102,8 +106,8 @@ def deployment_oauth_credentials(client_id: object, client_secret: object) -> tu
 class DeploymentOAuthParams(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    client_id: object = None
-    client_secret: object = None
+    databricks_client_id: object = None
+    databricks_client_secret: object = None
 
 
 class OAuthM2MToken(BaseModel):
@@ -520,7 +524,7 @@ class DatabricksBase:
             raise DatabricksException(
                 status_code=400,
                 message=(
-                    "Missing api_base for a deployment that sets client_id and client_secret, "
+                    "Missing api_base for a deployment that sets databricks_client_id and databricks_client_secret, "
                     "so set api_base or DATABRICKS_API_BASE to the workspace's /serving-endpoints URL"
                 ),
             )

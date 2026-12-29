@@ -9755,27 +9755,27 @@ async def _pre_call_body(body_fields: dict[str, object]) -> dict[str, object]:
 @pytest.mark.parametrize(
     "oauth_fields",
     [
-        {"client_id": "", "client_secret": ""},
-        {"client_id": None, "client_secret": None},
-        {"client_secret": None},
-        {"client_id": ""},
+        {"databricks_client_id": "", "databricks_client_secret": ""},
+        {"databricks_client_id": None, "databricks_client_secret": None},
+        {"databricks_client_secret": None},
+        {"databricks_client_id": ""},
     ],
 )
 async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair(oauth_fields: dict[str, object]):
     """A blank caller pair would blank the deployment's own and fall back to the proxy's ambient identity."""
     updated: Final = await _pre_call_body(oauth_fields)
 
-    assert "client_id" not in updated
-    assert "client_secret" not in updated
+    assert "databricks_client_id" not in updated
+    assert "databricks_client_secret" not in updated
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "oauth_fields",
     [
-        {"client_id": "caller-id", "client_secret": "caller-secret"},
-        {"client_id": "caller-id", "client_secret": ""},
-        {"client_id": None, "client_secret": "caller-secret"},
+        {"databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
+        {"databricks_client_id": "caller-id", "databricks_client_secret": ""},
+        {"databricks_client_id": None, "databricks_client_secret": "caller-secret"},
     ],
 )
 async def test_add_litellm_data_to_request_keeps_caller_oauth_pair_with_a_value(oauth_fields: dict[str, object]):
@@ -9791,8 +9791,8 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_fall
         {
             fallback_key: [
                 "plain-model",
-                {"model": "blank-pair-model", "client_id": "", "client_secret": None},
-                {"model": "caller-pair-model", "client_id": "caller-id", "client_secret": "caller-secret"},
+                {"model": "blank-pair-model", "databricks_client_id": "", "databricks_client_secret": None},
+                {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
             ]
         }
     )
@@ -9800,7 +9800,7 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_fall
     assert updated[fallback_key] == [
         "plain-model",
         {"model": "blank-pair-model"},
-        {"model": "caller-pair-model", "client_id": "caller-id", "client_secret": "caller-secret"},
+        {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
     ]
 
 
@@ -9816,8 +9816,8 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_grou
                 {
                     group: [
                         "plain-model",
-                        {"model": "blank-pair-model", "client_id": "", "client_secret": None},
-                        {"model": "caller-pair-model", "client_id": "caller-id", "client_secret": "caller-secret"},
+                        {"model": "blank-pair-model", "databricks_client_id": "", "databricks_client_secret": None},
+                        {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
                     ]
                 }
             ]
@@ -9829,7 +9829,7 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_grou
             group: [
                 "plain-model",
                 {"model": "blank-pair-model"},
-                {"model": "caller-pair-model", "client_id": "caller-id", "client_secret": "caller-secret"},
+                {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
             ]
         }
     ]
@@ -9842,11 +9842,11 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_nest
             "fallbacks": [
                 {
                     "model": "outer-model",
-                    "fallbacks": [{"model": "nested-blank-model", "client_id": "", "client_secret": ""}],
+                    "fallbacks": [{"model": "nested-blank-model", "databricks_client_id": "", "databricks_client_secret": ""}],
                 }
             ],
             "router_settings_override": {
-                "fallbacks": [{"primary-model": [{"model": "override-blank-model", "client_id": None}]}]
+                "fallbacks": [{"primary-model": [{"model": "override-blank-model", "databricks_client_id": None}]}]
             },
         }
     )

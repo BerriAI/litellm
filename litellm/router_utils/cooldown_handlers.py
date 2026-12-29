@@ -105,6 +105,10 @@ _VERTEX_FIELDS: Final = (
 )
 _AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
 _OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
+_DATABRICKS_FIELDS: Final = (
+    _CallerField("databricks_client_id", _ANY_FAILURE),
+    _CallerField("databricks_client_secret", _ANY_FAILURE),
+)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
         "bedrock": _AWS_FIELDS,
@@ -119,6 +123,8 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "azure_ai": _AZURE_FIELDS,
         "openai": _OPENAI_FIELDS,
         "text-completion-openai": _OPENAI_FIELDS,
+        "databricks": _DATABRICKS_FIELDS,
+        "databricks_agent": _DATABRICKS_FIELDS,
     }
 )
 
@@ -1012,7 +1018,7 @@ def is_caller_databricks_oauth_failure(
         deployment,
         router_defaults,
         model_call_details,
-        frozenset({"client_id", "client_secret"}),
+        frozenset({"databricks_client_id", "databricks_client_secret"}),
         databricks_oauth_environment_defaults(),
     )
 

@@ -774,7 +774,7 @@ def test_validate_environment_with_deployment_oauth_credentials(
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "dep-id", "client_secret": "dep-secret"},
+        litellm_params={"databricks_client_id": "dep-id", "databricks_client_secret": "dep-secret"},
         api_base=WORKSPACE,
     )
     assert headers["Authorization"] == "Bearer deploy-token"
@@ -793,7 +793,7 @@ def test_validate_environment_deployment_oauth_overrides_global_env(
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "override-id", "client_secret": "override-secret"},
+        litellm_params={"databricks_client_id": "override-id", "databricks_client_secret": "override-secret"},
         api_base=WORKSPACE,
     )
     assert headers["Authorization"] == "Bearer deploy-override-token"
@@ -812,7 +812,7 @@ def test_validate_environment_deployment_oauth_incomplete_credentials_raises_400
             model="my-agent",
             messages=[],
             optional_params={},
-            litellm_params={"client_id": "lone-client-id"},
+            litellm_params={"databricks_client_id": "lone-client-id"},
             api_base=WORKSPACE,
         )
     assert exc_info.value.status_code == 400
@@ -828,7 +828,7 @@ def test_validate_environment_static_api_key_takes_precedence_over_deployment_oa
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "dep-id", "client_secret": "dep-secret"},
+        litellm_params={"databricks_client_id": "dep-id", "databricks_client_secret": "dep-secret"},
         api_key="static-pat-key",
         api_base=WORKSPACE,
     )
@@ -847,7 +847,7 @@ def test_validate_environment_deployment_oauth_app_url_requires_databricks_host(
             model="my-agent",
             messages=[],
             optional_params={},
-            litellm_params={"client_id": "dep-id", "client_secret": "dep-secret"},
+            litellm_params={"databricks_client_id": "dep-id", "databricks_client_secret": "dep-secret"},
             api_base=APP_URL,
         )
     assert exc_info.value.status_code == 400
@@ -866,7 +866,7 @@ def test_validate_environment_deployment_oauth_app_url_with_databricks_host(
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "app-dep-id", "client_secret": "app-dep-secret"},
+        litellm_params={"databricks_client_id": "app-dep-id", "databricks_client_secret": "app-dep-secret"},
         api_base=APP_URL,
     )
     assert headers["Authorization"] == "Bearer app-deploy-token"
@@ -883,7 +883,7 @@ def test_validate_environment_deployment_oauth_cache_isolation() -> None:
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "iso-client-1", "client_secret": "iso-secret-1"},
+        litellm_params={"databricks_client_id": "iso-client-1", "databricks_client_secret": "iso-secret-1"},
         api_base=WORKSPACE,
     )
     assert h1["Authorization"] == "Bearer cached-token"
@@ -894,7 +894,7 @@ def test_validate_environment_deployment_oauth_cache_isolation() -> None:
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "iso-client-1", "client_secret": "iso-secret-1"},
+        litellm_params={"databricks_client_id": "iso-client-1", "databricks_client_secret": "iso-secret-1"},
         api_base=WORKSPACE,
     )
     assert h2["Authorization"] == "Bearer cached-token"
@@ -905,7 +905,7 @@ def test_validate_environment_deployment_oauth_cache_isolation() -> None:
         model="my-agent",
         messages=[],
         optional_params={},
-        litellm_params={"client_id": "iso-client-2", "client_secret": "iso-secret-1"},
+        litellm_params={"databricks_client_id": "iso-client-2", "databricks_client_secret": "iso-secret-1"},
         api_base=WORKSPACE,
     )
     assert h3["Authorization"] == "Bearer cached-token"
@@ -926,8 +926,8 @@ async def test_acompletion_with_deployment_oauth_credentials(
         model="databricks_agent/my-agent",
         messages=[{"role": "user", "content": "ping"}],
         api_base=WORKSPACE,
-        client_id="agent-client-id",
-        client_secret="agent-client-secret",
+        databricks_client_id="agent-client-id",
+        databricks_client_secret="agent-client-secret",
     )
     assert token.call_count == 1
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-deploy-token"
@@ -947,8 +947,8 @@ async def test_acompletion_deployment_oauth_credentials_win_over_ambient_global_
         model="databricks_agent/my-agent",
         messages=[{"role": "user", "content": "ping"}],
         api_base=WORKSPACE,
-        client_id="ambient-test-client-id",
-        client_secret="ambient-test-client-secret",
+        databricks_client_id="ambient-test-client-id",
+        databricks_client_secret="ambient-test-client-secret",
     )
     assert token.call_count == 1
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-deploy-token"

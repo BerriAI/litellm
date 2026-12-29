@@ -2110,8 +2110,8 @@ async def test_databricks_decisions_router_deployment_oauth_m2m(
                 "litellm_params": {
                     "model": "databricks/ai_decide",
                     "api_base": "https://workspace.example/serving-endpoints",
-                    "client_id": "router-dec-client",
-                    "client_secret": "router-dec-secret",
+                    "databricks_client_id": "router-dec-client",
+                    "databricks_client_secret": "router-dec-secret",
                 },
             }
         ]

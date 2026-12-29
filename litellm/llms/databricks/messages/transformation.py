@@ -143,8 +143,8 @@ class DatabricksAnthropicMessagesConfig(DatabricksBase, AnthropicMessagesConfig)
         client_anthropic_headers: Final = {
             key: value for key, value in headers.items() if key.lower() in ANTHROPIC_API_HEADERS
         }
-        client_id: Final = litellm_params.get("client_id")
-        client_secret: Final = litellm_params.get("client_secret")
+        client_id: Final = litellm_params.get("databricks_client_id")
+        client_secret: Final = litellm_params.get("databricks_client_secret")
         messages_api_base, auth_headers = self.databricks_validate_environment(  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes a bare dict
             api_key=self.resolve_api_key(api_key, client_id, client_secret),
             api_base=self.resolve_api_base(api_base),

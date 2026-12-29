@@ -467,8 +467,8 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             custom_endpoint=False,
             headers=headers,
             custom_user_agent=custom_user_agent,
-            client_id=oauth_params.client_id,
-            client_secret=oauth_params.client_secret,
+            client_id=oauth_params.databricks_client_id,
+            client_secret=oauth_params.databricks_client_secret,
         )
         # Ensure Content-Type header is set
         headers["Content-Type"] = "application/json"
@@ -1071,7 +1071,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             target,
             api_base=self.resolve_api_base(target.api_base),
             api_key=self.resolve_api_key(
-                target.api_key, target.litellm_params.get("client_id"), target.litellm_params.get("client_secret")
+                target.api_key,
+                target.litellm_params.get("databricks_client_id"),
+                target.litellm_params.get("databricks_client_secret"),
             ),
             headers=target.headers or litellm.headers,
         )

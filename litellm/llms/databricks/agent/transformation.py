@@ -210,7 +210,7 @@ def _env_oauth_m2m_token(api_base: str | None) -> str | None:
 
 def _deployment_oauth_m2m_token(api_base: str | None, litellm_params: Mapping[str, object]) -> str | None:
     credentials: Final = deployment_oauth_credentials(
-        litellm_params.get("client_id"), litellm_params.get("client_secret")
+        litellm_params.get("databricks_client_id"), litellm_params.get("databricks_client_secret")
     )
     if credentials is None:
         return None
@@ -219,7 +219,7 @@ def _deployment_oauth_m2m_token(api_base: str | None, litellm_params: Mapping[st
         raise DatabricksException(
             status_code=400,
             message=(
-                "Unknown OAuth token endpoint for a deployment that sets client_id and client_secret, "
+                "Unknown OAuth token endpoint for a deployment that sets databricks_client_id and databricks_client_secret, "
                 "so set DATABRICKS_HOST to the workspace URL (a Databricks App URL is not a workspace)"
             ),
         )
@@ -296,7 +296,9 @@ class DatabricksAgentConfig(BaseConfig):
 
     @staticmethod
     def global_api_key(litellm_params: Mapping[str, object]) -> str | None:
-        if deployment_oauth_credentials(litellm_params.get("client_id"), litellm_params.get("client_secret")):
+        if deployment_oauth_credentials(
+            litellm_params.get("databricks_client_id"), litellm_params.get("databricks_client_secret")
+        ):
             return None
         return litellm.api_key
 
