@@ -398,8 +398,10 @@ def _operator_build_statements(
 ) -> tuple[str, ...]:
     """What an operator runs by hand to finish the build from where it stands: the steps this job takes, so no
     statement holds spend-log writes back for the length of a build. A partitioned table gets the metadata-only
-    parent index, then each partition still missing its child gets a CONCURRENTLY build and ATTACH PARTITION. An
-    invalid index an interrupted build left gets REINDEX CONCURRENTLY, which CREATE ... IF NOT EXISTS would skip."""
+    parent index, then each partition still missing its child gets a CONCURRENTLY build and an ATTACH PARTITION that
+    refuses a child whose build failed, since psql -f goes on past an error and an attached invalid child would leave
+    the parent invalid with nothing left for the next run to build. An invalid index an interrupted build left gets
+    REINDEX CONCURRENTLY, which CREATE ... IF NOT EXISTS would skip."""
     from psycopg import sql
 
     found: Final = _index_state(connection, schema, name)
@@ -435,8 +437,17 @@ def _operator_child_statements(
     from psycopg import sql
 
     child_index: Final = index.partition_index_name(child.name)
-    attach: Final = sql.SQL("ALTER INDEX {} ATTACH PARTITION {}").format(
-        sql.Identifier(schema, parent_index), sql.Identifier(child.schema, child_index)
+    qualified_child: Final = sql.Identifier(child.schema, child_index).as_string(connection)
+    attach: Final = sql.SQL(
+        "DO $$ BEGIN IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = {}::regclass) THEN "
+        "RAISE EXCEPTION {}; END IF; ALTER INDEX {} ATTACH PARTITION {}; END $$"
+    ).format(
+        sql.Literal(qualified_child),
+        sql.Literal(
+            f"{qualified_child} did not finish building, so it was not attached. The next index build finishes it"
+        ),
+        sql.Identifier(schema, parent_index),
+        sql.Identifier(child.schema, child_index),
     )
     built: Final = _operator_build_statements(
         connection, child.schema, index, child.name, child_index, child.partitioned

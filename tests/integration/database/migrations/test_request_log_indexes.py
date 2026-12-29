@@ -1937,6 +1937,49 @@ def test_a_partition_added_before_the_operator_ran_the_logged_statements_is_buil
     assert "LiteLLM_SpendLogs_p2026_11" in {table for table, _ in _attached_children(scratch_database, ERROR_INDEX)}
 
 
+def _table_bytes_of(database_url: str, table: str) -> int:
+    with psycopg.connect(database_url) as conn:
+        row: Final = conn.execute("SELECT pg_table_size(to_regclass(%s))", (f'"{table}"',)).fetchone()
+    assert row is not None and isinstance(row[0], int)
+    return row[0]
+
+
+@requires_db
+def test_a_partition_whose_hand_build_failed_is_not_attached_and_the_next_index_build_finishes_it(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """psql -f goes on past a failed CREATE INDEX CONCURRENTLY, so the logged ATTACH must refuse the unfinished
+    child. Attached, it would leave the parent invalid with nothing left to build, failing every later index build."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+    failed_partition: Final = next(iter(PARTITIONS))
+    failed_index: Final = f"{failed_partition}_{ERROR_INDEX_SUFFIX}"
+    logged: Final = next(message for message in caplog.messages if "Not building index" in message)
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        for statement in logged.split("finds it in place:\n", 1)[1].splitlines():
+            if f'"{failed_index}"' not in statement:
+                conn.execute(statement.encode())
+            elif statement.startswith("CREATE INDEX"):
+                _leave_an_invalid_error_index(scratch_database, failed_index, failed_partition)
+            else:
+                with pytest.raises(psycopg.errors.RaiseException, match="did not finish building"):
+                    conn.execute(statement.encode())
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is False
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(
+            scratch_database,
+            "public",
+            (replace(ERROR_INDEX_DEFINITION, max_bytes=_table_bytes_of(scratch_database, failed_partition)),),
+        )
+
+    assert "Not building index" not in caplog.text
+    validity: Final = _index_validity(scratch_database, ERROR_INDEX_SUFFIX)
+    assert (validity[ERROR_INDEX], validity[failed_index]) == (True, True)
+
+
 @requires_db
 def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scratch_database: str) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
