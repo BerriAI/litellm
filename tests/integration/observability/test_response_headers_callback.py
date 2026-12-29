@@ -5,11 +5,12 @@ from typing import Final
 
 import httpx
 import pytest
+import yaml
 from integration._support.client import Gateway, gateway_from_environment
 from integration._support.hook_counts import STREAMING_SURFACES, provider, send, write_hook_count_config
 from integration._support.process import owned_proxy
 from integration._support.response_headers_probe import CASE_HEADER
-from integration._support.wire import wire_server
+from integration._support.wire import Reply, Request, wire_server
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -25,10 +26,16 @@ SUCCESSES: Final = tuple(
 )
 
 
+def _upstream(request: Request) -> Reply:
+    if request.target.startswith("/cookies"):
+        return Reply(headers={"Set-Cookie": "upstream=1"})
+    return provider(request)
+
+
 @pytest.fixture(scope="module")
 def headers_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
     tmp_path: Final = tmp_path_factory.mktemp("response-headers-callback")
-    with wire_server(provider) as upstream, gateway_from_environment() as rig:
+    with wire_server(_upstream) as upstream, gateway_from_environment() as rig:
         config: Final = write_hook_count_config(
             tmp_path / "response-headers.yaml",
             upstream.url,
@@ -39,6 +46,10 @@ def headers_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]
                 ]
             },
         )
+        settings: Final = yaml.safe_load(config.read_text())
+        route: Final = {"path": "/cookies", "target": f"{upstream.url}/cookies", "headers": {}}
+        general_settings: Final = {**settings["general_settings"], "pass_through_endpoints": [route]}
+        config.write_text(yaml.safe_dump({**settings, "general_settings": general_settings}))
         with owned_proxy(rig, tmp_path, {"STORE_MODEL_IN_DB": "False"}, config=config, workers=2) as proxy:
             yield proxy
 
@@ -113,3 +124,18 @@ def test_a_callback_replaces_a_header_the_proxy_set_in_another_spelling(
     response: Final = _call(headers_proxy, "proxy-named", surface, outcome, stream)
     assert response.status_code == status, response.text
     assert response.headers.get_list("x-litellm-call-id") == ["from-callback"]
+
+
+@pytest.mark.parametrize("surface", STREAMING_SURFACES)
+def test_a_stream_sends_both_cookies_two_callbacks_set(headers_proxy: Gateway, surface: str) -> None:
+    response: Final = _call(headers_proxy, "two-cookies", surface, "success", stream=True)
+    assert response.status_code == 200, response.text
+    assert sorted(response.headers.get_list("set-cookie")) == ["affinity=pod-1", "experiment=b"]
+
+
+def test_a_callback_cookie_does_not_replace_the_one_a_pass_through_upstream_set(headers_proxy: Gateway) -> None:
+    response: Final = headers_proxy.client.post(
+        "/cookies", json={}, headers={"Authorization": f"Bearer {headers_proxy.key}", CASE_HEADER: "cookie"}
+    )
+    assert response.status_code == 200, response.text
+    assert sorted(response.headers.get_list("set-cookie")) == ["affinity=pod-1", "upstream=1"]

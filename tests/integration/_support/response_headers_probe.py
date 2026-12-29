@@ -34,6 +34,10 @@ first: Final = ResponseHeadersProbe(
         },
         "stream-owned": {"Cache-Control": "max-age=60", "x-accel-buffering": "yes"},
         "proxy-named": {"X-LiteLLM-Call-Id": "from-callback"},
+        "cookie": {"Set-Cookie": "affinity=pod-1"},
+        "two-cookies": {"Set-Cookie": "affinity=pod-1"},
     }
 )
-second: Final = ResponseHeadersProbe({"respelled": {"retry-after": "60"}})
+second: Final = ResponseHeadersProbe(
+    {"respelled": {"retry-after": "60"}, "two-cookies": {"set-cookie": "experiment=b"}}
+)
