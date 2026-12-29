@@ -48,10 +48,6 @@ class AICoreDeploymentList(TypedDict, total=False):
     resources: ReadOnly[Sequence[AICoreDeployment]]
 
 
-class AICoreConfiguration(TypedDict):
-    executableId: ReadOnly[str]
-
-
 def _get_home() -> str:
     return os.getenv(HOME_PATH_ENV_VAR, DEFAULT_HOME_PATH)
 
@@ -189,10 +185,6 @@ def _config_credential(config: object, name: str) -> str | None:
     values: Final = require_get(config)
     prefixed: Final = f"AICORE_{name.upper()}"
     return _str_or_none(values.get(prefixed) if values.get(prefixed) is not None else values.get(name))
-
-
-def _env_name(name: str) -> str:
-    return f"AICORE_{name.upper()}"
 
 
 def extract_credentials(source: Source) -> dict[str, str]:

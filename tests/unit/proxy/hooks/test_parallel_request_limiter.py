@@ -1147,3 +1147,44 @@ async def test_a_team_saved_with_a_parallel_limit_of_zero_or_below_is_not_capped
         key=_minute_bucket(SHARED_SLOT_TEAM), litellm_parent_otel_span=None
     )
     assert team_minute["current_requests"] == 2
+
+
+async def _refusal(handler: PROXY_MaxParallelRequestsHandler, caller: UserAPIKeyAuth, model: str) -> str | None:
+    try:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=caller, cache=DualCache(), data={"model": model}, call_type="completion"
+        )
+    except ProxyRateLimitError as refused:
+        return refused.descriptor_key
+    return None
+
+
+@pytest.mark.parametrize("zeroed_limit", ["model_rpm_limit", "model_tpm_limit"])
+@pytest.mark.asyncio
+async def test_a_key_whose_model_limit_is_zero_is_refused_on_that_model_and_admitted_on_the_others(zeroed_limit: str):
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key=hash_token(f"sk-zero-{zeroed_limit}"), metadata={zeroed_limit: {SOCKET_MODEL: 0}}
+    )
+
+    assert {model: await _refusal(handler, caller, model) for model in (SOCKET_MODEL, "gpt-4o-mini")} == {
+        SOCKET_MODEL: "model_per_key",
+        "gpt-4o-mini": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_socket_turn_is_refused_when_the_keys_model_tpm_limit_is_zero():
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    socket_key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-zero-model-tpm-socket"), metadata={"model_tpm_limit": {SOCKET_MODEL: 0}}
+    )
+
+    with pytest.raises(ProxyRateLimitError) as refusal:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=socket_key, requested_model=SOCKET_MODEL)
+
+    assert (refusal.value.descriptor_key, refusal.value.rate_limit_type) == ("model_per_key", "tokens")
