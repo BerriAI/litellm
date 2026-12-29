@@ -803,6 +803,17 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     )
 
 
+def _provider_of(params: Mapping[str, object]) -> object:
+    return params.get("custom_llm_provider") or str(params.get("model") or "").partition("/")[0]
+
+
+def _same_provider_params(
+    group: tuple[Mapping[str, object], ...], deployment_params: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    provider: Final = _provider_of(deployment_params)
+    return tuple(params for params in group if _provider_of(params) == provider)
+
+
 def update_kwargs_with_deployment(
     shaping: Shaping,
     deployment: Mapping[str, object],
@@ -856,7 +867,7 @@ def update_kwargs_with_deployment(
             )
         )
         if redirects_api_base(kwargs, deployment_params) and redirects_api_base(
-            kwargs, *shaping.group_litellm_params(deployment_model_name)
+            kwargs, *_same_provider_params(shaping.group_litellm_params(deployment_model_name), deployment_params)
         ):
             kwargs[REQUEST_CHOSE_API_BASE_FIELD] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it

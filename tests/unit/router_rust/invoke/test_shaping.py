@@ -260,6 +260,7 @@ async def test_a_caller_sent_chose_api_base_flag_never_reaches_the_attempt(sent:
         pytest.param("https://SECOND.example/v1/", False, id="same-host-other-spelling"),
         pytest.param("https://caller.example/v1", True, id="a-host-no-admin-deployment-names"),
         pytest.param("https://team.example/v1", True, id="a-team-deployment-of-the-group"),
+        pytest.param("https://other-provider.example/v1", True, id="a-deployment-of-the-group-on-another-provider"),
     ],
 )
 @pytest.mark.asyncio
@@ -276,6 +277,11 @@ async def test_a_request_api_base_counts_as_chosen_only_when_no_admin_deployment
             {
                 **_deployment(api_base="https://team.example/v1", order=3, **opted_in),
                 "model_info": {"id": "t", "team_id": "team-a"},
+            },
+            {
+                "model_name": "a",
+                "litellm_params": {"model": "anthropic/a", "api_base": "https://other-provider.example/v1", "order": 4},
+                "model_info": {"id": "o"},
             },
         ],
         num_retries=0,
