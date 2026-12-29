@@ -81,6 +81,7 @@ def test_ui_discovery_endpoints_with_proxy_base_url_when_set():
     ("gateway_url", "expected_gateway_url"),
     [
         ("https://gw.example.com/", "https://gw.example.com"),
+        ("https://us.example.com,https://eu.example.com", None),
         ("  ", None),
         (None, None),
     ],
@@ -110,6 +111,24 @@ def test_ui_discovery_endpoints_normalizes_gateway_base_url(
     assert response.status_code == 200
     assert response.json()["proxy_base_url"] == "https://proxy.example.com"
     assert response.json()["gateway_base_url"] == expected_gateway_url
+
+
+def test_comma_joined_gateway_url_logs_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app: Final[FastAPI] = FastAPI()
+    app.include_router(router)
+    client: Final[TestClient] = TestClient(app)
+
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", "https://gw.example.com")
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        client.get("/.well-known/litellm-ui-config")
+        assert "LITELLM_GATEWAY_URL" not in caplog.text
+
+        monkeypatch.setenv("LITELLM_GATEWAY_URL", "https://us.example.com,https://eu.example.com")
+        client.get("/.well-known/litellm-ui-config")
+
+    assert "Ignoring LITELLM_GATEWAY_URL" in caplog.text
 
 
 def test_ui_discovery_endpoints_with_sso_configured_and_auto_redirect_enabled():

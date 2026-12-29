@@ -6769,6 +6769,23 @@
       "save": "Save Page Visibility Settings",
       "reset": "Reset to Default (All Pages)"
     },
+    "gatewayUrls": {
+      "title": "Gateway URLs",
+      "description": "Regional gateway URLs users can pick from after they create a key. The one they pick is shown as the Gateway URL and used in the agent instructions. It does not restrict the key to that region. Leave the list empty to show the single default gateway URL.",
+      "name": "Name",
+      "url": "URL",
+      "add": "Add gateway URL",
+      "remove": "Remove gateway URL {{position}}",
+      "saving": "Saving...",
+      "save": "Save",
+      "errors": {
+        "nameRequired": "Enter a name",
+        "urlInvalid": "Enter one http or https URL without credentials, a query, or a fragment"
+      },
+      "toasts": {
+        "updated": "Gateway URLs updated successfully"
+      }
+    },
     "teamAdminEditableFields": {
       "title": "Team admin editable fields",
       "enabledCount_one": "{{count}} field enabled",
@@ -10470,6 +10487,7 @@
       "virtualKey": "Virtual Key:",
       "copied": "Copied!",
       "copyVirtualKey": "Copy Virtual Key",
+      "region": "Region:",
       "gatewayUrl": "Gateway URL:",
       "copyUrl": "Copy URL",
       "agentInstructions": "Agent instructions",

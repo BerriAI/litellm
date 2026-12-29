@@ -1909,7 +1909,6 @@ class TestProxySettingEndpoints:
         assert response.status_code == 500
         assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
 
-
     @pytest.mark.parametrize(
         "user_role",
         [
@@ -3220,9 +3219,7 @@ def test_delete_allowed_ip_writes_deleted_audit_log(monkeypatch):
     audit_create = AsyncMock()
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_auditlog.create = audit_create
-    fake_prisma.writer_db = _StoredConfigRows(
-        {"general_settings": {"allowed_ips": ["203.0.113.77", "198.51.100.1"]}}
-    )
+    fake_prisma.writer_db = _StoredConfigRows({"general_settings": {"allowed_ips": ["203.0.113.77", "198.51.100.1"]}})
 
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", True)
@@ -3475,7 +3472,9 @@ def test_delete_allowed_ip_keeps_every_live_setting_when_the_stored_settings_row
     from litellm.proxy.config_resolvers.settings_store import SettingsStore
 
     store = SettingsStore("general_settings")
-    store.apply_db_row("general_settings", {"allowed_ips": ["203.0.113.77", "198.51.100.1"], "proxy_batch_write_at": 30})
+    store.apply_db_row(
+        "general_settings", {"allowed_ips": ["203.0.113.77", "198.51.100.1"], "proxy_batch_write_at": 30}
+    )
     table = _StoredConfigRows(dict(stored_rows))
     audit_create = AsyncMock()
     fake_prisma = MagicMock()
@@ -5315,6 +5314,105 @@ class TestMoyaiUrlSetting:
 
         await update_ui_settings({"moyai_url": None}, actor)
         assert persisted["moyai_url"] is None
+
+
+def _gateway_urls_client(monkeypatch: pytest.MonkeyPatch, stored: dict[str, object], general_settings_yaml=None):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings=stored))
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    settings.load_yaml(general_settings_yaml or {})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server.proxy_config, "settings", settings)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    return prisma
+
+
+def test_gateway_urls_are_saved_trimmed_and_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _gateway_urls_client(monkeypatch, {"disable_custom_api_keys": True})
+
+    response: Final = client.patch(
+        "/update/ui_settings",
+        json={
+            "gateway_urls": [
+                {"name": " US ", "url": " https://us.example.com/ "},
+                {"name": "EU", "url": "http://eu.example.com:4000/litellm/"},
+                {"name": "Local", "url": "http://[::1]:4000"},
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.call_args.kwargs["data"]["update"]["ui_settings"])
+    assert stored == {
+        "disable_custom_api_keys": True,
+        "gateway_urls": [
+            {"name": "US", "url": "https://us.example.com"},
+            {"name": "EU", "url": "http://eu.example.com:4000/litellm"},
+            {"name": "Local", "url": "http://[::1]:4000"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ({"name": "  ", "url": "https://us.example.com"}, "name must not be empty"),
+        ({"name": "US", "url": ""}, "single http or https URL"),
+        ({"name": "US", "url": "us.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://"}, "single http or https URL"),
+        ({"name": "US", "url": "https://:4000"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com:port"}, "single http or https URL"),
+        ({"name": "US", "url": "ftp://us.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "javascript:alert(1)"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com,https://eu.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com/llm,https://eu.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com https://eu.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com/llm https://eu.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://user@us.example.com"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com?region=us"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com#us"}, "single http or https URL"),
+    ],
+)
+def test_invalid_gateway_url_rejects_the_whole_save(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, str], message: str
+) -> None:
+    prisma: Final = _gateway_urls_client(monkeypatch, {})
+
+    response: Final = client.patch(
+        "/update/ui_settings", json={"gateway_urls": [{"name": "AP", "url": "https://ap.example.com"}, entry]}
+    )
+
+    assert response.status_code == 422, response.text
+    assert message in response.json()["detail"][0]["msg"]
+    prisma.db.litellm_uisettings.upsert.assert_not_called()
+
+
+def test_gateway_urls_come_from_saved_ui_settings_and_not_config_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
+    saved: Final = [{"name": "US", "url": "https://us.example.com"}]
+    _gateway_urls_client(
+        monkeypatch,
+        {"gateway_urls": saved},
+        general_settings_yaml={"gateway_urls": [{"name": "Config", "url": "https://config.example.com"}]},
+    )
+
+    response: Final = client.get("/get/ui_settings")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["values"]["gateway_urls"] == saved
+    assert response.json()["source"]["gateway_urls"] == "db"
 
 
 @pytest.mark.parametrize(

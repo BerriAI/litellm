@@ -9,9 +9,16 @@ import { toast } from "@/lib/toast";
 
 const mockCopy = vi.hoisted(() => vi.fn<(text: string) => void>());
 
+const gateway = vi.hoisted(() => ({ pinned: false, uiSettings: {} as Record<string, unknown> }));
+
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://admin.test:4000/",
   getGatewayBaseUrl: () => "http://gw.test:4000/",
+  isGatewayPinnedByControlPlane: () => gateway.pinned,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
+  useUISettings: () => ({ data: { values: gateway.uiSettings } }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
@@ -43,6 +50,8 @@ describe("CreatedKeyDisplay", () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockCopy.mockReset();
+    gateway.pinned = false;
+    gateway.uiSettings = {};
     vi.mocked(toast.success).mockClear();
   });
 
@@ -115,6 +124,65 @@ describe("CreatedKeyDisplay", () => {
 
     expect(mockCopy).toHaveBeenCalledWith("http://gw.test:4000");
     expect(toast.success).toHaveBeenCalledWith("Gateway URL copied to clipboard");
+  });
+
+  describe("with regional gateway URLs", () => {
+    const us = { name: "US", url: "https://us.example.com" };
+    const eu = { name: "EU", url: "https://eu.example.com" };
+    const regionSelect = () => screen.getByRole("combobox", { name: "Region:" });
+
+    it("offers no region when the list is empty", () => {
+      gateway.uiSettings = { gateway_urls: [] };
+      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+
+      expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+      expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
+    });
+
+    it("starts on the first region when none matches the current gateway URL", () => {
+      gateway.uiSettings = { gateway_urls: [us, eu] };
+      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+
+      expect(regionSelect()).toHaveTextContent("US");
+      expect(screen.getByText("https://us.example.com")).toBeInTheDocument();
+      expect(screen.queryByText("http://gw.test:4000")).not.toBeInTheDocument();
+    });
+
+    it("starts on the region whose URL is the current gateway URL", () => {
+      gateway.uiSettings = { gateway_urls: [us, { name: "AP", url: "http://gw.test:4000" }] };
+      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+
+      expect(regionSelect()).toHaveTextContent("AP");
+      expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
+    });
+
+    it("uses the picked region for the URL, both copy buttons, and the agent instructions", async () => {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      gateway.uiSettings = { gateway_urls: [us, eu] };
+      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+
+      await user.click(regionSelect());
+      await user.click(await screen.findByRole("option", { name: "EU" }));
+
+      expect(regionSelect()).toHaveTextContent("EU");
+      expect(screen.getByText("https://eu.example.com")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Copy URL" }));
+      expect(mockCopy).toHaveBeenLastCalledWith("https://eu.example.com");
+      await user.click(screen.getByRole("button", { name: "Copy instructions" }));
+      expect(mockCopy).toHaveBeenLastCalledWith(buildAgentInstructions("https://eu.example.com", "sk-test-123"));
+      await user.click(screen.getByRole("button", { name: "Show" }));
+      expect(screen.getByText(/ANTHROPIC_BASE_URL=https:\/\/eu\.example\.com and/)).toBeInTheDocument();
+      expect(screen.queryByText(/us\.example\.com/)).not.toBeInTheDocument();
+    });
+
+    it("keeps the worker URL and ignores the list when a control plane picks the gateway", () => {
+      gateway.pinned = true;
+      gateway.uiSettings = { gateway_urls: [us, eu] };
+      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+
+      expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+      expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
+    });
   });
 
   it("shows one shared instruction card with both agent logos and expands on demand", async () => {

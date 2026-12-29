@@ -259,14 +259,12 @@ const normalizeHttpUrl = (url: string | null | undefined): string | null => {
   return trimmedUrl.replace(/\/+$/, "");
 };
 
-export const getGatewayBaseUrl = (): string => {
-  const controlPlaneOrigin = controlPlaneProxyOrigin();
-  if (controlPlaneOrigin) return controlPlaneOrigin;
-  if (typeof window !== "undefined" && window.localStorage.getItem(WORKER_URL_KEY)) {
-    return getProxyBaseUrl();
-  }
-  return gatewayBaseUrl ?? getProxyBaseUrl();
-};
+export const isGatewayPinnedByControlPlane = (): boolean =>
+  Boolean(controlPlaneProxyOrigin()) ||
+  (typeof window !== "undefined" && Boolean(window.localStorage.getItem(WORKER_URL_KEY)));
+
+export const getGatewayBaseUrl = (): string =>
+  isGatewayPinnedByControlPlane() ? getProxyBaseUrl() : gatewayBaseUrl ?? getProxyBaseUrl();
 
 /**
  * Switch API calls to point at a worker (or back to the control plane).

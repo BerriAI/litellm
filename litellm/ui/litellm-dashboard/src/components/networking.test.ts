@@ -1265,9 +1265,12 @@ describe("getUiConfig runtime backend discovery", () => {
     expect(networking.getProxyBaseUrl().replace(/\/+$/, "")).toBe("https://backend.example.com");
     expect(networking.getGatewayBaseUrl()).toBe("https://gateway.example.com");
 
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(false);
     networking.switchToWorkerUrl("https://worker.example.com");
     expect(networking.getGatewayBaseUrl()).toBe("https://worker.example.com");
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(true);
     networking.switchToWorkerUrl(null);
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(false);
     expect(networking.getGatewayBaseUrl()).toBe("https://gateway.example.com");
   });
 

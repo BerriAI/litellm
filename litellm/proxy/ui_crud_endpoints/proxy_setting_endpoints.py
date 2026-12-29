@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Callable, ItemsView, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -325,6 +326,30 @@ def normalize_moyai_url(value: object) -> str | None:
     return stripped.rstrip("/")
 
 
+_SINGLE_HTTP_URL: Final = re.compile(r"https?://(?:[\w.-]+|\[[\da-f:.]+\])(?::\d{1,5})?(?:/[^\s,?#]*)?", re.IGNORECASE)
+
+
+class GatewayUrl(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
+
+    name: str = Field(description="Label shown in the region selector, such as US.")
+    url: str = Field(description="Base URL users send requests to in this region.")
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Gateway URL name must not be empty")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        if not _SINGLE_HTTP_URL.fullmatch(value):
+            raise ValueError("Gateway URL must be a single http or https URL with no credentials, query, or fragment")
+        return value.rstrip("/")
+
+
 class UISettings(LiteLLMBaseModel):
     """Configuration for UI-specific flags"""
 
@@ -485,6 +510,16 @@ class UISettings(LiteLLMBaseModel):
     def _validate_moyai_url(cls, value: object) -> object:
         return normalize_moyai_url(value)
 
+    gateway_urls: tuple[GatewayUrl, ...] = Field(
+        default=(),
+        description=(
+            "Gateway URLs users can pick from after they create a key, one per region. "
+            "The selected URL is shown as the Gateway URL and used in the agent instructions. "
+            "It does not restrict the key to that region. "
+            "When empty, the dialog shows the single default gateway URL."
+        ),
+    )
+
     team_admin_editable_team_fields: Sequence[str] = Field(
         default=(),
         description=(
@@ -557,9 +592,12 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "aria_internal_user_access",
     "disable_blog_posts",
     "moyai_url",
+    "gateway_urls",
     UI_THEME_IMAGE_UPLOADS_SETTING,
     TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
 }
+
+_DB_ONLY_UI_SETTINGS_FIELDS: Final = frozenset({"allow_lens_self_opt_out", "gateway_urls"})
 
 ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING: Final = "enable_ptu_cost_attribution"
 APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING: Final = "apply_user_budget_to_team_keys"
@@ -1028,7 +1066,7 @@ def _ui_setting_source(
     settings_class: type[BaseModel],
     stored: Mapping[str, object],
 ) -> FieldSource:
-    if key == "allow_lens_self_opt_out":
+    if key in _DB_ONLY_UI_SETTINGS_FIELDS:
         return "db" if key in stored else "default"
     if key in stored and key not in settings:
         return "db"
@@ -2289,7 +2327,7 @@ async def get_ui_settings(
             **{
                 key: coerce_bool(value) if key == PUBLIC_HUB_CATALOGS_SETTING and isinstance(value, str) else value
                 for key, value in proxy_config.settings.items()
-                if key in ALLOWED_UI_SETTINGS_FIELDS and key != "allow_lens_self_opt_out"
+                if key in ALLOWED_UI_SETTINGS_FIELDS and key not in _DB_ONLY_UI_SETTINGS_FIELDS
             },
         }
     )

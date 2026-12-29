@@ -4,6 +4,7 @@ from typing import Final
 
 from fastapi import APIRouter, Request, Response
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
 from litellm.proxy.common_utils.claude_code_marketplace_auth import marketplace_auth_required
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
@@ -17,6 +18,17 @@ from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
 router: Final = APIRouter()
 
 SSO_FALLBACK_COOKIE: Final = "litellm_sso_fallback"
+
+
+def _configured_gateway_base_url() -> str | None:
+    configured: Final = os.getenv("LITELLM_GATEWAY_URL", "")
+    if "," in configured:
+        verbose_proxy_logger.warning(
+            "Ignoring LITELLM_GATEWAY_URL because it holds more than one URL. Set a single URL, and add regional URLs "
+            "under Gateway URLs in the Admin UI settings."
+        )
+        return None
+    return configured.strip().rstrip("/") or None
 
 
 @router.get(UI_CONFIG_PATH, response_model=UiDiscoveryEndpoints)
@@ -44,15 +56,10 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
 
     is_control_plane: Final = len(proxy_config.worker_registry) > 0
 
-    raw_gateway_base_url: Final[str | None] = os.getenv("LITELLM_GATEWAY_URL")
-    gateway_base_url: Final[str | None] = (
-        raw_gateway_base_url.strip().rstrip("/") or None if raw_gateway_base_url is not None else None
-    )
-
     return UiDiscoveryEndpoints(
         server_root_path=get_server_root_path(),
         proxy_base_url=get_proxy_base_url(),
-        gateway_base_url=gateway_base_url,
+        gateway_base_url=_configured_gateway_base_url(),
         auto_redirect_to_sso=sso_configured
         and (iap_request or auto_redirect_ui_login_to_sso)
         and request.cookies.get(SSO_FALLBACK_COOKIE) != "1",
