@@ -19,7 +19,7 @@ from typing import Final, TypeAlias
 
 from typing_extensions import assert_never
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.types.llms.base import LiteLLMBaseModel
 
 IAM_TOKEN_DB_AUTH_ENV_VAR: Final = "IAM_TOKEN_DB_AUTH"
@@ -222,7 +222,7 @@ def _parse_rds_token_expiration(token: str) -> datetime | None:
         created: Final = datetime.strptime(date_values[0], "%Y%m%dT%H%M%SZ")
         return created + timedelta(seconds=int(expires_values[0]))
     except (ValueError, OverflowError, OSError) as exc:
-        verbose_proxy_logger.debug("Failed to parse RDS IAM token expiration: %s", exc)
+        verbose_db_logger.debug("Failed to parse RDS IAM token expiration: %s", exc)
         return None
 
 
@@ -240,7 +240,7 @@ def _parse_entra_token_expiration(token: str) -> datetime | None:
             base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         )
     except ValueError as exc:
-        verbose_proxy_logger.debug("Failed to parse Azure Entra token expiration: %s", exc)
+        verbose_db_logger.debug("Failed to parse Azure Entra token expiration: %s", exc)
         return None
     return datetime.fromtimestamp(claims.exp, tz=timezone.utc).replace(tzinfo=None)
 

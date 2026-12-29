@@ -104,7 +104,7 @@ def test_an_ordinary_server_permission_lists_and_calls_with_the_servers_default_
         key_info: Final = gateway.request("GET", "/key/info", key=key)
         assert server_info.status_code == 200, server_info.text
         server: Final = JSON_OBJECT.validate_json(server_info.content)
-        assert server["server_id"] == identity and "additional_auth" not in server
+        assert server["server_id"] == identity and "auth_profiles" not in server
         assert key_info.status_code == 200
         info: Final = object_value(JSON_OBJECT.validate_json(key_info.content)["info"])
         permission: Final = object_value(info["object_permission"])

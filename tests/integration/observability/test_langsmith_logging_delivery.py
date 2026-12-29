@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 import litellm
 from litellm.integrations.langsmith import LangsmithLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from tests._wait_helpers import await_until
 from tests.integration._support.wire import Reply, Request, wire_server
 
@@ -123,6 +124,7 @@ async def test_datetime_and_decimal_metadata_do_not_drop_the_batch() -> None:
                 callbacks=[logger],
                 metadata={"run_id": run_id, "metadata": metadata},
             )
+        await drain_logging_tasks()
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
         await logger.async_send_batch()
         batches: Final = tuple(_Batch.model_validate_json(request.body) for request in wire.drain())
