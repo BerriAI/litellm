@@ -180,16 +180,20 @@ const startChecking = (current: HealthStatus | undefined): HealthStatus => ({
   ...(current ?? { lastCheck: "None" }),
   status: "checking",
   loading: true,
+  canRerun: false,
 });
 
 const mergeStoredStatus = (current: HealthStatus | undefined, stored: HealthStatus): HealthStatus =>
   current && (current.loading || stored.lastCheck === "None") ? current : stored;
 
-const releaseUnfinishedChecks = (statuses: HealthStatusMap, modelIds: string[]): HealthStatusMap =>
+const isBlocking = (status: HealthStatus | undefined): boolean => Boolean(status?.loading && !status.canRerun);
+
+const allowRerunOfUnfinishedChecks = (statuses: HealthStatusMap): HealthStatusMap =>
   Object.fromEntries(
-    Object.entries(statuses).filter(
-      ([modelId, status]) => !status.loading || status.inFullRun || !modelIds.includes(modelId),
-    ),
+    Object.entries(statuses).map(([modelId, status]) => [
+      modelId,
+      status.loading && !status.inFullRun ? { ...status, canRerun: true } : status,
+    ]),
   );
 
 interface HealthCheckComponentProps {
@@ -242,11 +246,16 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     response: unknown;
   } | null>(null);
 
+  useEffect(() => {
+    setModelHealthStatuses(allowRerunOfUnfinishedChecks);
+  }, [pagination.pageIndex, pagination.pageSize, setModelHealthStatuses]);
+
   // Initialize health statuses on component mount (keyed by model id)
   useEffect(() => {
     if (!accessToken || !modelData?.data) return;
 
     const initializeHealthStatuses = async () => {
+      const statusesAtStart = getModelHealthStatuses();
       const healthStatusMap: HealthStatusMap = {};
 
       // Initialize all models with default state using model ids
@@ -264,8 +273,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           };
         }
       });
-
-      setModelHealthStatuses((prev) => releaseUnfinishedChecks(prev, Object.keys(healthStatusMap)));
 
       try {
         const latestHealthChecks = await latestHealthChecksCall(accessToken);
@@ -306,18 +313,18 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         ...Object.fromEntries(
           Object.entries(healthStatusMap).map(([modelId, stored]) => [
             modelId,
-            mergeStoredStatus(prev[modelId], stored),
+            prev[modelId] === statusesAtStart[modelId] ? mergeStoredStatus(prev[modelId], stored) : prev[modelId],
           ]),
         ),
       }));
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData, setModelHealthStatuses]);
+  }, [accessToken, modelData, setModelHealthStatuses, getModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
-      if (!accessToken || getModelHealthStatuses()[modelId]?.loading) return;
+      if (!accessToken || isBlocking(getModelHealthStatuses()[modelId])) return;
 
       setModelHealthStatuses((prev) => ({
         ...prev,
@@ -411,7 +418,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
   const isBlockedByRunningCheck = (statuses: HealthStatusMap): boolean =>
     selectedModelIds.length > 0
-      ? pageModelIds.some((modelId) => statuses[modelId]?.loading)
+      ? pageModelIds.some((modelId) => isBlocking(statuses[modelId]))
       : Object.values(statuses).some((status) => status.inFullRun);
 
   const runAllHealthChecks = async () => {
@@ -422,7 +429,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     const listModelsToRun = () => (isEveryModelLoaded ? pageModelIds : listAllModels().catch(() => pageModelIds));
     const requestedModels = hasSelection ? selectedModelIds : await listModelsToRun();
     const statusesAtStart = getModelHealthStatuses();
-    const modelsToCheck = requestedModels.filter((modelId) => !statusesAtStart[modelId]?.loading);
+    const modelsToCheck = requestedModels.filter((modelId) => hasSelection || !statusesAtStart[modelId]?.loading);
 
     setModelHealthStatuses((prev) => ({
       ...prev,
@@ -574,7 +581,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           health_status: status.status,
           last_check: status.lastCheck,
           last_success: status.lastSuccess || "None",
-          health_loading: isListingModels || status.loading,
+          health_loading: isListingModels || isBlocking(status),
           health_error: status.error,
           health_full_error: status.fullError,
         };

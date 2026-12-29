@@ -439,42 +439,93 @@ describe("HealthCheckComponent", () => {
       },
     );
 
-    it.each([
-      ["row", "changing the page and coming back", "page"],
-      ["selected", "changing the page and coming back", "page"],
-      ["row", "leaving the tab and coming back", "tab"],
-      ["selected", "leaving the tab and coming back", "tab"],
-    ])("frees the page of a hung %s check after %s", async (check, _name, navigation) => {
-      const queryClient = new QueryClient();
-      const props = { allModelsOnProxy: [...bothIds, "id-gamma"], rowCount: 3 };
-      const firstPage = { ...props, modelData: { data: bothIds.map((id) => makeModel(id)) } };
-      const secondPage = { ...props, modelData: { data: [makeModel("id-gamma")] } };
-      mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
-      const view = await renderHealthCheck(firstPage, queryClient);
-      const user = userEvent.setup();
-      if (check === "selected") await user.click(screen.getByTestId("datatable-select-row-id-alpha"));
-      await user.click(
-        check === "selected"
-          ? screen.getByTestId("run-health-checks")
-          : screen.getAllByTestId("run-health-check-btn")[0],
+    describe("with a hung check", () => {
+      const props = { modelData: twoModels, allModelsOnProxy: [...bothIds, "id-gamma"], rowCount: 120 };
+      const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
+      const alphaButton = () => screen.getAllByTestId("run-health-check-btn")[0];
+
+      const startHungCheck = async (check: string) => {
+        const queryClient = new QueryClient();
+        mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+        const view = await renderHealthCheck(props, queryClient);
+        if (check === "selected") fireEvent.click(screen.getByTestId("datatable-select-row-id-alpha"));
+        const trigger = check === "selected" ? screen.getByTestId("run-health-checks") : alphaButton();
+        await act(async () => {
+          fireEvent.click(trigger);
+        });
+        await waitFor(() => expect(alphaButton()).toBeDisabled());
+        return { view, queryClient };
+      };
+
+      const comeBack = async (
+        navigation: string,
+        { view, queryClient }: Awaited<ReturnType<typeof startHungCheck>>,
+      ) => {
+        if (navigation === "leaving the tab") {
+          view.unmount();
+          await renderHealthCheck(props, queryClient);
+          return;
+        }
+        await userEvent.setup().click(screen.getByTestId("pagination-next"));
+        await userEvent.setup().click(screen.getByTestId("pagination-prev"));
+      };
+
+      it.each([
+        ["row", "changing the page"],
+        ["selected", "changing the page"],
+        ["row", "leaving the tab"],
+        ["selected", "leaving the tab"],
+      ])("can run the row and a selection again when a %s check hangs after %s", async (check, navigation) => {
+        await comeBack(navigation, await startHungCheck(check));
+        const user = userEvent.setup();
+
+        await waitFor(() => expect(alphaButton()).toBeEnabled());
+        await user.click(screen.getByTestId("datatable-select-all"));
+        await user.click(screen.getByTestId("run-health-checks"));
+        expect(checkedIds()).toEqual(["id-alpha", ...bothIds]);
+        await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeDisabled());
+        expect(alphaButton()).toBeDisabled();
+      });
+
+      it("does not check the model again in a full run after coming back", async () => {
+        await comeBack("leaving the tab", await startHungCheck("row"));
+
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+
+        await waitFor(() => expect(checkedIds()).toEqual(["id-alpha", "id-beta", "id-gamma"]));
+      });
+
+      it("keeps the row blocked when the table data refreshes without leaving the page", async () => {
+        const { view } = await startHungCheck("row");
+
+        await act(async () => view.rerender(<Harness {...props} modelData={{ data: [...twoModels.data] }} />));
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+
+        expect(alphaButton()).toBeDisabled();
+      });
+    });
+
+    it("keeps a fresh result when stored results requested before it arrive later", async () => {
+      let finishLoading = () => {};
+      const oldFailure = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: "down" };
+      mockLatestHealthChecksCall.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishLoading = () => resolve({ latest_health_checks: { "id-alpha": oldFailure } });
+          }),
       );
-      expect(screen.getAllByTestId("run-health-check-btn")[0]).toBeDisabled();
+      await renderHealthCheck({ modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] });
+      await userEvent.setup().click(screen.getByTestId("run-health-check-btn"));
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
 
-      mockLatestHealthChecksCall.mockReturnValue(new Promise(() => {}));
-      if (navigation === "tab") {
-        view.unmount();
-        await renderHealthCheck({ ...firstPage }, queryClient);
-      } else {
-        await act(async () => view.rerender(<Harness {...secondPage} />));
-        await act(async () => view.rerender(<Harness {...firstPage} />));
-        if (check === "selected") await user.click(screen.getByTestId("datatable-select-row-id-alpha"));
-      }
-      expect(screen.getAllByTestId("run-health-check-btn")[0]).toBeEnabled();
-      await user.click(screen.getByTestId("datatable-select-row-id-beta"));
-      await user.click(screen.getByTestId("run-health-checks"));
+      await act(async () => {
+        finishLoading();
+        await new Promise((r) => setTimeout(r, 20));
+      });
 
-      const checkedIds = mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
-      expect(checkedIds).toEqual(bothIds);
+      expect(screen.getByText("healthy")).toBeInTheDocument();
     });
 
     it("checks the loaded page when the model list fails, and every model on the next run", async () => {
