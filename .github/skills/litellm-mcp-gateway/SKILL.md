@@ -70,11 +70,11 @@ curl -sS -X POST http://localhost:4000/key/generate \
 
 ## Connect Coding Agents and Clients
 
-Point any Streamable HTTP MCP client at `http://<litellm-host>:4000/mcp` with a LiteLLM virtual key:
+Point any Streamable HTTP MCP client at `https://<litellm-host>/mcp` (use HTTPS for any remote gateway; `http://127.0.0.1:4000/mcp` is for local loopback dev only) with a LiteLLM virtual key:
 
 - **Claude Code:**
   ```bash
-  claude mcp add --transport http litellm http://localhost:4000/mcp \
+  claude mcp add --transport http litellm https://litellm.example.com/mcp \
     --header "x-litellm-api-key: Bearer $LITELLM_VIRTUAL_KEY"
   ```
 - **Cursor (`.cursor/mcp.json`):**
@@ -82,7 +82,7 @@ Point any Streamable HTTP MCP client at `http://<litellm-host>:4000/mcp` with a 
   {
     "mcpServers": {
       "litellm": {
-        "url": "http://localhost:4000/mcp",
+        "url": "https://litellm.example.com/mcp",
         "headers": {
           "x-litellm-api-key": "Bearer <VIRTUAL_KEY>"
         }
