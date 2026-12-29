@@ -119,10 +119,6 @@ from litellm.utils import (
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
-class _PresidioAnalyzeFailedError(Exception):
-    pass
-
-
 class _PresidioAnonymizeItem(TypedDict, total=False):
     entity_type: ReadOnly[str | None]
 
@@ -1278,9 +1274,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         found_in_decoded: Final = await self._analyze_decoded(
             _neighborhoods_decoded(text, runs), presidio_config, request_data
         )
-        return list(
-            _merged_readings(found, self._kept_by_score(found_in_decoded), runs, _runs_after_no_backslash(text, runs))
-        )
+        return list(_merged_readings(found, found_in_decoded, runs, _runs_after_no_backslash(text, runs)))
 
     def _kept_by_score(self, found: Sequence[PresidioAnalyzeResponseItem]) -> tuple[PresidioAnalyzeResponseItem, ...]:
         kept: Final = self.filter_analyze_results_by_score(analyze_results=list(found))
@@ -1292,18 +1286,35 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
     ) -> tuple[PresidioAnalyzeResponseItem, ...]:
-        try:
-            found: Final = await (
-                self._analyze_text_chunked(decoded.text, presidio_config, request_data)
-                if _json_escaped_len(decoded.text) > self.presidio_analyze_chunk_size_bytes
-                else self._analyze_text_once(decoded.text, presidio_config, request_data)
-            )
-        except (_PresidioAnalyzeFailedError, GuardrailRaisedException) as error:
+        pieces: Final = self._split_text_for_analysis(
+            text=decoded.text,
+            chunk_size_bytes=self.presidio_analyze_chunk_size_bytes,
+            overlap_chars=PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
+        )
+        found: Final = tuple([result async for result in self._pieces_analyzed(pieces, presidio_config, request_data)])
+        failure: Final = next((result for result in found if isinstance(result, BaseException)), None)
+        if failure is not None:
             verbose_proxy_logger.warning(
-                "Presidio second scan around escaped line breaks failed, so only the first scan applies: %s", error
+                "Presidio second scan around escaped line breaks failed, so only the first scan applies: %s", failure
             )
             return ()
-        return tuple(chain.from_iterable(map(decoded.at_original_offsets, found)))
+        kept: Final = tuple(self._kept_by_score(result) for result in found if not isinstance(result, BaseException))
+        merged: Final = self._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=kept)
+        return tuple(chain.from_iterable(map(decoded.at_original_offsets, merged)))
+
+    async def _pieces_analyzed(
+        self,
+        pieces: Sequence[tuple[int, str]],
+        presidio_config: PresidioPerRequestConfig | None,
+        request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
+    ) -> AsyncIterator[list[PresidioAnalyzeResponseItem] | BaseException]:
+        for _, piece in pieces:
+            (result,) = await asyncio.gather(
+                self._analyze_text_once(piece, presidio_config, request_data), return_exceptions=True
+            )
+            yield result
+            if isinstance(result, BaseException):
+                return
 
     async def _analyze_text_once(
         self,
@@ -1421,7 +1432,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         except Exception as e:
             # Sanitize exception to avoid leaking the original text (which may
             # contain API keys or other secrets) in error responses.
-            raise _PresidioAnalyzeFailedError(f"Presidio PII analysis failed: {type(e).__name__}") from e
+            raise Exception(f"Presidio PII analysis failed: {type(e).__name__}") from e
 
     async def _analyze_text_chunked(
         self,

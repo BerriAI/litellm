@@ -4323,6 +4323,31 @@ async def test_the_decoded_reading_keeps_each_analyzer_call_within_the_chunk_siz
 
 
 @pytest.mark.asyncio
+async def test_a_chunked_text_whose_decoded_reading_is_chunked_too_finishes():
+    async with TestServer(_regex_presidio_app(PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN)) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+            presidio_analyze_chunk_size_bytes=64,
+        )
+        try:
+            masked: Final = await asyncio.wait_for(
+                guardrail.check_pii(
+                    text="x\\v1 " * 300 + f"Phone:\\v{_PHONE}",
+                    output_parse_pii=False,
+                    presidio_config=None,
+                    request_data={},
+                ),
+                timeout=60,
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "x\\v1 " * 300 + "Phone:\\v<PHONE_NUMBER>"
+
+
+@pytest.mark.asyncio
 async def test_the_second_reading_of_a_long_text_reads_only_around_its_escape():
     text: Final = "x " * 5_000 + f"Phone:\\n{_PHONE}" + " y" * 5_000
     async with TestServer(
