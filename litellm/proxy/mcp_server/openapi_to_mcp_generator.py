@@ -96,7 +96,7 @@ from litellm.proxy.mcp_server.tool_outcome import JsonResult, TextResult, parse_
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
-from litellm.types.mcp import MCPAuthType, credential_redirect_hook, custom_credential_slot
+from litellm.types.mcp import MCPAuthType, credential_redirect_hook, custom_credential_slot, has_header
 
 
 class _OpenAPIJSONSchema(TypedDict, total=False):
@@ -659,6 +659,7 @@ def _raise_for_upstream_failure(
     response: httpx.Response,
     upstream: str,
     relays_upstream_auth: bool,
+    sent_authorization: bool,
 ) -> None:
     """Turn a non-2xx upstream response into the right typed failure, or return for a 2xx.
 
@@ -677,6 +678,7 @@ def _raise_for_upstream_failure(
             status_code=response.status_code,
             www_authenticate=header_value(response.headers, "www-authenticate"),
             server_name=upstream,
+            client_reauth=sent_authorization,
         )
     raise MCPOpenApiUpstreamError(response.status_code, upstream)
 
@@ -803,14 +805,18 @@ def create_tool_function(
             else:
                 return TextResult(f"Unsupported HTTP method: {original_method}")
         except MaskedHTTPStatusError as e:
-            _raise_for_upstream_failure(e.response, upstream, relays_upstream_auth)
+            _raise_for_upstream_failure(
+                e.response, upstream, relays_upstream_auth, has_header(effective_headers, "Authorization")
+            )
             raise
         finally:
             _request_upstream_url.reset(url_token)
             _pin_tool_destination.reset(pin_token)
             _pinned_hop.reset(hop_token)
 
-        _raise_for_upstream_failure(response, upstream, relays_upstream_auth)
+        _raise_for_upstream_failure(
+            response, upstream, relays_upstream_auth, has_header(effective_headers, "Authorization")
+        )
         return parse_http_body(response.text)
 
     return tool_function
