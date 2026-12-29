@@ -621,6 +621,7 @@ def test_a_key_moved_between_teams_names_the_user_of_each_team(gateway: Gateway,
         owner: Final = _member(scenario, before)
         user_before: Final = _member(scenario, before)
         user_after: Final = _member(scenario, after)
+        gateway.post("/team/member_add", {"team_id": after, "member": {"role": "user", "user_id": owner.user}})
         with owned_proxy(gateway, tmp_path, {}, config=_config_with_mapped_users(tmp_path)) as candidate:
             _chat_as(candidate, model, owner.key, user_before.user)
             _rolled_up(before, 1)
