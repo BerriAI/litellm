@@ -247,22 +247,22 @@ class StreamAttempt:
     def should_retry_status(self, status_code: int) -> bool:
         return bool(self.core._host.invoke("should_retry")(status_code))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the wrapper serves its own core's host
 
-    def _drop_first_token(self) -> None:
+    def _drop_first_token(self, sent: Mapping[str, object]) -> None:
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
         logging_obj: Final = self.kwargs.get("litellm_logging_obj")
-        if isinstance(logging_obj, LiteLLMLogging):
+        if isinstance(logging_obj, LiteLLMLogging) and not _continues_client_output(sent):
             logging_obj.clear_completion_start_time()
 
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
-        if request is None:
-            self._drop_first_token()
+        sent: Final = request or self.request
+        self._drop_first_token(sent)
         await self.release_stream_resources()
         return await self.core.recover_stream(
             "fallback",
             self.op,
-            request or self.request,
+            sent,
             self.origin(),
             trigger,
             caller_key_origin=self.caller_key_origin,
@@ -280,7 +280,7 @@ class StreamAttempt:
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
-        self._drop_first_token()
+        self._drop_first_token(self.request)
         await self.release_stream_resources()
         return await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
@@ -909,6 +909,19 @@ def register_continuation_prefill_check(host: "PythonHost") -> None:
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationPrefillDeploymentCheck
 
     host.callbacks.add_litellm_callback(ContinuationPrefillDeploymentCheck())
+
+
+def _continues_client_output(request: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
+    from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
+        MID_STREAM_CONTINUATION_MARKER,
+        RESPONSES_CONTINUATION_KWARG,
+    )
+
+    return (
+        request.get(MID_STREAM_CONTINUATION_KWARG) is MID_STREAM_CONTINUATION_MARKER
+        or RESPONSES_CONTINUATION_KWARG in request
+    )
 
 
 def continuation_routing(core: "RustCore", request: Mapping[str, object]) -> Mapping[str, object]:

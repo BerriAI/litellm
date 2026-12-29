@@ -35,6 +35,7 @@ from litellm.interactions.streaming_iterator import (
 )
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.custom_httpx.stream_close import (
@@ -69,6 +70,11 @@ from litellm.router_rust.invoke.streaming import (
     wrap_anthropic_stream,
     wrap_chat_stream,
     wrap_chat_stream_sync,
+)
+from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
+    MID_STREAM_CONTINUATION_MARKER,
+    RESPONSES_CONTINUATION_KWARG,
+    ResponsesContinuation,
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.llms.openai import HttpxBinaryResponseContent
@@ -185,17 +191,38 @@ def stream_attempt() -> Iterator[StreamAttempt]:
     core.retire()
 
 
+_PRIMARY_REQUEST: Final = MappingProxyType({"model": "stream-primary"})
+_CHAT_CONTINUATION: Final = MappingProxyType(
+    {"model": "stream-primary", MID_STREAM_CONTINUATION_KWARG: MID_STREAM_CONTINUATION_MARKER}
+)
+_RESPONSES_CONTINUATION: Final = MappingProxyType(
+    {"model": "stream-primary", RESPONSES_CONTINUATION_KWARG: ResponsesContinuation("Hey", "Hello")}
+)
+
+
 @pytest.mark.parametrize(
-    ("recover", "client_saw_output"),
+    ("recover", "attempt_request", "client_saw_output"),
     [
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), False),
-        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), False),
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, {"model": "stream-primary", "input": "Hey"})), True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, False),
+        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), _PRIMARY_REQUEST, False),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _CHAT_CONTINUATION)), _PRIMARY_REQUEST, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _RESPONSES_CONTINUATION)), _PRIMARY_REQUEST, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _CHAT_CONTINUATION, True),
+        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), _RESPONSES_CONTINUATION, True),
     ],
-    ids=["fallback", "retry", "continuation_fallback"],
+    ids=[
+        "fallback",
+        "retry",
+        "chat_continuation",
+        "responses_continuation",
+        "fallback_after_a_continuation",
+        "retry_after_a_continuation",
+    ],
 )
 def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
-    recover: Callable[[StreamAttempt, BaseException], object], client_saw_output: bool
+    recover: Callable[[StreamAttempt, BaseException], object],
+    attempt_request: Mapping[str, object],
+    client_saw_output: bool,
 ) -> None:
     request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
     logging_obj: Final = Logging(
@@ -236,7 +263,7 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
     attempt: Final = StreamAttempt(
         core=cast("RustCore", _NextAttempt()),
         op="acompletion",
-        request={"model": "stream-primary"},
+        request=attempt_request,
         kwargs={"litellm_logging_obj": logging_obj},
         group="stream-primary",
         order=None,
