@@ -50,6 +50,7 @@ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    gateway_dcr_challenge,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.client_allowlist import (
@@ -123,7 +124,7 @@ from litellm.types.mcp import (
     MCPSpecVersion,
     has_header,
 )
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer, MCPServer
 
 if TYPE_CHECKING:
     from mcp.server.session import ServerSession as _McpServerSession
@@ -2673,6 +2674,49 @@ if MCP_AVAILABLE:
             return False
         return _jsonrpc_request_method(await peek.full_body()) in disabled_ops
 
+    def _signs_in_through_gateway(server: MCPServer) -> bool:
+        return (
+            server.auth_type == MCPAuth.oauth2
+            and server.advertises_gateway_authorization_server
+            and MCPServerManager.effective_oauth2_flow(server) != "client_credentials"
+        )
+
+    @catalog_operation(lambda: operations.global_mcp_server_manager)
+    async def _raise_401_when_every_aggregate_server_needs_sign_in(
+        scope: Scope,
+        mcp_servers: Sequence[str] | None,
+        allowed_server_ids: Set[str] | None,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        client_ip: str | None,
+    ) -> None:
+        """Challenge a whole-catalog ``/mcp`` connect only when every server it reaches waits on the caller's
+        gateway sign-in, since one usable peer keeps the aggregate's absorb-one-failure behavior."""
+        if mcp_servers is not None or allowed_server_ids is not None:
+            return
+        if user_api_key_auth is None or not user_api_key_auth.user_id:
+            return
+        manager: Final = operations.global_mcp_server_manager
+        usable: Final = await operations.get_usable_mcp_servers(
+            user_api_key_auth=user_api_key_auth, mcp_servers=None, client_ip=client_ip, preflight_token=False
+        )
+        reachable: Final = tuple(server for server in usable if not isinstance(server, BuiltinToolServer))
+        if not reachable or any(server.auth_type != MCPAuth.oauth2 for server in reachable):
+            return
+        discovered: Final = await asyncio.gather(
+            *(manager.ensure_oauth_metadata_discovered(server) for server in reachable), return_exceptions=True
+        )
+        servers: Final = tuple(server for server in discovered if isinstance(server, MCPServer))
+        if len(servers) != len(reachable) or not all(_signs_in_through_gateway(server) for server in servers):
+            return
+        stored: Final = await asyncio.gather(
+            *(manager.has_user_oauth_token(server, user_api_key_auth) for server in servers)
+        )
+        if any(stored):
+            return
+        raise gateway_dcr_challenge(
+            StarletteRequest(scope), get_route_relative_request_path(scope), None, invalid_token=False
+        )
+
     async def _preflight_streamable_http_modern_interaction(
         peek: _LazyPeekedBody | None,
         defer_upstream_probes: bool,
@@ -2855,6 +2899,14 @@ if MCP_AVAILABLE:
                 allowed_server_ids=toolset_allowed_server_ids,
                 raw_headers=raw_headers,
             )
+            if not targets_disabled_capability and (is_initialize or _is_listing_body(body)):
+                await _raise_401_when_every_aggregate_server_needs_sign_in(
+                    scope=scope,
+                    mcp_servers=mcp_servers,
+                    allowed_server_ids=toolset_allowed_server_ids,
+                    user_api_key_auth=user_api_key_auth,
+                    client_ip=_client_ip,
+                )
 
             # Inject masked debug headers when client sends x-litellm-mcp-debug: true
             _debug_headers: Final = MCPDebug.maybe_build_debug_headers(

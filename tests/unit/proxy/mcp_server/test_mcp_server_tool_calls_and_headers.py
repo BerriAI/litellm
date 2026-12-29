@@ -13055,3 +13055,188 @@ async def test_a_direct_call_refused_for_a_missing_user_key_logs_the_server_that
     assert refusal.value.detail["server_id"] == "database-id"
     logged: Final = logging_obj.model_call_details["mcp_tool_call_metadata"]
     assert (logged["mcp_server_id"], logged["mcp_server_resource"]) == ("database-id", "http://127.0.0.1:5118")
+
+
+class TestAggregateSignInChallenge:
+    """A whole-catalog /mcp connect whose every reachable server waits on the caller's gateway sign-in answers
+    the gateway's 401 challenge instead of an empty tool list, while any usable peer keeps the connect open."""
+
+    AGGREGATE_CHALLENGE: Final = 'Bearer resource_metadata="http://testserver/.well-known/oauth-protected-resource/mcp"'
+
+    @staticmethod
+    def _artifacts_server() -> MCPServer:
+        from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
+
+        return BuiltinArtifactsServer(
+            server_id="builtin-artifacts",
+            server_name="artifacts",
+            name="artifacts",
+            alias="artifacts",
+            url=None,
+            transport=MCPTransport.http,
+            protocol_version="auto",
+            auth_type=MCPAuth.none,
+            allow_all_keys=True,
+            mcp_info={"server_name": "artifacts"},
+        )
+
+    @staticmethod
+    def _public_server(alias: str) -> MCPServer:
+        return MCPServer(
+            server_id=f"id-{alias}",
+            name=alias,
+            alias=alias,
+            server_name=alias,
+            url=f"https://{alias}.test/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.none,
+            mcp_info={"server_name": alias},
+        )
+
+    async def _connect(
+        self,
+        reachable: Sequence[MCPServer],
+        *,
+        method: str = "tools/list",
+        mcp_servers: Sequence[str] | None = None,
+        user_id: str | None = "user-1",
+        stored_token_for: frozenset[str] = frozenset(),
+        discovery_error: bool = False,
+        toolset_id: str | None = None,
+    ) -> tuple[HTTPException | None, AsyncMock]:
+        from litellm.proxy.mcp_server import server as server_module
+        from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id
+
+        caller: Final = UserAPIKeyAuth(api_key="sk-litellm-virtual-key", user_id=user_id)
+        body: Final = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}).encode()
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json, text/event-stream"),
+                (b"x-litellm-api-key", b"Bearer sk-litellm-virtual-key"),
+            ],
+        }
+        receive: Final = AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False})
+
+        async def stored(server: MCPServer, _caller: UserAPIKeyAuth | None) -> bool:
+            return server.alias in stored_token_for
+
+        async def discover(server: MCPServer) -> MCPServer:
+            if discovery_error:
+                raise HTTPException(status_code=503, detail="discovery down")
+            return server
+
+        with (
+            patch.object(
+                server_module,
+                "extract_mcp_auth_context",
+                AsyncMock(return_value=(caller, None, None if mcp_servers is None else list(mcp_servers), None, None, {})),
+            ),
+            patch.object(server_module, "_SESSION_MANAGERS_INITIALIZED", True),
+            patch.object(server_module.session_manager_stateless, "handle_request", AsyncMock()) as stateless,
+            patch.object(server_module.session_manager_stateful, "handle_request", AsyncMock()) as stateful,
+            patch.object(mcp_operations, "get_usable_mcp_servers", AsyncMock(return_value=list(reachable))),
+            patch.object(mcp_operations, "_get_allowed_mcp_servers", AsyncMock(return_value=list(reachable))),
+            patch.object(
+                mcp_operations.global_mcp_server_manager,
+                "get_mcp_server_by_name",
+                side_effect=lambda name, *args, **kwargs: next((s for s in reachable if s.alias == name), None),
+            ),
+            patch.object(
+                mcp_operations.global_mcp_server_manager,
+                "ensure_oauth_metadata_discovered",
+                AsyncMock(side_effect=discover),
+            ),
+            patch.object(
+                mcp_operations.global_mcp_server_manager, "has_user_oauth_token", AsyncMock(side_effect=stored)
+            ),
+            patch.object(server_module, "apply_toolset_scope", AsyncMock(return_value=caller)),
+            patch.object(
+                server_module, "_toolset_server_ids", AsyncMock(return_value={server.server_id for server in reachable})
+            ),
+        ):
+            toolset_token: Final = mcp_active_toolset_id.set(toolset_id)
+            try:
+                await server_module.handle_streamable_http_mcp(scope, receive, AsyncMock())
+            except HTTPException as rejected:
+                return rejected, AsyncMock()
+            finally:
+                mcp_active_toolset_id.reset(toolset_token)
+        return None, stateless if stateless.await_count else stateful
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["initialize", "tools/list", "prompts/list", "resources/list"])
+    async def test_every_server_waiting_on_sign_in_challenges_the_connect(self, method):
+        rejected, _ = await self._connect(
+            [_make_oauth2_server("github", oauth2_flow="authorization_code"), self._artifacts_server()],
+            method=method,
+        )
+
+        assert rejected is not None
+        assert rejected.status_code == 401
+        assert {k.lower(): v for k, v in (rejected.headers or {}).items()}["www-authenticate"] == (
+            self.AGGREGATE_CHALLENGE
+        )
+
+    @pytest.mark.asyncio
+    async def test_two_servers_both_waiting_on_sign_in_challenge_the_connect(self):
+        rejected, _ = await self._connect(
+            [
+                _make_oauth2_server("github", oauth2_flow="authorization_code"),
+                _make_oauth2_server("linear", oauth2_flow="authorization_code"),
+            ]
+        )
+
+        assert rejected is not None
+        assert rejected.status_code == 401
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "usable_peer",
+            "token_stored_for_one",
+            "caller_without_user",
+            "client_credentials_server",
+            "delegated_upstream_server",
+            "discovery_failed",
+            "explicit_server_selection",
+            "toolset_route",
+            "tool_call",
+            "only_builtin_servers",
+        ],
+    )
+    async def test_connect_stays_open_unless_every_server_waits_on_sign_in(self, case):
+        github: Final = _make_oauth2_server("github", oauth2_flow="authorization_code")
+        linear: Final = _make_oauth2_server("linear", oauth2_flow="authorization_code")
+        reachable: Final[dict[str, list[MCPServer]]] = {
+            "usable_peer": [github, self._public_server("deepwiki")],
+            "token_stored_for_one": [github, linear],
+            "caller_without_user": [github],
+            "client_credentials_server": [github, _make_oauth2_server("m2m", oauth2_flow="client_credentials")],
+            "delegated_upstream_server": [github, _make_oauth2_server("delegate", delegate_auth_to_upstream=True)],
+            "discovery_failed": [github],
+            "explicit_server_selection": [github],
+            "toolset_route": [github],
+            "tool_call": [github],
+            "only_builtin_servers": [self._artifacts_server()],
+        }
+
+        rejected, dispatch = await self._connect(
+            reachable[case],
+            method="tools/call" if case == "tool_call" else "tools/list",
+            mcp_servers=["deepwiki"] if case == "explicit_server_selection" else None,
+            user_id=None if case == "caller_without_user" else "user-1",
+            stored_token_for=frozenset({"linear"}) if case == "token_stored_for_one" else frozenset(),
+            discovery_error=case == "discovery_failed",
+            toolset_id="toolset-1" if case == "toolset_route" else None,
+        )
+
+        assert rejected is None
+        dispatch.assert_awaited_once()
