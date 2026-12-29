@@ -139,11 +139,11 @@ def _provider_of(model: str, custom_llm_provider: object) -> str | None:
         return None
 
 
-def _inherited_kwargs(
+def _params_left_behind(
     base_kwargs: Mapping[str, object], original_model: str, model: str, overrides: Mapping[str, object]
-) -> Mapping[str, object]:
+) -> frozenset[str]:
     if model == original_model:
-        return base_kwargs
+        return frozenset()
     requested_provider: Final = base_kwargs.get("custom_llm_provider")
     original_provider: Final = _provider_of(original_model, requested_provider)
     provider: Final = _provider_of(model, overrides.get("custom_llm_provider")) or _provider_of(
@@ -156,25 +156,43 @@ def _inherited_kwargs(
     model_bound: Final = (
         _MODEL_BOUND_PARAMS | {"custom_llm_provider"} if routes_through_a_prompt_manager(model) else _MODEL_BOUND_PARAMS
     )
-    dropped: Final = (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
-    return {key: value for key, value in base_kwargs.items() if key not in dropped}
+    return (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
+
+
+def _picks_another_prompt(plan: _FallbackPlan, overrides: Mapping[str, object]) -> bool:
+    return any(key in overrides and overrides[key] != plan.base_kwargs.get(key) for key in _PROMPT_SELECTORS)
 
 
 def _renders_its_own_prompt(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
-    picks_another_prompt: Final = any(
-        key in overrides and overrides[key] != plan.base_kwargs.get(key) for key in _PROMPT_SELECTORS
+    return _picks_another_prompt(plan, overrides) or routes_through_a_prompt_manager(model)
+
+
+def _routed_model(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> str:
+    applied: Final = plan.applied_prompt_template
+    if applied is None or routes_through_a_prompt_manager(model) or not _picks_another_prompt(plan, overrides):
+        return model
+    first_prompt_id: Final = plan.base_kwargs.get("prompt_id")
+    keeps_the_first_prompt: Final = overrides.get("prompt_id", first_prompt_id) == first_prompt_id
+    through_the_first_integration: Final = f"{applied.rendered_by}/{model}"
+    return (
+        through_the_first_integration
+        if keeps_the_first_prompt and routes_through_a_prompt_manager(through_the_first_integration)
+        else model
     )
-    return picks_another_prompt or routes_through_a_prompt_manager(model)
 
 
 def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
-    inherited: Final = _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides)
+    left_behind: Final = _params_left_behind(plan.base_kwargs, plan.original_model, model, overrides)
+    inherited: Final = without(plan.base_kwargs, *left_behind)
     applied: Final = plan.applied_prompt_template
     if not _renders_its_own_prompt(plan, model, overrides):
         reused: Final = (
             _NO_OVERRIDES
             if applied is None
-            else {**applied.settings, PROMPT_MANAGEMENT_APPLIED_FIELD: PromptTemplateRendered(applied.rendered_by)}
+            else {
+                **without(applied.settings, *left_behind, *(_PROVIDER_BOUND_PARAMS & overrides.keys())),
+                PROMPT_MANAGEMENT_APPLIED_FIELD: PromptTemplateRendered(applied.rendered_by),
+            }
         )
         return {**inherited, **overrides, **reused}
     unrendered: Final = _NO_OVERRIDES if applied is None else {"messages": list(applied.caller_messages)}
@@ -187,7 +205,12 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
     request: Final = filter_internal_params(safe_deep_copy(_attempt_request(plan, model, overrides)))
     return _FallbackAttempt(
         model=model,
-        kwargs={**request, "model": model, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
+        kwargs={
+            **request,
+            "model": _routed_model(plan, model, overrides),
+            "litellm_logging_obj": plan.logging_obj,
+            FALLBACK_ATTEMPT_KWARG: True,
+        },
     )
 
 

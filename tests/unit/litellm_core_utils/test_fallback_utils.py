@@ -1194,13 +1194,27 @@ async def test_fallback_repeating_the_first_models_prompt_id_gets_its_rendered_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
-async def test_fallback_repeating_the_prompt_id_with_its_own_variables_renders_them(
-    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.parametrize("manager_registered", [True, False], ids=["manager_registered", "no_manager"])
+@pytest.mark.parametrize(
+    ("own_selectors", "rendered_word"),
+    [({"prompt_variables": {"word": "sea"}}, "sea"), ({"prompt_label": "production"}, "sky")],
+    ids=["own_variables", "own_label"],
+)
+async def test_fallback_repeating_the_prompt_id_with_its_own_selectors_renders_them(
+    asynchronous: bool,
+    manager_registered: bool,
+    own_selectors: Mapping[str, object],
+    rendered_word: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
 ) -> None:
     _ = (tmp_path / "echo.prompt").write_text("---\n---\nSystem: Reply with exactly this word: {{ word }}\n")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
-    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
+    monkeypatch.setattr(
+        litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))] if manager_registered else []
+    )
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
     _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
     anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
@@ -1213,12 +1227,7 @@ async def test_fallback_repeating_the_prompt_id_with_its_own_variables_renders_t
         "messages": [{"role": "user", "content": "Go."}],
         "api_key": "openai-key",
         "fallbacks": [
-            {
-                "model": "anthropic/claude-haiku-4-5",
-                "prompt_id": "echo",
-                "prompt_variables": {"word": "sea"},
-                "api_key": "anthropic-key",
-            }
+            {"model": "anthropic/claude-haiku-4-5", "prompt_id": "echo", "api_key": "anthropic-key", **own_selectors}
         ],
     }
 
@@ -1229,7 +1238,10 @@ async def test_fallback_repeating_the_prompt_id_with_its_own_variables_renders_t
 
     (fallback_call,) = anthropic_route.calls
     fallback_body: Final = fallback_call.request.content.decode()
-    assert ("this word: sea" in fallback_body, "this word: sky" in fallback_body) == (True, False)
+    assert (fallback_body.count("Reply with exactly this word"), f"this word: {rendered_word}" in fallback_body) == (
+        1,
+        True,
+    )
 
 
 @pytest.mark.asyncio
@@ -1307,6 +1319,61 @@ async def test_sync_and_async_send_a_same_provider_fallback_of_a_prompt_prefixed
     _ = python_completion(**request)
 
     assert _fallback_target(caller_route, default_route) == async_fallback_target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("fallback_model", "fallback_key", "credential_header"),
+    [
+        ("anthropic/claude-haiku-4-5", "anthropic-key", "x-api-key"),
+        ("openai/gpt-6.1-mini", "fallback-openai-key", "authorization"),
+    ],
+    ids=["another_provider", "same_provider"],
+)
+async def test_fallback_of_a_prompt_prefixed_model_sends_its_own_key_over_the_one_its_template_sets(
+    asynchronous: bool,
+    fallback_model: str,
+    fallback_key: str,
+    credential_header: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    _ = (tmp_path / "keyed.prompt").write_text(
+        f"---\napi_key: template-openai-key\nmax_tokens: {BRIEF_SETTINGS['max_tokens']}\n---\nSystem: {BRIEF_SYSTEM}\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+
+    def openai_answer(request: httpx.Request) -> httpx.Response:
+        return (
+            _invalid_key()
+            if json.loads(request.content)["model"] == "gpt-6.1-sol"
+            else httpx.Response(200, json=OPENAI_ANSWER)
+        )
+
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=openai_answer)
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "keyed",
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        "api_key": "caller-openai-key",
+        "fallbacks": [{"model": fallback_model, "api_key": fallback_key}],
+    }
+
+    if asynchronous:
+        _ = await python_acompletion(**request)
+    else:
+        _ = python_completion(**request)
+
+    calls: Final = (*openai_route.calls, *anthropic_route.calls)
+    (fallback,) = tuple(call.request for call in calls if json.loads(call.request.content)["model"] != "gpt-6.1-sol")
+    assert fallback.headers[credential_header].removeprefix("Bearer ") == fallback_key
 
 
 def _model_unavailable() -> httpx.Response:
