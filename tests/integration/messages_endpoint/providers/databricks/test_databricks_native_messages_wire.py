@@ -24,6 +24,7 @@ from integration._support.safeguards_rig import (
     Rig,
     auto_mode_body,
     chat_backend,
+    classifier_flagging_everything,
     deployment,
     flagged,
     json_body,
@@ -564,20 +565,37 @@ def workspace_rejecting_safeguards(message: Mapping[str, JsonValue]) -> Callable
     return respond
 
 
+def workspace_rejecting_safeguards_and_reviewing_tool_calls(
+    message: Mapping[str, JsonValue],
+) -> Callable[[Request], Reply]:
+    serve: Final = workspace_rejecting_safeguards(message)
+
+    def respond(request: Request) -> Reply:
+        return classifier_flagging_everything(request) if b"Tool calls to classify:" in request.body else serve(request)
+
+    return respond
+
+
 @pytest.mark.parametrize("beta", (DANGEROUS_TOOL_USE_BETA, None), ids=("client_beta", "no_client_beta"))
 def test_a_loaded_beta_map_without_the_databricks_safeguards_beta_drops_safeguards_and_the_beta(
     remote_beta_map_rig: tuple[Rig, Wire], beta: str | None
 ) -> None:
+    """With no classifier setting, the Databricks deployment the request was routed to reviews its own tool call in
+    the workspace's place."""
     rig, beta_map = remote_beta_map_rig
     request_nonce: Final = nonce()
-    message: Final = scripted_message(tool_id(request_nonce))
-    rig.register(request_nonce, workspace_rejecting_safeguards(message))
+    identity: Final = tool_id(request_nonce)
+    message: Final = scripted_message(identity)
+    rig.register(request_nonce, workspace_rejecting_safeguards_and_reviewing_tool_calls(message))
     body: Final = json_body(rig.post(auto_mode_body(DATABRICKS_MODEL, request_nonce), beta=beta))
-    assert body == {**message, "model": DATABRICKS_MODEL}, body
-    sent: Final = only_backend_call(rig, request_nonce)
-    assert sent.target == SERVING_TARGET, sent.target
-    assert "safeguards" not in request_json(sent), sent.body
-    assert DANGEROUS_TOOL_USE_BETA not in beta_values(sent), sent.headers
+    assert body == {**message, "model": DATABRICKS_MODEL, "safeguard_results": list(flagged((identity,)))}, body
+    received: Final = rig.received(request_nonce)
+    assert rig.classifier_calls(received) == (), [request.target for request in received]
+    agent_turns: Final = tuple(request for request in received if request.target == SERVING_TARGET)
+    reviews: Final = tuple(request for request in received if b"Tool calls to classify:" in request.body)
+    assert len(agent_turns) == 1 and len(reviews) == 1 and len(received) == 2, [request.target for request in received]
+    assert "safeguards" not in request_json(agent_turns[0]), agent_turns[0].body
+    assert DANGEROUS_TOOL_USE_BETA not in beta_values(agent_turns[0]), agent_turns[0].headers
     assert beta_map.received.qsize() >= 1, "the proxy never fetched the served beta map"
 
 
