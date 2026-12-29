@@ -99,12 +99,27 @@ interface PoliciesPanelProps {
   userRole?: string;
 }
 
+function resolveInitialPoliciesTab(tabParam: string | null | undefined, canViewAgentPolicies: boolean): string {
+  return tabParam === "coding-agents" && canViewAgentPolicies ? "coding-agents" : "templates";
+}
+
+function CodingAgentsTabTrigger({ enabled, label }: { enabled: boolean; label: string }) {
+  return enabled ? <PageTabsTrigger value="coding-agents">{label}</PageTabsTrigger> : null;
+}
+
+function CodingAgentsTabContent({ enabled }: { enabled: boolean }) {
+  return enabled ? (
+    <TabsContent value="coding-agents">
+      <AgentPoliciesView embedded />
+    </TabsContent>
+  ) : null;
+}
+
 const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) => {
   const { t } = useTranslation();
   const searchParams = useSearchParams();
   const canViewAgentPolicies = useCan("viewAgentPolicies");
-  const initialTab =
-    searchParams?.get("tab") === "coding-agents" && canViewAgentPolicies ? "coding-agents" : "templates";
+  const initialTab = resolveInitialPoliciesTab(searchParams?.get("tab"), canViewAgentPolicies);
   const [policiesList, setPoliciesList] = useState<Policy[]>([]);
   const [attachmentsList, setAttachmentsList] = useState<PolicyAttachment[]>([]);
   const [guardrailsList, setGuardrailsList] = useState<Guardrail[]>([]);
@@ -480,9 +495,7 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
                 <PageTabsTrigger value="policies">{t("policies.panel.tabs.policies")}</PageTabsTrigger>
                 <PageTabsTrigger value="attachments">{t("policies.panel.tabs.attachments")}</PageTabsTrigger>
                 <PageTabsTrigger value="simulator">{t("policies.panel.tabs.simulator")}</PageTabsTrigger>
-                {canViewAgentPolicies && (
-                  <PageTabsTrigger value="coding-agents">{t("policies.panel.tabs.codingAgents")}</PageTabsTrigger>
-                )}
+                <CodingAgentsTabTrigger enabled={canViewAgentPolicies} label={t("policies.panel.tabs.codingAgents")} />
               </PageTabsBar>
             </PageHeaderControls>
           </PageHeader>
@@ -629,11 +642,7 @@ const PoliciesPanel: React.FC<PoliciesPanelProps> = ({ accessToken, userRole }) 
             <PolicyTestPanel accessToken={accessToken} />
           </TabsContent>
 
-          {canViewAgentPolicies && (
-            <TabsContent value="coding-agents">
-              <AgentPoliciesView embedded />
-            </TabsContent>
-          )}
+          <CodingAgentsTabContent enabled={canViewAgentPolicies} />
         </PageTabs>
       </PageContent>
 
