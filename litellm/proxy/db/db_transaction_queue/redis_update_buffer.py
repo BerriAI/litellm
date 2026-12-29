@@ -197,7 +197,7 @@ def _buffered_key(entity: Literal["tag", "team"], key: str, transaction: SpendRo
 
 def _keyed_by_user(
     entity: Literal["tag", "team"], transactions: Mapping[str, BaseDailySpendTransaction]
-) -> dict[str, BaseDailySpendTransaction]:
+) -> dict[str, BaseDailySpendTransaction]:  # mutable-ok: add_update requires dict
     return DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
         [{_buffered_key(entity, key, transaction): transaction} for key, transaction in transactions.items()]
     )
