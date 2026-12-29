@@ -518,7 +518,7 @@ class ProxyInitializationHelpers:
             import yaml
 
             logging.config.dictConfig(
-                dict(_LOG_CONFIG_FILE.validate_python(yaml.safe_load(Path(log_config).read_text())))
+                dict(_LOG_CONFIG_FILE.validate_python(yaml.safe_load(Path(log_config).read_text(encoding="utf-8"))))
             )
         else:
             logging.config.fileConfig(log_config, disable_existing_loggers=False)
