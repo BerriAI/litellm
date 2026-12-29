@@ -21,12 +21,13 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
-    DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
-    Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
-    SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
-    build::BuiltDeployment, call::Pending, fallback::FallbackTarget, health::CooldownValue,
-    host::ModelInfoLookup, model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
+    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Cooled,
+    Deployment, DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute,
+    PreRouted, Provided, Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost,
+    RouterResponse, RoutingContext, SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts,
+    UsageWindow, build::BuiltDeployment, call::Pending, fallback::FallbackTarget,
+    health::CooldownValue, host::ModelInfoLookup, model_info::MergedModelInfo,
+    precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
@@ -494,7 +495,7 @@ pub(crate) enum Finish {
         deployments: Vec<Value>,
     },
     /// `report_failure`: the cooldown applied, if the deployment was cooled down.
-    Reported { cooldown: Option<Duration> },
+    Reported { cooled: Option<Cooled> },
     /// `report_success`: the tokens counter's key, if usage was added.
     Counted { key: Option<String> },
     /// `count_success`: whether a success was counted.
@@ -1141,6 +1142,7 @@ impl RouterHost for PythonRouterHost {
                 | RouterEvent::FallbackDone { .. }
                 | RouterEvent::Blocked { .. }
                 | RouterEvent::CooldownSet { .. }
+                | RouterEvent::PodCooldownSet { .. }
                 | RouterEvent::Selected { .. }
                 | RouterEvent::PickStarted { .. }
         ) {

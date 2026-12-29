@@ -19,6 +19,7 @@ from openai import AsyncOpenAI, OpenAI
 import litellm
 from litellm import completion
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.exception_mapping_utils import (
     ExceptionCheckers,
@@ -30,6 +31,7 @@ from litellm.litellm_core_utils.exception_mapping_utils import (
     provider_origin_status,
 )
 from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.anthropic.messages.native import handler as python_anthropic_messages
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -4964,3 +4966,92 @@ def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
 
     assert excinfo.value.status_code == 401
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
+
+
+_ANTHROPIC_429_BODY: Final = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+_ANTHROPIC_429_HEADERS: Final = {"retry-after": "20", "anthropic-ratelimit-unified-reset": "1900000000"}
+_ANTHROPIC_CALLER_KEY: Final = "caller-" + "credential"
+
+
+async def _call_anthropic(entry_point: str) -> None:
+    model: Final = "anthropic/claude-sonnet-4-5"
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    if entry_point == "completion":
+        litellm.completion(model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0)
+    elif entry_point == "completion_stream":
+        litellm.completion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0, stream=True
+        )
+    elif entry_point == "acompletion":
+        await litellm.acompletion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0
+        )
+    elif entry_point == "acompletion_stream":
+        await litellm.acompletion(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0, stream=True
+        )
+    else:
+        await python_anthropic_messages.anthropic_messages(
+            model=model, messages=messages, api_key=_ANTHROPIC_CALLER_KEY, max_tokens=16, num_retries=0
+        )
+
+
+@pytest.mark.parametrize(
+    "entry_point", ["completion", "completion_stream", "acompletion", "acompletion_stream", "anthropic_messages"]
+)
+@pytest.mark.parametrize("reply_body", [json.dumps(_ANTHROPIC_429_BODY).encode(), b""])
+@pytest.mark.asyncio
+async def test_anthropic_429_keeps_retry_and_reset_headers_without_the_caller_credential(
+    entry_point: str, reply_body: bytes, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler())
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = respx_mock.post(url__startswith="https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(429, content=reply_body, headers=_ANTHROPIC_429_HEADERS)
+    )
+
+    with pytest.raises(litellm.RateLimitError) as caught:
+        await _call_anthropic(entry_point)
+
+    limited: Final = caught.value
+
+    assert _ANTHROPIC_CALLER_KEY in str(route.calls.last.request.headers.raw)
+    assert limited.response.status_code == 429
+    assert limited.response.content == reply_body
+    assert {name: limited.response.headers.get(name) for name in _ANTHROPIC_429_HEADERS} == _ANTHROPIC_429_HEADERS
+    assert litellm.utils._get_retry_after_from_exception_header(limited.response.headers) == 20
+    exposed: Final = (
+        str(limited.response.request.url),
+        str(limited.response.request.headers.raw),
+        str(limited.response.headers.raw),
+        limited.response.text,
+        str(limited),
+    )
+    assert not [text for text in exposed if _ANTHROPIC_CALLER_KEY in text]
+
+
+def test_anthropic_429_with_the_provider_response_attached_drops_the_request_credential() -> None:
+    upstream_request: Final = httpx.Request(
+        "POST",
+        f"https://api.anthropic.com/v1/messages?key={_ANTHROPIC_CALLER_KEY}",
+        headers={"x-api-key": _ANTHROPIC_CALLER_KEY},
+    )
+    original: Final = AnthropicError(status_code=429, message=json.dumps(_ANTHROPIC_429_BODY))
+    original.response = httpx.Response(
+        429, json=_ANTHROPIC_429_BODY, headers=_ANTHROPIC_429_HEADERS, request=upstream_request
+    )
+
+    with pytest.raises(litellm.RateLimitError) as caught:
+        exception_type(
+            model="claude-sonnet-4-5",
+            original_exception=original,
+            custom_llm_provider="anthropic",
+            completion_kwargs={},
+            extra_kwargs={},
+        )
+
+    reply: Final = caught.value.response
+    assert {name: reply.headers.get(name) for name in _ANTHROPIC_429_HEADERS} == _ANTHROPIC_429_HEADERS
+    assert reply.json() == _ANTHROPIC_429_BODY
+    assert _ANTHROPIC_CALLER_KEY not in str(reply.request.url) + str(reply.request.headers.raw)
