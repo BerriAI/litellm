@@ -32,17 +32,27 @@ impl Document {
     /// The typed config, with every `os.environ/` reference read through `secrets` and the
     /// config's `environment_variables` in front of the environment `secrets` reads. That same
     /// environment is put under the config, so a key the config leaves unset is read from its
-    /// variable.
+    /// variable. Each model's named credential is filled in from the file's `credential_list`.
     pub async fn resolve(self, secrets: SecretResolver) -> Result<Config, Error> {
-        let process = secrets.environment();
-        let (document, _) = environ::resolve(self.0, secrets).await?;
-        into_config(document, process)
+        let (config, missing) = self.resolve_with_stored(secrets, [], []).await?;
+        for MissingCredential {
+            model_name,
+            credential_name,
+        } in missing
+        {
+            tracing::warn!(
+                model_name,
+                credential_name,
+                "a model names a credential the config does not hold, so python answers the model"
+            );
+        }
+        Ok(config)
     }
 
     /// [`Self::resolve`] with `models` added to the model list and every model's named credential
     /// filled in, and the credential names neither source holds. A stored model reads only its
-    /// top-level `litellm_params` references, through the same layered environment as the file,
-    /// and stored credential values stay as stored, as in Python.
+    /// top-level `litellm_params` references, and a stored credential the top-level references in
+    /// its values, through the same layered environment as the file.
     pub async fn resolve_with_stored(
         self,
         secrets: SecretResolver,
@@ -60,7 +70,19 @@ impl Document {
                     .await?,
             );
         }
-        let merged = models::merge(document, resolved, credentials)?;
+        let mut resolved_credentials = Vec::new();
+        for credential in credentials {
+            let name = credential.credential_name.clone();
+            let name = name.as_str();
+            resolved_credentials.push(
+                credential
+                    .resolve(|reference| async move {
+                        read_credential_reference(name, &reference, layered).await
+                    })
+                    .await,
+            );
+        }
+        let merged = models::merge(document, resolved, resolved_credentials)?;
         for withheld in &merged.withheld_secrets {
             tracing::warn!(
                 model_name = withheld.model_name,
@@ -68,10 +90,8 @@ impl Document {
                 "a model calls a host its credential's oidc/ api_key is not bound to, so the key is left out and python answers the model"
             );
         }
-        Ok((
-            into_config(merged.document, process)?,
-            merged.missing_credentials,
-        ))
+        let missing = merged.missing_credentials.clone();
+        Ok((with_environments(merged.into_config()?, process)?, missing))
     }
 
     /// The document with the stored settings rows under it, and the stored keys the file
@@ -103,11 +123,34 @@ impl Document {
     }
 }
 
-/// The resolved `document` as the typed config, with its `environment_variables` in front of
-/// `process` under it, so a key the config leaves unset is read from its variable, and `process`
-/// alone under the keys the proxy reads before it exports `environment_variables`.
-fn into_config(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
-    let config = Config::from_value(document)?;
+/// The text a stored credential's `reference` stands for. One unreadable reference must not stop
+/// the config from loading, so it is `None`, with a warning.
+async fn read_credential_reference(
+    credential_name: &str,
+    reference: &str,
+    secrets: &SecretResolver,
+) -> Option<String> {
+    let text = match environ::read(reference, secrets).await {
+        Ok(Value::String(text)) if !text.is_empty() => Some(text),
+        Ok(_) | Err(_) => None,
+    };
+    if text.is_none() {
+        tracing::warn!(
+            credential_name,
+            reference,
+            "a stored credential's reference has no value, so it stays as written"
+        );
+    }
+    text
+}
+
+/// `config` with its `environment_variables` in front of `process` under it, so a key the config
+/// leaves unset is read from its variable, and `process` alone under the keys the proxy reads
+/// before it exports `environment_variables`.
+fn with_environments(
+    config: Config,
+    process: Arc<dyn Lookup + Send + Sync>,
+) -> Result<Config, Error> {
     let environment = ConfigEnvironment::new(
         environment_values(&config.environment_variables)?,
         Arc::clone(&process),
@@ -194,6 +237,83 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(key.expose(), api_key);
+    }
+
+    #[rstest]
+    #[case::from_the_process("os.environ/PROCESS_KEY", "from-process")]
+    #[case::from_the_stored_variables("os.environ/STORED_KEY", "from-row")]
+    #[case::unset("os.environ/LOST_KEY", "os.environ/LOST_KEY")]
+    #[case::empty("os.environ/EMPTY_KEY", "os.environ/EMPTY_KEY")]
+    #[tokio::test]
+    async fn a_stored_credential_reads_its_references(
+        secrets: SecretResolver,
+        #[case] written: &str,
+        #[case] api_key: &str,
+    ) {
+        let variable =
+            |name: &str, value: &str| (name.to_owned(), SecretValue::new(value.to_owned()));
+        let rows = SettingsRows {
+            environment_variables: BTreeMap::from([
+                variable("STORED_KEY", "from-row"),
+                variable("EMPTY_KEY", ""),
+            ]),
+            ..SettingsRows::default()
+        };
+        let credential = DbCredential {
+            credential_name: "shared".into(),
+            credential_values: object(&format!(
+                "{{api_key: {written}, nested: {{key: os.environ/PROCESS_KEY}}}}"
+            )),
+        };
+        let (overlaid, _) = document("model_list: []\n").overlay(&rows);
+
+        let (config, _) = overlaid
+            .resolve_with_stored(
+                secrets,
+                [stored_model(
+                    "{model: anthropic/claude, litellm_credential_name: shared}",
+                )],
+                [credential],
+            )
+            .await
+            .unwrap();
+
+        let params = &config.model_list[0].litellm_params;
+        assert_eq!(params.api_key.as_ref().unwrap().expose(), api_key);
+        assert_eq!(
+            params.extra["nested"].to_string(),
+            r#"{"key":"os.environ/PROCESS_KEY"}"#
+        );
+    }
+
+    #[rstest]
+    #[case::filled("shared", Some("from-process"), &[])]
+    #[case::named_by_nobody("lost", None, &[("claude", "lost")])]
+    #[tokio::test]
+    async fn the_files_own_credential_list_fills_in_a_model_or_names_it(
+        secrets: SecretResolver,
+        #[case] credential_name: &str,
+        #[case] api_key: Option<&str>,
+        #[case] unfilled: &[(&str, &str)],
+    ) {
+        let config = document(&format!(
+            "credential_list:\n  - credential_name: shared\n    credential_values: {{api_key: os.environ/PROCESS_KEY}}\n\
+             model_list:\n  - model_name: claude\n    litellm_params: {{model: anthropic/claude, litellm_credential_name: {credential_name}}}\n"
+        ))
+        .resolve(secrets)
+        .await
+        .unwrap();
+
+        let key = config.model_list[0].litellm_params.api_key.as_ref();
+        assert_eq!(key.map(SecretValue::expose), api_key);
+        assert_eq!(
+            config
+                .unfilled_credentials
+                .iter()
+                .map(|unfilled| (&*unfilled.model_name, &*unfilled.credential_name))
+                .collect::<Vec<_>>(),
+            unfilled
+        );
     }
 
     #[rstest]

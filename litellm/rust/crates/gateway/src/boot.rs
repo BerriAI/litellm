@@ -4,10 +4,12 @@
 use std::time::Duration;
 
 use crate::host::RustBootHost;
-use litellm_config::{Config, Environment, LiteLlmSettings, Spelled};
+use litellm_config::{Config, Environment, LiteLlmSettings, Model, Spelled};
 use litellm_inference_messages::MessagesSettings;
 use litellm_python_compat::number::float;
-use litellm_router_core::{BuildPath, Router, RouterConfig, build::Install};
+use litellm_router_core::{
+    BuildPath, Router, RouterConfig, build::Install, registry::deployment_id,
+};
 use serde_json::{Map, Value};
 
 use crate::Error;
@@ -17,6 +19,18 @@ fn to_json_object(value: &impl serde::Serialize) -> Map<String, Value> {
         Ok(Value::Object(fields)) => fields,
         _ => Map::new(),
     }
+}
+
+/// The model's `model_info`. One that declares no id and names a credential is given the id Python
+/// hashes from the params as written, since the router would hash the credential's values too, and
+/// the two name the deployment in the same logs, cooldowns and limits.
+fn model_info(model: &Model) -> Map<String, Value> {
+    let mut info = to_json_object(&*model.model_info);
+    if let (None, Some(params)) = (info.get("id"), &model.params_before_credential) {
+        let id = deployment_id(&model.model_name, &to_json_object(params));
+        info.insert("id".to_owned(), Value::String(id));
+    }
+    info
 }
 
 fn entries(config: &Config) -> Vec<Map<String, Value>> {
@@ -33,10 +47,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
                         Value::from(model.model_name.as_str()),
                     ),
                     ("litellm_params".to_owned(), Value::Object(params)),
-                    (
-                        "model_info".to_owned(),
-                        Value::Object(to_json_object(&*model.model_info)),
-                    ),
+                    ("model_info".to_owned(), Value::Object(model_info(model))),
                 ])
                 .collect()
         })
@@ -126,8 +137,35 @@ pub(crate) fn router_without_host(config: &Config) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use litellm_config::{Config, Environment};
+    use litellm_config::{Config, Environment, db::models};
     use rstest::rstest;
+
+    /// The unnamed ids are `litellm.router_api.deployment_id` of the params as written.
+    #[rstest]
+    #[case::hashed_as_written(
+        "{}",
+        "fdc7a82acf500bbdbddd9932e147ea4b65c782de0d30d31fb9dab244cbb0fd7a"
+    )]
+    #[case::declared("{id: own}", "own")]
+    fn a_model_that_names_a_credential_has_the_id_python_gives_it(
+        #[case] model_info: &str,
+        #[case] id: &str,
+    ) {
+        let document = serde_yaml_ng::from_str(&format!(
+            "credential_list:\n  - credential_name: shared\n    credential_values: {{api_key: dummy, api_base: 'http://127.0.0.1:9911'}}\n\
+             model_list:\n  - model_name: credentialed\n    litellm_params: {{model: anthropic/claude-haiku-5-5, litellm_credential_name: shared}}\n    model_info: {model_info}\n"
+        ))
+        .unwrap();
+        let config = models::merge(document, [], [])
+            .unwrap()
+            .into_config()
+            .unwrap();
+        let router = super::router_without_host(&config);
+        let deployments = router.registry().deployments(&Default::default());
+
+        assert_eq!(deployments[0].id, id);
+        assert!(deployments[0].params.api_key.is_some());
+    }
 
     #[rstest]
     #[case::unset("model_list: []\n", None)]
