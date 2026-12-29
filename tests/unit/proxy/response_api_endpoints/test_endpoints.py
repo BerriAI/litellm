@@ -3979,14 +3979,17 @@ class TestResponsesWSFirstFrameModelAuth:
         ("socket_end_user", "frame_user", "billed_as"),
         [(None, "eu-frame", "eu-frame"), ("eu-query", "eu-frame", "eu-query"), ("eu-query", "eu-query", "eu-query")],
     )
-    @pytest.mark.parametrize(("frame_model", "checked_model"), [(None, "alias-native"), ("free-model", "alias-native")])
+    @pytest.mark.parametrize(
+        ("frame_model", "checked_models"),
+        [(None, ("alias-native",)), ("alias-native", ("alias-native",)), ("free-model", ("alias-native", "free-model"))],
+    )
     async def test_endpoint_lets_frames_name_their_end_user_only_on_a_socket_opened_without_one(
         self,
         socket_end_user: str | None,
         frame_user: str,
         billed_as: str | None,
         frame_model: str | None,
-        checked_model: str,
+        checked_models: tuple[str, ...],
     ) -> None:
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -4046,7 +4049,7 @@ class TestResponsesWSFirstFrameModelAuth:
                 )
             )
 
-        assert admitted_as == ([(billed_as, checked_model)] if billed_as else [])
+        assert admitted_as == ([(billed_as, checked_models)] if billed_as else [])
         assert guarded.turn_metadata.get("user_api_key_end_user_id") == billed_as
 
     @pytest.mark.asyncio
@@ -4264,7 +4267,7 @@ class TestResponsesWSFirstFrameModelAuth:
         async def turn_end_user_auth(
             socket_auth: UserAPIKeyAuth,
             end_user_id: str,
-            model: object,
+            model: tuple[str, ...],
             socket_reservation: Mapping[str, object] | None,
         ) -> UserAPIKeyAuth:
             admissions.append((socket_auth.token, socket_auth.budget_reservation, end_user_id, model, socket_reservation))
@@ -4306,7 +4309,7 @@ class TestResponsesWSFirstFrameModelAuth:
             await drain_logging_tasks(timeout=1)
 
         assert admissions == [
-            ("socket-key-hash", None, "eu-frame", "gpt-4o-mini", {"reserved_cost": 0.5, "entries": []})
+            ("socket-key-hash", None, "eu-frame", ("gpt-4o-mini",), {"reserved_cost": 0.5, "entries": []})
         ]
         if outcome == "answered":
             spend_writer.update_database.assert_not_awaited()
@@ -4385,19 +4388,27 @@ class TestResponsesWSFirstFrameModelAuth:
                 {"custom_auth_run_common_checks": "true" if auth_mode == "custom auth with common checks" else False},
             ),
         ):
-            admitted = await _turn_auth_for_end_user(request, over_budget_key, "eu-within", "gpt-4o-mini", None)
-            unknown = await _turn_auth_for_end_user(request, over_budget_key, "eu-unknown", "gpt-4o-mini", None)
+            admitted = await _turn_auth_for_end_user(request, over_budget_key, "eu-within", ("gpt-4o-mini",), None)
+            unknown = await _turn_auth_for_end_user(request, over_budget_key, "eu-unknown", ("gpt-4o-mini",), None)
             if end_user_checks_run:
                 with pytest.raises(litellm.BudgetExceededError, match="End User=eu-over over budget"):
-                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", "gpt-4o-mini", None)
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", ("gpt-4o-mini",), None)
             else:
                 assert (
-                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", "gpt-4o-mini", None)
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", ("gpt-4o-mini",), None)
                 ).end_user_id == "eu-over"
             if auth_mode in ("virtual key", "custom auth with common checks"):
                 with pytest.raises(Exception, match="not in the allowed models"):
-                    await _turn_auth_for_end_user(request, over_budget_key, "eu-other-models", "gpt-4o-mini", None)
-            kept_caps = await _turn_auth_for_end_user(request, bound_with_auth_caps, "eu-auth-capped", "gpt-4o-mini", None)
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-other-models", ("gpt-4o-mini",), None)
+                with pytest.raises(Exception, match="not in the allowed models"):
+                    await _turn_auth_for_end_user(
+                        request, over_budget_key, "eu-other-models", ("claude-only", "gpt-4o-mini"), None
+                    )
+                allowed_model = await _turn_auth_for_end_user(
+                    request, over_budget_key, "eu-other-models", ("claude-only",), None
+                )
+                assert allowed_model.end_user_id == "eu-other-models"
+            kept_caps = await _turn_auth_for_end_user(request, bound_with_auth_caps, "eu-auth-capped", ("gpt-4o-mini",), None)
             if auth_mode == "custom auth":
                 unchecked_bound = await _turn_auth_for_end_user(
                     request, bound_to_over_budget, "eu-over", "gpt-4o-mini", None
@@ -4406,11 +4417,12 @@ class TestResponsesWSFirstFrameModelAuth:
                 assert unchecked_bound.end_user_model_max_budget is None
             else:
                 with pytest.raises(litellm.BudgetExceededError, match="End User=eu-over over budget"):
-                    await _turn_auth_for_end_user(request, bound_to_over_budget, "eu-over", "gpt-4o-mini", None)
+                    await _turn_auth_for_end_user(request, bound_to_over_budget, "eu-over", ("gpt-4o-mini",), None)
 
-        assert (admitted.end_user_id, admitted.end_user_model_max_budget, admitted.end_user_max_budget) == (
-            ("eu-within", caps, 1.0) if end_user_checks_run else ("eu-within", None, None)
-        )
+        assert (admitted.end_user_id, admitted.end_user_model_max_budget, admitted.end_user_max_budget) == {
+            "virtual key": ("eu-within", caps, 1.0),
+            "custom auth with common checks": ("eu-within", caps, None),
+        }.get(auth_mode, ("eu-within", None, None))
         assert kept_caps.end_user_model_max_budget == auth_set_caps
         assert (admitted.token, admitted.spend, admitted.max_budget) == ("socket-key-hash", 10.0, 1.0)
         assert over_budget_key.end_user_id is None
@@ -4477,12 +4489,115 @@ class TestResponsesWSFirstFrameModelAuth:
         ):
             if admitted:
                 turn_auth = await _turn_auth_for_end_user(
-                    request, socket_auth, "eu-held", "gpt-4o-mini", socket_reservation
+                    request, socket_auth, "eu-held", ("gpt-4o-mini",), socket_reservation
                 )
                 assert turn_auth.end_user_id == "eu-held"
             else:
                 with pytest.raises(litellm.BudgetExceededError, match="End User=eu-held over budget"):
-                    await _turn_auth_for_end_user(request, socket_auth, "eu-held", "gpt-4o-mini", socket_reservation)
+                    await _turn_auth_for_end_user(request, socket_auth, "eu-held", ("gpt-4o-mini",), socket_reservation)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("models", "admitted"), [(("free",), True), (("free", "priced"), False)])
+    async def test_turn_auth_skips_the_end_user_budget_only_when_every_model_the_turn_may_run_is_free(
+        self, rust_auth_stores, models: tuple[str, ...], admitted: bool
+    ) -> None:
+        from starlette.requests import Request
+
+        import litellm
+        from litellm import Router
+        from litellm.proxy._types import LiteLLM_BudgetTable, UserAPIKeyAuth
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+        from litellm.proxy.response_api_endpoints.endpoints import _turn_auth_for_end_user
+
+        rust_auth_stores.end_user.rows["eu-spent"] = {
+            "user_id": "eu-spent",
+            "spend": 2.0,
+            "blocked": False,
+            "models": [],
+            "budget_id": "eu-budget",
+            "litellm_budget_table": LiteLLM_BudgetTable(budget_id="eu-budget", max_budget=1.0).model_dump(),
+        }
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "free",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                },
+                {"model_name": "priced", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            ]
+        )
+        request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+        socket_auth = UserAPIKeyAuth(token="socket-key-hash")
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+        ):
+            if admitted:
+                turn_auth = await _turn_auth_for_end_user(request, socket_auth, "eu-spent", models, None)
+                assert turn_auth.end_user_id == "eu-spent"
+            else:
+                with pytest.raises(litellm.BudgetExceededError, match="End User=eu-spent over budget"):
+                    await _turn_auth_for_end_user(request, socket_auth, "eu-spent", models, None)
+
+    @pytest.mark.asyncio
+    async def test_turn_auth_checks_the_end_user_s_per_model_cap_on_every_model_the_turn_may_run(
+        self, rust_auth_stores
+    ) -> None:
+        from starlette.requests import Request
+
+        import litellm
+        from litellm.proxy._types import LiteLLM_BudgetTable, UserAPIKeyAuth
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+        from litellm.proxy.response_api_endpoints.endpoints import _turn_auth_for_end_user
+
+        caps = {"frame-model": {"budget_limit": 1.0, "time_period": "1d"}}
+        rust_auth_stores.end_user.rows["eu-capped"] = {
+            "user_id": "eu-capped",
+            "spend": 0.0,
+            "blocked": False,
+            "models": [],
+            "budget_id": "eu-budget",
+            "litellm_budget_table": LiteLLM_BudgetTable(
+                budget_id="eu-budget", max_budget=100.0, model_max_budget=caps
+            ).model_dump(),
+        }
+
+        async def within_model_budget(end_user_id, end_user_model_max_budget, model, team_id=None):
+            if model in end_user_model_max_budget:
+                raise litellm.BudgetExceededError(
+                    current_cost=2.0, max_budget=1.0, message=f"End User={end_user_id} over its {model} cap"
+                )
+            return True
+
+        limiter = MagicMock(is_end_user_within_model_budget=AsyncMock(side_effect=within_model_budget))
+        request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch(  # test-quality-ok: per-model spend lives in Redis windows, and which models get checked is under test
+                "litellm.proxy.proxy_server.model_max_budget_limiter", limiter
+            ),
+        ):
+            socket_only = await _turn_auth_for_end_user(
+                request, UserAPIKeyAuth(token="socket-key-hash"), "eu-capped", ("socket-model",), None
+            )
+            with pytest.raises(litellm.BudgetExceededError, match="over its frame-model cap"):
+                await _turn_auth_for_end_user(
+                    request, UserAPIKeyAuth(token="socket-key-hash"), "eu-capped", ("socket-model", "frame-model"), None
+                )
+
+        assert socket_only.end_user_id == "eu-capped"
 
     @pytest.mark.asyncio
     async def test_turn_auth_holds_a_new_end_user_to_the_key_s_default_end_user_budget(self, rust_auth_stores) -> None:
@@ -4510,9 +4625,9 @@ class TestResponsesWSFirstFrameModelAuth:
                 AsyncMock(side_effect=lambda counter_key, **kwargs: spend_by_counter[counter_key.rsplit(":", 1)[-1]]),
             ),
         ):
-            within = await _turn_auth_for_end_user(request, socket_auth, "within", "gpt-4o-mini", None)
+            within = await _turn_auth_for_end_user(request, socket_auth, "within", ("gpt-4o-mini",), None)
             with pytest.raises(litellm.BudgetExceededError, match="End User=over over budget"):
-                await _turn_auth_for_end_user(request, socket_auth, "over", "gpt-4o-mini", None)
+                await _turn_auth_for_end_user(request, socket_auth, "over", ("gpt-4o-mini",), None)
 
         assert (within.end_user_id, within.end_user_max_budget) == ("within", 0.001)
 
@@ -4545,7 +4660,7 @@ class TestResponsesWSFirstFrameModelAuth:
         async def turn_end_user_auth(
             socket_auth: UserAPIKeyAuth,
             end_user_id: str,
-            model: object,
+            model: tuple[str, ...],
             socket_reservation: Mapping[str, object] | None,
         ) -> UserAPIKeyAuth:
             admitted_as.append(end_user_id)

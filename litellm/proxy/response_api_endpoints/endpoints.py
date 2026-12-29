@@ -2562,7 +2562,7 @@ async def _managed_file_ids_the_key_may_read(
 
 
 _TurnEndUserAuth: TypeAlias = Callable[
-    [UserAPIKeyAuth, str, object, Mapping[str, object] | None], Awaitable[UserAPIKeyAuth]
+    [UserAPIKeyAuth, str, tuple[str, ...], Mapping[str, object] | None], Awaitable[UserAPIKeyAuth]
 ]
 _NO_TURN_END_USER: Final[Mapping[str, object]] = MappingProxyType({})
 
@@ -2668,13 +2668,19 @@ def _responses_ws_frame_guard(
 
         frame_end_user: Final = _frame_end_user_id(selection_sources) if frames_name_end_user else None
         turn_end_user: Final = frame_end_user or user_api_key_dict.end_user_id
-        requested_model: Final = opened_model or model
+        checked_models: Final = tuple(
+            dict.fromkeys(
+                name
+                for name in (opened_model or model, *map(_frame_model_name, reversed(selection_sources)))
+                if isinstance(name, str)
+            )
+        )
         try:
             turn_auth: Final = (
                 rejected_frame_auth
                 if turn_end_user_auth is None or turn_end_user is None
                 else await turn_end_user_auth(
-                    rejected_frame_auth, turn_end_user, requested_model, user_api_key_dict.budget_reservation
+                    rejected_frame_auth, turn_end_user, checked_models, user_api_key_dict.budget_reservation
                 )
             )
         except Exception as e:
@@ -2751,6 +2757,11 @@ def _frame_end_user_id(sources: tuple[Mapping[str, object], ...]) -> str | None:
     )
 
 
+def _frame_model_name(source: Mapping[str, object]) -> str | None:
+    name: Final = source.get("model")
+    return name if isinstance(name, str) and name != "" else None
+
+
 class _HeldCounter(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -2811,14 +2822,15 @@ async def _turn_auth_for_end_user(
     request: Request,
     user_api_key_dict: UserAPIKeyAuth,
     raw_end_user_id: str,
-    model: object,
+    models: tuple[str, ...],
     socket_reservation: Mapping[str, object] | None,
 ) -> UserAPIKeyAuth:
     """Admits a turn as HTTP ``/v1/responses`` admits a request's end user. An id ``validate_end_user_id_in_db``
     drops keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked
     wherever HTTP checks them: custom auth checks a body's end user only with ``custom_auth_run_common_checks``, and the
     end user its own auth bound also with ``enable_post_custom_auth_checks``. Only those, since the socket was admitted
-    for the key once"""
+    for the key once. ``models`` holds the socket's model and any the frame names, since a native socket runs the
+    turn on its own model and a managed one on the frame's, so the end user must be allowed both"""
     from litellm.proxy.auth.user_api_key_auth import (
         is_no_auth_dev_mode,
         lookup_end_user_and_apply_budget,
@@ -2868,16 +2880,15 @@ async def _turn_auth_for_end_user(
     own_budget: Final = end_user_object.litellm_budget_table if end_user_object is not None else None
     turn_auth: Final = (
         looked_up
-        if looked_up.end_user_max_budget is not None or own_budget is None
+        if looked_up.end_user_max_budget is not None or own_budget is None or user_custom_auth is not None
         else looked_up.model_copy(update={"end_user_max_budget": own_budget.max_budget})
     )
-    if not isinstance(model, str):
-        return turn_auth
     if runs_common_checks and end_user_object is not None and end_user_object.models:
-        can_customer_access_model(
-            model=model, end_user_object=end_user_object, llm_router=llm_router, valid_token=turn_auth
-        )
-    if is_model_cost_zero(model=model, llm_router=llm_router):
+        for model in models:
+            can_customer_access_model(
+                model=model, end_user_object=end_user_object, llm_router=llm_router, valid_token=turn_auth
+            )
+    if is_model_cost_zero(model=models, llm_router=llm_router):
         return turn_auth
     budget: Final = min(
         (
@@ -2896,9 +2907,10 @@ async def _turn_auth_for_end_user(
         )
     model_caps: Final = turn_auth.end_user_model_max_budget
     if model_caps:
-        await model_max_budget_limiter.is_end_user_within_model_budget(
-            end_user_id=end_user_id, end_user_model_max_budget=model_caps, model=model, team_id=turn_auth.team_id
-        )
+        for model in models:
+            await model_max_budget_limiter.is_end_user_within_model_budget(
+                end_user_id=end_user_id, end_user_model_max_budget=model_caps, model=model, team_id=turn_auth.team_id
+            )
     return turn_auth
 
 
