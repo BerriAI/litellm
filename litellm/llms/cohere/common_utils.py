@@ -235,11 +235,12 @@ def cohere_v2_usage(usage: CohereV2Usage) -> Usage | None:
     counted: Final = usage.billed_units or usage.tokens
     if counted is None:
         return None
+    reasoning: Final = None if usage.tokens is None else usage.tokens.reasoning_tokens
     return Usage(
         prompt_tokens=counted.input_tokens,
         completion_tokens=counted.output_tokens,
         total_tokens=counted.input_tokens + counted.output_tokens,
-        reasoning_tokens=None if usage.tokens is None else usage.tokens.reasoning_tokens,
+        reasoning_tokens=None if reasoning is None else min(reasoning, counted.output_tokens),
     )
 
 

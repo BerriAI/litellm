@@ -2244,7 +2244,7 @@ def test_cohere_v2_pre_call_checks_skip_a_deployment_without_json_mode() -> None
 
 ARITHMETIC_QUESTION: Final = {"role": "user", "content": "What is 17 * 23?"}
 COHERE_THINKING_USAGE: Final = {
-    "billed_units": {"input_tokens": 12, "output_tokens": 30},
+    "billed_units": {"input_tokens": 12, "output_tokens": 38},
     "tokens": {"input_tokens": 66, "output_tokens": 38, "reasoning_tokens": 35},
 }
 
@@ -2297,8 +2297,32 @@ async def test_cohere_v2_response_returns_thinking_and_reasoning_tokens(
 
     assert response.choices[0].message.content == "391"
     assert response.choices[0].message.reasoning_content == "17 * 20 is 340, plus 17 * 3 is 391."
-    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (12, 30)
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (12, 38)
     assert response.usage.completion_tokens_details.reasoning_tokens == 35
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_reasoning_tokens_never_exceed_the_billed_output_tokens(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **_cohere_v2_response({"content": [{"type": "text", "text": "391"}]}),
+                "usage": {
+                    "billed_units": {"input_tokens": 12, "output_tokens": 30},
+                    "tokens": {"input_tokens": 66, "output_tokens": 38, "reasoning_tokens": 35},
+                },
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}", messages=[ARITHMETIC_QUESTION], api_key="cohere-test-key"
+    )
+
+    assert response.usage.completion_tokens == 30
+    assert response.usage.completion_tokens_details.reasoning_tokens == 30
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
@@ -2371,7 +2395,7 @@ async def test_cohere_v2_stream_returns_thinking_and_cohere_usage(respx_mock: re
     assert rebuilt.choices[0].message.content == "391"
     assert rebuilt.choices[0].message.reasoning_content == "17 * 20 is 340, plus 17 * 3 is 391."
     assert rebuilt.choices[0].finish_reason == "stop"
-    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens) == (12, 30)
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens) == (12, 38)
     assert rebuilt.usage.completion_tokens_details.reasoning_tokens == 35
     assert len({chunk.id for chunk in chunks}) == 1
 
