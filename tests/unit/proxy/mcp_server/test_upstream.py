@@ -31,7 +31,6 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import proxy_settings
-from litellm.proxy.auth.host import python as jwt_host
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache,
@@ -1964,8 +1963,7 @@ class _UnavailableJwks:
 @pytest.mark.asyncio
 async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp: None) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.host import python as jwt_host
-    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+        from litellm.proxy.mcp_server.upstream import check_forwarded_token
 
     server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://unavailable-idp.example/keys")
@@ -2140,14 +2138,8 @@ async def test_one_issuers_outage_leaves_the_others_working(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discovered", [False, True], ids=["jwks_url", "discovery"])
-async def test_a_hanging_issuer_falls_back_to_its_cached_keys(
-    _idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, discovered: bool
-) -> None:
+async def test_a_hanging_issuer_falls_back_to_its_cached_keys(_idps: respx.MockRouter, discovered: bool) -> None:
     _idps.route(url__startswith="http://127.0.0.1").pass_through()
-    # The host's timeouts and the deadline shrink by the same factor, so their relation is the real one.
-    monkeypatch.setattr(proxy_server.jwt_http_handler.client, "timeout", httpx.Timeout(5.0 / 5))
-    monkeypatch.setattr(jwt_host, "JWKS_FETCH_RETRY_BACKOFF_SECONDS", jwt_host.JWKS_FETCH_RETRY_BACKOFF_SECONDS / 5)
-    monkeypatch.setattr(mcp_upstream, "_OWN_ISSUERS_DEADLINE_SECONDS", mcp_upstream._OWN_ISSUERS_DEADLINE_SECONDS / 5)
 
     async with _key_host() as keys:
         issuer: Final = keys.url.removesuffix("/keys") if discovered else _OWN
