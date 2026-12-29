@@ -244,12 +244,31 @@ describe("HealthCheckComponent", () => {
       });
 
       it.each([
-        ["every model fits on the page", async () => manyIds],
-        ["the model list fails to load", () => Promise.reject(new Error("down"))],
-      ])("checks every model on the page at once when %s", async (_name, fetchAllModelIds) => {
+        ["every model is loaded, without waiting for the model list", 25, () => new Promise<string[]>(() => {})],
+        ["the model list fails to load", 120, () => Promise.reject(new Error("down"))],
+      ])("checks every model on the page at once when %s", async (_name, rowCount, fetchAllModelIds) => {
         holdHealthChecks();
-        const props = { modelData: manyModels, allModelsOnProxy: manyIds, fetchAllModelIds, rowCount: 25 };
+        const props = { modelData: manyModels, allModelsOnProxy: manyIds, fetchAllModelIds, rowCount };
         await renderHealthCheck(props);
+
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+
+        await waitFor(() => expect(checkedIds()).toEqual(manyIds));
+      });
+
+      it("keeps the limit of 10 when a model on the page is already being checked", async () => {
+        holdHealthChecks();
+        await renderHealthCheck({ modelData: manyModels, allModelsOnProxy: [...manyIds, "id-other"], rowCount: 26 });
+        const user = userEvent.setup();
+
+        await user.click(screen.getAllByTestId("run-health-check-btn")[0]);
+        await user.click(screen.getByTestId("run-health-checks"));
+
+        await waitFor(() => expect(checkedIds()).toEqual(manyIds.slice(0, 11)));
+      });
+
+      it("checks every model when clicked before the table has loaded", async () => {
+        await renderHealthCheck({ modelData: { data: [] }, allModelsOnProxy: manyIds, rowCount: 0 });
 
         await userEvent.setup().click(screen.getByTestId("run-health-checks"));
 
@@ -303,7 +322,7 @@ describe("HealthCheckComponent", () => {
       it("blocks a second run while the model list is loading, even after leaving the tab", async () => {
         const fetchAllModelIds = vi.fn(() => new Promise<string[]>(() => {}));
         const queryClient = new QueryClient();
-        const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+        const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 3 };
         const firstVisit = await renderHealthCheck(props, queryClient);
         await userEvent.setup().click(screen.getByTestId("run-health-checks"));
         expect(screen.getByTestId("run-health-checks")).toBeDisabled();
@@ -347,7 +366,7 @@ describe("HealthCheckComponent", () => {
 
     it("lets the model list request fail while the browser is offline instead of waiting", async () => {
       const fetchAllModelIds = vi.fn().mockRejectedValue(new Error("offline"));
-      const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+      const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 3 };
       await renderHealthCheck(props);
       onlineManager.setOnline(false);
 
@@ -375,7 +394,6 @@ describe("HealthCheckComponent", () => {
       firstPage.unmount();
 
       await renderHealthCheck({ ...props, modelData: { data: [makeModel("id-beta")] } }, queryClient);
-      expect(screen.getByTestId("run-health-checks")).toBeDisabled();
       await user.click(screen.getByTestId("datatable-select-row-id-beta"));
       await user.click(screen.getByTestId("run-health-checks"));
 
@@ -384,6 +402,42 @@ describe("HealthCheckComponent", () => {
         "id-beta",
       ]);
     });
+
+    it.each([
+      [
+        "row",
+        async () => {
+          fireEvent.click(screen.getByTestId("run-health-check-btn"));
+        },
+      ],
+      [
+        "selected",
+        async () => {
+          fireEvent.click(screen.getByTestId("datatable-select-row-id-alpha"));
+          fireEvent.click(screen.getByTestId("run-health-checks"));
+        },
+      ],
+    ])(
+      "can run all from another page during a %s check, without checking that model twice",
+      async (_name, runAlpha) => {
+        const queryClient = new QueryClient();
+        const props = { allModelsOnProxy: [...bothIds, "id-gamma"], rowCount: 3 };
+        mockIndividualModelHealthCheckCall.mockReturnValue(new Promise(() => {}));
+        const firstPage = await renderHealthCheck(
+          { ...props, modelData: { data: [makeModel("id-alpha")] } },
+          queryClient,
+        );
+        await act(runAlpha);
+        firstPage.unmount();
+
+        await renderHealthCheck({ ...props, modelData: { data: [makeModel("id-beta")] } }, queryClient);
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+
+        const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
+        await waitFor(() => expect(checkedIds()).toEqual(["id-alpha", "id-beta", "id-gamma"]));
+        expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+      },
+    );
 
     it("checks the loaded page when the model list fails, and every model on the next run", async () => {
       const allIds = [...bothIds, "id-other-page"];
