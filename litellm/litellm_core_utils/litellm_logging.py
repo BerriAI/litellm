@@ -4557,6 +4557,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def clear_completion_start_time(self) -> None:
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
+        self.model_call_details["completion_start_time_reset"] = True
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type

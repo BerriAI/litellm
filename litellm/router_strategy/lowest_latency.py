@@ -75,6 +75,8 @@ def _ttft_seconds(elapsed: timedelta | float) -> float:
 
 
 def _ttft_from_call_start(kwargs: Mapping[str, object], from_request_start: float) -> float:
+    if kwargs.get("completion_start_time_reset") is not True:
+        return from_request_start
     first_token: Final = kwargs.get("completion_start_time")
     call_start: Final = kwargs.get("api_call_start_time")
     if isinstance(first_token, datetime) and isinstance(call_start, datetime) and call_start <= first_token:

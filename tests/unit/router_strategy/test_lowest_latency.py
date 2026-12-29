@@ -23,6 +23,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
@@ -319,18 +320,34 @@ async def test_streaming_ttft_ranking_ignores_completion_length(sync_mode: bool)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("call_start_seconds", "first_token_seconds", "expected_ttft"),
-    [(5.0, 5.5, 0.5), (3.0, 1.0, 1.0)],
-    ids=["fallback_after_a_failed_attempt", "tool_round_after_the_first_token"],
+    ("first_token_dropped", "call_start_seconds", "first_token_seconds", "expected_ttft"),
+    [(True, 5.0, 5.5, 0.5), (False, 0.3, 0.8, 0.8), (False, 3.0, 1.0, 1.0)],
+    ids=["fallback_after_a_failed_attempt", "single_attempt_keeps_request_start", "tool_round_after_the_first_token"],
 )
 async def test_streaming_ttft_counts_from_the_call_that_sent_the_first_token(
-    sync_mode: bool, call_start_seconds: float, first_token_seconds: float, expected_ttft: float
+    sync_mode: bool,
+    first_token_dropped: bool,
+    call_start_seconds: float,
+    first_token_seconds: float,
+    expected_ttft: float,
 ) -> None:
     cache: Final = DualCache()
     handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
     start_time: Final = datetime(2026, 1, 1, 12, 0, 0)
     end_time: Final = start_time + timedelta(seconds=10)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=start_time,
+        litellm_call_id="ttft-routing",
+        function_id="f",
+    )
+    if first_token_dropped:
+        logging_obj.clear_completion_start_time()
     kwargs: Final = {
+        **logging_obj.model_call_details,
         **_streaming_kwargs(FAST_TTFT_ID, start_time, first_token_seconds),
         "api_call_start_time": start_time + timedelta(seconds=call_start_seconds),
     }

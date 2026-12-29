@@ -186,15 +186,16 @@ def stream_attempt() -> Iterator[StreamAttempt]:
 
 
 @pytest.mark.parametrize(
-    "recover",
+    ("recover", "client_saw_output"),
     [
-        lambda attempt, cut: asyncio.run(attempt.fallback(cut)),
-        lambda attempt, cut: asyncio.run(attempt.retry(cut)),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), False),
+        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), False),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, {"model": "stream-primary", "input": "Hey"})), True),
     ],
-    ids=["fallback", "retry"],
+    ids=["fallback", "retry", "continuation_fallback"],
 )
-def test_the_next_attempt_starts_without_the_first_token_the_cut_stream_sent(
-    recover: Callable[[StreamAttempt, BaseException], object],
+def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
+    recover: Callable[[StreamAttempt, BaseException], object], client_saw_output: bool
 ) -> None:
     request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
     logging_obj: Final = Logging(
@@ -248,7 +249,7 @@ def test_the_next_attempt_starts_without_the_first_token_the_cut_stream_sent(
         message="upstream reset after role chunk", model="gpt-4o-mini", llm_provider="openai"
     )
 
-    assert recover(attempt, cut) is None
+    assert recover(attempt, cut) == (request_start if client_saw_output else None)
 
 
 def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:

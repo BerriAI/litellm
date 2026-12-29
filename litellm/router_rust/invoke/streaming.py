@@ -256,7 +256,8 @@ class StreamAttempt:
 
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
-        self._drop_first_token()
+        if request is None:
+            self._drop_first_token()
         await self.release_stream_resources()
         return await self.core.recover_stream(
             "fallback",
