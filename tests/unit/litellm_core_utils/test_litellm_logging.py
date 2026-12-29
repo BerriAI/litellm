@@ -12364,6 +12364,20 @@ def test_interactions_response_is_recognized_for_logging(call_type):
     assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
 
 
+@pytest.mark.parametrize("call_type", ["create", "acreate", "create_interaction", "acreate_interaction"])
+def test_a_completed_interaction_that_reports_no_usage_is_recognized_for_logging(call_type):
+    from litellm.types.interactions import InteractionsAPIResponse
+
+    logging_obj = _interactions_logging_obj(stream=False, call_type=call_type)
+    response = InteractionsAPIResponse(
+        model="lyria-3-clip-preview",
+        status="completed",
+        outputs=[{"type": "audio", "mime_type": "audio/mpeg", "data": "c29uZw=="}],
+    )
+
+    assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
+
+
 @pytest.mark.parametrize("call_type", ["acreate", "acreate_interaction"])
 def test_in_progress_background_create_is_not_billed(call_type):
     import datetime as dt
