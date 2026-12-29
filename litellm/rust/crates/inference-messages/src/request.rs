@@ -209,7 +209,10 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
+    let trimmed = without_unserved_resumption(
+        without_additional_drop_params(effective, &remaining_paths)?,
+        config,
+    );
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -229,7 +232,7 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                if config.skips_module_api_key(&connection_params) {
+                if config.skips_module_api_key(&connection_params, &secret_lookup(secrets, None)) {
                     None
                 } else {
                     shaping.settings.module_api_key.as_ref()
@@ -362,6 +365,23 @@ pub(super) async fn provider_call(
         connect_retry: shaping.settings.connect_retry,
         requested_pricing,
     })
+}
+
+fn without_unserved_resumption(
+    request: MessagesRequest,
+    config: &dyn BaseMessagesConfig,
+) -> MessagesRequest {
+    if config.supports_resumption() {
+        return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            resumption: None,
+            server_timeout_minutes: None,
+            ..request.params
+        },
+        ..request
+    }
 }
 
 struct TransformInputs<'a> {

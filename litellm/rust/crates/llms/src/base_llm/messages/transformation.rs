@@ -109,7 +109,13 @@ pub trait MessagesAuth {
         .map(FederatedEnvironment::Validated)
     }
 
-    fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
+    /// Whether `litellm.api_key` is left out of this call because a credential the provider reads
+    /// before it is there.
+    fn skips_module_api_key(
+        &self,
+        _litellm_params: &LitellmParams,
+        _env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
         false
     }
 }
@@ -124,6 +130,11 @@ pub trait MessagesDialect {
     }
     /// Whether the provider keeps a message `thread` on its side.
     fn supports_message_threads(&self) -> bool {
+        false
+    }
+    /// Whether the provider takes `resumption` and `server_timeout_minutes`. Both need the resumption
+    /// beta, so a provider that is not sent the beta rejects them as extra inputs.
+    fn supports_resumption(&self) -> bool {
         false
     }
     /// Whether the provider takes the `diagnostics` field.

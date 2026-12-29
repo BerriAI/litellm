@@ -158,6 +158,10 @@ impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
         true
     }
 
+    fn supports_resumption(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

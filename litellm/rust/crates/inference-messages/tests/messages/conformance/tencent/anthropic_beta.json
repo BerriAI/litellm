@@ -10,9 +10,6 @@
         "accept-encoding": [
           "gzip,deflate"
         ],
-        "anthropic-beta": [
-          "context-1m-2025-08-07,interleaved-thinking-2025-05-14,unknown-beta-2099-01-01"
-        ],
         "anthropic-version": [
           "2023-06-01"
         ],

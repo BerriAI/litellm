@@ -660,6 +660,10 @@ _MISSING_KEY: Final = (
     "either in the environment variables or via params. Please set `ANTHROPIC_API_KEY` "
     "or `ANTHROPIC_AUTH_TOKEN` in your environment vars"
 )
+_PROVIDER_MISSING_KEY: Final[Mapping[str, str]] = {
+    "minimax": "Missing MiniMax API key: set MINIMAX_API_KEY or pass api_key",
+    "tencent": "Missing Tencent API key: set TENCENT_API_KEY or pass api_key",
+}
 
 
 def _rejection(error: Exception, request: Mapping[str, object], request_provider: str, asynchronous: bool) -> Exception:
@@ -1043,7 +1047,8 @@ def map_failure(
     if getattr(error, "messages_missing_credential", False):
         return _raised_like_python(
             litellm.AuthenticationError(
-                message=optional_str(getattr(error, "messages_missing_param", None)) or _MISSING_KEY,
+                message=optional_str(getattr(error, "messages_missing_param", None))
+                or _PROVIDER_MISSING_KEY.get(request_provider, _MISSING_KEY),
                 llm_provider=request_provider,
                 model=str(
                     getattr(error, "messages_raised_model", str(request["model"]).removeprefix(f"{request_provider}/"))
