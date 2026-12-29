@@ -141,6 +141,22 @@ def _without_system_tags(metadata: Mapping[str, object]) -> Mapping[str, object]
     return {**metadata, "tags": [tag for tag in tags if not is_system_tag(tag)]}
 
 
+def _reject_clientside_row_tags(general_settings: Mapping[str, object], body: Mapping[str, object]) -> None:
+    setting: Final = general_settings.get("reject_clientside_metadata_tags", False)
+    own: Final = as_str_mapping(body.get("litellm_metadata"))
+    if not setting or own is None or "tags" not in own:
+        return
+    raise ProxyException(
+        message=(
+            f"Client-side 'litellm_metadata.tags' not allowed in a batch row. 'reject_clientside_metadata_tags'={setting}. "
+            "Tags can only be set via key or team metadata, or by configured request_tag_mappings."
+        ),
+        type=ProxyErrorTypes.bad_request_error,
+        param="litellm_metadata.tags",
+        code=400,
+    )
+
+
 def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
     own: Final = as_str_mapping(params.get("litellm_metadata"))
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
@@ -387,6 +403,8 @@ def _validate_endpoint(endpoint: object) -> BatchEndpoint:
 
 
 def _status_code_of(error: Exception) -> int:
+    if isinstance(error, ProxyException) and error.code.isdigit():
+        return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
     return status_code if isinstance(status_code, int) else 500
 
@@ -698,6 +716,7 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = _without_proxy_owned_metadata(line.body)
+        _reject_clientside_row_tags(self.general_settings, body)
         row_tags: Final = tuple(
             dict.fromkeys(
                 (*run.request_tags, *get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata"))

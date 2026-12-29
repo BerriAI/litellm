@@ -1532,7 +1532,28 @@ async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_with_a_direct
 
     response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
     assert "Invalid type for 'litellm_metadata': expected an object" in str(response)
+    assert response["status_code"] == 400
     assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize("litellm_metadata", [{"tags": ["fast"]}, {"tags": []}, '{"tags": ["fast"]}'])
+async def test_rows_that_set_their_own_tags_get_a_400_before_the_provider_when_clientside_tags_are_rejected(
+    litellm_metadata: object,
+) -> None:
+    rows: Final = (
+        chat_row("row-own-tags", "own tags", litellm_metadata=litellm_metadata),
+        chat_row("row-plain", "no tags", litellm_metadata={"session_id": "s-1"}),
+    )
+    harness: Final = make_runner(
+        content=jsonl(*rows), general_settings=MappingProxyType({"reject_clientside_metadata_tags": True})
+    )
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert lines["row-own-tags"]["response"]["status_code"] == 400
+    assert "Client-side 'litellm_metadata.tags' not allowed" in str(lines["row-own-tags"]["response"])
+    assert lines["row-plain"]["response"]["status_code"] == 200
+    assert [call.kwargs["messages"][0]["content"] for call in harness.router.acompletion.await_args_list] == ["no tags"]
 
 
 async def test_a_row_whose_litellm_metadata_is_a_json_object_string_counts_its_own_tags() -> None:
