@@ -500,9 +500,8 @@ def _team_of_two_servers(scenario: Scenario, peer: McpPeer) -> tuple[str, str, s
 
 
 def test_a_key_whose_toolset_never_existed_is_denied_like_a_team_instead_of_inheriting_the_team(
-    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+    gateway: Gateway,
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
     with mcp_peer() as peer, gateway.scenario() as scenario:
         team_id, first, second = _team_of_two_servers(scenario, peer)
         unknown: Final = str(uuid.uuid4())
