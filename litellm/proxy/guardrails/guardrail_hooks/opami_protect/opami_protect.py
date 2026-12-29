@@ -51,6 +51,7 @@ from litellm.proxy.guardrails.guardrail_hooks.opami_protect.request_walk import 
     VISIBLE,
     locate,
     refused_form,
+    refused_run,
     stamped_user,
     update_logged_copies,
     withhold,
@@ -715,6 +716,17 @@ class OpamiProtectGuardrail(CustomGuardrail):
             if isinstance(metadata, dict):
                 metadata[self._ref_key] = ref
         return data
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: MutableRequest, call_type: CallTypes | None
+    ) -> MutableRequest | None:
+        """A model or the router can add a vector store or a tool after `pre_call`, so both are checked again here."""
+        checked: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
+        if self._runs(kwargs, GuardrailEventHooks.pre_call):
+            for payload in filter(None, (kwargs, as_object(kwargs.get("extra_body")))):
+                if reason := await refused_run(payload):
+                    raise self._refusal(reason)
+        return checked
 
     async def async_post_call_success_hook(
         self,

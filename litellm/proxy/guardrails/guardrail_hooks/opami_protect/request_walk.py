@@ -610,6 +610,8 @@ def _run_by_this_proxy(payload: Mapping[str, object], tools: Sequence[Mapping[st
     types: Final = tuple(tool.get("type") for tool in tools)
     if "file_search" in types:
         return "the `file_search` tool"
+    if payload.get("vector_store_ids") or any(tool.get("vector_store_ids") for tool in tools):
+        return "a vector store search"
     searches: Final = (is_web_search_tool, is_web_search_tool_chat_completion, is_web_search_tool_responses)
     if configured(WebSearchInterceptionLogger) and (
         payload.get("web_search_options") is not None or any(any(map(search, tools)) for search in searches)
@@ -624,6 +626,15 @@ def _run_by_this_proxy(payload: Mapping[str, object], tools: Sequence[Mapping[st
         skill and str(skill.get("skill_id")).startswith(LITELLM_SKILL_ID_PREFIX) for skill in skills
     ):
         return "a LiteLLM skill"
+    return None
+
+
+async def refused_run(payload: Mapping[str, object]) -> str | None:
+    """Why LiteLLM running something for this payload, and sending the model its result, refuses the request."""
+    if ran := _run_by_this_proxy(payload, tools := _offered_tools(payload)):
+        return f"this proxy would run {ran} itself and send the model a result it cannot check"
+    if await _proxy_runs_a_tool(tools):
+        return "it cannot check the results of MCP tools this proxy runs itself"
     return None
 
 
@@ -652,10 +663,8 @@ async def refused_form(data: MutableRequest) -> str | None:
             return "it does not take `domain_secrets`, which are credentials"
         if _has_key(payload.get("data_sources"), _DATA_SOURCE_KEYS):
             return "it does not take `data_sources` with keys"
-        if ran := _run_by_this_proxy(payload, tools := _offered_tools(payload)):
-            return f"this proxy would run {ran} itself and send the model a result it cannot check"
-        if await _proxy_runs_a_tool(tools):
-            return "it cannot check the results of MCP tools this proxy runs itself"
+        if reason := await refused_run(payload):
+            return reason
     return None
 
 

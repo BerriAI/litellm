@@ -1955,6 +1955,8 @@ async def test_the_websocket_form_of_responses_is_refused(monkeypatch):
 _FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}
 _OWN_MCP: Final = {"type": "mcp", "server_label": "crm", "server_url": "litellm_proxy/mcp/crm"}
 _UPDATE: Final = {"type": "configuration_update", "tools": {"add": [{"definition": _FILE_SEARCH["tools"][0]}]}}
+_STORE: Final = {"vector_store_ids": ["vs_1"]}
+_STORE_TOOL: Final = {"type": "function", "name": "look_up", "vector_store_ids": ["vs_1"]}
 
 
 @pytest.mark.asyncio
@@ -1968,6 +1970,11 @@ _UPDATE: Final = {"type": "configuration_update", "tools": {"add": [{"definition
         (None, "aresponses", {"input": [{"type": "additional_tools", **_FILE_SEARCH}]}, "file_search"),
         (None, "aresponses", {"extra_body": {"input": [{"type": "additional_tools", **_FILE_SEARCH}]}}, "file_search"),
         (None, "aresponses", {"input": [_UPDATE]}, "file_search"),
+        (None, "acompletion", _STORE, "vector store"),
+        (None, "atext_completion", _STORE, "vector store"),
+        (None, "anthropic_messages", {"extra_body": _STORE}, "vector store"),
+        (None, "aresponses", {"tools": [_STORE_TOOL]}, "vector store"),
+        (None, "aresponses", {"input": [{"type": "additional_tools", "tools": [_STORE_TOOL]}]}, "vector store"),
         (None, "aresponses", {"input": [{"type": "additional_tools", "tools": [_OWN_MCP]}]}, "MCP tools"),
         (WebSearchInterceptionLogger, "aresponses", {"tools": [{"type": "web_search"}]}, "web search"),
         (WebSearchInterceptionLogger, "acompletion", {"web_search_options": {}}, "web search"),
@@ -2016,10 +2023,11 @@ async def test_a_tool_this_proxy_runs_itself_is_refused(monkeypatch, runner, cal
     "call_type, body",
     [
         ("acompletion", {"web_search_options": {}}),
+        ("acompletion", {"vector_store_ids": []}),
         ("aresponses", {"tools": [{"type": "web_search"}, {"type": "code_interpreter"}]}),
         ("anthropic_messages", {"container": {"skills": [{"type": "anthropic", "skill_id": "xlsx"}]}}),
     ],
-    ids=["providers_search", "providers_tools", "providers_skill"],
+    ids=["providers_search", "no_store", "providers_tools", "providers_skill"],
 )
 async def test_a_tool_the_provider_runs_passes(monkeypatch, call_type, body):
     proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
@@ -2027,6 +2035,88 @@ async def test_a_tool_the_provider_runs_passes(monkeypatch, call_type, body):
     sent = await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)}, call_type)
 
     assert sent["messages"][0]["content"] == "[PERSON_1]"
+
+
+_ROUTES: Final = MappingProxyType(
+    {
+        "chat": ("acompletion", {"messages": [{"role": "user", "content": "[PERSON_1]"}]}),
+        "completions": ("atext_completion", {"prompt": "[PERSON_1]"}),
+        "messages": ("aanthropic_messages", {"messages": [{"role": "user", "content": "[PERSON_1]"}], "max_tokens": 5}),
+        "responses": ("aresponses", {"input": "[PERSON_1]"}),
+    }
+)
+
+
+def _router(deployment: Mapping[str, object], **settings: object) -> litellm.Router:
+    params = {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>", "api_base": "http://127.0.0.1:9/v1"}
+    return litellm.Router(
+        model_list=[{"model_name": "m", "litellm_params": {**params, **copy.deepcopy(dict(deployment))}}],
+        num_retries=0,
+        **copy.deepcopy(settings),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize(
+    "deployment, settings, reason",
+    [
+        (_STORE, {}, "vector store"),
+        ({"tools": [_STORE_TOOL]}, {}, "vector store"),
+        ({"extra_body": _STORE}, {}, "vector store"),
+        ({}, {"default_litellm_params": _STORE}, "vector store"),
+        (_FILE_SEARCH, {}, "file_search"),
+        ({"tools": [_OWN_MCP]}, {}, "MCP tools"),
+    ],
+    ids=["model_store", "model_tool", "model_extra_body", "router_default", "model_file_search", "model_mcp"],
+)
+async def test_a_vector_store_added_after_pre_call_is_refused(monkeypatch, route, deployment, settings, reason):
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(FakeOpami())])
+    method, body = _ROUTES[route]
+
+    with pytest.raises(GuardrailRaisedException, match=reason):
+        await getattr(_router(deployment, **settings), method)(model="m", **copy.deepcopy(body))
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_to_a_model_with_a_store_is_refused(monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(FakeOpami())])
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "m", "litellm_params": {"model": "openai/a", "mock_response": "litellm.InternalServerError"}},
+            {"model_name": "b", "litellm_params": {"model": "openai/b", "mock_response": "Done", **_STORE}},
+        ],
+        num_retries=0,
+        fallbacks=[{"m": ["b"]}],
+    )
+
+    with pytest.raises(litellm.InternalServerError, match="vector store search"):
+        await router.acompletion(**_chat("Ana Silva"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "asked, deployment",
+    [
+        ({"metadata": {"guardrails": ["opami-protect"]}}, _STORE),
+        ({}, {**_STORE, "guardrails": ["opami-protect"]}),
+    ],
+    ids=["by_name", "on_the_model"],
+)
+async def test_a_model_store_is_refused_where_the_guardrail_is_only_asked_for(monkeypatch, asked, deployment):
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(FakeOpami(), default_on=False)])
+
+    with pytest.raises(GuardrailRaisedException, match="vector store"):
+        await _router(deployment).acompletion(**_chat("Ana Silva"), **copy.deepcopy(asked))
+
+
+@pytest.mark.asyncio
+async def test_a_model_store_is_left_to_requests_without_the_guardrail(monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(FakeOpami(), default_on=False)])
+
+    answer = await _router({**_STORE, "mock_response": "Done"}).acompletion(**_chat("Ana Silva"))
+
+    assert answer.choices[0].message.content == "Done"
 
 
 @pytest.mark.asyncio
