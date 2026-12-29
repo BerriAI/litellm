@@ -85,6 +85,10 @@ _INTERNAL_USER_CREDENTIAL_CONNECTION_ROUTES: Final = (
 
 class RouteChecks:
     @staticmethod
+    def password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
+        return valid_token.metadata.get("password_reset_required") is True
+
+    @staticmethod
     def should_call_route(
         route: str,
         valid_token: UserAPIKeyAuth,
@@ -212,7 +216,7 @@ class RouteChecks:
         if denied_auth_enforced_pass_through_route:
             raise RouteChecks._auth_pass_through_denied_exception(route=route)
 
-        if valid_token.metadata.get("password_reset_required") is True:
+        if RouteChecks.password_reset_required(valid_token):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
