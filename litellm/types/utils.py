@@ -4989,6 +4989,7 @@ class LlmProviders(str, Enum):
     CLOUDFLARE = "cloudflare"
     XINFERENCE = "xinference"
     FIREWORKS_AI = "fireworks_ai"
+    FLATKEY = "flatkey"
     FRIENDLIAI = "friendliai"
     FEATHERLESS_AI = "featherless_ai"
     WATSONX = "watsonx"
