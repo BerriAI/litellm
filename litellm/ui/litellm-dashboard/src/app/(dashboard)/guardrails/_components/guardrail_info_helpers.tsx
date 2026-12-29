@@ -127,7 +127,7 @@ export const populateGuardrailProviderMap = (providerParamsResponse: Record<stri
 // Normalizes a form "mode" value (string, string[], or empty) into a string array
 export const toModeArray = (raw: unknown): string[] => {
   if (Array.isArray(raw)) return raw.filter((m): m is string => typeof m === "string");
-  if (typeof raw === "string") return [raw];
+  if (typeof raw === "string" && raw !== "") return [raw];
   return [];
 };
 
@@ -218,16 +218,14 @@ export const getLoggingOnlyScopeOptions = (
     ({ labelKey, value }) => ({ label: t(labelKey), value }),
   );
 
+const getProviderKey = (provider: string | null) =>
+  provider ? (guardrail_provider_map[provider] ?? provider).toLowerCase() : null;
+
 export const supportsDirectionalLoggingOnlyScope = (
   settings: { providers_without_directional_logging_only_scope?: string[] } | null,
   selectedProvider: string | null,
 ): boolean => {
-  const providerKey = selectedProvider
-    ? (
-        guardrail_provider_map[selectedProvider] ??
-        Object.values(guardrail_provider_map).find((value) => value.toLowerCase() === selectedProvider.toLowerCase())
-      )?.toLowerCase()
-    : null;
+  const providerKey = getProviderKey(selectedProvider);
   return !providerKey || !settings?.providers_without_directional_logging_only_scope?.includes(providerKey);
 };
 
@@ -247,7 +245,7 @@ export const getSupportedModesForProvider = (
   settings: { supported_modes?: string[]; supported_modes_by_provider?: Record<string, string[]> } | null,
   selectedProvider: string | null,
 ): string[] | undefined => {
-  const providerKey = selectedProvider ? guardrail_provider_map[selectedProvider]?.toLowerCase() : null;
+  const providerKey = getProviderKey(selectedProvider);
   const perProvider =
     providerKey && settings?.supported_modes_by_provider
       ? settings.supported_modes_by_provider[providerKey]
@@ -462,27 +460,24 @@ export const streamScopeForUpdate = (
   previousRaw: unknown,
   previousModes: string[] = modes,
 ): GuardrailStreamScope | Record<string, GuardrailStreamScope> | undefined => {
-  const previousMap: Record<string, unknown> =
-    previousRaw !== null && typeof previousRaw === "object" && !Array.isArray(previousRaw)
-      ? (previousRaw as Record<string, unknown>)
-      : {};
-  const preserved: Record<string, GuardrailStreamScope> = Object.fromEntries(
-    Object.entries(previousMap).filter(
-      (entry): entry is [string, GuardrailStreamScope] => !modes.includes(entry[0]) && isGuardrailStreamScope(entry[1]),
-    ),
-  );
-  const nextModes = [...modes, ...Object.keys(preserved)];
-  const nextStreamScope = streamScopePayload(nextModes, {
-    ...preserved,
-    ...Object.fromEntries(modes.map((mode) => [mode, nextByMode[mode] ?? "both"])),
-  });
-  const previousCompareModes = Object.keys(previousMap).length > 0 ? Object.keys(previousMap) : previousModes;
-  const previousStreamScope = streamScopePayload(
-    previousCompareModes,
-    streamScopeByModeFromConfig(previousRaw, previousCompareModes),
-  );
-  if (JSON.stringify(nextStreamScope ?? "both") === JSON.stringify(previousStreamScope ?? "both")) {
-    return undefined;
+  const changed = modes.filter((mode) => (nextByMode[mode] ?? "both") !== streamScopeForMode(previousRaw, mode));
+  if (!changed.length) return undefined;
+
+  if (previousRaw && typeof previousRaw === "object" && !Array.isArray(previousRaw)) {
+    const saved = Object.entries(previousRaw).filter(
+      (entry): entry is [string, GuardrailStreamScope] =>
+        !changed.includes(entry[0]) && isGuardrailStreamScope(entry[1]),
+    );
+    const updates = changed.filter((mode) => nextByMode[mode] && nextByMode[mode] !== "both");
+    if (!saved.length && !updates.length) return "both";
+    return { ...Object.fromEntries(saved), ...streamScopeByModeFromConfig(nextByMode, updates) };
   }
-  return nextStreamScope ?? "both";
+
+  const retained = previousModes.filter((mode) => !modes.includes(mode));
+  return (
+    streamScopePayload([...retained, ...modes], {
+      ...streamScopeByModeFromConfig(previousRaw, retained),
+      ...streamScopeByModeFromConfig(nextByMode, modes),
+    }) ?? "both"
+  );
 };

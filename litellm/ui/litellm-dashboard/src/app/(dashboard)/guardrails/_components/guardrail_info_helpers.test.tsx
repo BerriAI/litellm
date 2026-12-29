@@ -351,6 +351,12 @@ describe("guardrail_info_helpers", () => {
       ).toBe(false);
       expect(
         supportsDirectionalLoggingOnlyScope(
+          { providers_without_directional_logging_only_scope: ["unmapped_provider"] },
+          "unmapped_provider",
+        ),
+      ).toBe(false);
+      expect(
+        supportsDirectionalLoggingOnlyScope(
           { providers_without_directional_logging_only_scope: ["xecguard"] },
           "Bedrock",
         ),
@@ -432,6 +438,23 @@ describe("guardrail_info_helpers", () => {
       expect(streamScopeForUpdate(["post_call"], { post_call: "streaming" }, undefined)).toBe("streaming");
       expect(streamScopeForUpdate(["post_call"], { post_call: "both" }, "streaming")).toBe("both");
       expect(streamScopeForUpdate(["post_call"], { post_call: "both" }, undefined)).toBeUndefined();
+    });
+
+    it("compares missing scope keys as both and keeps per-mode defaults when restrictions match", () => {
+      const modes = ["pre_call", "post_call"];
+      const saved = { pre_call: "streaming" } as const;
+      expect(streamScopeForUpdate(modes, { ...saved, post_call: "both" }, saved)).toBeUndefined();
+      const updated = streamScopeForUpdate(modes, { ...saved, post_call: "streaming" }, saved);
+      expect(updated).toEqual({ pre_call: "streaming", post_call: "streaming" });
+      expect(streamScopeForMode(updated, "logging_only")).toBe("both");
+    });
+
+    it("keeps a removed mode's shared restriction when the remaining mode changes", () => {
+      expect(
+        streamScopeForUpdate(["post_call"], { post_call: "both" }, "streaming", ["pre_call", "post_call"]),
+      ).toEqual({
+        pre_call: "streaming",
+      });
     });
 
     it("keeps stored restrictions for modes outside the current selection", () => {

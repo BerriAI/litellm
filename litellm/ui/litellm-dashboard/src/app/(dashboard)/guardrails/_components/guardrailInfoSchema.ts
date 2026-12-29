@@ -10,11 +10,17 @@ import {
 
 interface GuardrailInfoSchemaOptions {
   guardrailProvider: string | null;
+  modeRequired: boolean;
   providerParams: GuardrailProviderParamsMap | null;
   t: TFunction;
 }
 
-export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t }: GuardrailInfoSchemaOptions) =>
+export const createGuardrailInfoSchema = ({
+  guardrailProvider,
+  modeRequired,
+  providerParams,
+  t,
+}: GuardrailInfoSchemaOptions) =>
   z.looseObject({}).superRefine((values, ctx) => {
     if (isBlankGuardrailValue(values.guardrail_name)) {
       ctx.addIssue({
@@ -22,6 +28,10 @@ export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t
         path: ["guardrail_name"],
         message: t("guardrails.info.settings.nameRequired"),
       });
+    }
+
+    if (modeRequired && isBlankGuardrailValue(values.mode)) {
+      ctx.addIssue({ code: "custom", path: ["mode"], message: t("guardrails.addForm.fields.mode.required") });
     }
 
     if (!guardrailProvider || guardrailProvider === "tool_permission" || !providerParams) {
