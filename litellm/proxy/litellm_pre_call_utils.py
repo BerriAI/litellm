@@ -1102,7 +1102,7 @@ def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
         )
 
 
-def strip_client_callback_credentials(
+def _strip_client_callback_credentials(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
     """Drop callback credentials and destinations supplied by the caller.
@@ -1113,8 +1113,8 @@ def strip_client_callback_credentials(
     cannot pair its own ``dd_site``/``dd_agent_host`` with the team's admin-configured
     ``dd_api_key`` and have the resulting logs shipped to a host it controls.
 
-    ``TRUSTED_CALLBACK_VARS_FIELD`` is proxy-owned; it is cleared here, and only
-    ``add_litellm_data_to_request`` repopulates it from team/key callback settings.
+    ``TRUSTED_CALLBACK_VARS_FIELD`` is proxy-owned; it is cleared here and repopulated
+    from team/key callback settings in ``add_litellm_data_to_request``.
     """
     containers: Final = (("body", data), *iter_client_callback_metadata_dicts(data))
     stripped: Final = tuple(
@@ -1133,6 +1133,30 @@ def strip_client_callback_credentials(
             "Configure these on the team or key callback settings instead.",
             ", ".join(sorted(stripped)),
         )
+
+
+def _without_blocked_callback_params(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    parsed: Final = _metadata_json(raw)
+    if not isinstance(parsed, dict):
+        return None
+    fields: Final = _REQUEST_FIELDS.validate_python(parsed)
+    if _request_blocked_callback_params.isdisjoint(fields):
+        return None
+    return json.dumps({key: value for key, value in fields.items() if key not in _request_blocked_callback_params})
+
+
+def strip_client_callback_credentials_from_raw_request(
+    data: dict[str, object],  # mutable-ok: strips in place on a request body whose metadata may still be a JSON string
+) -> None:
+    cleaned: Final = {
+        slot: text
+        for slot in ("metadata", "litellm_metadata")
+        if (text := _without_blocked_callback_params(data.get(slot))) is not None
+    }
+    data.update(cleaned)
+    _strip_client_callback_credentials(data)
 
 
 async def _usd_request_prices(
@@ -4078,7 +4102,7 @@ async def add_litellm_data_to_request(
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
-    strip_client_callback_credentials(data)
+    _strip_client_callback_credentials(data)
 
     if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
         _strip_client_message_redaction_opt_out(data)
