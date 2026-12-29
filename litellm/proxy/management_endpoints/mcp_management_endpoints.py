@@ -81,6 +81,7 @@ from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
 from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
+    role_author,
 )
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
@@ -2427,7 +2428,7 @@ if MCP_AVAILABLE:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
                 prisma_client,
                 payload,
-                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                 audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by, accounts),
                 accounts=accounts,
             )
@@ -2551,7 +2552,7 @@ if MCP_AVAILABLE:
                 created: Final = await create_mcp_server_if_identifier_free(
                     prisma_client,
                     conversion.request,
-                    touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                    touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                     audit=audit_mcp_server("created", user_api_key_dict),
                 )
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
@@ -3871,7 +3872,7 @@ if MCP_AVAILABLE:
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
-            touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
             stamp_oauth_urls=by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
             expected_updated_at=by_role.stored.updated_at if by_role else None,
@@ -4142,7 +4143,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
@@ -4242,7 +4243,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )

@@ -102,6 +102,13 @@ def _allows_litellm_changed_by_header(user_api_key_dict: UserAPIKeyAuth) -> bool
     return False
 
 
+def role_author(caller: UserAPIKeyAuth) -> str | None:
+    """Who a write made through a role is recorded as. None for a caller who is not acting through one."""
+    if not caller.role_permissions:
+        return None
+    return caller.user_id or caller.team_id or f"key:{caller.key_alias or caller.key_id or 'unnamed'}"
+
+
 def get_audit_log_changed_by(
     *,
     litellm_changed_by: str | None,
