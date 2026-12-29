@@ -183,10 +183,15 @@ const startChecking = (current: HealthStatus | undefined, checkId: symbol): Heal
   checkId,
 });
 
-const ifCurrentCheck =
+const finishCheck =
   (modelId: string, checkId: symbol, update: (statuses: HealthStatusMap) => HealthStatusMap) =>
-  (statuses: HealthStatusMap): HealthStatusMap =>
-    statuses[modelId]?.checkId === checkId ? update(statuses) : statuses;
+  (statuses: HealthStatusMap): HealthStatusMap => {
+    if (statuses[modelId]?.checkId !== checkId) return statuses;
+    const updated = update(statuses);
+    return { ...updated, [modelId]: { ...updated[modelId], checkId, finishedAt: Date.now() } };
+  };
+
+const isBlocking = (status: HealthStatus | undefined): boolean => Boolean(status?.loading && !status.canRerun);
 
 const mergeStoredStatus = (
   current: HealthStatus | undefined,
@@ -194,11 +199,10 @@ const mergeStoredStatus = (
   requestedAt: number,
 ): HealthStatus => {
   if (!current) return stored;
-  const wasCheckedSinceRequest = Date.parse(current.lastCheck) > requestedAt;
-  return current.loading || stored.lastCheck === "None" || wasCheckedSinceRequest ? current : stored;
+  const hasNewerStoredResult = stored.lastCheck !== "None" && (current.finishedAt ?? 0) <= requestedAt;
+  if (!hasNewerStoredResult || isBlocking(current)) return current;
+  return { ...stored, loading: current.loading, canRerun: current.canRerun, checkId: current.checkId };
 };
-
-const isBlocking = (status: HealthStatus | undefined): boolean => Boolean(status?.loading && !status.canRerun);
 
 const allowRerunOfUnfinishedChecks = (statuses: HealthStatusMap): HealthStatusMap =>
   Object.fromEntries(
@@ -344,7 +348,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         [modelId]: startChecking(prev[modelId], checkId),
       }));
       const setResult = (update: (prev: HealthStatusMap) => HealthStatusMap) =>
-        setModelHealthStatuses(ifCurrentCheck(modelId, checkId, update));
+        setModelHealthStatuses(finishCheck(modelId, checkId, update));
 
       try {
         const response = await individualModelHealthCheckCall(accessToken, modelId);
@@ -385,7 +389,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           if (checkData) {
             const fullError = checkData.error_message || undefined;
             setModelHealthStatuses((prev) => {
-              if (prev[modelId]?.loading) return prev;
+              if (prev[modelId]?.checkId !== checkId) return prev;
               return {
                 ...prev,
                 [modelId]: {
@@ -396,6 +400,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
                   error: fullError ? extractMeaningfulError(fullError) : prev[modelId]?.error,
                   fullError: fullError || prev[modelId]?.fullError,
                   successResponse: checkData.status === "healthy" ? checkData : prev[modelId]?.successResponse,
+                  finishedAt: prev[modelId]?.finishedAt,
                 },
               };
             });
@@ -460,7 +465,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     const checkModel = async (modelId: string) => {
       if (!accessToken) return;
       const setResult = (update: (prev: HealthStatusMap) => HealthStatusMap) =>
-        setModelHealthStatuses(ifCurrentCheck(modelId, checkId, update));
+        setModelHealthStatuses(finishCheck(modelId, checkId, update));
 
       try {
         const response = await individualModelHealthCheckCall(accessToken, modelId);
@@ -533,7 +538,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
           setModelHealthStatuses((prev) => {
             const currentStatus = prev[modelId];
-            if (currentStatus?.loading) return prev;
+            if (currentStatus?.checkId !== checkId) return prev;
             return {
               ...prev,
               [modelId]: {
@@ -544,6 +549,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
                 error: fullError ? extractMeaningfulError(fullError, t) : currentStatus?.error,
                 fullError: fullError || currentStatus?.fullError,
                 successResponse: checkData.status === "healthy" ? checkData : currentStatus?.successResponse,
+                finishedAt: currentStatus?.finishedAt,
               },
             };
           });
