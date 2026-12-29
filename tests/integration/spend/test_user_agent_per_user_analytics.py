@@ -315,6 +315,20 @@ def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: 
         assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
 
 
+def test_a_batch_billed_to_a_key_without_a_user_is_not_listed_as_a_person(gateway: Gateway, scenario: Scenario) -> None:
+    api_key: Final = sha256(scenario.key().encode()).hexdigest()
+    billed_to: Final = f"key:{api_key}"
+    with _usage_of_key(api_key) as usage:
+        usage.tagged(billed_to, 2)
+        usage.of_user(billed_to, 2)
+
+        assert _requests_per_user(gateway, frozenset({billed_to})) == {}
+        assert _requests_per_user(gateway, frozenset({billed_to}), tag_filters=usage.tag) == {}
+        assert _requests_per_user(gateway, frozenset({billed_to}), tag_filter=usage.tag) == {}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [], "/tag/wau": [], "/tag/mau": []}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 0, 2)]
+
+
 def test_requests_on_somebody_elses_key_are_listed_under_the_user_who_sent_them(
     gateway: Gateway, scenario: Scenario
 ) -> None:
