@@ -520,6 +520,29 @@ describe("HealthCheckComponent", () => {
       expect(screen.getByText("unhealthy")).toBeInTheDocument();
     });
 
+    it("shows the failure of a check over a stored result that was seen while it was still running", async () => {
+      const queryClient = new QueryClient();
+      const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
+      let failCheck = () => {};
+      mockIndividualModelHealthCheckCall.mockReturnValue(
+        new Promise((_resolve, reject) => {
+          failCheck = () => reject(new Error("network down"));
+        }),
+      );
+      const firstVisit = await renderHealthCheck(props, queryClient);
+      await userEvent.setup().click(screen.getByTestId("run-health-check-btn"));
+      firstVisit.unmount();
+
+      mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": storedHealthy } });
+      const secondVisit = await renderHealthCheck(props, queryClient);
+      failCheck();
+      expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+      secondVisit.unmount();
+      await renderHealthCheck(props, queryClient);
+
+      expect(screen.getByText("unhealthy")).toBeInTheDocument();
+    });
+
     it("keeps results across reloads until one is stored", async () => {
       const queryClient = new QueryClient();
       const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
