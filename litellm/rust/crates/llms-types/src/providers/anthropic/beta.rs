@@ -345,7 +345,6 @@ impl AnthropicBeta {
             | Self::RedactThinking20260212
             | Self::SpendLimitReads20260926
             | Self::StructuredOutputs20251215
-            | Self::TaskBudgets20260313
             | Self::TelemetryDestinations20260811
             | Self::ThinkingTokenCount20260513
             | Self::TokenCounting20241101
@@ -421,6 +420,7 @@ impl AnthropicBeta {
                 BetaProvider::Databricks,
             ],
             Self::StructuredOutputs20251113 => &[BetaProvider::Bedrock],
+            Self::TaskBudgets20260313 => &[BetaProvider::BedrockMantle, BetaProvider::Databricks],
             Self::Other(_) => BetaProvider::VARIANTS,
         }
     }

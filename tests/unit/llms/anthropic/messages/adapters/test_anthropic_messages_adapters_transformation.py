@@ -7685,6 +7685,24 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
 
 
 @pytest.mark.asyncio
+async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(
+    _converse_route: respx.Route, local_beta_headers_config: None
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low", "task_budget": _TASK_BUDGET},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent["output_config"] == {"effort": "low", "task_budget": _TASK_BUDGET}
+    assert sent["anthropic_beta"] == ["task-budgets-2026-03-13"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model", [_CONVERSE_NO_EFFORT_MODEL, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"])
 @pytest.mark.parametrize("drop_params_source", ["none", "request", "global"])
 async def test_bedrock_converse_claude_without_effort_support_gets_no_effort_without_a_thinking_block(

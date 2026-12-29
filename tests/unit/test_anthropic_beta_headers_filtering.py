@@ -583,6 +583,17 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["thinking-display-titles-2026-12-01"]
 
+    @pytest.mark.parametrize("provider", ["bedrock", "bedrock_converse"])
+    def test_task_budgets_beta_reaches_bedrock_invoke_and_converse(self, provider: str) -> None:
+        """Live calls on 2026-12-29 to Bedrock InvokeModel and Converse on us.anthropic.claude-opus-5-6 took
+        `output_config.task_budget` with the beta and answered 400 "Extra inputs are not permitted" without it."""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["task-budgets-2026-03-13"],
+            provider=provider,
+        )
+
+        assert filtered == ["task-budgets-2026-03-13"]
+
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:
         """Live probes on 2026-10-28 found all three platforms accept task-budgets-2026-03-13. On 2026-10-31 Vertex
