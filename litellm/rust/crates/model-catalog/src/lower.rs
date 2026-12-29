@@ -106,20 +106,29 @@ fn unparsable_modality_prices(wire: &EntryWire) -> impl Iterator<Item = FlatPric
 impl EntryWire {
     /// Whether the billing reader uses this row's prompt-token tiers.
     pub fn token_tiers_price_input(&self) -> bool {
-        tiers_price(self, &TEXT_INPUT)
+        token_tier_keys(self, &TEXT_INPUT).next().is_some()
     }
 }
 
-fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
+fn token_tier_keys<'a>(wire: &'a EntryWire, meter: &'a Meter) -> impl Iterator<Item = &'a FlatKey> {
     wire.tier_rows
         .iter()
         .flatten()
-        .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
+        .filter(|row| row.range.is_some())
+        .flat_map(|row| &row.prices)
+        .map(|price| &price.flat)
+        .filter(move |flat| flat.meter == *meter)
+}
+
+/// `tier_price` refuses a suffixed key, so only an unsuffixed tier price bills
+fn tiers_bill(wire: &EntryWire, meter: &Meter) -> bool {
+    token_tier_keys(wire, meter).any(|flat| !flat.has_suffix())
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
 /// the cache rates, which fall back to the tier's input. It supplies output and reasoning only
-/// when a tier prices output, otherwise the standard flat output price stands in
+/// when a tier prices output, otherwise the standard flat output price stands in. A flat price
+/// only a suffixed tier price names stands, since that tier price never bills
 fn replaced_by_tiers(wire: &EntryWire, flat: &FlatKey) -> bool {
     let text_output = Meter::Output(OutputUnit::Token(TokenKind::Text));
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
@@ -134,12 +143,12 @@ fn replaced_by_tiers(wire: &EntryWire, flat: &FlatKey) -> bool {
         | Meter::CacheWrite {
             kind: TokenKind::Text,
             ..
-        } => true,
+        } => flat.has_suffix() || tiers_bill(wire, &TEXT_INPUT) || tiers_bill(wire, &flat.meter),
         Meter::Output(OutputUnit::Token(TokenKind::Text)) => {
-            tiers_price(wire, &text_output) || flat.has_suffix()
+            tiers_bill(wire, &text_output) || flat.has_suffix()
         }
         Meter::Output(OutputUnit::ReasoningToken) => {
-            tiers_price(wire, &text_output) || tiers_price(wire, &flat.meter)
+            tiers_bill(wire, &text_output) || tiers_bill(wire, &flat.meter)
         }
         _ => false,
     }
@@ -1036,6 +1045,83 @@ mod tests {
                 "output_cost_per_token_above_200k_tokens": 9e-6,
                 "output_cost_per_reasoning_token": 6e-6,
                 "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 1e-6),
+                (TEXT_OUTPUT, Standard, Band::Base, 5e-6),
+                (REASONING, Standard, Band::Base, 6e-6),
+                (CACHE_READ, Standard, Band::Base, 1e-6),
+                (CACHE_WRITE, Standard, Band::Base, 1e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::priority("input_cost_per_token_priority")]
+    #[case::flex("input_cost_per_token_flex")]
+    #[case::batches("input_cost_per_token_batches")]
+    #[case::band("input_cost_per_token_above_200k_tokens")]
+    fn tiers_that_price_input_only_with_a_suffix_keep_the_flat_input(#[case] suffixed: &str) {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "cache_read_input_token_cost": 2e-7,
+                "tiered_pricing": [{"range": [0, 256000], suffixed: 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
+                (CACHE_READ, Standard, Band::Base, 2e-7),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_with_a_suffixed_input_keeps_its_plain_output_and_cache_prices() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "input_cost_per_token_priority": 9e-6,
+                "output_cost_per_token": 3.2e-6,
+                "cache_read_input_token_cost": 2e-7,
+                "cache_creation_input_token_cost": 9e-7,
+                "tiered_pricing": [{
+                    "range": [0, 256000],
+                    "input_cost_per_token_priority": 1e-6,
+                    "output_cost_per_token": 4e-6,
+                    "cache_read_input_token_cost": 1e-7
+                }]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 4e-6),
+                (REASONING, Standard, Band::Base, 4e-6),
+                (CACHE_READ, Standard, Band::Base, 1e-7),
+                (CACHE_WRITE, Standard, Band::Base, 9e-7),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn tiers_that_price_output_only_with_a_suffix_keep_the_flat_output_and_reasoning() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 9e-6,
+                "output_cost_per_token": 5e-6,
+                "output_cost_per_reasoning_token": 6e-6,
+                "tiered_pricing": [{
+                    "range": [0, 256000],
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token_priority": 9e-6,
+                    "output_cost_per_reasoning_token_flex": 9e-6
+                }]
             })),
             [
                 (TEXT_INPUT, Standard, Band::Base, 1e-6),
