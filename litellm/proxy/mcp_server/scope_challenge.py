@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import Request
@@ -17,7 +18,10 @@ if TYPE_CHECKING:
     from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
 SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
+HEADER_DEADLINE_SCOPE_KEY: Final = "litellm.mcp.header_deadline"
+DEFAULT_MCP_HEADER_TIMEOUT_SECONDS: Final = 30.0
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
+_T = TypeVar("_T")
 
 
 # A rejected token is refused at once, so a call still running after this long is a slow tool: commit the response
@@ -47,6 +51,34 @@ def is_listing_request(body: bytes) -> bool:
     return request_method(body) in LISTING_METHODS
 
 
+class MCPHeaderDeadline:
+    def __init__(self, timeout_seconds: float = DEFAULT_MCP_HEADER_TIMEOUT_SECONDS) -> None:
+        self._loop: Final = asyncio.get_running_loop()
+        self._deadline = self._loop.time() + timeout_seconds
+
+    def remaining(self) -> float:
+        return self._deadline - self._loop.time()
+
+    def extend(self, timeout_seconds: float) -> None:
+        self._deadline = max(self._deadline, self._loop.time() + timeout_seconds)
+
+    async def wait(self, future: asyncio.Future[_T]) -> _T:
+        while not future.done():
+            remaining = self.remaining()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            try:
+                return await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
+            except asyncio.TimeoutError:
+                continue
+        return future.result()
+
+
+def header_deadline_from_scope(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
+    deadline: Final = scope.get(HEADER_DEADLINE_SCOPE_KEY)
+    return deadline if isinstance(deadline, MCPHeaderDeadline) else None
+
+
 class OAuthScopeResponse:
     def __init__(
         self,
@@ -56,6 +88,8 @@ class OAuthScopeResponse:
         reauthorize_as: str | None = None,
         forwarded_token_server: str | None = None,
         forwarded_token_hold_seconds: float | None = FORWARDED_TOKEN_HOLD_SECONDS,
+        *,
+        header_deadline: MCPHeaderDeadline | None = None,
     ) -> None:
         self._send = send
         self._base_url = base_url
@@ -63,6 +97,7 @@ class OAuthScopeResponse:
         self._reauthorize_as = reauthorize_as
         self._forwarded_token_server = forwarded_token_server
         self._forwarded_token_hold_seconds = forwarded_token_hold_seconds
+        self._header_deadline = header_deadline
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
         self._challenge: MCPUpstreamAuthError | None = None
@@ -71,6 +106,10 @@ class OAuthScopeResponse:
     @property
     def pending(self) -> bool:
         return not self._ready.is_set()
+
+    def extend_deadline(self, timeout_seconds: float) -> None:
+        if self.pending and self._header_deadline is not None:
+            self._header_deadline.extend(timeout_seconds)
 
     @property
     def awaits_forwarded_token(self) -> bool:
