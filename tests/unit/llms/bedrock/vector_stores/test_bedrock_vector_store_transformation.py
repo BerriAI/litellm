@@ -1205,9 +1205,11 @@ def _ranked_hits(kinds: str, teams: str) -> list[dict[str, object]]:
         {
             "content": {"type": "IMAGE", "byteContent": "data:image/jpeg;base64,/9j/"}
             if kind in "Iu"
+            else {"type": "AUDIO", "byteContent": "data:audio/mpeg;base64,SUQz"}
+            if kind == "A"
             else {"type": "TEXT", "text": f"text at rank {rank}"},
             "metadata": {"team": team}
-            | ({} if kind == "u" else {MODALITY_KEY: {"T": "TEXT", "a": "AUDIO"}.get(kind, "IMAGE")}),
+            | ({} if kind == "u" else {MODALITY_KEY: {"T": "TEXT", "a": "AUDIO", "A": "AUDIO"}.get(kind, "IMAGE")}),
             "score": 1 - rank / 1000,
         }
         for rank, (kind, team) in enumerate(zip(kinds, teams or "a" * len(kinds), strict=True))
@@ -1553,7 +1555,7 @@ NESTED_FILTER: Final = {
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
-async def test_a_caller_filter_already_two_levels_deep_is_never_wrapped_in_a_third(asynchronous: bool) -> None:
+async def test_a_caller_or_holding_an_and_gets_the_exclusion_in_each_branch(asynchronous: bool) -> None:
     knowledge_base: Final = _MultimodalKnowledgeBase("IIITT")
 
     unproven: Final = await _search_multimodal_knowledge_base(
@@ -1564,8 +1566,8 @@ async def test_a_caller_filter_already_two_levels_deep_is_never_wrapped_in_a_thi
         asynchronous, knowledge_base, max_num_results=2, filters=NESTED_FILTER
     )
 
-    assert unproven == []
-    assert proven == []
+    assert unproven == ["text at rank 3", "text at rank 4"]
+    assert proven == ["text at rank 3", "text at rank 4"]
     assert all(_levels(search.get("filter")) <= 2 for search in knowledge_base.searches)
 
 
@@ -1626,3 +1628,23 @@ async def test_text_from_an_audio_file_stays_in_the_filled_page(asynchronous: bo
 
     assert hits == ["text at rank 0", "text at rank 3"]
     assert knowledge_base.searches[1]["filter"] == IMAGE_EXCLUSION
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_a_worker_that_learned_images_also_learns_audio_when_audio_hits_fill_the_page(asynchronous: bool) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("IATTT")
+
+    first: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=1)
+    second: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=1)
+    third: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=1)
+
+    assert (first, second, third) == ([], ["text at rank 2"], ["text at rank 2"])
+    both: Final = {"notIn": {"key": MODALITY_KEY, "value": ["AUDIO", "IMAGE"]}}
+    assert [search.get("filter") for search in knowledge_base.searches] == [
+        None,
+        IMAGE_EXCLUSION,
+        IMAGE_EXCLUSION,
+        {"andAll": [IMAGE_EXCLUSION, {"notIn": {"key": MODALITY_KEY, "value": ["AUDIO"]}}]},
+        both,
+    ]

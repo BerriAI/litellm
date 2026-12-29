@@ -229,8 +229,8 @@ def _store(url: str | httpx.URL) -> str:
     return str(httpx.URL(url))
 
 
-def _may_follow_up(store: str) -> bool:
-    if store in _FILLED_STORES:
+def _may_follow_up(store: str, dropped: frozenset[str]) -> bool:
+    if dropped <= _FILLED_STORES.get(store, frozenset()):
         return False
     probe: Final = _PROBES.get(store)
     return probe is None or time.monotonic() - probe[0] > _PROBE_AGAIN_AFTER_SECONDS
@@ -245,6 +245,13 @@ def _is_logical(aws_filter: object) -> bool:
     return _members(aws_filter, "andAll") is not None or _members(aws_filter, "orAll") is not None
 
 
+def _excluding(disjunct: object, exclusion: Mapping[str, object]) -> Mapping[str, object] | None:
+    conjuncts: Final = _members(disjunct, "andAll")
+    if conjuncts is not None:
+        return None if any(_is_logical(member) for member in conjuncts) else {"andAll": [*conjuncts, exclusion]}
+    return None if _is_logical(disjunct) else {"andAll": [disjunct, exclusion]}
+
+
 def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
     exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:
@@ -253,9 +260,10 @@ def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapp
     if conjuncts is not None:
         return {"andAll": list(conjuncts) if exclusion in conjuncts else [*conjuncts, exclusion]}
     disjuncts: Final = _members(sent_filter, "orAll")
-    if disjuncts is not None and any(_is_logical(member) for member in disjuncts):
-        return None
-    return {"andAll": [sent_filter, exclusion]}
+    if disjuncts is None or not any(_is_logical(member) for member in disjuncts):
+        return {"andAll": [sent_filter, exclusion]}
+    distributed: Final = tuple(_excluding(member, exclusion) for member in disjuncts)
+    return None if None in distributed else {"orAll": list(distributed)}
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -682,7 +690,8 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         store: Final = _store(response.request.url)
         probe: Final = _PROBES.get(store)
         if probe is not None:
-            _FILLED_STORES[store] = probe[1]
+            _FILLED_STORES[store] = _FILLED_STORES.get(store, frozenset()) | probe[1]
+            del _PROBES[store]
 
     def search_again(
         self,
@@ -707,7 +716,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             return None
         follow_up_filter: Final = _without_modalities(sent_search.get("filter"), dropped)
         store: Final = _store(response.request.url)
-        if follow_up_filter is None or not _may_follow_up(store):
+        if follow_up_filter is None or not _may_follow_up(store, dropped):
             return None
         _PROBES[store] = (time.monotonic(), dropped)
         return SearchAgain(
