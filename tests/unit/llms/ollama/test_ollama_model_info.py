@@ -1,6 +1,6 @@
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import pytest
@@ -280,6 +280,325 @@ class TestOllamaGetModelInfo:
 
         assert captured_urls[0] == "http://env-server:11434/api/show"
         assert captured_headers[0] == {"Authorization": "Bearer env-api-key"}
+
+    @pytest.mark.respx(assert_all_called=False)
+    @pytest.mark.parametrize(
+        ("model", "call_path", "global_key", "ollama_key", "env"),
+        [
+            ("ollama_chat/key-probe", "api/chat", None, None, {}),
+            ("ollama_chat/key-probe", "api/chat", "global-provider-key", None, {}),
+            ("ollama_chat/key-probe", "api/chat", "global-provider-key", "module-ollama-key", {}),
+            ("ollama_chat/key-probe", "api/chat", None, "module-ollama-key", {}),
+            ("ollama/key-probe", "api/generate", None, "module-ollama-key", {"OLLAMA_API_KEY": "env-ollama-key"}),
+            ("ollama/key-probe", "api/generate", None, "module-ollama-key", {}),
+        ],
+        ids=[
+            "openai-key-only",
+            "global-key",
+            "ollama-key-over-global-key",
+            "ollama-key-only",
+            "ollama-route-keeps-the-env-key",
+            "ollama-route-ignores-the-ollama-key",
+        ],
+    )
+    def test_default_server_lookups_send_the_key_a_call_on_that_route_sends(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        model: str,
+        call_path: str,
+        global_key: str | None,
+        ollama_key: str | None,
+        env: Mapping[str, str],
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from litellm.utils import cached_get_model_info_helper
+
+        monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(litellm, "openai_key", "openai-key")
+        monkeypatch.setattr(litellm, "api_key", global_key)
+        monkeypatch.setattr(litellm, "ollama_key", ollama_key)
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        served_call: Final = respx_mock.post(f"http://ollama-default.test:11434/{call_path}").respond(
+            200,
+            json={
+                "model": "key-probe",
+                "done": True,
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "response": "hi",
+                "message": {"role": "assistant", "content": "hi"},
+            },
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = litellm.get_model_info(model)
+            lookup_authorizations: Final = tuple(call.request.headers.get("authorization") for call in show.calls)
+            with ThreadPoolExecutor(max_workers=1) as success_logging:
+                monkeypatch.setattr("litellm.utils.executor", success_logging)
+                litellm.completion(model=model, messages=[{"role": "user", "content": "hi"}])
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+        call_authorization: Final = served_call.calls.last.request.headers.get("authorization")
+
+        assert info["max_input_tokens"] == 8192
+        assert lookup_authorizations == (call_authorization,)
+        assert all("openai-key" not in (authorization or "") for authorization in lookup_authorizations)
+
+    @pytest.mark.respx(assert_all_called=False)
+    @pytest.mark.parametrize(
+        ("look_up", "method", "path"),
+        [
+            (lambda: litellm.get_model_info("key-probe", custom_llm_provider="ollama_chat"), "POST", "api/show"),
+            (lambda: litellm.supports_function_calling("ollama_chat/key-probe"), "POST", "api/show"),
+            (
+                lambda: litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="ollama_chat"),
+                "GET",
+                "api/tags",
+            ),
+        ],
+        ids=["provider-passed-separately", "supports-helper", "ollama-chat-listing"],
+    )
+    def test_requests_for_the_ollama_chat_provider_send_the_ollama_chat_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        look_up: Callable[[], object],
+        method: str,
+        path: str,
+    ) -> None:
+        from litellm.utils import _model_cache, cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "openai_key", "openai-key")
+        monkeypatch.setattr(litellm, "api_key", "global-provider-key")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        served: Final = respx_mock.route(method=method, url=f"http://ollama-default.test:11434/{path}").respond(
+            200,
+            json={"template": "", "model_info": {"llama.context_length": 8192}, "models": [{"name": "key-probe"}]},
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        _model_cache.flush_cache()
+        try:
+            look_up()
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+            _model_cache.flush_cache()
+
+        assert [call.request.headers.get("authorization") for call in served.calls] == [f"Bearer {litellm.ollama_key}"]
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_with_litellm_api_base_set_ollama_chat_lookups_never_send_the_ollama_key_to_another_server(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.utils import _model_cache, cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-env.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "api_base", "http://ollama-global.test:11434")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        global_server: Final = respx_mock.route(host="ollama-global.test").respond(200, json={})
+        show: Final = respx_mock.post("http://ollama-env.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        tags: Final = respx_mock.get("http://ollama-env.test:11434/api/tags").respond(
+            200, json={"models": [{"name": "key-probe"}]}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        _model_cache.flush_cache()
+        try:
+            litellm.get_model_info("ollama_chat/key-probe")
+            litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="ollama_chat")
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+            _model_cache.flush_cache()
+
+        assert global_server.call_count == 0
+        assert [call.request.headers.get("authorization") for call in (*show.calls, *tags.calls)] == [None, None]
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_ollama_route_lookups_and_listing_keep_asking_the_ollama_api_base_server(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.utils import _model_cache, cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-env.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "api_base", "http://ollama-global.test:11434")
+        monkeypatch.setattr(litellm, "api_key", "global-provider-key")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        global_server: Final = respx_mock.route(host="ollama-global.test").respond(200, json={})
+        show: Final = respx_mock.post("http://ollama-env.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        tags: Final = respx_mock.get("http://ollama-env.test:11434/api/tags").respond(
+            200, json={"models": [{"name": "key-probe"}]}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        _model_cache.flush_cache()
+        try:
+            info: Final = litellm.get_model_info("ollama/key-probe")
+            models: Final = litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="ollama")
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+            _model_cache.flush_cache()
+
+        assert info["max_input_tokens"] == 8192
+        assert models == ["ollama/key-probe"]
+        assert (show.call_count, tags.call_count, global_server.call_count) == (1, 1, 0)
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_proxy_deployment_with_its_own_key_keeps_the_ollama_api_key_lookup(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.proxy.auth.model_checks import deployment_model_info
+        from litellm.utils import cached_get_model_info_helper
+
+        env_ollama_key: Final = "env-ollama-key"
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.setenv("OLLAMA_API_KEY", env_ollama_key)
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = deployment_model_info(
+                "ollama_chat/key-probe", {"model": "ollama_chat/key-probe", "api_key": "deployment-key"}
+            )
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert info["max_input_tokens"] == 8192
+        assert {call.request.headers.get("authorization") for call in show.calls} == {f"Bearer {env_ollama_key}"}
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_proxy_deployment_model_info_sends_the_ollama_key_for_an_ollama_chat_deployment(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.proxy.auth.model_checks import deployment_model_info
+        from litellm.utils import cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = deployment_model_info("ollama_chat/key-probe", {"model": "ollama_chat/key-probe"})
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert info["max_input_tokens"] == 8192
+        assert {call.request.headers.get("authorization") for call in show.calls} == {f"Bearer {litellm.ollama_key}"}
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_an_ollama_chat_model_name_picks_the_ollama_chat_key_on_a_default_model_info(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+
+        info: Final = OllamaModelInfo().get_model_info("ollama_chat/name-picked-probe")
+
+        assert info is not None and info["max_input_tokens"] == 8192
+        assert [call.request.headers.get("authorization") for call in show.calls] == [f"Bearer {litellm.ollama_key}"]
+
+    @pytest.mark.respx(assert_all_called=False)
+    @pytest.mark.parametrize(
+        ("global_api_base", "global_api_key", "expected_key"),
+        [
+            (None, None, "vault-ollama-key"),
+            ("http://ollama-elsewhere.test:11434", None, "vault-ollama-key"),
+            (None, "global-key", "module-ollama-key"),
+            ("http://ollama-elsewhere.test:11434", "global-key", "global-key"),
+        ],
+        ids=["no-global-key", "api-base-set", "global-key-set", "global-key-and-api-base-set"],
+    )
+    def test_a_secret_manager_ollama_api_key_keeps_its_place_in_the_lookup_key_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        global_api_base: str | None,
+        global_api_key: str | None,
+        expected_key: str,
+    ) -> None:
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+        from litellm.utils import cached_get_model_info_helper
+
+        secret_manager_key: Final = "vault-ollama-key"
+
+        class OllamaKeyVault(CustomSecretManager):
+            def __init__(self) -> None:
+                super().__init__(secret_manager_name="ollama_key_vault")
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                return self.sync_read_secret(secret_name, optional_params, timeout)
+
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                return secret_manager_key if secret_name == "OLLAMA_API_KEY" else None
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "secret_manager_client", OllamaKeyVault())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+        monkeypatch.setattr(litellm, "api_key", global_api_key)
+        monkeypatch.setattr(litellm, "api_base", global_api_base)
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = litellm.get_model_info("ollama_chat/key-probe")
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert info["max_input_tokens"] == 8192
+        assert [call.request.headers.get("authorization") for call in show.calls] == [f"Bearer {expected_key}"]
 
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch
@@ -836,6 +1155,474 @@ class TestOllamaGetModelInfo:
 
         assert model_info["key"] == "ollama/llama2"
         assert model_info["litellm_provider"] == "ollama"
+
+
+def _bare_name_another_provider_prices() -> str:
+    ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if "/" not in name
+        and row.get("litellm_provider") not in (None, "ollama", "ollama_chat")
+        and isinstance(row.get("input_cost_per_token"), float)
+        and row["input_cost_per_token"] > 0
+        and name not in ollama_names
+    )
+
+
+def _config_file_deployment(provider: str, name: str) -> Mapping[str, str]:
+    return {"model": f"{provider}/{name}", "api_base": "https://ollama.test"}
+
+
+def _dashboard_deployment(provider: str, name: str) -> Mapping[str, str]:
+    return {"model": name, "custom_llm_provider": provider, "api_base": "https://ollama.test"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "pick_name"),
+    [
+        pytest.param("ollama_chat", _bare_name_another_provider_prices, id="ollama_chat-name-another-provider-prices"),
+        pytest.param("ollama", _bare_name_another_provider_prices, id="ollama-name-another-provider-prices"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("asked_about", "deployed"),
+    [
+        pytest.param(_config_file_deployment, (_config_file_deployment,), id="config-file"),
+        pytest.param(_dashboard_deployment, (_dashboard_deployment,), id="dashboard"),
+        pytest.param(
+            _config_file_deployment, (_config_file_deployment, _dashboard_deployment), id="config-file-beside-dashboard"
+        ),
+    ],
+)
+def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provider_prices_the_name(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    pick_name: Callable[[], str],
+    asked_about: Callable[[str, str], Mapping[str, str]],
+    deployed: tuple[Callable[[str, str], Mapping[str, str]], ...],
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+
+    name: Final = pick_name()
+    litellm_params: Final = asked_about(provider, name)
+    asked: Final[list[object]] = []  # mutable-ok: the stub records each lookup
+    show_response: Final = {
+        "capabilities": ["completion", "tools", "vision", "thinking"],
+        "model_info": {"deepseek2.context_length": 1048576},
+    }
+
+    def show(
+        url: str, json: Mapping[str, str], headers: Mapping[str, str] | None = None, timeout: object = None
+    ) -> DummyResponse:
+        asked.append(json["name"])
+        return DummyResponse(show_response, status_code=200)
+
+    monkeypatch.setattr("litellm.module_level_client.post", show)
+    litellm.Router(
+        model_list=[
+            {"model_name": f"cloud-{index}", "litellm_params": deployment(provider, name)}
+            for index, deployment in enumerate(deployed)
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (
+        model_info.get("litellm_provider"),
+        model_info.get("max_input_tokens"),
+        model_info.get("supports_function_calling"),
+        model_info.get("supports_vision"),
+        model_info.get("supports_reasoning"),
+    ) == (provider, 1048576, True, True, True)
+    assert set(asked) == {name}
+
+
+@pytest.mark.parametrize(
+    "deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"]
+)
+def test_a_deployed_ollama_model_asks_the_server_only_for_proxy_model_info_never_on_the_call_path(
+    monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+
+    name: Final = _bare_name_another_provider_prices()
+    litellm_params: Final = deployment("ollama_chat", name)
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    show_response: Final = {"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+
+    def show(
+        url: str, json: Mapping[str, str], headers: Mapping[str, str] | None = None, timeout: object = None
+    ) -> DummyResponse:
+        asked.append(json["name"])
+        return DummyResponse(show_response, status_code=200)
+
+    monkeypatch.setattr("litellm.module_level_client.post", show)
+    litellm.Router(model_list=[{"model_name": "cloud", "litellm_params": litellm_params}])
+    litellm.get_model_info.cache_clear()
+    try:
+        litellm.get_model_info(
+            litellm_params["model"],
+            custom_llm_provider=litellm_params.get("custom_llm_provider"),
+            api_base=litellm_params["api_base"],
+        )
+        asked_on_the_call_path: Final = tuple(asked)
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert asked_on_the_call_path == ()
+    assert set(asked) == {name}
+    assert (model_info.get("max_input_tokens"), model_info.get("supports_function_calling")) == (8192, True)
+
+
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
+@pytest.mark.parametrize("prefixed", [True, False], ids=["prefixed", "bare-with-provider"])
+def test_an_ollama_model_is_never_priced_at_the_rates_of_another_provider_with_the_same_bare_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str, prefixed: bool
+) -> None:
+    from litellm.cost.shared.model_resolution import pricing_entry_for_cost_calc
+
+    name: Final = _bare_name_another_provider_prices()
+    show_response: Final = {"capabilities": ["completion"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        resolved: Final = pricing_entry_for_cost_calc(
+            model=f"{provider}/{name}" if prefixed else name,
+            completion_response=None,
+            custom_llm_provider=provider,
+            custom_pricing=False,
+            base_model=None,
+            router_model_id=None,
+            region_name=None,
+            litellm_logging_obj=None,
+            invoked_model_id=None,
+            api_base="https://ollama.test",
+            api_key=None,
+        )
+        model_info: Final = litellm.get_model_info(name, custom_llm_provider=provider, api_base="https://ollama.test")
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    foreign_rates: Final = {
+        field: litellm.model_cost[name][field]
+        for field in ("input_cost_per_token", "output_cost_per_token")
+        if litellm.model_cost[name].get(field)
+    }
+    assert foreign_rates
+    assert resolved is None or all(resolved[1].get(field) != rate for field, rate in foreign_rates.items())
+    assert (model_info["litellm_provider"], model_info["max_input_tokens"]) == (provider, 8192)
+
+
+@pytest.mark.parametrize("same_name", [False, True], ids=["other-name", "same-name"])
+def test_proxy_model_info_for_an_ollama_deployment_priced_as_a_base_model_reads_that_base_model(
+    monkeypatch: pytest.MonkeyPatch, same_name: bool
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+
+    base_model: Final = _bare_name_another_provider_prices()
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: asked.append(json["name"]) or DummyResponse({}, status_code=200),
+    )
+    litellm_params: Final = {
+        "model": base_model if same_name else "my-llama",
+        "custom_llm_provider": "ollama",
+        "api_base": "https://ollama.test",
+    }
+    deployment: Final = {
+        "model_name": "priced",
+        "litellm_params": litellm_params,
+        "model_info": {"base_model": base_model},
+    }
+    litellm.Router(model_list=[deployment])
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = get_litellm_model_info(deployment)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (model_info["litellm_provider"], model_info["input_cost_per_token"]) == (
+        litellm.model_cost[base_model]["litellm_provider"],
+        litellm.model_cost[base_model]["input_cost_per_token"],
+    )
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"]
+)
+def test_a_chat_on_an_ollama_deployment_priced_as_a_base_model_never_asks_the_server_about_the_base_model(
+    monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
+) -> None:
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    base_model: Final = _bare_name_another_provider_prices()
+    asked: Final[list[str]] = []  # mutable-ok: the transport records each lookup it serves
+    logged_rows: Final[list[object]] = []  # mutable-ok: the callback records each logged model map value
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            asked.append(json.loads(request.content)["name"])
+            return httpx.Response(404, json={"error": "model not found"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "my-llama",
+                "done": True,
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "message": {"role": "assistant", "content": "hi"},
+            },
+        )
+
+    class ModelMapRecorder(CustomLogger):
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged: Final = kwargs["standard_logging_object"]
+            assert isinstance(logged, dict)
+            logged_rows.append(logged["model_map_information"]["model_map_value"])
+
+    transport: Final = httpx.MockTransport(respond)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "callbacks", [ModelMapRecorder()])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": deployment("ollama_chat", "my-llama"),
+                "model_info": {"base_model": base_model},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            router.completion(
+                model="priced",
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert base_model not in asked
+    assert len(logged_rows) == 1
+    assert all(row is None or row["litellm_provider"] != "ollama_chat" for row in logged_rows)
+
+
+def test_a_chat_through_a_wildcard_ollama_deployment_logs_what_the_server_reports_for_an_unlisted_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    model: Final = f"ollama_chat/unlisted-{uuid.uuid4().hex}"
+    logged_rows: Final[list[object]] = []  # mutable-ok: the callback records each logged model map value
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            assert json.loads(request.content)["name"] == model.partition("/")[2]
+            return httpx.Response(
+                200, json={"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "done": True,
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "message": {"role": "assistant", "content": "hi"},
+            },
+        )
+
+    class ModelMapRecorder(CustomLogger):
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged: Final = kwargs["standard_logging_object"]
+            assert isinstance(logged, dict)
+            logged_rows.append(logged["model_map_information"]["model_map_value"])
+
+    transport: Final = httpx.MockTransport(respond)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "callbacks", [ModelMapRecorder()])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "ollama_chat/*",
+                "litellm_params": {"model": "ollama_chat/*", "api_base": "https://ollama.test"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            router.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert len(logged_rows) == 1
+    logged_row: Final = logged_rows[0]
+    assert isinstance(logged_row, dict)
+    assert (logged_row["max_input_tokens"], logged_row["supports_function_calling"]) == (8192, True)
+
+
+def _bare_row_of_another_provider(declares: Callable[[Mapping[str, object]], bool]) -> str:
+    ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if "/" not in name
+        and row.get("litellm_provider") not in (None, "ollama", "ollama_chat")
+        and name not in ollama_names
+        and declares(row)
+    )
+
+
+def test_an_ollama_model_claims_no_capability_from_another_providers_row_but_keeps_its_opt_outs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import is_explicitly_disabled_factory, supports_factory
+
+    web_search_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_web_search") is True)
+    no_vision_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_vision") is False)
+    show_response: Final = {"capabilities": ["completion"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "cloud",
+                "litellm_params": {"model": f"ollama_chat/{no_vision_name}", "api_base": "https://ollama.test"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        claims_web_search: Final = supports_factory(f"ollama_chat/{web_search_name}", None, "supports_web_search")
+        keeps_vision_opt_out: Final = is_explicitly_disabled_factory(
+            f"ollama_chat/{no_vision_name}", None, "supports_vision"
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (claims_web_search, keeps_vision_opt_out) == (False, True)
+
+
+def _flag_only_the_bare_twin_declares(ollama_key: str) -> tuple[str, str] | None:
+    row: Final = litellm.model_cost[ollama_key]
+    name: Final = ollama_key.partition("/")[2]
+    bare: Final = litellm.model_cost.get(name)
+    if not isinstance(bare, dict) or bare.get("litellm_provider") in (None, "ollama", "ollama_chat"):
+        return None
+    flag: Final = next(
+        (f for f, value in bare.items() if f.startswith("supports_") and value is True and f not in row), None
+    )
+    return None if flag is None else (name, flag)
+
+
+def test_an_ollama_model_with_its_own_price_row_keeps_the_capabilities_it_reads_from_the_bare_row() -> None:
+    from litellm.utils import supports_factory
+
+    ollama_keys: Final = (key for key in litellm.model_cost if key.partition("/")[0] in ("ollama", "ollama_chat"))
+    name, flag = next(found for found in map(_flag_only_the_bare_twin_declares, ollama_keys) if found is not None)
+    litellm.get_model_info.cache_clear()
+    try:
+        claims_flag: Final = supports_factory(f"ollama_chat/{name}", None, flag)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert claims_flag is True
+
+
+def test_an_ollama_check_sees_a_price_row_replaced_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    name: Final = _bare_name_another_provider_prices()
+    owned_before: Final = OllamaModelInfo.is_in_loaded_cost_map(f"ollama/{name}")
+    monkeypatch.setitem(
+        litellm.model_cost, name, {"litellm_provider": "ollama", "max_input_tokens": 4096, "mode": "chat"}
+    )
+
+    assert (owned_before, OllamaModelInfo.is_in_loaded_cost_map(f"ollama/{name}")) == (False, True)
+
+
+def test_proxy_model_info_keeps_asking_the_server_when_a_sibling_deployment_sets_a_model_info_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    from litellm.proxy.proxy_server import get_litellm_model_info
+
+    show_response: Final = {"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm_params: Final = {
+        "model": f"unlisted-{uuid.uuid4().hex}",
+        "custom_llm_provider": "ollama_chat",
+        "api_base": "https://ollama.test",
+    }
+    litellm.Router(
+        model_list=[
+            {"model_name": "edited", "litellm_params": dict(litellm_params), "model_info": {"tpm": 7}},
+            {"model_name": "untouched", "litellm_params": dict(litellm_params)},
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (model_info.get("max_input_tokens"), model_info.get("supports_function_calling")) == (8192, True)
+
+
+def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: asked.append(url) or DummyResponse({}, status_code=200),
+    )
+    litellm.register_model({"ollama_chat/operator-registered-model": {"max_input_tokens": 4242, "mode": "chat"}})
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = litellm.get_model_info(
+            "ollama_chat/operator-registered-model", api_base="https://ollama.test"
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert model_info["max_input_tokens"] == 4242
+    assert asked == []
 
 
 @pytest.mark.parametrize(

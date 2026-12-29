@@ -63,12 +63,12 @@ pub enum Error {
     InvalidDataUri,
     #[error("inline OCR document exceeds the size limit")]
     InlineDocumentTooLarge,
-    #[error("invalid OCR pages: {0}. {hint}", hint = DROP_PARAMS_HINT)]
-    Pages(PagesFault),
-    #[error("invalid OCR features. {hint}", hint = DROP_PARAMS_HINT)]
-    Features,
-    #[error("invalid OCR outputContentFormat, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
-    OutputContentFormat,
+    #[error("invalid OCR {param}: {fault}. {hint}", hint = DROP_PARAMS_HINT)]
+    Pages { param: String, fault: PagesFault },
+    #[error("invalid OCR {param}. {hint}", hint = DROP_PARAMS_HINT)]
+    Features { param: String },
+    #[error("invalid OCR {param}, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
+    OutputContentFormat { param: String },
     #[error("unsupported OCR param {param}: {reason}. {hint}", hint = DROP_PARAMS_HINT)]
     UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
@@ -223,9 +223,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
@@ -266,9 +266,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
@@ -320,9 +320,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
@@ -376,9 +376,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)

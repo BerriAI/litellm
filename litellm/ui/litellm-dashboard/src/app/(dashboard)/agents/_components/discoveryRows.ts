@@ -1,10 +1,34 @@
 import type { TFunction } from "i18next";
 import type { Source } from "./discoveryTypes";
 
+/** `providers` are the LiteLLM providers whose saved credentials sign in to the same cloud. */
 export const CLOUDS = {
-  aws_agentcore: { name: "AWS", logo: "/ui/assets/logos/aws_mark.svg", agentType: "bedrock_agentcore" },
-  azure_foundry: { name: "Azure", logo: "/ui/assets/logos/azure_ai_foundry.png", agentType: "azure_ai_foundry" },
-  vertex_ai: { name: "Google Cloud", logo: "/ui/assets/logos/google.svg", agentType: "vertex_agent_engine" },
+  aws_agentcore: {
+    name: "AWS",
+    logo: "/ui/assets/logos/aws_mark.svg",
+    agentType: "bedrock_agentcore",
+    providers: [
+      "bedrock",
+      "bedrock_mantle",
+      "sagemaker",
+      "sagemaker_chat",
+      "sagemaker_nova",
+      "aws_polly",
+      "aws_textract",
+    ],
+  },
+  azure_foundry: {
+    name: "Azure",
+    logo: "/ui/assets/logos/azure_ai_foundry.png",
+    agentType: "azure_ai_foundry",
+    providers: ["azure", "azure_ai", "azure_text", "azure_speech"],
+  },
+  vertex_ai: {
+    name: "Google Cloud",
+    logo: "/ui/assets/logos/google.svg",
+    agentType: "vertex_agent_engine",
+    providers: ["vertex_ai", "vertex_ai_beta", "anthropic_google_cloud"],
+  },
 } as const;
 
 export function scopeOf({ provider, account, region, project }: Source): string {
