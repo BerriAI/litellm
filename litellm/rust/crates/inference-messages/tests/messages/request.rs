@@ -662,6 +662,12 @@ async fn additional_drop_params_thinking_drops_the_clear_thinking_edit(
     json!({"type": "enabled", "budget_tokens": 2999}),
     json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
 )]
+#[case::unreadable_reasoning_effort_keeps_the_edit(
+    MessagesModelCapabilities::default(),
+    json!({"reasoning_effort": {"effort": "high"}}),
+    Value::Null,
+    json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}])
+)]
 #[case::native_effort_leaves_thinking_off(
     MessagesModelCapabilities {
         supports_reasoning: true,
