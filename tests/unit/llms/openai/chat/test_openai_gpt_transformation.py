@@ -3660,3 +3660,40 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 @pytest.mark.parametrize("model", ["openai/claude", "custom_openai/claude"])
 def test_custom_openai_endpoint_gets_the_thinking_order_outside_the_blocks(model: str) -> None:
     assert assistant_turn_sent_upstream(model) == FORWARDED_TURN
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_part_type"),
+    [
+        pytest.param("gemini-3.8-flash", "image_url", id="gemini_in_the_cost_map"),
+        pytest.param("google/gemini-unlisted-preview", "image_url", id="gemini_name_missing_from_the_cost_map"),
+        pytest.param("gpt-4.1-mini", "file", id="openai_model_in_the_cost_map"),
+        pytest.param("my-team-alias", "file", id="alias_missing_from_the_cost_map"),
+    ],
+)
+def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_model_name(
+    model: str, expected_part_type: str
+) -> None:
+    sent: Final = OpenAIGPTConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Read a.pdf"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "file", "file": {"file_data": _PDF_DATA_URL}}],
+            },
+        ],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "https://gateway.example.test/v1"},
+        headers={},
+    )
+
+    assert sent["messages"][-1]["content"][-1]["type"] == expected_part_type

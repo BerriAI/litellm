@@ -159,9 +159,29 @@ def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, 
     return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
 
 
+_GEMINI_COST_MAP_PROVIDERS: Final = frozenset({"gemini", "vertex_ai-language-models"})
+
+
+def _mapping_or_empty(node: object) -> Mapping[str, object]:
+    return node if isinstance(node, Mapping) else {}  # pyright: ignore[reportUnknownVariableType]  # read per key
+
+
+def _untyped_cost_map() -> object:
+    return litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # loaded untyped
+
+
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    return _mapping_or_empty(_mapping_or_empty(_untyped_cost_map()).get(model))
+
+
 # TODO: remove the gemini-model-name guard for tool result PDFs behind a gateway api_base
 def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
-    return custom_llm_provider in GENERIC_OPENAI_COMPATIBLE_PROVIDERS and "gemini" in model.lower()
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    cost_map_provider: Final = _cost_map_entry(model).get("litellm_provider")
+    if isinstance(cost_map_provider, str):
+        return cost_map_provider in _GEMINI_COST_MAP_PROVIDERS
+    return "gemini" in model.lower()
 
 
 def _tool_result_file_parts_as_image_urls(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
