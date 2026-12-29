@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    message_with_file_parts_as_image_urls,
     messages_with_file_parts_as_image_urls,
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
@@ -156,6 +157,30 @@ def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, 
     if hostname is None:
         return False
     return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
+
+
+# TODO: remove the gemini-model-name guard for tool result PDFs behind a gateway api_base
+def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
+    return custom_llm_provider in GENERIC_OPENAI_COMPATIBLE_PROVIDERS and "gemini" in model.lower()
+
+
+def _tool_result_file_parts_as_image_urls(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        cast(AllMessageValues, message_with_file_parts_as_image_urls(message))  # cast-ok: same message, image parts
+        if message["role"] == "tool"
+        else message
+        for message in messages
+    )
+
+
+def _messages_for_endpoint(
+    messages: Sequence[AllMessageValues], custom_llm_provider: str | None, api_base: str | None, model: str
+) -> Sequence[AllMessageValues]:
+    if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base):
+        return messages_with_file_parts_as_image_urls(messages)
+    if _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider, model):
+        return _tool_result_file_parts_as_image_urls(messages)
+    return messages
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -872,11 +897,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
         custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
-        endpoint_messages: Final = (
-            list(messages_with_file_parts_as_image_urls(messages))
-            if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
-            else messages
-        )
+        endpoint_messages: Final = list(_messages_for_endpoint(messages, custom_llm_provider, api_base, model))
         raw_transformed_messages: Final = self._transform_messages(
             messages=list(
                 self._prompt_cache_breakpoints_as_cache_control(
