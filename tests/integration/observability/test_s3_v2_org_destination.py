@@ -33,6 +33,7 @@ USE_A_TOOL: Final = "use-a-tool"
 MEET_THE_OTHERS: Final = "meet-the-others"
 CALLERS_WHO_MEET: Final = threading.Barrier(3, timeout=60)
 UNREACHABLE_BUCKET: Final = "unreachable-bucket"
+PROXY_KMS_KEY: Final = "arn:aws:kms:us-east-1:123456789012:key/proxy-wide"
 ORG_ROLE: Final = "arn:aws:iam::123456789012:role/org-logs"
 SHORT_LIVED_ROLE: Final = "arn:aws:iam::123456789012:role/short-lived"
 DENIED_ROLE: Final = "arn:aws:iam::123456789012:role/denied"
@@ -48,12 +49,15 @@ LONGER_THAN_THE_TESTS_SECONDS: Final = "3600"
 class StoredLog:
     path: str
     authorization: str
+    encryption: tuple[str | None, str | None]
     payload: Mapping[str, JsonValue]
 
 
 @dataclass(slots=True)
 class BucketSink:
-    """Keeps every accepted PUT and serves it back, and answers 403 for ``UNREACHABLE_BUCKET``."""
+    """Keeps every accepted PUT and serves it back, and answers 403 for ``UNREACHABLE_BUCKET``.
+
+    ``PROXY_KMS_KEY`` only works for the proxy-wide bucket, as S3 refuses a key from another region."""
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     stored: list[StoredLog] = field(default_factory=list)  # mutable-ok: appended under lock
@@ -67,15 +71,25 @@ class BucketSink:
                 self.reads.append(path)
                 found: Final = next((log for log in self.stored if log.path == path), None)
             return Reply(status=404) if found is None else Reply(body=json.dumps(found.payload).encode())
-        authorization: Final = {name.lower(): value for name, value in request.headers.items()}["authorization"]
+        headers: Final = {name.lower(): value for name, value in request.headers.items()}
+        kms_key: Final = headers.get("x-amz-server-side-encryption-aws-kms-key-id")
         with self.lock:
             if path.startswith(f"{UNREACHABLE_BUCKET}/"):
                 self.refused.append(request.body.decode())
                 return Reply(
                     status=403, body=b"<Error><Code>AccessDenied</Code></Error>", content_type="application/xml"
                 )
+            if kms_key is not None and not path.startswith(f"{BUCKET}/"):
+                self.refused.append(request.body.decode())
+                return Reply(
+                    status=400,
+                    body=b"<Error><Code>KMS.NotFoundException</Code></Error>",
+                    content_type="application/xml",
+                )
+            encryption: Final = (headers.get("x-amz-server-side-encryption"), kms_key)
             self.stored.extend(
-                StoredLog(path, authorization, object_value(json.loads(line))) for line in request.body.splitlines()
+                StoredLog(path, headers["authorization"], encryption, object_value(json.loads(line)))
+                for line in request.body.splitlines()
             )
         return Reply()
 
@@ -247,7 +261,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         config: Final = s3_config(
             directory,
             store.url,
-            {"s3_aws_sts_endpoint": sts_server.url},
+            {"s3_aws_sts_endpoint": sts_server.url, "s3_sse_kms_key_id": PROXY_KMS_KEY},
             {"cold_storage_custom_logger": "s3_v2"},
             {"user_api_key_cache_ttl": DESTINATION_CACHE_SECONDS},
         )
@@ -389,6 +403,18 @@ def test_an_organizations_bucket_gets_every_event_the_proxy_wide_one_would(rig: 
         assert _chat(rig, "a-model-this-key-cannot-call", key, f"{marker}-refused")[0] in {401, 403}
         for event in ("answered", "failed", "stream-failed", "stream-aborted", "refused"):
             _ = rig.lands_only_in(bucket, f"{marker}-{event}")
+
+
+def test_the_proxys_kms_key_encrypts_only_the_proxy_wide_bucket(rig: Rig) -> None:
+    marker: Final = _marker()
+    entry: Final = _s3_entry("org-other-region-bucket", s3_region_name="eu-west-1")
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.provider_url + "/v1", api_key="synthetic-provider-key")
+        org: Final = scenario.organization(models=[model], metadata={"logging": [entry]})
+        assert _chat(rig, model, scenario.key(organization_id=org, models=[model]), f"{marker}-org")[0] == 200
+        assert _chat(rig, model, scenario.key(models=[model]), f"{marker}-shared")[0] == 200
+        assert rig.lands_only_in(BUCKET, f"{marker}-shared").encryption == ("aws:kms", PROXY_KMS_KEY)
+        assert rig.lands_only_in("org-other-region-bucket", f"{marker}-org").encryption == (None, None)
 
 
 def test_an_organizations_role_is_assumed_to_write_its_logs(rig: Rig) -> None:

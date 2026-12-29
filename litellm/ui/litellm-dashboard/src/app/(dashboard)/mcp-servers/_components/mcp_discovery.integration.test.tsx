@@ -860,4 +860,20 @@ describe("MCPDiscovery", () => {
       });
     });
   });
+
+  it.each([
+    { remoteOnly: true, offered: 0 },
+    { remoteOnly: false, offered: 1 },
+  ])("offers servers that run on the gateway unless remoteOnly is $remoteOnly", async ({ remoteOnly, offered }) => {
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [githubServer, { ...slackServer, transport: "stdio" }],
+      categories: ["Developer Tools", "Communication"],
+    });
+
+    renderWithProviders(<MCPDiscovery {...defaultProps} remoteOnly={remoteOnly} />);
+
+    await screen.findByText("GitHub");
+    expect(screen.queryAllByText("Slack")).toHaveLength(offered);
+    expect(screen.queryAllByRole("button", { name: "Communication" })).toHaveLength(offered);
+  });
 });

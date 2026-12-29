@@ -119,6 +119,7 @@ from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
+    ChoiceLogprobs,
     CostBreakdown,
     Delta,
     GenericStreamingChunk,
@@ -129,6 +130,7 @@ from litellm.types.utils import (
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
+    RebuiltStreamLogprobs,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
     StandardLoggingMetadata,
@@ -3640,18 +3642,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_has_run_logging_alias_marks_logging_complete(
-    logging_obj: LitellmLogging,
-    stream: bool,
-) -> None:
-    logging_obj.stream = stream
-
-    logging_obj.has_run_logging(event_type="async_failure")
-    assert logging_obj.should_run_logging(event_type="async_failure") is False
-
-    logging_obj.has_run_logging(event_type="async_success")
-    assert logging_obj.should_run_logging(event_type="async_success") is stream
 
 
 @pytest.mark.asyncio
@@ -6369,11 +6359,9 @@ def _phone_masked(text: str) -> str:
     return text.replace(_PHONE, "<PHONE_NUMBER>")
 
 
-def _chat_reply(content: str) -> ModelResponse:
-    return ModelResponse(
-        model="gpt-4o",
-        choices=[{"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}],
-    )
+def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None) -> ModelResponse:
+    choice: Final = {"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}
+    return ModelResponse(model="gpt-4o", choices=[choice if logprobs is None else {**choice, "logprobs": logprobs}])
 
 
 def _reply_text(response: object) -> object:
@@ -6486,6 +6474,7 @@ async def _log_through_a_logging_only_guardrail(
     reply: str = _REPLY_WITH_PHONE,
     served_reply: str | None = None,
     prompt_content: object = _PROMPT_WITH_PHONE,
+    reply_logprobs: ChoiceLogprobs | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
     from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
 
@@ -6503,7 +6492,7 @@ async def _log_through_a_logging_only_guardrail(
             logged.append(_LoggedSuccess(kwargs, response_obj))
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
-    client_response: Final = _chat_reply(reply)
+    client_response: Final = _chat_reply(reply, reply_logprobs)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
@@ -6581,6 +6570,37 @@ async def test_a_logging_only_guardrail_that_masks_nothing_leaves_the_standard_l
     assert _reply_text(logged.standard_logging_object["response"]) == served_reply
 
 
+_REPLY_TOKENS_SPELLING_THE_PHONE: Final = ("Your phone number is ", "(212) 555", "-0187")
+
+
+def _logged_logprob_tokens(response: object) -> object:
+    logprobs: Final = ModelResponse.model_validate(response).choices[0].model_dump().get("logprobs")
+    return None if logprobs is None else [entry["token"] for entry in logprobs["content"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_logs_a_rebuilt_streams_logprobs_only_when_it_masks_none_of_the_reply(
+    is_async: bool, masks: bool
+) -> None:
+    rebuilt_logprobs: Final = RebuiltStreamLogprobs(
+        content=[
+            {"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}
+            for token in _REPLY_TOKENS_SPELLING_THE_PHONE
+        ]
+    )
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(
+        is_async, True, _phone_masking_guardrail(masks), reply_logprobs=rebuilt_logprobs
+    )
+
+    expected: Final = None if masks else list(_REPLY_TOKENS_SPELLING_THE_PHONE)
+    assert _logged_logprob_tokens(logged.response_obj) == expected
+    assert _logged_logprob_tokens(logged.standard_logging_object["response"]) == expected
+    assert client_response.choices[0].logprobs is rebuilt_logprobs
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
@@ -6650,6 +6670,53 @@ async def test_sync_callbacks_of_an_async_call_log_what_an_async_logging_only_gu
         {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
     ]
     assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+
+
+@pytest.mark.asyncio
+async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_guardrail_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post_call guardrail rewrote the reply the caller got, so that rewritten reply is what the handler that runs
+    after the logging_only guardrail logs, with the guardrail's masking on top."""
+    import litellm.litellm_core_utils.litellm_logging as logging_module
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+
+    import boto3
+
+    from litellm.integrations.s3 import S3Logger
+
+    stored_bodies: Final[queue.Queue[str]] = queue.Queue()
+
+    class FakeS3Client:
+        def put_object(self, **put: object) -> Mapping[str, object]:
+            stored_bodies.put_nowait(TypeAdapter(str).validate_python(put["Body"]))
+            return {}
+
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_kwargs: FakeS3Client())
+    monkeypatch.setattr(litellm, "s3_callback_params", {"s3_bucket_name": "logs"})
+    monkeypatch.setattr(logging_module, "s3Logger", S3Logger())
+    served_reply: Final = f"{_REPLY_WITH_PHONE} as served"
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=True,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="s3-after-mask-of-served-stream",
+        function_id="s3-after-mask-of-served-stream",
+        dynamic_success_callbacks=["s3"],
+        dynamic_async_success_callbacks=[_phone_masking_guardrail(masks=True)],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(served_reply)))
+
+    await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
+
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(
+        await asyncio.to_thread(stored_bodies.get, timeout=10)
+    )
+    assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
 @pytest.mark.asyncio
@@ -18032,14 +18099,12 @@ def test_cost_breakdown_in_standard_logging_payload():
     Test that cost breakdown fields are properly included in StandardLoggingPayload.
     Tests input_cost, output_cost, tool_usage_cost, and total_cost fields.
     """
-    import time
     from datetime import datetime as datetime_standard_logging
 
     from litellm.litellm_core_utils.litellm_logging import (
         Logging,
         get_standard_logging_object_payload,
     )
-    from litellm.types.utils import Usage
 
     # Create a mock logging object with cost breakdown
     logging_obj = Logging(

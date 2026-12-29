@@ -234,6 +234,20 @@ def _constructed_params(
     return {**params, **overrides}
 
 
+_KMS_PARAMS: Final = frozenset({"s3_server_side_encryption", "s3_sse_kms_key_id"})
+
+
+def _for_destination(
+    params: Mapping[str, object], org_destination: Mapping[str, str]
+) -> dict[str, object]:  # mutable-ok: handed to Rust
+    """An organization's bucket keeps its default encryption, as it may be in a region or account without the KMS key."""
+    uses_kms_key: Final = bool(params.get("s3_sse_kms_key_id")) and str(
+        params.get("s3_server_side_encryption") or "aws:kms"
+    ).startswith("aws:kms")
+    dropped: Final = _KMS_PARAMS if org_destination and uses_kms_key else frozenset[str]()
+    return {**{name: value for name, value in params.items() if name not in dropped}, **org_destination}
+
+
 class _Base64Stripper(CustomLogger):
     def strip(self, payload: StandardLoggingPayload) -> None:
         _ = self._strip_base64_from_messages_sync(payload)
@@ -377,7 +391,7 @@ class S3Logger(RustLogger):
         from litellm.rust_bridge._rust import S3Log
 
         host: Final = _Host()
-        params: Final = {**_constructed_params(s3_callback_params_override, settings), **org_destination}
+        params: Final = _for_destination(_constructed_params(s3_callback_params_override, settings), org_destination)
         sink: Final = S3Log(
             params,
             _constants(settings.get("s3_batch_size", DEFAULT_S3_BATCH_SIZE)),

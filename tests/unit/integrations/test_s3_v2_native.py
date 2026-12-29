@@ -1605,6 +1605,42 @@ async def test_an_org_destination_is_laid_over_the_proxys_params_as_literal_valu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured, proxy_wide, organization",
+    [
+        ({"s3_sse_kms_key_id": "kms-1"}, ("aws:kms", "kms-1"), (None, None)),
+        (
+            {"s3_server_side_encryption": "aws:kms:dsse", "s3_sse_kms_key_id": "os.environ/PROXY_KMS_KEY"},
+            ("aws:kms:dsse", "kms-from-env"),
+            (None, None),
+        ),
+        ({"s3_server_side_encryption": "aws:kms"}, ("aws:kms", None), ("aws:kms", None)),
+        ({"s3_server_side_encryption": "AES256", "s3_sse_kms_key_id": "kms-1"}, ("AES256", None), ("AES256", None)),
+    ],
+    ids=["key", "algorithm-and-key", "algorithm", "aes-ignores-key"],
+)
+async def test_an_org_bucket_is_not_encrypted_with_the_proxys_kms_key(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    proxy_wide: tuple[str | None, str | None],
+    organization: tuple[str | None, str | None],
+) -> None:
+    monkeypatch.setenv("PROXY_KMS_KEY", "kms-from-env")
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, configured))
+    for logger in (S3Logger(), S3Logger(org_destination={"s3_bucket_name": "org-bucket"})):
+        await _log(logger, _payload())
+        await logger.flush_queue()
+    assert [
+        (
+            put.headers.get("x-amz-server-side-encryption"),
+            put.headers.get("x-amz-server-side-encryption-aws-kms-key-id"),
+        )
+        for put in bucket.puts()
+    ] == [proxy_wide, organization]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("no_log", [False, True])
 async def test_a_caller_cannot_opt_out_of_an_org_destination(
     bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, no_log: bool
