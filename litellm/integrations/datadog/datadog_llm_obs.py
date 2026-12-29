@@ -81,6 +81,8 @@ from litellm.types.utils import (
 )
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
+# The intake reads JSON numbers as 64-bit floats and refuses a whole batch over one past that range (checked live 2026-12-29)
+_LARGEST_INTEGER_THE_INTAKE_READS: Final = 10**308
 _EMPTY_MESSAGE: Final[Message] = {"role": "", "content": ""}
 _MAX_PARSED_TOOL_ARGUMENT_CHARS: Final = 256 * 1024
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -711,18 +713,22 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                     return
 
     def _intake_request(self, spans: Sequence[LLMObsPayload]) -> tuple[str, Mapping[str, str]]:
-        body: Final = safe_dumps(
-            {
-                "data": DDIntakePayload(
-                    type="span",
-                    attributes=DDSpanAttributes(
-                        ml_app=get_datadog_service(),
-                        # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
-                        tags=get_datadog_tags(include_dd_tags=False),
-                        spans=list(spans),
+        body: Final = json.dumps(
+            safe_json_structure(
+                {
+                    "data": DDIntakePayload(
+                        type="span",
+                        attributes=DDSpanAttributes(
+                            ml_app=get_datadog_service(),
+                            # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
+                            tags=get_datadog_tags(include_dd_tags=False),
+                            spans=list(spans),
+                        ),
                     ),
-                ),
-            }
+                },
+                non_finite_as_null=True,
+                integer_limit=_LARGEST_INTEGER_THE_INTAKE_READS,
+            )
         )
         api_key_header: Final = {"DD-API-KEY": self.DD_API_KEY} if self.DD_API_KEY else {}
         return body, {"Content-Type": "application/json", **api_key_header}

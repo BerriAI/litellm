@@ -13,6 +13,7 @@ import asyncio
 import contextvars
 import gc
 import json
+import math
 import os
 import queue
 import threading
@@ -132,6 +133,45 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
         "team:payments"
     ]
+
+
+def _refuse_constant(constant: str) -> float:
+    raise ValueError(f"the intake refuses {constant}")
+
+
+def _json_numbers(value: object) -> Iterator[float]:
+    if isinstance(value, float):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _json_numbers(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_numbers(item)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "number",
+    [float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)],
+    ids=["nan", "infinity", "negative-infinity", "integer-past-float-range", "negative-integer-past-float-range"],
+)
+async def test_a_metadata_number_the_intake_cannot_read_never_reaches_the_batch_body(
+    logger: DataDogLLMObsLogger, number: float
+) -> None:
+    """The intake refuses the whole batch over one span holding NaN, Infinity, or a number past the float range."""
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    accepted: Final = httpx.Response(202, request=httpx.Request("POST", "https://intake.example"))
+    with patch.object(logger.async_client, "post", AsyncMock(return_value=accepted)) as post:
+        for metadata in ({"order_ref": number}, {}):
+            logger.log_queue.append(
+                logger.create_llm_obs_payload(build_payload(metadata=metadata), start, start + timedelta(seconds=2))
+            )
+        await logger.async_send_batch()
+
+    body: Final = json.loads(post.await_args.kwargs["content"], parse_constant=_refuse_constant, parse_int=float)
+    assert all(math.isfinite(value) for value in _json_numbers(body))
+    assert len(body["data"]["attributes"]["spans"]) == 2
 
 
 @pytest.mark.parametrize(
