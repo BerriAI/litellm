@@ -717,7 +717,7 @@ def _file_search_tool_cost(model: str, provider: str, statuses: list[str]) -> fl
 
 
 @pytest.mark.parametrize("model", ["gpt-4.1-mini", "gpt-4o-search-preview"])
-def test_responses_file_search_cost_scales_with_completed_file_search_calls(
+def test_responses_file_search_cost_scales_with_file_search_calls_that_ran(
     local_model_cost_map: None, model: str
 ) -> None:
     one_call: Final = _file_search_tool_cost(model, "openai", ["completed"])
@@ -726,6 +726,8 @@ def test_responses_file_search_cost_scales_with_completed_file_search_calls(
     assert _file_search_tool_cost(model, "openai", ["completed", "completed", "searching"]) == pytest.approx(
         2 * one_call
     )
+    assert _file_search_tool_cost(model, "openai", ["completed", "incomplete"]) == pytest.approx(2 * one_call)
+    assert _file_search_tool_cost(model, "openai", ["incomplete"]) == pytest.approx(one_call)
 
 
 def test_responses_file_search_cost_stays_one_fee_for_other_providers(local_model_cost_map: None) -> None:

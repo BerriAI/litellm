@@ -515,7 +515,7 @@ class StandardBuiltInToolCostTracking:
             return 1
         return sum(
             _output_item_type(output_item) == "file_search_call"
-            and _output_item_field(output_item, "status") == "completed"
+            and _output_item_field(output_item, "status") != "searching"
             for output_item in _response_output_items(response_object)
         )
 
