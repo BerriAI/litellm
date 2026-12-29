@@ -8907,6 +8907,10 @@ async def test_a_refused_scim_deactivated_session_token_still_names_its_caller_i
     deactivated_row: Final = _session_user_row(role=role).model_copy(
         update={"metadata": {"scim_active": False}, "user_email": "current@example.com"}
     )
+    team_metadata: Final = {
+        "cost_center": "cc-1",
+        "logging": [{"callback_name": "langfuse", "callback_vars": {"turn_off_message_logging": True}}],
+    }
     hook: Final = AsyncMock(return_value=None)
     slot: Final = RequestAuthSlot()
 
@@ -8914,18 +8918,39 @@ async def test_a_refused_scim_deactivated_session_token_still_names_its_caller_i
         await _authenticate_session_token_against_db(
             cli_token,
             user_row=deactivated_row,
-            team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+            team_row=LiteLLM_TeamTableCachedObj(
+                team_id=SESSION_TEAM_ID, team_alias="current-alias", metadata=team_metadata
+            ),
             failure_hook=hook,
         )
 
     hook.assert_awaited_once()
     for caller in (slot.auth, hook.await_args.kwargs["user_api_key_dict"]):
-        assert (caller.user_id, caller.user_email, caller.team_id, caller.user_role) == (
-            SESSION_USER_ID,
-            "current@example.com",
-            SESSION_TEAM_ID,
-            role,
+        assert (caller.user_id, caller.user_email, caller.user_role) == (SESSION_USER_ID, "current@example.com", role)
+        assert (caller.team_id, caller.team_alias) == (SESSION_TEAM_ID, "current-alias")
+        assert caller.team_metadata == team_metadata
+
+
+@pytest.mark.asyncio
+async def test_a_scim_deactivated_session_token_is_refused_by_name_when_its_team_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=LitellmUserRoles.PROXY_ADMIN)
+    hook: Final = AsyncMock(return_value=None)
+
+    with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=_session_user_row(role=LitellmUserRoles.PROXY_ADMIN).model_copy(
+                update={"metadata": {"scim_active": False}}
+            ),
+            team_error=httpx.ConnectError("All connection attempts failed"),
+            failure_hook=hook,
         )
+
+    assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
+    caller: Final = hook.await_args.kwargs["user_api_key_dict"]
+    assert (caller.user_id, caller.team_id) == (SESSION_USER_ID, SESSION_TEAM_ID)
 
 
 @pytest.mark.asyncio

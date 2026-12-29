@@ -202,6 +202,25 @@ def _attributes(team: LiteLLM_TeamTableCachedObj) -> Mapping[str, object]:
     return vars(team)
 
 
+def _with_rows(
+    key: UserAPIKeyAuth,
+    user: LiteLLM_UserTable,
+    team: LiteLLM_TeamTable | None,
+    membership: LiteLLM_TeamMembership | None,
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth.model_validate(
+        MappingProxyType(
+            {
+                **key.model_dump(exclude_none=True),
+                **team_grants(team, membership, user.user_id),
+                "user_role": get_user_role(user),
+                "user_email": user.user_email,
+                "models": () if team is not None else user_models(user),
+            }
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PythonAuthHost:
     route: str
@@ -360,17 +379,7 @@ class PythonAuthHost:
         )
         match outcome:
             case ResolvedGrants(user_object=LiteLLM_UserTable() as user, team_object=team, team_membership=membership):
-                return UserAPIKeyAuth.model_validate(
-                    MappingProxyType(
-                        {
-                            **key.model_dump(exclude_none=True),
-                            **team_grants(team, membership, user.user_id),
-                            "user_role": get_user_role(user),
-                            "user_email": user.user_email,
-                            "models": () if team is not None else user_models(user),
-                        }
-                    )
-                )
+                return _with_rows(key, user, team, membership)
             case ResolvedGrants():
                 return key
             case LookupDegraded(error=error):
@@ -379,10 +388,8 @@ class PythonAuthHost:
             case UserGone():
                 with refusals_fail_authentication():
                     raise_public(outcome)
-            case UserDeactivated(user=user):
-                caller: Final = key.model_copy(
-                    update={"user_role": get_user_role(user), "user_email": user.user_email, "via_virtual_key": True}
-                )
+            case UserDeactivated(user=user, team=team):
+                caller: Final = _with_rows(key, user, team, None).model_copy(update={"via_virtual_key": True})
                 with refusals_fail_authentication(), refusals_name_caller(caller):
                     raise_public(outcome)
             case _:
