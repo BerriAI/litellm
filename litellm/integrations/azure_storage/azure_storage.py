@@ -195,11 +195,11 @@ _file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
 
 @dataclass(slots=True)
 class _UploadReport:
-    """What one upload tells the code that started it: the ETag of the file it created, and the error the account
-    key upload method logged without raising"""
+    """What one upload tells the code that started it: the ETag of the file it created, and for a failure the
+    account key upload method logged without raising, whether storage refused it because the file had changed"""
 
     created_etag: str | None = None
-    account_key_error: Exception | None = None
+    account_key_refusal: bool | None = None
 
 
 _report_of_the_upload: Final[ContextVar[_UploadReport | None]] = ContextVar(
@@ -597,11 +597,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     ) -> AzureStorageLogQueueItem | None:
         may_replace: Final = None if attempt.first_failed_at is None else attempt.created_etag or _ANY_FILE
         report: Final = _UploadReport()
-        error: Final = await self._upload_error(attempt, may_replace, report)
-        if error is None:
+        refusal: Final = await self._refusal_of_the_upload(attempt, may_replace, report)
+        if refusal is None:
             self._forget_older_logs_of(attempt)
             return None
-        refused: Final = may_replace is not None and _another_log_was_written_since(error)
+        refused: Final = may_replace is not None and refusal
         left_empty: Final = await self._etag_of_the_file_if_left_empty(attempt) if refused else ""
         if left_empty is None:
             return None
@@ -617,17 +617,20 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             created_etag=left_empty or report.created_etag or attempt.created_etag,
         )
 
-    async def _upload_error(
+    async def _refusal_of_the_upload(
         self, attempt: AzureStorageLogQueueItem, may_replace: str | None, report: _UploadReport
-    ) -> Exception | None:
+    ) -> bool | None:
+        """None when the log was stored, else whether storage refused it because the file had changed. The error
+        is not kept, since its traceback holds the frames of the upload, and with them the log, until the garbage
+        collector runs"""
         try:
             with _writing_to(attempt.date_folder, may_replace, report):
                 await self.async_upload_payload_to_azure_blob_storage(
                     payload=attempt.payload, file_name=attempt.file_name, cold_storage_path=attempt.cold_storage_path
                 )
         except Exception as error:  # noqa: BLE001  # whatever failed the upload, the log is held for a retry
-            return error
-        return report.account_key_error
+            return _another_log_was_written_since(error)
+        return report.account_key_refusal
 
     async def _etag_of_the_file_if_left_empty(self, attempt: AzureStorageLogQueueItem) -> str | None:
         """Storage refused a retry because the file is not what the failed try left. None when the file holds a
@@ -934,7 +937,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             verbose_logger.exception("Error occurred: %s", e)
             report: Final = _report_of_the_upload.get()
             if report is not None:
-                report.account_key_error = e
+                report.account_key_refusal = _another_log_was_written_since(e)
 
     async def _upload_bytes_with_account_key(self, file_path: str, content: bytes) -> None:
         service_client: Final = await self.get_service_client()

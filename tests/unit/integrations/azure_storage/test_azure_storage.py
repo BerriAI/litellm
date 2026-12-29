@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -2761,3 +2762,37 @@ async def test_sign_in_that_fails_after_every_read_gave_up_is_not_reported_as_an
     gc.collect()
 
     assert (gave_up, set(after_the_failure), len(attempts), reported) == (None, {None}, 2, [])
+
+
+class _StorageRefused(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra", "account-key"], indirect=True)
+async def test_failed_upload_is_freed_without_waiting_for_the_garbage_collector(data_lake, monkeypatch):
+    """An error kept with its traceback holds the frames of its upload, and with them the log's bytes, until the
+    garbage collector runs, which grows a worker by hundreds of MB when thousands of uploads fail"""
+    logger: Final = _logger_holding_a_token()
+    raised: Final[list[weakref.ref[_StorageRefused]]] = []
+
+    def refusal() -> _StorageRefused:
+        error: Final = _StorageRefused()
+        raised.append(weakref.ref(error))
+        return error
+
+    async def refuse(*_args: object, **_kwargs: object) -> None:
+        raise refusal()
+
+    monkeypatch.setattr(logger, "_upload_bytes_with_account_key", refuse)
+    monkeypatch.setattr(logger, "_create_file", refuse)
+    monkeypatch.setattr(azure_storage_module.verbose_logger, "disabled", True)
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+    gc.disable()
+    try:
+        await logger.flush_queue()
+        still_alive: Final = [error() for error in raised]
+    finally:
+        gc.enable()
+
+    assert still_alive == [None]
