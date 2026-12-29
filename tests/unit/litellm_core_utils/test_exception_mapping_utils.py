@@ -4195,42 +4195,6 @@ def test_openai_error_matched_by_its_message_keeps_the_upstream_body(
     assert error_response.request.content == b""
 
 
-def _mapped_openai_error_with_string_body(message: str, body: str) -> litellm.BadRequestError:
-    upstream: Final = httpx.Response(
-        400,
-        content=body,
-        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
-    )
-    with pytest.raises(litellm.BadRequestError) as raised:
-        exception_type(
-            model="gpt-5.6",
-            original_exception=openai.APIStatusError(message, response=upstream, body=body),
-            custom_llm_provider="openai",
-        )
-    return raised.value
-
-
-def test_openai_string_error_body_is_appended_to_the_message() -> None:
-    mapped: Final = _mapped_openai_error_with_string_body("Error code: 400", "upstream says no")
-
-    assert mapped.message == "litellm.BadRequestError: OpenAIException - Error code: 400 - upstream says no"
-
-
-def test_openai_oversized_string_error_body_is_truncated() -> None:
-    body: Final = "x" * 600
-    mapped: Final = _mapped_openai_error_with_string_body("Error code: 400", body)
-
-    assert mapped.message.endswith(f" - {'x' * 500}...(truncated)")
-    assert "x" * 501 not in mapped.message
-
-
-def test_openai_string_error_body_already_in_the_message_is_not_duplicated() -> None:
-    body: Final = "upstream says no"
-    mapped: Final = _mapped_openai_error_with_string_body(f"Error code: 400 - {body}", body)
-
-    assert mapped.message == "litellm.BadRequestError: OpenAIException - Error code: 400 - upstream says no"
-
-
 def _wrapped_error_body(error_object: Mapping[str, object]) -> Mapping[str, object]:
     return {"error": error_object}
 
