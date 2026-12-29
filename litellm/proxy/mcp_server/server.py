@@ -3137,7 +3137,10 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
+                    if scope.get("method") == "GET":
+                        await _serve_until_exit_signal(target_manager.handle_request(scope, receive, local_send))
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 

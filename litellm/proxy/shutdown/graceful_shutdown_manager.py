@@ -38,6 +38,7 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
 _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
+_EXIT_SIGNAL_POLL_INTERVAL: Final = 0.5
 
 
 class GracefulShutdownManager:
@@ -93,7 +94,7 @@ class GracefulShutdownManager:
         )
 
     @classmethod
-    async def wait_for_exit_signal(cls, poll_interval: float = _DRAIN_POLL_INTERVAL) -> None:
+    async def wait_for_exit_signal(cls, poll_interval: float = _EXIT_SIGNAL_POLL_INTERVAL) -> None:
         while not cls._exit_signal_received:
             await asyncio.sleep(poll_interval)
 
