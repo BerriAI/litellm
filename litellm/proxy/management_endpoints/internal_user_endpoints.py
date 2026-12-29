@@ -76,6 +76,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     check_opted_out_global_guardrails_caller_permission,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
+    strict_org_membership_enabled,
     user_api_key_has_admin_view,
     validate_budget_duration,
     validate_finite_spend,
@@ -739,6 +740,16 @@ async def new_user(
         created_user_id: Final = cast(str | None, response.get("user_id", None))
         if created_user_id is not None:
             forget_missing_user(created_user_id)
+        # A team add under strict membership also joins the team's organization, so an organization add after it
+        # would log an error for a user who is already in
+        organizations_first: Final = strict_org_membership_enabled()
+        if organizations_first and organization_ids is not None and created_user_id is not None:
+            await _add_user_to_organizations(
+                user_id=created_user_id,
+                organizations=organization_ids,
+                prisma_client=prisma_client,
+                user_api_key_dict=user_api_key_dict,
+            )
         # Admin UI Logic
         # Add User to Team and Organization
         # if team_id passed add this user to the team
@@ -769,7 +780,7 @@ async def new_user(
             else None
         )
 
-        if organization_ids is not None and user_id is not None:
+        if not organizations_first and organization_ids is not None and user_id is not None:
             await _add_user_to_organizations(
                 user_id=user_id,
                 organizations=organization_ids,

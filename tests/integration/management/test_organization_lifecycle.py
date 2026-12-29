@@ -14,7 +14,7 @@ import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import OwnedProxy, OwnedState, owned_proxy_process
 from psycopg import sql
 from pydantic import JsonValue
 
@@ -449,10 +449,10 @@ _STRICT_GROUP: Final = pytest.mark.xdist_group("strict_org_membership")
 
 
 @pytest.fixture(scope="module")
-def strict_membership_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def strict_membership_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[OwnedProxy]:
     """A second proxy with general_settings.strict_organization_membership on, sharing the worker's database."""
     directory: Final = tmp_path_factory.mktemp("strict-org-membership")
-    with owned_proxy(
+    with owned_proxy_process(
         session_gateway,
         directory,
         {},
@@ -460,6 +460,11 @@ def strict_membership_gateway(session_gateway: Gateway, tmp_path_factory: pytest
         state=OwnedState.SHARED_WITH_WORKER,
     ) as owned:
         yield owned
+
+
+@pytest.fixture(scope="module")
+def strict_membership_gateway(strict_membership_proxy: OwnedProxy) -> Gateway:
+    return strict_membership_proxy.gateway
 
 
 @dataclass(frozen=True, slots=True)
@@ -848,6 +853,28 @@ def test_strict_proxy_admin_add_of_a_user_id_that_does_not_exist_creates_both_me
         assert response.status_code == 200, response.text
         assert user_id in _team_membership_user_ids(team)
         assert user_id in _org_member_ids(organization)
+
+
+@_STRICT_GROUP
+def test_strict_new_user_with_an_organization_and_its_team_joins_both_and_logs_no_failed_add(
+    gateway: Gateway, strict_membership_proxy: OwnedProxy
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        user_id: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+        logged_before: Final = len(strict_membership_proxy.log.read_text(errors="replace"))
+        response: Final = strict_membership_proxy.gateway.request(
+            "POST",
+            "/user/new",
+            {"user_id": user_id, "auto_create_key": False, "organizations": [organization], "teams": [team]},
+        )
+        assert response.status_code == 200, response.text
+        assert _membership_rows(organization) == [{"user_id": user_id, "user_role": "internal_user"}]
+        assert user_id in _team_membership_user_ids(team)
+        logged: Final = strict_membership_proxy.log.read_text(errors="replace")[logged_before:]
+        assert "Error adding member to organization" not in logged, logged
 
 
 @_STRICT_GROUP
