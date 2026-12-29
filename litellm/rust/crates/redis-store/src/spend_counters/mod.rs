@@ -35,6 +35,11 @@ const SET_MAX: &str = concat!(
     "return cur"
 );
 
+/// `SPEND_DB_FLOOR_CACHE_TTL_SECONDS`: how long a process answers a counter's floor from the row
+/// spend it last read, so a counter that stays stale costs at most one row read per counter per
+/// window.
+pub const FLOOR_TTL: Duration = Duration::from_secs(5);
+
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
 /// stays fixed however many counters the process sees.
@@ -50,13 +55,13 @@ pub struct SeedLocks<'a> {
 impl SeedLocks<'_> {
     /// Whether another seed held one of the locks first, so a counter may have been seeded since
     /// the caller last read it.
-    pub fn waited(&self) -> bool {
+    pub fn has_waited(&self) -> bool {
         self.waited
     }
 }
 
 /// The proxy's spend counters: Redis shared by every pod, and this pod's memory copy that answers
-/// only when Redis cannot. Like `spend_counter_cache`'s callers on `main`, most ops reach past
+/// only when Redis cannot. Like `spend_counter_cache`'s callers in Python, most ops reach past
 /// `DualCache` to its Redis and its memory.
 pub struct SpendCounters {
     cache: DualCache<Number>,
@@ -84,7 +89,7 @@ impl SpendCounters {
     }
 
     /// Locks `counters` against another seed in this process, as `SpendCounterReseed.coalesced`
-    /// does around its DB read. When [`SeedLocks::waited`], the caller reads the counters again, so
+    /// does around its DB read. When [`SeedLocks::has_waited`], the caller reads the counters again, so
     /// a counter another task seeded meanwhile is not read from the DB twice; an uncontended seed
     /// skips that read. Stripes are taken in index order, so two callers locking overlapping sets
     /// never wait on each other.
@@ -159,7 +164,10 @@ impl SpendCounters {
         let Some(client) = self.cache.redis().client() else {
             return Ok(Reading::Memory(self.get_local(counter)?));
         };
-        match client.send(commands::get::<Vec<u8>>(&counter.key())).await {
+        match client
+            .send(commands::get::<Vec<u8>>(&counter.stored_key()))
+            .await
+        {
             Ok(raw) => match types::decode(raw) {
                 Ok(value) => Ok(Reading::Redis(value)),
                 Err(error) => {
@@ -185,7 +193,7 @@ impl SpendCounters {
         counters: &[SpendCounter],
     ) -> Option<Pending<Option<Vec<Option<Number>>>>> {
         let batch = self.cache.redis().batch(send)?;
-        let keys: Vec<String> = counters.iter().map(SpendCounter::key).collect();
+        let keys: Vec<String> = counters.iter().map(SpendCounter::stored_key).collect();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let read = batch.add(commands::mget::<Vec<u8>>(&keys));
         Some(Box::pin(async move {
@@ -215,7 +223,7 @@ impl SpendCounters {
             let _seeding = self.lock_seeds(std::slice::from_ref(counter)).await;
             return self.increment_local(counter, amount);
         };
-        let key = counter.key();
+        let key = counter.stored_key();
         let increment = commands::incr_by_float(
             &key,
             amount.into(),
@@ -251,7 +259,7 @@ impl SpendCounters {
         let pipeline = RedisBatch::pipelined(remote.client.clone());
         let totals = increments.iter().map(|(counter, amount)| {
             pipeline.add(commands::incr_by_float(
-                &counter.key(),
+                &counter.stored_key(),
                 (*amount).into(),
                 Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
             ))
@@ -262,7 +270,9 @@ impl SpendCounters {
             .zip(totals)
             .map(|((counter, _), total)| {
                 let total = Number::Float(total?);
-                self.cache.memory().set(&counter.key(), total, None)?;
+                self.cache
+                    .memory()
+                    .set(&counter.stored_key(), total, None)?;
                 Ok(total)
             })
             .collect()
@@ -285,7 +295,7 @@ impl SpendCounters {
             .iter()
             .map(|(counter, amount)| {
                 let total = batch.add(commands::incr_by_float(
-                    &counter.key(),
+                    &counter.stored_key(),
                     (*amount).into(),
                     Some(self.post_call_expiry(counter, remote.default_ttl)),
                 ));
@@ -298,19 +308,18 @@ impl SpendCounters {
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         let mirror = async move {
             for (counter, total) in declared {
-                match total.settled().await {
+                match total.await_reply().await {
                     Ok(total) => {
-                        if let Err(error) =
-                            store
-                                .cache
-                                .memory()
-                                .set(&counter.key(), Number::Float(total), None)
-                        {
+                        if let Err(error) = store.cache.memory().set(
+                            &counter.stored_key(),
+                            Number::Float(total),
+                            None,
+                        ) {
                             tracing::warn!(%error, "mirroring a spend counter total into memory failed");
                         }
                     }
                     Err(error) => {
-                        let key = counter.key();
+                        let key = counter.stored_key();
                         crate::failure_log::redis_failure!(
                             &error,
                             &format!(
@@ -337,7 +346,7 @@ impl SpendCounters {
         counter: &SpendCounter,
         spend: Number,
     ) -> Result<Option<Number>, Error> {
-        let key = counter.key();
+        let key = counter.stored_key();
         self.cache
             .memory()
             .set_if(&key, spend, None, |cached| cached.as_f64() < spend.as_f64())?;
@@ -364,7 +373,7 @@ impl SpendCounters {
         spend: Number,
         lost: LostSeed,
     ) -> Result<Number, Error> {
-        let key = counter.key();
+        let key = counter.stored_key();
         let Some(Remote {
             client,
             default_ttl,
@@ -389,7 +398,7 @@ impl SpendCounters {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
                 Some(winner) => Number::Float(winner.as_f64()),
                 None => match lost {
-                    LostSeed::Answer => spend,
+                    LostSeed::ReturnSeed => spend,
                     LostSeed::Increment => {
                         let increment = commands::incr_by_float(
                             &key,
@@ -412,7 +421,7 @@ impl SpendCounters {
         spend: Number,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        let key = counter.key();
+        let key = counter.stored_key();
         self.cache.memory().set(&key, spend, ttl)?;
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
@@ -427,7 +436,7 @@ impl SpendCounters {
 
     /// Drop counters from memory, then from Redis in one round trip.
     pub async fn delete(&self, counters: &[SpendCounter]) -> Result<(), Error> {
-        let keys: Vec<String> = counters.iter().map(SpendCounter::key).collect();
+        let keys: Vec<String> = counters.iter().map(SpendCounter::stored_key).collect();
         self.cache.delete_keys(&keys).await
     }
 
@@ -439,14 +448,33 @@ impl SpendCounters {
         Ok(remote
             .client
             .send(commands::expire(
-                &counter.key(),
+                &counter.stored_key(),
                 self.ttl(counter, remote.default_ttl),
             ))
             .await?)
     }
 
+    /// The row spend this process last read for `counter`, or a spend reset announced for it, kept
+    /// in memory beside the counter for `ttl` as `spend_db_floor:{key}`.
+    pub fn floor(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
+        Ok(self.cache.memory().get(&counter.floor_key())?)
+    }
+
+    pub fn set_floor(
+        &self,
+        counter: &SpendCounter,
+        spend: Number,
+        ttl: Option<Duration>,
+    ) -> Result<(), Error> {
+        Ok(self.cache.memory().set(&counter.floor_key(), spend, ttl)?)
+    }
+
+    pub fn delete_floor(&self, counter: &SpendCounter) -> Result<(), Error> {
+        Ok(self.cache.memory().delete(&counter.floor_key())?)
+    }
+
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
-        Ok(self.cache.memory().get(&counter.key())?)
+        Ok(self.cache.memory().get(&counter.stored_key())?)
     }
 
     pub fn set_local(
@@ -455,11 +483,11 @@ impl SpendCounters {
         spend: Number,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        Ok(self.cache.memory().set(&counter.key(), spend, ttl)?)
+        Ok(self.cache.memory().set(&counter.stored_key(), spend, ttl)?)
     }
 
     pub fn delete_local(&self, counter: &SpendCounter) -> Result<(), Error> {
-        Ok(self.cache.memory().delete(&counter.key())?)
+        Ok(self.cache.memory().delete(&counter.stored_key())?)
     }
 
     /// `DualCache.async_increment_cache(local_only=True)`, which passes `InMemoryCache` no TTL.
@@ -467,7 +495,7 @@ impl SpendCounters {
         Ok(self
             .cache
             .memory()
-            .increment(&counter.key(), amount, None)?)
+            .increment(&counter.stored_key(), amount, None)?)
     }
 
     pub fn flush_local(&self) -> Result<(), Error> {
@@ -489,7 +517,7 @@ impl SpendCounters {
 /// The seed lock stripe a counter's key hashes to.
 fn seed_stripe(counter: &SpendCounter) -> usize {
     let mut hasher = DefaultHasher::new();
-    counter.key().hash(&mut hasher);
+    counter.stored_key().hash(&mut hasher);
     usize::try_from(hasher.finish() % SEED_LOCK_STRIPES as u64).unwrap_or_default()
 }
 

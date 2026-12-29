@@ -6,13 +6,17 @@
         </p>
         <p align="center">Open Source AI Gateway for 100+ LLMs. Self-hosted. Enterprise-ready. Call any LLM in OpenAI format.</p>
         <p align="center">
-        <a href="https://render.com/deploy?repo=https://github.com/BerriAI/litellm&amp;blueprintPath=litellm/deploy/render/render.yaml" target="_blank" rel="nofollow"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="40"></a>
-        <a href="https://railway.com/deploy/RhvhdC?referralCode=7mRv9K&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="40"></a>
-        <a href="https://console.aws.amazon.com/cloudshell/home" target="_blank" rel="nofollow"><img src="./.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
-        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="./.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=run-locally" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/run-locally.png" alt="Run Locally" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/deploy/terraform?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=deploy-aws#aws" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
+        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
+        </p>
+        <p align="center">
+        <a href="https://railway.com/deploy/RhvhdC?referralCode=7mRv9K&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="30"></a>
+        <a href="https://render.com/deploy?repo=https://github.com/BerriAI/litellm&amp;blueprintPath=litellm/deploy/render/render.yaml" target="_blank" rel="nofollow"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="30"></a>
         </p>
     </p>
-<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/enterprise#hosted-litellm-proxy" target="_blank"> Hosted Proxy</a> | <a href="https://litellm.ai/enterprise"target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway" target="_blank">Website</a></h4>
+<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=proxy-docs" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/python_sdk?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=python-sdk" target="_blank">Python SDK</a> | <a href="https://www.litellm.ai/enterprise?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=enterprise-tier" target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=website" target="_blank">Website</a></h4>
+<p align="center"><b>English</b> | <a href="./.github/README_zh.md">简体中文</a> | <a href="./.github/README_ja.md">日本語</a></p>
 <h4 align="center">
     <a href="https://pypi.org/project/litellm/" target="_blank">
         <img src="https://img.shields.io/pypi/v/litellm.svg" alt="PyPI Version">
@@ -29,15 +33,18 @@
     <a href="https://discord.gg/wuPM9dRgDw">
         <img src="https://img.shields.io/static/v1?label=Chat%20on&message=Discord&color=blue&logo=Discord&style=flat-square" alt="Discord">
     </a>
-    <a href="https://www.litellm.ai/support">
+    <a href="https://www.litellm.ai/support?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=slack-badge">
         <img src="https://img.shields.io/static/v1?label=Chat%20on&message=Slack&color=black&logo=Slack&style=flat-square" alt="Slack">
+    </a>
+    <a href="https://x.com/LiteLLM">
+        <img src="https://img.shields.io/static/v1?label=Follow&amp;message=%40LiteLLM&amp;color=black&amp;logo=x&amp;style=flat-square" alt="Follow @LiteLLM on X">
     </a>
     <a href="https://codspeed.io/BerriAI/litellm?utm_source=badge">
         <img src="https://img.shields.io/endpoint?url=https://codspeed.io/badge.json" alt="CodSpeed"/>
     </a>
 </h4>
 
-<img alt="LiteLLM AI Gateway" src="https://github.com/user-attachments/assets/c5ee0412-6fb5-4fb6-ab5b-bafae4209ca6" />
+<img alt="LiteLLM AI Gateway" src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/litellm-ai-gateway.jpg" />
 
 ---
 
@@ -79,6 +86,8 @@ Managing LLM calls across providers gets complicated fast — different SDKs, au
 
 ## Features
 
+[Provider Directory](https://docs.litellm.ai/docs/providers/plugins) - Find community providers or [build your own plugin](litellm/llms/PROVIDER_PLUGINS.md) for the SDK and gateway
+
 <details open>
 <summary><b>LLMs</b> - Call 100+ LLMs (Python SDK + AI Gateway)</summary>
 
@@ -96,17 +105,38 @@ points, or bundled dashboard. Install one SDK distribution per environment becau
 `litellm` and `litellm-core` own overlapping Python files. Use `litellm` for the
 proxy, CLI, and optional extras
 
-Build and install core from this checkout while its release integration is pending:
+To build core from this checkout, use Git, `uv`, and a Rust toolchain.
+Install both wheels in a fresh environment.
 
 ```shell
-python litellm/scripts/build_core_distribution.py --out-dir dist/core
-python -m pip install dist/core/litellm_core-*.whl
+uv build --package litellm-runtime --out-dir dist/runtime
+uv build litellm/packaging/litellm-core --out-dir dist/core
+python -m pip install dist/runtime/litellm_runtime-*.whl dist/core/litellm_core-*.whl
 ```
 
-The builder requires Git, `uv` and the Rust build toolchain. It reads the release version
-from the root `pyproject.toml`, leaves source files unchanged, and produces a wheel
-and a self-contained sdist in `dist/core`. Run installation in a fresh environment
-without `litellm`
+Both SDKs pin the same version of `litellm-runtime` as their own release.
+The runtime wheel contains the native extension. The SDK wheels are pure Python.
+For development, `uv sync --frozen` rebuilds the local runtime when Rust or the
+model catalog changes. Python edits take effect without reinstalling.
+For pip development, install both projects from the repository root and rerun
+the command after changing Rust or the catalog.
+
+```shell
+python -m pip install -e . -e ./litellm/packaging/litellm-runtime
+```
+
+Both editable and release builds keep the same runtime pin. With only
+`pip install -e .`, pip looks for that version in the environment or on the
+index and can miss local Rust changes.
+
+For a prerelease, use pip or uv 0.13.10 or newer. Older uv versions can skip
+the matching runtime when a stable release is available. If that happens,
+request both packages explicitly with the same version. For core, replace
+`litellm` with `litellm-core`.
+
+```shell
+uv pip install "litellm==$VERSION" "litellm-runtime==$VERSION"
+```
 
 ```python
 from litellm import completion
@@ -411,7 +441,7 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [GitHub Copilot (`github_copilot`)](https://docs.litellm.ai/docs/providers/github_copilot) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
 | [GitHub Models (`github`)](https://docs.litellm.ai/docs/providers/github) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Gnani (`gnani`)](https://docs.litellm.ai/docs/providers/gnani) |  |  |  |  |  | ✅ |  |  |  |  |
-| [Google - PaLM](https://docs.litellm.ai/docs/providers/palm) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Google - PaLM | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Google - Vertex AI (`vertex_ai`)](https://docs.litellm.ai/docs/providers/vertex) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |
 | [Google AI Studio - Gemini (`gemini`)](https://docs.litellm.ai/docs/providers/gemini) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [GradientAI (`gradient_ai`)](https://docs.litellm.ai/docs/providers/gradient_ai) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -428,14 +458,14 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [LiteLLM Proxy (`litellm_proxy`)](https://docs.litellm.ai/docs/providers/litellm_proxy) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |
 | [Llamafile (`llamafile`)](https://docs.litellm.ai/docs/providers/llamafile) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [LM Studio (`lm_studio`)](https://docs.litellm.ai/docs/providers/lm_studio) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Maritalk (`maritalk`)](https://docs.litellm.ai/docs/providers/maritalk) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Maritalk (`maritalk`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Meta - Llama API (`meta_llama`)](https://docs.litellm.ai/docs/providers/meta_llama) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Mistral AI API (`mistral`)](https://docs.litellm.ai/docs/providers/mistral) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
-| [ModelScope (`modelscope`)](https://docs.litellm.ai/docs/providers/modelscope) | ✅ | ✅ | ✅ |  | ✅ |  |  |  |  |  |
+| ModelScope (`modelscope`) | ✅ | ✅ | ✅ |  | ✅ |  |  |  |  |  |
 | [Moonshot (`moonshot`)](https://docs.litellm.ai/docs/providers/moonshot) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Morph (`morph`)](https://docs.litellm.ai/docs/providers/morph) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Nace (`nace`)](https://console.nace.ai/docs/drex) |  |  |  |  |  |  |  |  |  |  |
-| [Nebius AI Studio (`nebius`)](https://docs.litellm.ai/docs/providers/nebius) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
+| [Nebius Token Factory (`nebius`)](https://docs.litellm.ai/docs/providers/nebius) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
 | [NLP Cloud (`nlp_cloud`)](https://docs.litellm.ai/docs/providers/nlp_cloud) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Novita AI (`novita`)](https://novita.ai/models/llm?utm_source=github_litellm&utm_medium=github_readme&utm_campaign=github_link) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Nscale (`nscale`)](https://docs.litellm.ai/docs/providers/nscale) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -452,14 +482,14 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [Perplexity AI (`perplexity`)](https://docs.litellm.ai/docs/providers/perplexity) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Perplexity Orchestrator (`perplexity_orchestrator`)](https://docs.litellm.ai/docs/providers/perplexity_orchestrator) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Petals (`petals`)](https://docs.litellm.ai/docs/providers/petals) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Pinstripes (`pinstripes`)](https://docs.litellm.ai/docs/providers/pinstripes) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Pinstripes (`pinstripes`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Predibase (`predibase`)](https://docs.litellm.ai/docs/providers/predibase) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Qianwen AI Platform (`qwen_ai_platform`)](https://docs.litellm.ai/docs/providers/qwencloud) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  | ✅ |
 | [QwenCloud (`qwencloud`)](https://docs.litellm.ai/docs/providers/qwencloud) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |  |  | ✅ |
 | [Recraft (`recraft`)](https://docs.litellm.ai/docs/providers/recraft) |  |  |  |  | ✅ |  |  |  |  |  |
 | [Replicate (`replicate`)](https://docs.litellm.ai/docs/providers/replicate) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Sagemaker Chat (`sagemaker_chat`)](https://docs.litellm.ai/docs/providers/aws_sagemaker) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
-| [Sail (`sail`)](https://docs.litellm.ai/docs/providers/sail) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
+| Sail (`sail`) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Sambanova (`sambanova`)](https://docs.litellm.ai/docs/providers/sambanova) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [ScaleDown (`scaledown`)](https://docs.litellm.ai/docs/providers/scaledown) | ✅ |  |  |  |  |  |  |  |  |  |
 | [Snowflake (`snowflake`)](https://docs.litellm.ai/docs/providers/snowflake) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -667,9 +697,19 @@ The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litell
 1. Navigate to `litellm/ui/litellm-dashboard` (dependencies were already installed w/ `make bootstrap`)
 2. Start dashboard: `npm run dev`
 
-### Verify Docker Image Signatures
+### Supply-Chain Security & Release Verification
 
-All LiteLLM Docker images published to GHCR are signed with [cosign](https://docs.sigstore.dev/cosign/overview/). Releases published since November 15, 2026 use keyless signing tied to our release workflow:
+Official LiteLLM releases are built and published from our isolated release repository (`BerriAI/project-releaser`) using short-lived OIDC identities rather than stored release keys. See the [Supply-Chain Security Guide](https://docs.litellm.ai/docs/proxy/security/supply_chain) for full PyPI, Docker, and Helm verification instructions, the wheel-vs-tag audit script, and our hardening status.
+
+**PyPI packages** carry [PEP 740](https://peps.python.org/pep-0740/) Trusted Publishing attestations bound to `BerriAI/project-releaser`:
+
+```bash
+uvx pypi-attestations==0.0.32 verify pypi \
+  --repository https://github.com/BerriAI/project-releaser \
+  litellm-<version>-<wheel-or-sdist>
+```
+
+**Docker images and Helm charts** published to GHCR since November 15, 2026 are signed with keyless [cosign](https://docs.sigstore.dev/cosign/) (Docker images also carry Buildx provenance and SBOMs; pin by `@sha256:<digest>` in production):
 
 ```bash
 cosign verify \

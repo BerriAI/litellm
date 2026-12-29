@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     import numpy.typing as npt
     from tokenizers import Tokenizer as PythonHuggingFaceTokenizer
 
-    from litellm.rust_bridge._native import HuggingFaceEncoding
-    from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+    from litellm.rust_bridge._rust import HuggingFaceEncoding
+    from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
 SpecialTokens: TypeAlias = Literal["all"] | Collection[str]
 AllowedSpecial: TypeAlias = Literal["all"] | Set[str]
@@ -46,7 +46,7 @@ class OpenAIEncoding:
 
     @staticmethod
     def from_tiktoken(encoding: str) -> OpenAIEncoding:
-        from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+        from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
         return OpenAIEncoding.wrap(NativeTokenizer.from_tiktoken(encoding))
 
@@ -233,7 +233,7 @@ class HuggingFaceTokenizer:
 
     @staticmethod
     def from_str(json: str) -> HuggingFaceTokenizer:
-        from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+        from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
         return HuggingFaceTokenizer(NativeTokenizer.from_json(json))
 
@@ -249,7 +249,7 @@ class HuggingFaceTokenizer:
 
     @staticmethod
     def from_pretrained(identifier: str, revision: str = "main", token: str | None = None) -> HuggingFaceTokenizer:
-        from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+        from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
         return HuggingFaceTokenizer(NativeTokenizer.from_pretrained(identifier, revision=revision, token=token))
 

@@ -133,7 +133,7 @@ async fn a_team_membership_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = memberships
         .database
-        .team_membership("member", team_id, Side::Read)
+        .find_team_membership("member", team_id, Side::Read)
         .await
         .unwrap()
         .unwrap();
@@ -152,7 +152,7 @@ async fn a_team_membership_read_from_the_database_is_the_entry_python_caches(
 async fn a_user_who_is_not_a_member_is_not_found(#[future(awt)] memberships: Memberships) {
     let read = memberships
         .database
-        .team_membership("member", "gone", Side::Read)
+        .find_team_membership("member", "gone", Side::Read)
         .await
         .unwrap();
 
@@ -172,7 +172,7 @@ async fn a_budget_the_model_refuses_fails_the_read_under_the_field_it_sits_in(
 
     let read = memberships
         .database
-        .team_membership("member", "full", Side::Read)
+        .find_team_membership("member", "full", Side::Read)
         .await;
 
     assert!(
@@ -262,7 +262,7 @@ async fn a_member_add_returns_the_roster_as_stored_with_the_new_member_last(
         .unwrap();
     let membership = rosters
         .database
-        .team_membership("joiner", "roster", Side::Writer)
+        .find_team_membership("joiner", "roster", Side::Writer)
         .await
         .unwrap();
 

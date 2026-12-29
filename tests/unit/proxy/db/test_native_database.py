@@ -1,6 +1,7 @@
 import asyncio
 import datetime as dt
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import Context, copy_context
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -13,7 +14,11 @@ from cryptography.hazmat.primitives.serialization import BestAvailableEncryption
 from cryptography.x509.oid import NameOID
 from pydantic import TypeAdapter
 
-from litellm._internal_context import set_request_parent_otel_span
+from litellm._internal_context import (
+    current_request_parent_otel_span,
+    service_call_for,
+    set_request_parent_otel_span,
+)
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.native_database import (
@@ -26,10 +31,10 @@ from litellm.proxy.db.native_database import (
 )
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR
 from litellm.proxy.db.token_auth import IAMEndpoint, RdsIamTokenAuth
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     DatabaseEndpoint,
-    NativeDatabase,
-    NativeDatabaseFailure,
+    RustDatabase,
+    RustDatabaseFailure,
     RustJwtKeyMappingRepository,
     RustKeyRepository,
     RustModelAccessGroupRepository,
@@ -229,6 +234,8 @@ class _RecordingServiceLogging(ServiceLogging):
         super().__init__(mock_testing=True)
         self.events: tuple[tuple[str, str, float, Mapping[str, str] | None, str | None], ...] = ()
         self.parents: tuple[object, ...] = ()
+        self.ambient_parents: tuple[object, ...] = ()
+        self.traces_only: tuple[bool, ...] = ()
         self.arrived: Final = asyncio.Event()
 
     async def async_service_success_hook(
@@ -241,7 +248,11 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ) -> None:
+        self.traces_only = (*self.traces_only, traces_only)
+        self.ambient_parents = (*self.ambient_parents, current_request_parent_otel_span())
         self.events = (*self.events, (service.value, call_type, duration, event_metadata, None))
         self.parents = (*self.parents, parent_otel_span)
         self.arrived.set()
@@ -257,7 +268,11 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ) -> None:
+        self.traces_only = (*self.traces_only, traces_only)
+        self.ambient_parents = (*self.ambient_parents, current_request_parent_otel_span())
         self.events = (*self.events, (service.value, call_type, duration, event_metadata, str(error)))
         self.parents = (*self.parents, parent_otel_span)
         self.arrived.set()
@@ -291,12 +306,12 @@ async def test_service_logging_events_reach_the_loop_from_another_thread() -> No
 @pytest.mark.asyncio
 async def test_native_health_check_failure_reports_a_db_event() -> None:
     logging: Final = _RecordingServiceLogging()
-    native: Final = await NativeDatabase.connect(
+    native: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: logging),
         await DatabaseEndpoint.resolve("postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1", 2),
     )
 
-    with pytest.raises(NativeDatabaseFailure, match="database query failed"):
+    with pytest.raises(RustDatabaseFailure, match="database query failed"):
         await native.health_check()
     await asyncio.wait_for(logging.arrived.wait(), timeout=5)
     await native.close()
@@ -304,7 +319,7 @@ async def test_native_health_check_failure_reports_a_db_event() -> None:
     assert len(logging.events) == 1
     service, call_type, duration, metadata, failure = logging.events[0]
     assert (service, call_type, metadata) == ("postgres", "health_check", {})
-    assert duration >= 0.9
+    assert duration > 0
     assert failure is not None and "database query failed" in failure
 
 
@@ -324,26 +339,49 @@ async def test_service_logging_events_parent_under_the_recording_contexts_reques
     assert logging.parents == (request_span,)
 
 
-async def _key_find(native: NativeDatabase) -> object:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "pool timed out"])
+async def test_a_call_made_for_several_requests_is_counted_once_and_traced_in_each_of_them(failure: str | None) -> None:
+    logging: Final = _RecordingServiceLogging()
+    events: Final = ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: logging)
+    spans: Final = (object(), object(), object())
+
+    async def request_context(span: object) -> Context:
+        set_request_parent_otel_span(span)  # pyright: ignore[reportArgumentType]  # a sentinel stands in for the OTel span
+        return copy_context()
+
+    requests: Final = tuple([await asyncio.create_task(request_context(span)) for span in spans])
+    with service_call_for(requests):
+        await asyncio.to_thread(events.record, "insert", None, None, NOW.timestamp(), 0.1, failure)
+    await asyncio.wait_for(logging.arrived.wait(), timeout=5)
+    await asyncio.sleep(0)
+
+    assert logging.parents == spans
+    assert logging.ambient_parents == spans
+    assert logging.traces_only == (False, True, True)
+    assert logging.events == (("postgres", "insert", 0.1, {}, failure),) * 3
+
+
+async def _key_find(native: RustDatabase) -> object:
     return await RustKeyRepository(native).find("hashed")
 
 
-async def _jwt_mapped_token(native: NativeDatabase) -> object:
+async def _jwt_mapped_token(native: RustDatabase) -> object:
     return await RustJwtKeyMappingRepository(native).mapped_token("sub", "user", None)
 
 
-async def _model_access_group_names(native: NativeDatabase) -> object:
-    return await RustModelAccessGroupRepository(native).names(10)
+async def _model_access_group_names(native: RustDatabase) -> object:
+    return await RustModelAccessGroupRepository(native).find_names(10)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read", [_key_find, _jwt_mapped_token, _model_access_group_names])
 @pytest.mark.parametrize("in_request", [True, False])
 async def test_auth_repository_reads_report_their_db_event_under_the_callers_request_span(
-    read: Callable[[NativeDatabase], Awaitable[object]], in_request: bool
+    read: Callable[[RustDatabase], Awaitable[object]], in_request: bool
 ) -> None:
     logging: Final = _RecordingServiceLogging()
-    native: Final = await NativeDatabase.connect(
+    native: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: logging),
         await DatabaseEndpoint.resolve("postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1", 2),
     )
@@ -352,7 +390,7 @@ async def test_auth_repository_reads_report_their_db_event_under_the_callers_req
     async def read_in_request() -> None:
         if in_request:
             set_request_parent_otel_span(request_span)  # pyright: ignore[reportArgumentType]  # a sentinel stands in for the OTel span
-        with pytest.raises(NativeDatabaseFailure):
+        with pytest.raises(RustDatabaseFailure):
             await read(native)
 
     try:
@@ -364,13 +402,13 @@ async def test_auth_repository_reads_report_their_db_event_under_the_callers_req
     assert logging.parents == ((request_span,) if in_request else (None,))
 
 
-async def _native_failure(url: str) -> NativeDatabaseFailure:
-    native: Final = await NativeDatabase.connect(
+async def _native_failure(url: str) -> RustDatabaseFailure:
+    native: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(url, 2),
     )
     try:
-        with pytest.raises(NativeDatabaseFailure) as raised:
+        with pytest.raises(RustDatabaseFailure) as raised:
             await native.health_check()
     finally:
         await native.close()
@@ -382,13 +420,10 @@ async def _drop_connection(_: asyncio.StreamReader, writer: asyncio.StreamWriter
 
 
 @pytest.mark.asyncio
-async def test_native_outage_passes_the_db_unavailable_gate_and_is_requeue_safe() -> None:
-    error: Final = await _native_failure("postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1")
+async def test_refused_connection_is_unavailable_and_safe_to_requeue() -> None:
+    error: Final = await _native_failure("postgresql://litellm@127.0.0.1:1/proxy?pool_timeout=1")
 
-    assert (error.kind, str(error)) == (
-        "capacity",
-        "database query failed: pool timed out while waiting for an open connection",
-    )
+    assert error.kind == "unreachable"
     assert PrismaDBExceptionHandler.is_database_connection_error(error)
     assert db_write_failure_is_requeue_safe(error)
 

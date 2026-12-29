@@ -131,6 +131,34 @@ def test_json_endpoint_sends_the_configured_route_and_parses_its_response_model(
     assert response.deleted is True
 
 
+def test_an_endpoint_without_query_params_keeps_the_query_string_of_the_api_base() -> None:
+    """httpx drops the query string of the URL when it is given params={}, which cost Azure its api-version."""
+    handler: Final = HTTPHandler()
+    handler.client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"id": str(request.url), "object": "container.file.deleted", "deleted": True}
+            )
+        )
+    )
+
+    response: Final = generic_container_handler.handle(
+        endpoint_name="delete_container_file",
+        container_provider_config=ProviderConfigManager.get_provider_container_config(
+            provider=litellm.LlmProviders.AZURE
+        ),
+        litellm_params=GenericLiteLLMParams(
+            api_key="test-key", api_base="https://resource.example.test", api_version="2025-04-01-preview"
+        ),
+        logging_obj=MagicMock(),
+        client=handler,
+        container_id="cntr_1",
+        file_id="cfile_1",
+    )
+
+    assert httpx.URL(response.id).params.get("api-version") == "2025-04-01-preview"
+
+
 @pytest.mark.parametrize("missing_key", ["path_params", "query_params"])
 def test_an_endpoint_table_without_a_param_list_fails_the_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing_key: str

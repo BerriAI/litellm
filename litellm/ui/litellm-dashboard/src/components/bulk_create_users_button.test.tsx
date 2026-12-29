@@ -70,6 +70,27 @@ describe("BulkCreateUsersButton", () => {
     expect(screen.getByRole("cell", { name: "Internal User" })).toBeInTheDocument();
   });
 
+  it.each([
+    ["commas, with pipes inside cells", ",", "gpt-4|claude-3|gemini"],
+    ["commas, with semicolons inside cells", ",", "gpt-4;claude-3;gemini"],
+    ["semicolons, with commas inside cells", ";", "gpt-4,claude-3,gemini"],
+    ["tabs, with commas inside cells", "\t", "gpt-4,claude-3,gemini"],
+  ])("reads every user from a CSV separated by %s", async (_name, separator, models) => {
+    await openUploadStep();
+    const rows = [
+      ["user_email", "user_role", "teams", "max_budget", "budget_duration", "models"],
+      ["alice@example.com", "internal_user", "team-a", "100", "30d", models],
+      ["bob@example.com", "internal_user", "team-a", "50", "30d", models],
+    ];
+    const csv = rows.map((cells) => `${cells.join(separator)}\n`).join("");
+
+    const fileInput = screen.getByLabelText(/drag and drop your csv file here/i);
+    fireEvent.change(fileInput, { target: { files: [new File([csv], "users.csv", { type: "text/csv" })] } });
+
+    expect(await screen.findByText("alice@example.com")).toBeInTheDocument();
+    expect(screen.getByText("bob@example.com")).toBeInTheDocument();
+  });
+
   it("parses a CSV dropped onto the drop zone", async () => {
     await openUploadStep();
 

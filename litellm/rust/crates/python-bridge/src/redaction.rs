@@ -10,22 +10,22 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 
-type NativeDiagnosticOutput = (String, Option<String>, Option<String>, Vec<String>, bool);
+type RustDiagnosticOutput = (String, Option<String>, Option<String>, Vec<String>, bool);
 
-#[pyclass]
-pub(crate) struct NativeTokenRedactor {
+#[pyclass(name = "TokenRedactor")]
+pub(crate) struct PyTokenRedactor {
     inner: Arc<TokenRedactor>,
 }
 
-impl NativeTokenRedactor {
+impl PyTokenRedactor {
     /// The compiled redactor, for Rust code that redacts with the same instance.
-    pub(crate) fn shared(&self) -> Arc<TokenRedactor> {
+    pub(crate) fn redactor(&self) -> Arc<TokenRedactor> {
         Arc::clone(&self.inner)
     }
 }
 
 #[pymethods]
-impl NativeTokenRedactor {
+impl PyTokenRedactor {
     #[new]
     fn new(minimum_custom_key_length: usize, word_ranges: Vec<(u32, u32)>) -> Self {
         Self {
@@ -44,12 +44,12 @@ impl NativeTokenRedactor {
 }
 
 #[pyclass]
-pub(crate) struct NativeDiagnosticProcessor {
+pub(crate) struct DiagnosticProcessor {
     inner: Processor,
 }
 
 #[pymethods]
-impl NativeDiagnosticProcessor {
+impl DiagnosticProcessor {
     #[new]
     fn new(minimum_custom_key_length: usize) -> Self {
         Self {
@@ -58,7 +58,10 @@ impl NativeDiagnosticProcessor {
     }
 
     fn redact_text(&self, text: &str) -> PyResult<String> {
-        self.inner.redact_text(text).map_err(processing_error)
+        self.inner
+            .redact_text(text)
+            .map(|redacted| redacted.into_owned())
+            .map_err(processing_error)
     }
 
     fn redact_structured_text(&self, key: Option<&str>, text: &str) -> PyResult<String> {
@@ -81,7 +84,7 @@ impl NativeDiagnosticProcessor {
         stack: Option<String>,
         leaves: Vec<(Option<String>, String)>,
         policy: (bool, i64, i64),
-    ) -> PyResult<NativeDiagnosticOutput> {
+    ) -> PyResult<RustDiagnosticOutput> {
         let input = DiagnosticInput {
             message,
             exception,

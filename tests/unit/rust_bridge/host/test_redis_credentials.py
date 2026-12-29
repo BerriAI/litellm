@@ -4,7 +4,8 @@ from typing import Final
 import pytest
 from redis.credentials import CredentialProvider
 
-from litellm.rust_bridge.host.redis_credentials import credentials
+from litellm._redis_credential_provider import RefreshingPasswordCredentialProvider
+from litellm.rust_bridge.host.redis_credentials import credentials, refresh_seconds
 
 
 class _SyncOnly(CredentialProvider):
@@ -36,3 +37,19 @@ def test_credentials_are_what_redis_py_would_authenticate_with(
     provider: CredentialProvider, expected: tuple[str | None, str]
 ) -> None:
     assert credentials(provider) == expected
+
+
+def test_a_refreshing_password_is_read_again_on_every_ask_and_names_its_interval() -> None:
+    passwords: Final = iter(("before-rotation", "after-rotation"))
+    provider: Final = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=lambda _name: next(passwords), refresh_seconds=30.0, username="cache-user"
+    )
+
+    asked: Final = (credentials(provider), credentials(provider))
+
+    assert asked == (("cache-user", "before-rotation"), ("cache-user", "after-rotation"))
+    assert refresh_seconds(provider) == 30.0
+
+
+def test_a_provider_that_names_no_interval_is_asked_on_the_rust_clients_own_schedule() -> None:
+    assert refresh_seconds(_SyncOnly(("token",))) is None

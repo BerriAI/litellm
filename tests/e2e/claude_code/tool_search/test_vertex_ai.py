@@ -56,12 +56,11 @@ from claude_code.http_probe import (
 
 VERTEX_AI_MODELS = [
     "claude-haiku-5-5-vertex",
-    "claude-sonnet-5-5-vertex",
-    "claude-opus-5-5-vertex",
+    "claude-sonnet-5-6-vertex",
+    "claude-opus-5-6-vertex",
 ]
 
 
-@pytest.mark.skip(reason="stage red: Vertex rejects tool_search when deployment extra_headers inject context-1m beta; product/config")
 @pytest.mark.covers("llm.messages.vertex.tool_search.nonstream.works")
 @meta(
     Subject(

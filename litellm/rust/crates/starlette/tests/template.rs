@@ -94,7 +94,7 @@ fn templates_match_like_compile_path(
     assert_eq!(RouteTemplate::parse(template).matches(route), expected);
 }
 
-fn answer_within(budget: Duration, check: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+fn result_within(budget: Duration, check: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || sender.send(check()));
     receiver.recv_timeout(budget).ok()
@@ -108,7 +108,7 @@ fn many_path_params_answer_in_polynomial_time() {
     let template = RouteTemplate::parse(&format!("/{}/end", params.join("/")));
     let route = format!("/{}", "x/".repeat(60));
     assert_eq!(
-        answer_within(Duration::from_secs(10), move || template.matches(&route)),
+        result_within(Duration::from_secs(10), move || template.matches(&route)),
         Some(false)
     );
 }

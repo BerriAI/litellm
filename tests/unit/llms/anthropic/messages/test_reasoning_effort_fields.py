@@ -156,8 +156,12 @@ class TestNormalizeReasoningEffortValue:
 class TestAdapterAdaptiveThinking:
     """Test that adaptive thinking type maps correctly through the adapters."""
 
-    def test_messages_adapter_adaptive_returns_medium_default(self):
-        """Adaptive thinking returns 'medium' as default reasoning_effort."""
+    def test_messages_adapter_adaptive_returns_anthropics_high_default(self):
+        """Adaptive thinking without an effort takes Anthropic's documented default for most models, high.
+
+        High is Anthropic's default for most models per
+        https://platform.claude.com/docs/en/build-with-claude/effort, checked 2026-12-01
+        """
         from litellm.llms.anthropic.messages.adapters.transformation import (
             LiteLLMAnthropicMessagesAdapter,
         )
@@ -167,7 +171,7 @@ class TestAdapterAdaptiveThinking:
             {"type": "adaptive"},
             model="openai/gpt-6.1-sol",
         )
-        assert result == "medium"
+        assert result == "high"
 
     def test_messages_adapter_adaptive_overridden_by_output_config(self):
         """For adaptive thinking, output_config.effort overrides reasoning_effort."""
@@ -206,8 +210,12 @@ class TestAdapterAdaptiveThinking:
         assert result is not None
         assert result["effort"] == "xhigh"
 
-    def test_responses_adapter_adaptive_default_medium(self):
-        """Responses adapter: adaptive thinking without output_config defaults to medium."""
+    def test_responses_adapter_adaptive_defaults_to_anthropics_high(self):
+        """Responses adapter: adaptive thinking without output_config takes Anthropic's default for most models, high.
+
+        High is Anthropic's default for most models per
+        https://platform.claude.com/docs/en/build-with-claude/effort, checked 2026-12-01
+        """
         from litellm.llms.anthropic.messages.responses_adapters.transformation import (
             LiteLLMAnthropicToResponsesAPIAdapter,
         )
@@ -217,7 +225,7 @@ class TestAdapterAdaptiveThinking:
             model="openai/gpt-6.1-sol",
         )
         assert result is not None
-        assert result["effort"] == "medium"
+        assert result["effort"] == "high"
 
 
 class TestAdvertisedLevelsAreTheForwardedLevels:

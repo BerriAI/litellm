@@ -183,6 +183,9 @@ async fn a_refusal_returns_the_typed_budget_error() {
     assert_eq!(
         serde_json::Value::Object(fields),
         json!({
+            "counter_key": KEY,
+            "observed_spend": 10.0,
+            "estimate_only": false,
             "current_cost": 12.0,
             "max_budget": 10.0,
             "message": "Budget has been exceeded! Key=hashed Current cost: 12.0, Max budget: 10.0",

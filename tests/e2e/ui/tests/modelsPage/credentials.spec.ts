@@ -1,6 +1,52 @@
+import { randomUUID } from "node:crypto";
 import { test, expect } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 import { Role, users } from "../../fixtures/users";
+import { runWithCleanup } from "../../helpers/roundTrip";
+
+test.describe("Add LLM credential", () => {
+  test.use({ storageState: ADMIN_STORAGE_PATH });
+
+  test("rejects a missing name and saves after it is corrected", async ({ page }) => {
+    const name = `e2e-credential-${randomUUID()}`;
+    const headers = { Authorization: `Bearer ${users[Role.ProxyAdmin].password}` };
+    await runWithCleanup(
+      async () => {
+        await page.goto("/ui");
+        await page.getByText("Model Management").click();
+        await page.getByRole("tab", { name: "LLM Credentials" }).click();
+        await page.getByRole("button", { name: "Add Credential" }).click();
+
+        const modal = page.getByRole("dialog", { name: "Add New Credential" });
+        const provider = modal.getByPlaceholder("Select a provider", { exact: true });
+        await provider.click();
+        await provider.fill("OpenAI");
+        await page
+          .getByRole("option")
+          .filter({ hasText: /^OpenAI$/ })
+          .click();
+        await modal.locator("#api_key").fill("sk-e2e-create-credential-ABCDEFGHIJKLMNOP");
+
+        const save = modal.getByRole("button", { name: "Add Credential" });
+        await save.click();
+        await expect(modal.getByText("Credential name is required")).toBeVisible();
+
+        await modal.getByLabel("Credential Name:").fill(name);
+        const saved = page.waitForResponse(
+          (response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/credentials",
+        );
+        await save.click();
+        const response = await saved;
+        expect(response.ok(), `POST /credentials returned ${response.status()}`).toBe(true);
+        await expect(modal).toBeHidden();
+      },
+      async () => {
+        const response = await page.request.delete(`/credentials/${name}`, { headers });
+        return response.ok() || response.status() === 404;
+      },
+    );
+  });
+});
 
 test.describe("Edit LLM credential", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH });
@@ -72,5 +118,37 @@ test.describe("Edit LLM credential", () => {
     const cred = await infoRes.json();
     expect(cred.credential_values.api_base, "edited api base persisted to the backend").toBe(NEW_API_BASE);
     expect(cred.credential_values.api_key, "a stored api key is still present (returned masked)").toMatch(/\*{2,}/);
+  });
+
+  test("an emptied api key blocks the save until a new one is typed", async ({ page }) => {
+    await page.goto("/ui");
+    await page.getByText("Model Management").click();
+    await page.getByRole("tab", { name: "LLM Credentials" }).click();
+    await page.getByTestId(`credential-actions-${credentialName}`).click();
+    await page.getByTestId("credential-action-edit").click();
+
+    const modal = page.getByRole("dialog", { name: "Edit Credential" });
+    const apiKeyField = modal.locator("#api_key");
+    await expect(apiKeyField, "form pre-fills the api key with the backend's masked value").toHaveValue(/\*{2,}/);
+
+    const saves: unknown[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "PATCH" && request.url().includes(`/credentials/${credentialName}`)) {
+        saves.push(request.postDataJSON());
+      }
+    });
+    const save = modal.getByRole("button", { name: "Update Credential" });
+    await apiKeyField.fill("");
+    await save.click();
+    await expect(modal.getByText("Required", { exact: true })).toBeVisible();
+
+    const newKey = `e2e-replacement-${randomUUID()}`;
+    await apiKeyField.fill(newKey);
+    await save.click();
+    await expect(page.getByText("Credential updated successfully")).toBeVisible();
+    await expect(modal).toBeHidden();
+
+    expect(saves, "only the corrected form is saved").toHaveLength(1);
+    expect(saves[0]).toMatchObject({ credential_values: { api_key: newKey } });
   });
 });

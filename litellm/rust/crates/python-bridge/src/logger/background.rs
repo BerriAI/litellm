@@ -20,7 +20,7 @@ const BATCH: usize = 64;
 /// Where background records end up. Both methods run on the blocking pool, so they may wait for the GIL and do I/O.
 pub(super) trait Delivery: Send + Sync + 'static {
     fn record(&self, record: &Record);
-    fn lost(&self, count: u64);
+    fn report_dropped(&self, count: u64);
 }
 
 /// A record with the text bytes it holds, counted once so they can be given back when it is delivered.
@@ -98,7 +98,7 @@ impl<D: Delivery> Background<D> {
     }
 
     /// Waits until every record queued so far has been delivered.
-    pub(super) async fn delivered(&self) {
+    pub(super) async fn wait_until_delivered(&self) {
         let Some(sender) = self.sender.get() else {
             return;
         };
@@ -136,7 +136,7 @@ async fn drain<D: Delivery>(
                 })
                 .collect();
             if dropped > 0 {
-                batch_delivery.lost(dropped);
+                batch_delivery.report_dropped(dropped);
             }
             marks
         })
@@ -146,7 +146,10 @@ async fn drain<D: Delivery>(
             let dropped_since = lost.swap(0, Ordering::Relaxed);
             if dropped_since > 0 {
                 let delivery = Arc::clone(&delivery);
-                drop(tokio::task::spawn_blocking(move || delivery.lost(dropped_since)).await);
+                drop(
+                    tokio::task::spawn_blocking(move || delivery.report_dropped(dropped_since))
+                        .await,
+                );
             }
         }
         marks.into_iter().for_each(|mark| {
@@ -216,7 +219,7 @@ mod tests {
             let _ = self.records.send(delivered);
         }
 
-        fn lost(&self, count: u64) {
+        fn report_dropped(&self, count: u64) {
             let _ = self.lost.send(count);
         }
     }
@@ -224,7 +227,7 @@ mod tests {
     struct Queued(Arc<Background<Probe>>, Handle);
 
     impl Sink for Queued {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
 
@@ -269,7 +272,7 @@ mod tests {
         probed.started.recv_timeout(wait).unwrap();
         let (waited, done) = channel();
         drop(runtime.spawn(async move {
-            background.delivered().await;
+            background.wait_until_delivered().await;
             waited.send(()).unwrap();
         }));
 
