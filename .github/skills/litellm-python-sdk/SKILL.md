@@ -38,6 +38,8 @@ async def stream_example() -> None:
         stream_options={"include_usage": True},
     )
     async for chunk in stream:
+        if not chunk.choices:
+            continue
         delta = chunk.choices[0].delta.content
         if delta:
             print(delta, end="", flush=True)
