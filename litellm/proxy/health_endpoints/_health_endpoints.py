@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_logger, verbose_proxy_logger
 from litellm.constants import HEALTH_CHECK_TIMEOUT_SECONDS, PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS
 from litellm.integrations.SlackAlerting.ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
@@ -28,7 +28,9 @@ from litellm.integrations.SlackAlerting.ms_teams import (
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
+    blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -62,6 +64,8 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    AWS_CREDENTIAL_AND_REGION_PARAMS,
+    STORED_CREDENTIAL_PARAM,
     VERTEX_TARGET_PARAMS,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -168,7 +172,10 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     param
     for param in _BANNED_REQUEST_BODY_PARAMS
-    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
+    if param not in VERTEX_TARGET_PARAMS
+    and param not in AWS_CREDENTIAL_AND_REGION_PARAMS
+    and param not in CustomPricingLiteLLMParams.model_fields
+    and param != STORED_CREDENTIAL_PARAM
 )
 
 
@@ -193,11 +200,16 @@ def _request_inherits_config_credentials(
     requested_credential: Final = request_params.get("litellm_credential_name")
     if requested_credential and requested_credential != config_params.get("litellm_credential_name"):
         return False
-    if not selected_by_id and request_params.get("api_key"):
+    if not selected_by_id and not is_blank_credential(request_params.get("api_key")):
         return False
     if allow_client_side_credentials:
         return True
-    return not any(param in request_params for param in _BANNED_CONNECTION_PARAMS)
+    set_params: Final = frozenset(
+        key
+        for key, value in request_params.items()
+        if key not in clientside_credential_keys or not is_blank_credential(value)
+    )
+    return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 
 
 def _admin_api_key_from_request(
@@ -621,6 +633,25 @@ async def health_services_endpoint(
 
         if service == "slack" or service == "slack_budget_alerts":
             if "slack" in general_settings.get("alerting", []):
+                slack_alerting: Final = proxy_logging_obj.slack_alerting_instance
+                tested_alert_types: Final = (
+                    tuple(
+                        alert_type
+                        for alert_type in slack_alerting.alert_to_webhook_url
+                        if alert_type in slack_alerting.alert_types
+                    )
+                    if slack_alerting.alert_to_webhook_url is not None
+                    else (AlertType.budget_alerts,)
+                )
+                without_webhook: Final = tuple(
+                    alert_type for alert_type in tested_alert_types if not slack_alerting.has_slack_webhook(alert_type)
+                )
+                if without_webhook:
+                    missing_slack_webhook_detail: Final[_ServiceTestErrorDetail] = {
+                        "error": "Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment, needed for "
+                        f"{', '.join(without_webhook)}. Unable to test this."
+                    }
+                    raise HTTPException(status_code=422, detail=missing_slack_webhook_detail)
                 # test_message = f"""\n🚨 `ProjectedLimitExceededError` 💸\n\n`Key Alias:` litellm-ui-test-alert \n`Expected Day of Error`: 28th March \n`Current Spend`: $100.00 \n`Projected Spend at end of month`: $1000.00 \n`Soft Limit`: $700"""
                 # check if user has opted into unique_alert_webhooks
                 if proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url is not None:
@@ -2048,7 +2079,7 @@ async def _database_status_within_probe_deadline(database: Database) -> Literal[
 async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
     unreachable: Final = await database.unreachable_pools(DB_READINESS_CHECK_TIMEOUT_SECONDS)
     for failure in unreachable:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "_db_health_readiness_check: the %s database pool is unreachable: %s", failure.pool, failure.cause
         )
     return "disconnected" if unreachable else "connected"
@@ -2743,16 +2774,21 @@ async def test_model_connection(
             )
         )
         # Merge: config params (from proxy config) as base, request params override
-        litellm_params = {
-            **_config_base_for_health_check(
-                config_litellm_params,
-                request_litellm_params,
-                allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
-                selected_by_id=selected_by_id,
-            ),
-            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+        config_base: Final = _config_base_for_health_check(
+            config_litellm_params,
+            request_litellm_params,
+            allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
+            selected_by_id=selected_by_id,
+        )
+        request_params: Final = _OBJECT_MAPPING.validate_python(
+            CustomPricingLiteLLMParams.strip_custom_pricing_fields(
                 dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
-            ),
+            )
+        )
+        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base)
+        litellm_params = {
+            **config_base,
+            **{key: value for key, value in request_params.items() if key not in blank_credentials},
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

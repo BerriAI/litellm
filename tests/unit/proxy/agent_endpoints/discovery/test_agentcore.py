@@ -8,7 +8,7 @@ from litellm.proxy.agent_discovery.agentcore import list_runtimes
 from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource, Page, ScopeMismatch
 
 AWS: Final = DiscoverySource(
-    provider="aws_agentcore", account="123456789012", region="us-east-1", name="Finance", identity_ref="qa"
+    provider="aws_agentcore", account="123456789012", region="us-east-1", name="Finance", credential_name="qa"
 )
 
 

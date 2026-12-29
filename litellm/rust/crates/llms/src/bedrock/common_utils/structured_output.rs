@@ -464,8 +464,8 @@ pub(crate) fn native_output_schema(schema: &Schema) -> Result<Option<Schema>, Er
     filter_output_schema(schema).map(Some)
 }
 
-/// Port of Python's `bedrock_native_output_format`, with `bedrock_native_output_schema` and
-/// `bedrock_cleaned_output_schema` inlined.
+/// Port of Python's `bedrock_native_output_format`, with `bedrock_native_output_schema` inlined, except
+/// that a deployment opt-in on a model the map does not list keeps the 64-property cap Python chat dropped.
 pub(crate) fn bedrock_native_output_format(
     output_format: &Schema,
     native: NativeOutputSupport,
@@ -608,22 +608,47 @@ pub(crate) fn sent_output_config_format(body: &Value) -> bool {
     body.as_object().is_some_and(requests_output_config_format)
 }
 
-pub(crate) const NATIVE_OUTPUT_UNSUPPORTED: &str =
-    "output_config.format: Extra inputs are not permitted";
+const TOP_LEVEL_OUTPUT_CONFIG_REJECTIONS: [&str; 2] = [
+    "output_config.format: Extra inputs are not permitted",
+    "output_config: Extra inputs are not permitted",
+];
 
-const NATIVE_OUTPUT_REJECTIONS: [&str; 4] = [
-    NATIVE_OUTPUT_UNSUPPORTED,
+const NATIVE_OUTPUT_UNSUPPORTED: [&str; 2] = [
+    "doesn't support the outputConfig field",
+    "does not support output format",
+];
+
+const NATIVE_OUTPUT_REJECTIONS: [&str; 3] = [
     "compilation exceeded limits: Schema is too complex",
     "The compiled grammar is too large",
     "output_config.format.schema:",
 ];
 
+fn rejects_top_level_output_config(error_text: &str) -> bool {
+    TOP_LEVEL_OUTPUT_CONFIG_REJECTIONS.iter().any(|rejection| {
+        error_text.match_indices(rejection).any(|(at, _)| {
+            !error_text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| before == '.' || before == '_' || before.is_alphanumeric())
+        })
+    })
+}
+
+pub(crate) fn is_native_output_unsupported(error_text: &str) -> bool {
+    rejects_top_level_output_config(error_text)
+        || NATIVE_OUTPUT_UNSUPPORTED
+            .iter()
+            .any(|unsupported| error_text.contains(unsupported))
+}
+
 /// Port of Python's `is_bedrock_native_output_rejection`.
 pub(crate) fn is_bedrock_native_output_rejection(status: u16, error_text: &str) -> bool {
     status == 400
-        && NATIVE_OUTPUT_REJECTIONS
-            .iter()
-            .any(|rejection| error_text.contains(rejection))
+        && (is_native_output_unsupported(error_text)
+            || NATIVE_OUTPUT_REJECTIONS
+                .iter()
+                .any(|rejection| error_text.contains(rejection)))
 }
 
 #[cfg(test)]
@@ -873,9 +898,34 @@ mod tests {
 
     #[rstest]
     #[case::extra_inputs(400, "output_config.format: Extra inputs are not permitted", true)]
+    #[case::output_config_extra_input(
+        400,
+        "errors: output_config: Extra inputs are not permitted",
+        true
+    )]
     #[case::too_complex(400, "compilation exceeded limits: Schema is too complex", true)]
     #[case::grammar_too_large(400, "The compiled grammar is too large", true)]
+    #[case::converse_model_without_output_config(
+        400,
+        "This model doesn't support the outputConfig field.",
+        true
+    )]
+    #[case::invoke_model_without_output_format(
+        400,
+        "'claude-opus-4-1-20250805' does not support output format.",
+        true
+    )]
     #[case::schema_error(400, "output_config.format.schema: bad", true)]
+    #[case::per_message_output_config(
+        400,
+        "messages.2.output_config: Extra inputs are not permitted",
+        false
+    )]
+    #[case::per_message_output_config_format(
+        400,
+        "messages.0.output_config.format: Extra inputs are not permitted",
+        false
+    )]
     #[case::other_400(400, "messages: bad", false)]
     #[case::not_a_400(500, "output_config.format: Extra inputs are not permitted", false)]
     fn native_output_rejections_are_recognized(

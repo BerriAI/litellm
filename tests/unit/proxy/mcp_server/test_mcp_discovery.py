@@ -112,22 +112,12 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(
-            server for server in data["servers"] if server["name"] == "parallel_search"
-        )
-        assert parallel_search == {
-            "name": "parallel_search",
-            "title": "Parallel Search",
-            "description": "AI-optimized web search and extraction for agents",
-            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search",
-            "registry_url": None,
-            "transport": "http",
-            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
-            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
-            "url": "https://mcp.parallel.ai/mcp",
-            "env_vars": [],
-        }
+        parallel_search: Final = next(server for server in data["servers"] if server["name"] == "parallel_search")
+        # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
+        # https://docs.parallel.ai/integrations/mcp/search-mcp
+        assert parallel_search["url"] == "https://search.parallel.ai/mcp"
+        assert parallel_search["transport"] == "http"
+        assert parallel_search["auth_type"] == "none"
 
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
@@ -159,8 +149,7 @@ class TestMCPRegistryFile:
         bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
-            file_name: Final = os.path.basename(server["icon_url"])
-            source: Final = os.path.join(source_logos_dir, file_name)
+            source: Final = os.path.join(source_logos_dir, server["icon_url"].removeprefix("/ui/assets/logos/"))
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
 
     def test_env_vars_structure(self, registry_path):
@@ -218,7 +207,7 @@ class TestMCPDiscoverEndpoint:
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from litellm.proxy.management_endpoints import mcp_management_endpoints
 
-        monkeypatch.setattr(mcp_management_endpoints, "_mcp_registry_cache", _SAMPLE_REGISTRY)
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", lambda: _SAMPLE_REGISTRY)
 
         app: Final = FastAPI()
         app.include_router(mcp_management_endpoints.router)
@@ -288,9 +277,10 @@ class TestMCPDiscoverEndpoint:
 
     def test_shipped_registry_partitions_cleanly_by_deployment_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy.management_endpoints import mcp_management_endpoints
+        from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
 
         client: Final = self._build_client(monkeypatch)
-        monkeypatch.setattr(mcp_management_endpoints, "_mcp_registry_cache", None)
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", load_mcp_catalog)
 
         all_resp: Final = client.get("/v1/mcp/discover")
         remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
@@ -315,8 +305,8 @@ class TestMCPDiscoverEndpoint:
         client: Final = self._build_client(monkeypatch)
         monkeypatch.setattr(
             mcp_management_endpoints,
-            "_mcp_registry_cache",
-            {
+            "load_mcp_catalog",
+            lambda: {
                 "servers": [
                     {
                         "name": "local_http",

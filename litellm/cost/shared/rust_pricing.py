@@ -26,7 +26,7 @@ from litellm.cost.shared.web_search_requests import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, billed_usage_cost
 from litellm.rust_bridge._rust import RustReceipt
-from litellm.types.utils import StandardBuiltInToolsParams, Usage
+from litellm.types.utils import LlmProviders, StandardBuiltInToolsParams, Usage
 from litellm.utils import ModelResponse
 
 if TYPE_CHECKING:
@@ -49,6 +49,12 @@ def _reports_web_search_another_way(completion_response: object, usage: Usage, c
         return True
     details: Final = usage.prompt_tokens_details
     return details is not None and getattr(details, "web_search_requests", None) is not None
+
+
+def _bedrock_reports_a_negative_web_search_count(usage: Usage, custom_llm_provider: str) -> bool:
+    """A negative count is no reported count, so ``completion_cost`` bills Bedrock's per-call search the old way."""
+    reported: Final = get_web_search_requests_from_usage(usage)
+    return custom_llm_provider == LlmProviders.BEDROCK.value and isinstance(reported, int) and reported < 0
 
 
 def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> int | None:
@@ -156,6 +162,8 @@ def rust_priced_cost(
     if not (hidden_region is None or isinstance(hidden_region, str)):
         return None
     if _reports_web_search_another_way(response, usage, custom_llm_provider):
+        return None
+    if _bedrock_reports_a_negative_web_search_count(usage, custom_llm_provider):
         return None
     if advisor_iterations(usage):
         return None
