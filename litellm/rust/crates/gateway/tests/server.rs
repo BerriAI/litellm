@@ -1573,6 +1573,49 @@ async fn litellm_settings_reasoning_auto_summary_asks_for_summarized_thinking(
 }
 
 #[rstest]
+#[case::off("", json!({}), json!("be terse"), json!("hi"))]
+#[case::on(
+    "  enable_anthropic_prompt_caching: true\n",
+    json!({}),
+    json!([{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}}]),
+    json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]),
+)]
+#[case::for_an_hour(
+    "  enable_anthropic_prompt_caching: true\n  anthropic_prompt_caching_ttl: 1h\n",
+    json!({}),
+    json!([{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]),
+    json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]),
+)]
+#[case::beside_the_clients_automatic_caching(
+    "  enable_anthropic_prompt_caching: true\n",
+    json!({"cache_control": {"type": "ephemeral"}}),
+    json!("be terse"),
+    json!("hi"),
+)]
+#[tokio::test]
+async fn enable_anthropic_prompt_caching_marks_a_prompt_its_client_did_not(
+    #[case] settings: &str,
+    #[case] sent: Value,
+    #[case] system: Value,
+    #[case] content: Value,
+) {
+    let mut body = json!({"system": "be terse", "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(sent.as_object().unwrap().clone());
+    let forwarded = forwarded_body(
+        &format!("    model_info:\n      supports_prompt_caching: true\nlitellm_settings:\n  drop_params: true\n{settings}"),
+        body,
+    )
+    .await;
+
+    assert_eq!(
+        [&forwarded["system"], &forwarded["messages"][0]["content"]],
+        [&system, &content]
+    );
+}
+
+#[rstest]
 #[case::fast_mode("supports_speed", "speed", json!("fast"))]
 #[case::adaptive_thinking("supports_adaptive_thinking", "thinking", json!({"type": "adaptive"}))]
 #[tokio::test]

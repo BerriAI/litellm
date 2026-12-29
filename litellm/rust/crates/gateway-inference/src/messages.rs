@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use crate::{
     CallType, Checked, Error, Gateway, JsonObject,
     call_controls::{self, CallControls},
+    default_caching::DefaultCaching,
     error::ErrorFormat,
     latest_alias,
     model_restamp::{ReportedModel, Stamp},
@@ -203,6 +204,11 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             cost_map.catalog(),
             &self.gateway.messages_settings,
         );
+        let default_caching = self.gateway.default_caching.as_ref().and_then(|defaults| {
+            defaults.for_deployment(deployment, |model| {
+                model_row(model, Some(deployment.provider()), cost_map.catalog())
+            })
+        });
         shaping.settings.pricing = pricing::priced_as(
             deployment,
             cost_map.catalog(),
@@ -226,6 +232,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             ..project(
                 deployment,
                 shaping,
+                default_caching,
                 body,
                 self.headers,
                 self.gateway.max_base64_length_for_logging,
@@ -276,6 +283,20 @@ fn is_set(flag: Option<&Spelled<bool>>) -> bool {
     }
 }
 
+/// The cost map row of the model `deployment` calls.
+fn cost_map_model(deployment: &Deployment, catalog: &Catalog) -> Option<Model> {
+    let params = &deployment.params;
+    model_row(
+        &params.model,
+        params.custom_llm_provider.as_deref(),
+        catalog,
+    )
+}
+
+fn model_row(model: &str, provider: Option<&str>, catalog: &Catalog) -> Option<Model> {
+    messages_model_info(catalog, model, provider).and_then(|row| Model::from_fields(&row).ok())
+}
+
 /// How the messages route shapes a call to `deployment`: the `configured` settings under its own
 /// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model_info`
 /// declare, and for Claude on Vertex AI the model's `supported_regions`, which route the call as
@@ -288,12 +309,7 @@ fn shaping(
     let params = &deployment.params;
     let drop_params = configured.global_drop_params || is_set(params.drop_params.as_ref());
     let base_model = params.extra.get("base_model").and_then(Value::as_str);
-    let cost_map_model = messages_model_info(
-        catalog,
-        &params.model,
-        params.custom_llm_provider.as_deref(),
-    )
-    .and_then(|row| Model::from_fields(&row).ok());
+    let cost_map_model = cost_map_model(deployment, catalog);
     MessagesShaping {
         settings: MessagesSettings {
             drop_params,
@@ -335,6 +351,7 @@ fn shaping(
 fn project(
     deployment: &Deployment,
     deployment_shaping: MessagesShaping,
+    default_caching: Option<&DefaultCaching>,
     body: Map<String, Value>,
     headers: &HeaderMap,
     max_base64_length: usize,
@@ -358,6 +375,13 @@ fn project(
         .chain(client_params)
         .chain(tools)
         .collect();
+    let shaping = match default_caching.and_then(|defaults| defaults.for_request(&body, headers)) {
+        Some(defaults) => MessagesShaping {
+            cache_policy: defaults.clone(),
+            ..shaping
+        },
+        None => shaping,
+    };
     record::write(|entries| {
         entries.logged_request.record_attempt_body(
             &body,
