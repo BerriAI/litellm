@@ -9187,6 +9187,31 @@ def test_a_vllm_relay_to_a_model_group_named_like_a_file_api_still_counts(monkey
     assert sink.routes == ["/vllm"]
 
 
+def test_a_gigachat_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.get_model_names = MagicMock(return_value=["v1/files"])
+    router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"data": []}))
+    monkeypatch.setattr(  # test-quality-ok: gigachat_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", router
+    )
+
+    async def relay(request: Request) -> Response:
+        return await gigachat_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/gigachat/{endpoint:path}", relay, sink)).post(
+        "/gigachat/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/gigachat"]
+
+
 class TestNvidiaNimProxyRoute:
     def _request(self) -> MagicMock:
         request = MagicMock(spec=Request)

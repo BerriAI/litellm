@@ -781,6 +781,11 @@ mod tests {
         "POST",
         Some("/vllm")
     )]
+    #[case::gigachat_model_group_named_like_a_versioned_file_api(
+        "/gigachat/v1/files/v1/infer",
+        "POST",
+        Some("/gigachat")
+    )]
     #[case::bedrock_batch_job("/bedrock/model-invocation-job", "POST", Some("/bedrock"))]
     #[case::counted_inference("/azure/openai/deployments/x/chat/completions", "POST", None)]
     #[case::counted_through_a_dot_segment("/anthropic/v1/files/../messages", "POST", None)]

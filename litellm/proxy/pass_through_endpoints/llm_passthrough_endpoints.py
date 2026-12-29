@@ -5490,6 +5490,7 @@ async def gigachat_proxy_route(
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
     if model and is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
         return await handle_gigachat_passthrough_router_model(
             model=model,
             endpoint=endpoint,
