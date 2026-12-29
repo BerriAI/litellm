@@ -167,6 +167,7 @@ struct Row<'a> {
     end_time: Moment,
     completion_start_time: Moment,
     usage: Option<&'a ChatCompletionsUsage>,
+    snapshotless_usage_object: Option<&'a ChatCompletionsUsage>,
     metadata: Metadata<'a>,
     litellm_params: LitellmParams<'a>,
     kwargs: Kwargs<'a>,
@@ -209,6 +210,10 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         end_time: Moment::of(served.end)?,
         completion_start_time: Moment::of(served.call.first_event.unwrap_or(served.end))?,
         usage: served.call.charge.usage.as_ref(),
+        snapshotless_usage_object: match served.call_type {
+            CallType::Adecisions | CallType::Asystemone => served.call.charge.usage.as_ref(),
+            _ => None,
+        },
         metadata: Metadata {
             user_api_key: charged.key_hash.as_deref(),
             user_api_key_hash: charged.key_hash.as_deref(),
@@ -459,6 +464,36 @@ mod tests {
                 litellm_callbacks_spend_log::hook_input::Settings::default(),
             )
         );
+    }
+
+    #[rstest]
+    #[case::decisions(CallType::Adecisions, json!({"prompt_tokens": 108, "completion_tokens": 14, "total_tokens": 122, "prompt_tokens_details": {"cached_tokens": 100}}))]
+    #[case::system_one(CallType::Asystemone, json!({"prompt_tokens": 108, "completion_tokens": 14, "total_tokens": 122, "prompt_tokens_details": {"cached_tokens": 100}}))]
+    #[case::messages(CallType::AnthropicMessages, Value::Null)]
+    fn a_decisions_row_carries_the_usage_the_daily_tables_read_cached_tokens_from(
+        #[case] call_type: CallType,
+        #[case] usage_object: Value,
+    ) {
+        let input = success(&Served {
+            call_type,
+            route: "/v1/decisions",
+            charged: &key(),
+            call_id: Some("call-1"),
+            trace_id: "trace-1",
+            stream: false,
+            start: at(1_795_000_000, 250_000),
+            end: at(1_795_000_002, 0),
+            provider: Some("openai"),
+            user_agent: None,
+            deployment_tags: &[],
+            call: &call(None),
+            cache_key: None,
+            injected_cache: None,
+        });
+
+        let metadata: Value = serde_json::from_str(&row(&input.unwrap()).metadata).unwrap();
+
+        assert_eq!(metadata["usage_object"], usage_object);
     }
 
     #[rstest]

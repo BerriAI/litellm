@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 use crate::{
     Error, Gateway,
     error::{Ended, NoDeployments},
+    group_usage::has_catalog_limit,
     headers::Routing,
     hooks::{CallHooks, HeldStream},
     observed_stream::{BlockWatcher, ObservedStream},
@@ -158,9 +159,13 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
+    let tracks_usage = has_catalog_limit(gateway, &attempt.deployment).then_some(true);
     let Some(chunks) = A::stream_chunks(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
-        return Ok(Served::new((output, recorded), total_tokens));
+        return Ok(Served {
+            tracks_usage,
+            ..Served::new((output, recorded), total_tokens)
+        });
     };
     chunks.push_stage(BlockWatcher::new(|block| {
         if let Some(event) = &block.event {
@@ -171,9 +176,11 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
         gateway,
         &attempt.deployment,
         recorded.cost.clone(),
+        tracks_usage,
     ));
     Ok(Served {
         deferred: true,
+        tracks_usage,
         ..Served::new((output, recorded), 0)
     })
 }
@@ -374,7 +381,8 @@ async fn routed_or_ended<H: Host, O>(
         } => Ended {
             error: Box::new(raised.failure),
             routing: raised.deployment_id.as_deref().map(Routing::failed_on),
-            raised_on: raised.deployment_id,
+            raised_on: raised.deployment_id.map(String::into_boxed_str),
+            decisions: None,
         },
         CallError {
             error: litellm_router_core::Error::UnknownModel { model },
@@ -390,7 +398,8 @@ async fn routed_or_ended<H: Host, O>(
                 .map(|refused| refused.deployment_id.clone());
             Ended {
                 routing: refused_on.as_deref().map(Routing::failed_on),
-                raised_on: refused_on,
+                raised_on: refused_on.map(String::into_boxed_str),
+                decisions: None,
                 error: Box::new(Error::Routing(error)),
             }
         }
@@ -484,7 +493,8 @@ where
                 return Err(Ended {
                     error: Box::new(error),
                     routing,
-                    raised_on,
+                    raised_on: raised_on.map(String::into_boxed_str),
+                    decisions: None,
                 });
             }
         }

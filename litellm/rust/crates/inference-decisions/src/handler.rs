@@ -115,8 +115,10 @@ pub(crate) async fn send(
             DecisionsResponseError::Upstream { status, message } => {
                 litellm_http::Error::upstream(status, message).into()
             }
-            error => Error::invalid_response(ErrorDetail::invalid("Decisions response", error))
-                .after_send(),
+            error => {
+                Error::invalid_response(ErrorDetail::DecisionsResponse(error.describe(provider)))
+                    .after_send()
+            }
         })?;
     let provider_cost = call.config.provider_reported_cost(&response);
     let cost = cost(&call, &response, provider_cost, pricing);
@@ -193,6 +195,7 @@ fn reply(
     DecisionsReply {
         body,
         custom_llm_provider,
+        api_base: call.api_base,
         model: call.model,
         response_model: caller_response.model,
         usage: caller_response.usage,

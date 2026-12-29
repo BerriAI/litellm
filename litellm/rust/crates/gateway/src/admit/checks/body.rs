@@ -160,77 +160,87 @@ mod tests {
     #[rstest]
     #[case::decisions(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":"u","prompt_cache_key":"k","prompt_cache_options":null,"audio":[],"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"safety_identifier":"u","prompt_cache_key":"k","prompt_cache_options":null,"audio":[],"videos":[],"drop_params":true,"extra_headers":{}}"#,
         None
     )]
     #[case::systemone(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{},"images":[],"assets":{},"audio":null,"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"images":[],"assets":{},"audio":null,"videos":[],"drop_params":true,"extra_headers":{}}"#,
         None
     )]
     #[case::decisions_with_a_system_one_field(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"state":"s"}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"state":"s"}"#,
         Some("unread_key")
     )]
     #[case::systemone_with_a_safety_identifier(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{},"safety_identifier":"u"}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"safety_identifier":"u"}"#,
         Some("unread_key")
     )]
     #[case::decisions_with_a_proxy_key(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"metadata":{"user_id":"u"}}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"metadata":{"user_id":"u"}}"#,
         Some("unread_key")
     )]
     #[case::decisions_with_messages_settings(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"additional_drop_params":["audio"]}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"additional_drop_params":["audio"]}"#,
         Some("unread_key")
     )]
     #[case::decisions_streamed(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"stream":true}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"stream":true}"#,
         None
     )]
     #[case::systemone_streamed(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{},"stream":"yes"}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"stream":"yes"}"#,
         None
     )]
     #[case::provider_options_in_an_openai_body(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"mode":"fast","documents":[],"signals":{}}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"mode":"fast","documents":[],"signals":{}}"#,
         None
     )]
     #[case::provider_options_in_a_system_one_body(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{},"mode":"fast","documents":[],"signals":{}}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"mode":"fast","documents":[],"signals":{}}"#,
         None
     )]
     #[case::a_safety_identifier_that_is_no_text(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":7}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"safety_identifier":7}"#,
         Some("safety_identifier")
     )]
     #[case::a_safety_identifier_sent_as_null(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":null}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"safety_identifier":null}"#,
         None
     )]
     #[case::headers_of_text(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[],"extra_headers":{"x-a":"b"}}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"extra_headers":{"x-a":"b"}}"#,
         None
     )]
     #[case::a_header_that_is_no_text(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{},"extra_headers":{"x-a":123}}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"extra_headers":{"x-a":123}}"#,
         Some("extra_headers")
     )]
     #[case::decisions_without_a_model(
         Api::Decisions,
-        r#"{"input":"s","questions":[]}"#,
+        r#"{"input":"s","questions":[{"type":"predicate","instructions":"i"}]}"#,
+        Some("unreadable")
+    )]
+    #[case::decisions_with_no_question(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[]}"#,
+        Some("unreadable")
+    )]
+    #[case::systemone_with_no_question(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{}}"#,
         Some("unreadable")
     )]
     fn a_decisions_body_is_kept_only_with_the_keys_its_route_reads(

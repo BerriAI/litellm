@@ -279,6 +279,9 @@ pub enum ErrorDetail {
     UnsupportedBedrockWebSearchTool { tool_type: String, model: String },
     #[error(transparent)]
     Decisions(#[from] crate::base_llm::decisions::error::DecisionsRefusal),
+    /// A Decisions reply the route could not read, in Python's words.
+    #[error("{0}")]
+    DecisionsResponse(String),
     #[error("{operation} failed: {detail}")]
     RemoteFailure {
         operation: &'static str,
