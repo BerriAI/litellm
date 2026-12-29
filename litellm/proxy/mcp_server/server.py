@@ -60,6 +60,7 @@ from litellm.proxy.mcp_server.client_allowlist import (
 )
 from litellm.proxy.mcp_server.discoverable_endpoints import (
     get_request_base_url,
+    user_can_reach_mcp_server,
 )
 from litellm.proxy.mcp_server.exceptions import (
     MCPUpstreamAuthError,
@@ -2690,10 +2691,12 @@ if MCP_AVAILABLE:
         client_ip: str | None,
     ) -> None:
         """Challenge a whole-catalog ``/mcp`` connect only when every server it reaches waits on the caller's
-        gateway sign-in, since one usable peer keeps the aggregate's absorb-one-failure behavior."""
+        gateway sign-in and that sign-in's connect page can offer at least one of them, since one usable peer
+        keeps the aggregate's absorb-one-failure behavior and a server the page cannot offer would loop."""
         if mcp_servers is not None or allowed_server_ids is not None:
             return
-        if user_api_key_auth is None or not user_api_key_auth.user_id:
+        user_id: Final = user_api_key_auth.user_id if user_api_key_auth is not None else None
+        if not user_id:
             return
         manager: Final = operations.global_mcp_server_manager
         usable: Final = await operations.get_usable_mcp_servers(
@@ -2712,6 +2715,11 @@ if MCP_AVAILABLE:
             *(manager.has_user_oauth_token(server, user_api_key_auth) for server in servers)
         )
         if any(stored):
+            return
+        offered: Final = await asyncio.gather(
+            *(user_can_reach_mcp_server(user_id, server.server_id) for server in servers), return_exceptions=True
+        )
+        if not any(answer is True for answer in offered):
             return
         raise gateway_dcr_challenge(
             StarletteRequest(scope), get_route_relative_request_path(scope), None, invalid_token=False

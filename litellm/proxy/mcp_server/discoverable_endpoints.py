@@ -1275,7 +1275,7 @@ def _bridge_access_denied_redirect(redirect_uri: str, state: str, mcp_server: MC
     return RedirectResponse(_append_query_params(redirect_uri, params), status_code=302)
 
 
-async def _user_can_reach_mcp_server(user_id: str, server_id: str) -> bool:
+async def user_can_reach_mcp_server(user_id: str, server_id: str) -> bool:
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
     )
@@ -1309,7 +1309,7 @@ async def _resolve_oauth_authorization_user(
     user_id: Final = request_user_id or await _session_cookie_user_id(request)
     if user_id is None:
         return _redirect_to_litellm_login(request)
-    if not await _user_can_reach_mcp_server(user_id, mcp_server.server_id):
+    if not await user_can_reach_mcp_server(user_id, mcp_server.server_id):
         return _bridge_access_denied_redirect(redirect_uri, state, mcp_server)
     return user_id
 
@@ -1330,7 +1330,7 @@ async def _managed_authorization_scope(
         await authorize_oauth_credential_request(request, server.server_id)
         if gateway_credential
         else session_user
-        if session_user and await _user_can_reach_mcp_server(session_user, server.server_id)
+        if session_user and await user_can_reach_mcp_server(session_user, server.server_id)
         else None
     )
     prior_grant: Final = (
@@ -3029,7 +3029,7 @@ async def authorize_flow(request: Request, flow: str) -> Response:
         flow_handle=flow,
         session_user_id=await _session_cookie_user_id(request),
         lookup_vendor_credential=_vendor_credential_state,
-        lookup_server_reachability=_user_can_reach_mcp_server,
+        lookup_server_reachability=user_can_reach_mcp_server,
     )
 
 
@@ -3064,7 +3064,7 @@ async def authorize_complete(
         team_id=team_id,
         decision=decision,
         lookup_vendor_credential=_vendor_credential_state,
-        lookup_server_reachability=_user_can_reach_mcp_server,
+        lookup_server_reachability=user_can_reach_mcp_server,
         selected_server_ids=server,
         master_key=master_key,
     )

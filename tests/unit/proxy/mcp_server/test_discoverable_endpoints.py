@@ -13090,7 +13090,7 @@ async def test_identity_bound_authorization_carries_nonce_and_caller_through_cal
             new=AsyncMock(return_value="alice"),
         ),
         patch(  # test-quality-ok: isolate user access lookup while testing nonce and caller preservation
-            "litellm.proxy.mcp_server.discoverable_endpoints._user_can_reach_mcp_server",
+            "litellm.proxy.mcp_server.discoverable_endpoints.user_can_reach_mcp_server",
             new=AsyncMock(return_value=True),
         ),
     ):

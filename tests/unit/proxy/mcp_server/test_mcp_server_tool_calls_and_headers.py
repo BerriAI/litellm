@@ -13103,6 +13103,7 @@ class TestAggregateSignInChallenge:
         stored_token_for: frozenset[str] = frozenset(),
         discovery_error: bool = False,
         toolset_id: str | None = None,
+        connect_page_offers: frozenset[str] | None = None,
     ) -> tuple[HTTPException | None, AsyncMock]:
         from litellm.proxy.mcp_server import server as server_module
         from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id
@@ -13126,6 +13127,9 @@ class TestAggregateSignInChallenge:
 
         async def stored(server: MCPServer, _caller: UserAPIKeyAuth | None) -> bool:
             return server.alias in stored_token_for
+
+        async def offered(_user_id: str, server_id: str) -> bool:
+            return connect_page_offers is None or server_id in {f"id-{alias}" for alias in connect_page_offers}
 
         async def discover(server: MCPServer) -> MCPServer:
             if discovery_error:
@@ -13157,6 +13161,7 @@ class TestAggregateSignInChallenge:
                 mcp_operations.global_mcp_server_manager, "has_user_oauth_token", AsyncMock(side_effect=stored)
             ),
             patch.object(server_module, "apply_toolset_scope", AsyncMock(return_value=caller)),
+            patch.object(server_module, "user_can_reach_mcp_server", AsyncMock(side_effect=offered)),
             patch.object(
                 server_module, "_toolset_server_ids", AsyncMock(return_value={server.server_id for server in reachable})
             ),
@@ -13185,12 +13190,13 @@ class TestAggregateSignInChallenge:
         )
 
     @pytest.mark.asyncio
-    async def test_two_servers_both_waiting_on_sign_in_challenge_the_connect(self):
+    async def test_two_servers_waiting_on_sign_in_challenge_when_the_connect_page_offers_one(self):
         rejected, _ = await self._connect(
             [
                 _make_oauth2_server("github", oauth2_flow="authorization_code"),
                 _make_oauth2_server("linear", oauth2_flow="authorization_code"),
-            ]
+            ],
+            connect_page_offers=frozenset({"linear"}),
         )
 
         assert rejected is not None
@@ -13210,6 +13216,7 @@ class TestAggregateSignInChallenge:
             "toolset_route",
             "tool_call",
             "only_builtin_servers",
+            "connect_page_offers_none",
         ],
     )
     async def test_connect_stays_open_unless_every_server_waits_on_sign_in(self, case):
@@ -13226,6 +13233,7 @@ class TestAggregateSignInChallenge:
             "toolset_route": [github],
             "tool_call": [github],
             "only_builtin_servers": [self._artifacts_server()],
+            "connect_page_offers_none": [github, linear],
         }
 
         rejected, dispatch = await self._connect(
@@ -13236,6 +13244,7 @@ class TestAggregateSignInChallenge:
             stored_token_for=frozenset({"linear"}) if case == "token_stored_for_one" else frozenset(),
             discovery_error=case == "discovery_failed",
             toolset_id="toolset-1" if case == "toolset_route" else None,
+            connect_page_offers=frozenset() if case == "connect_page_offers_none" else None,
         )
 
         assert rejected is None
