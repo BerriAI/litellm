@@ -18,6 +18,7 @@ pytestmark: Final = pytest.mark.timeout(300)
 
 MARKER: Final = re.compile(rb"autorouter-[0-9a-f]{32}")
 TIERS: Final = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+SERVED_MODEL: Final = "gpt-4o-mini-2024-07-18"
 USAGE: Final = {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
 
 
@@ -28,6 +29,7 @@ class AutoRouterRig:
     router: str
     alias: str
     routed: str
+    otel_v2: bool
 
 
 def _upstream(request: Request) -> Reply:
@@ -49,13 +51,13 @@ def _upstream(request: Request) -> Reply:
                     "object": "response",
                     "created_at": 1,
                     "status": "completed",
-                    "model": "gpt-4o-mini-2024-07-18",
+                    "model": SERVED_MODEL,
                     "output": [output],
                     "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
                 }
             ).encode()
         )
-    head: Final = {"id": "chatcmpl-" + found.group(0).decode(), "created": 1, "model": "gpt-4o-mini-2024-07-18"}
+    head: Final = {"id": "chatcmpl-" + found.group(0).decode(), "created": 1, "model": SERVED_MODEL}
     if json.loads(request.body).get("stream") is not True:
         message: Final = {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
         return Reply(
@@ -128,7 +130,9 @@ def rig(
             config=path,
             remove_environment=() if otel_v2 else ("LITELLM_OTEL_V2",),
         ) as proxy:
-            yield AutoRouterRig(proxy=proxy, sink=audit_sinks.operator, router=router, alias=alias, routed=routed)
+            yield AutoRouterRig(
+                proxy=proxy, sink=audit_sinks.operator, router=router, alias=alias, routed=routed, otel_v2=otel_v2
+            )
 
 
 @pytest.mark.parametrize(
@@ -173,7 +177,7 @@ def test_auto_router_llm_span_names_the_routed_model_and_carries_the_decision(
     shown: Final = json.dumps(attributes, sort_keys=True, default=str)
     underlying: Final = frozenset({rig.routed, "gpt-4o-mini"})
     assert attributes["gen_ai.request.model"] in underlying, shown
-    assert attributes["gen_ai.response.model"] in underlying, shown
+    assert attributes["gen_ai.response.model"] in (frozenset({SERVED_MODEL}) if rig.otel_v2 else underlying), shown
     assert attributes["litellm.routing.router_model_name"] == rig.router, shown
     assert attributes["litellm.routing.router_type"] == "complexity", shown
     assert attributes["litellm.routing.routed_model"] == rig.routed, shown

@@ -76,6 +76,7 @@ from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsSpend,
     Logging,
@@ -847,6 +848,69 @@ def test_with_client_facing_stream_model_stamps_a_copy_of_the_priced_response(lo
     logging_obj.client_facing_stream_model = "claude-opus-4.6"
     logged = logging_obj._with_client_facing_stream_model(response)
     assert (logged.model, response.model) == ("claude-opus-4.6", "claude-opus-4-6@default")
+
+
+@pytest.mark.parametrize(
+    ("response_model", "litellm_model_prefix", "recorded"),
+    [
+        ("gpt-4o-mini-2024-07-18", None, "gpt-4o-mini-2024-07-18"),
+        ("hosted_vllm/llama-3", "hosted_vllm/", "llama-3"),
+        ("openai/gpt-oss-120b", None, "openai/gpt-oss-120b"),
+        ("friendliai/", "friendliai/", "friendliai/"),
+    ],
+)
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_record_provider_response_model_drops_only_the_prefix_litellm_added(
+    logging_obj, response_model, litellm_model_prefix, recorded, as_dict
+):
+    hidden_params = {"litellm_model_prefix": litellm_model_prefix} if litellm_model_prefix else {}
+    response = {"model": response_model} if as_dict else ModelResponse(model=response_model)
+    set_hidden_params(response, hidden_params)
+    logging_obj.record_provider_response_model(response)
+    assert logging_obj.model_call_details["provider_response_model"] == recorded
+
+
+@pytest.mark.parametrize("client_facing_stream_model", ["support-bot", None])
+def test_a_stream_records_the_model_its_chunks_named(logging_obj, client_facing_stream_model):
+    response = ModelResponse(model="gpt-4o-mini")
+    set_hidden_params(response, {"provider_response_model": "gpt-4o-mini-2024-07-18"})
+    logging_obj.client_facing_stream_model = client_facing_stream_model
+    logged = logging_obj._client_facing_streaming_response(response)
+    assert logged.model == (client_facing_stream_model or "gpt-4o-mini")
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_chat_reply_translated_from_the_responses_api_records_the_model_that_api_named(logging_obj, stream):
+    logging_obj.stream = stream
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+    }
+    reply = ResponsesAPIResponse(
+        id="resp_1", created_at=1, status="completed", model="gpt-4o-mini-2024-07-18", output=[message]
+    )
+    translated = logging_obj._translate_responses_api_response_to_model_response(reply)
+    assert translated.model == logging_obj.model
+    logging_obj.record_provider_response_model(translated)
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
+
+
+def test_a_plain_call_records_the_response_model_over_its_pricing_model(logging_obj):
+    logging_obj.stream = False
+    response = ModelResponse(model="gpt-4o-mini-2024-07-18")
+    set_hidden_params(response, {"provider_response_model": "openai/gpt-4o-mini"})
+    logging_obj.record_provider_response_model(response)
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
+
+
+@pytest.mark.parametrize("response", [None, {"id": "x"}, {"model": None}, ImageResponse()])
+def test_record_provider_response_model_ignores_a_response_without_a_model(logging_obj, response):
+    logging_obj.record_provider_response_model(response)
+    assert "provider_response_model" not in logging_obj.model_call_details
 
 
 def test_with_client_facing_stream_model_keeps_the_response_when_the_proxy_set_no_model(logging_obj):
@@ -3641,8 +3705,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert logging_obj.model_call_details["async_failure_logged_attempt"] is attempt_marker
     else:
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
-
-
 
 
 @pytest.mark.asyncio
@@ -10773,7 +10835,6 @@ def test_success_handler_logs_a_response_served_from_the_cache_under_a_unique_id
 ):
     """A parent call whose response came back from the response cache (an internal sub-call's hit) reuses the
     id of the row that cached it, so its row needs a unique id, and it is a cache hit only when it cost nothing."""
-    from litellm.litellm_core_utils.hidden_params import set_hidden_params
 
     logging_obj: Final = LitellmLogging(
         model="gpt-5.6",

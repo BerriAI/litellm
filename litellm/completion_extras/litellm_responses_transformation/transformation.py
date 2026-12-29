@@ -38,6 +38,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     replay_items,
     requested_phase,
 )
+from litellm.constants import BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
@@ -56,7 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -2458,6 +2459,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         setattr(model_response, "choices", choices)
 
         model_response.model = model
+        set_hidden_param(model_response, BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM, raw_response.model)
 
         setattr(
             model_response,

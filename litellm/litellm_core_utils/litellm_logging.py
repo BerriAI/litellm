@@ -54,6 +54,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
+    BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
     EMPTY_MAPPING,
@@ -194,6 +195,7 @@ from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    recorded_model_prefix,
     served_from_cache,
     set_hidden_param,
     set_hidden_params,
@@ -5076,6 +5078,19 @@ class Logging(LiteLLMLoggingBaseClass):
             setattr(result, "usage", transformed_usage)
         return result
 
+    def record_provider_response_model(self, response: object) -> None:
+        hidden_params: Final = get_hidden_params(response) or {}
+        fields: Final = as_str_mapping(response)
+        model: Final = (
+            hidden_params.get(BRIDGED_RESPONSE_MODEL_HIDDEN_PARAM)
+            or (hidden_params.get("provider_response_model") if self.stream else None)
+            or (fields.get("model") if fields is not None else getattr(response, "model", None))
+        )
+        if isinstance(model, str) and model:
+            self.model_call_details["provider_response_model"] = (
+                model.removeprefix(recorded_model_prefix(response) or "") or model
+            )
+
     def _with_client_facing_stream_model(
         self,
         response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
@@ -5139,6 +5154,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self,
         response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
     ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+        self.record_provider_response_model(response)
         continued_response_id: Final = self.model_call_details.get("continued_response_id")
         return self._with_response_id(
             self._with_response_id(
