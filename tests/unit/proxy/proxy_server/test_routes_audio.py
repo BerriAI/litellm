@@ -813,6 +813,18 @@ def onprem_transcription_upstream(
                     },
                 }
                 for model_name, provider in (("stt-onprem", "hosted_vllm"), ("stt-compatible", "openai"))
+            ]
+            + [
+                {
+                    "model_name": "stt-onprem-diarizing",
+                    "litellm_params": {
+                        "model": "hosted_vllm/stt-model",
+                        "api_base": _PROVIDER_API_BASE,
+                        "api_key": "provider-key",
+                        "max_retries": 0,
+                        "extra_body": {"chunking_strategy": "auto"},
+                    },
+                }
             ],
             num_retries=0,
         ),
@@ -921,6 +933,24 @@ def test_a_form_extra_body_that_is_not_a_json_object_is_rejected_as_a_bad_reques
     assert response.status_code == 400, response.text
     assert "`extra_body` must be a JSON object" in response.json()["error"]["message"]
     assert not onprem_transcription_upstream.called
+
+
+@pytest.mark.parametrize("raw", ['{"response_format": "text"}', "{}"])
+def test_a_form_extra_body_with_only_top_level_fields_keeps_the_deployment_extra_body(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    onprem_transcription_upstream: respx.Route,
+    raw: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", b"\x00\x01\x02", "audio/wav")},
+            data={"model": "stt-onprem-diarizing", "extra_body": raw},
+        )
+
+    assert response.status_code == 200, response.text
+    assert ("chunking_strategy", "auto") in _upstream_text_fields(onprem_transcription_upstream.calls.last.request)
 
 
 @pytest.mark.parametrize("raw", ["", " "])

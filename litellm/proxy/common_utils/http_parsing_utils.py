@@ -803,10 +803,11 @@ def decode_transcription_form_fields(form: Mapping[str, object]) -> Mapping[str,
     extra_body: Final = _form_extra_body_object(fields.get("extra_body"))
     if extra_body is None:
         return fields
+    nested: Final = {key: value for key, value in extra_body.items() if key not in _TRANSCRIPTION_TOP_LEVEL_PARAMS}
     return {
         **{key: value for key, value in extra_body.items() if key in _TRANSCRIPTION_TOP_LEVEL_PARAMS},
         **{key: value for key, value in fields.items() if key != "extra_body"},
-        "extra_body": {key: value for key, value in extra_body.items() if key not in _TRANSCRIPTION_TOP_LEVEL_PARAMS},
+        **({"extra_body": nested} if nested else {}),
     }
 
 
