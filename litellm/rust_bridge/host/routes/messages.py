@@ -63,7 +63,6 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
-    drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
     with_resolved_native_advisor_models,
 )
@@ -211,27 +210,9 @@ def _anthropic_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
     return {**params, "metadata": only(metadata, "user_id")}
 
 
-def _without_unthought_edits(
-    params: Mapping[str, object], request: Mapping[str, object], dropped: Sequence[str]
-) -> Mapping[str, object]:
-    if "thinking" not in dropped or request.get("thinking") is None:
-        return params
-    kept: Final = {**params}
-    drop_clear_thinking_edits_for_dropped_thinking(
-        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
-    )
-    return kept
-
-
 def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     dropped: Final = handler.additional_drop_paths(request)
-    params: Final = _anthropic_metadata(
-        _without_unthought_edits(
-            known_params(_BODY_FIELDS.difference(dropped) | _REFUSED_FIELDS, request),
-            request,
-            dropped,
-        )
-    )
+    params: Final = _anthropic_metadata(known_params(_BODY_FIELDS.difference(dropped) | _REFUSED_FIELDS, request))
     stamp: Final = current_messages_key_hash_stamp()
     stamped_params: Final = (
         {
@@ -263,12 +244,20 @@ def _shape_bedrock_tools(tools: object, model: str) -> None:
     ensure_bedrock_anthropic_messages_tool_names(body)
 
 
+def _dropped_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+    thinking: Final = request.get("thinking")
+    if thinking is None or "thinking" not in handler.additional_drop_paths(request):
+        return {}
+    return {"thinking": thinking}
+
+
 def body_params(
     request: Mapping[str, object], asynchronous: bool, hooked: bool = False, shapes_invoke_tools: bool = False
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
-    own tool dicts in place."""
-    fields: Final = _with_native_advisor_models(_body_fields(request), request)
+    own tool dicts in place. A `thinking` the deployment drops goes along, so Rust drops it with the clear_thinking
+    edits that need it."""
+    fields: Final = _with_native_advisor_models({**_dropped_thinking(request), **_body_fields(request)}, request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):

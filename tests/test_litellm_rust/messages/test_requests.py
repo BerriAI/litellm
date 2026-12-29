@@ -254,3 +254,43 @@ async def test_a_deployment_model_info_decides_whether_message_output_config_is_
 
     body, _ = sent(server)
     assert body["messages"] == [*turns, *sent_system, {"role": "user", "content": "continue"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "thinking", "effort", "kept"),
+    [
+        pytest.param("claude-sonnet-4-5", {"type": "enabled", "budget_tokens": 1024}, {}, False, id="thinking-dropped"),
+        pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, {}, True, id="model-thinks-by-default"),
+        pytest.param("claude-sonnet-4-5", None, {}, True, id="no-thinking-sent"),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"type": "adaptive"},
+            {"output_config": {"effort": "high"}},
+            True,
+            id="effort-turns-thinking-back-on",
+        ),
+    ],
+)
+async def test_a_dropped_thinking_takes_the_clear_thinking_edit_along(
+    server: RecordingServer,
+    model: str,
+    thinking: dict[str, object] | None,
+    effort: dict[str, object],
+    kept: bool,
+) -> None:
+    clear_thinking: Final = {"type": "clear_thinking_20251015"}
+    clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+
+    await call(
+        server,
+        model=f"anthropic/{model}",
+        max_tokens=4096,
+        thinking=thinking,
+        context_management={"edits": [clear_thinking, clear_tool_uses]},
+        additional_drop_params=["thinking"],
+        **effort,
+    )
+
+    body, _ = sent(server)
+    assert body["context_management"] == {"edits": [*([clear_thinking] if kept else []), clear_tool_uses]}
