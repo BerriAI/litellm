@@ -30,7 +30,7 @@ use litellm_python_compat::{
 use litellm_secret_value::SecretValue;
 use url::Url;
 
-use crate::{Config, GeneralSettings, LiteLlmSettings, Spelled};
+use crate::{Config, GeneralSettings, IsTrueFlag, LiteLlmSettings, Spelled};
 
 const REASONING_AUTO_SUMMARY: &str = "litellm_settings.reasoning_auto_summary";
 const REASONING_AUTO_SUMMARY_VARIABLE: &str = "LITELLM_REASONING_AUTO_SUMMARY";
@@ -75,6 +75,12 @@ trait Written: Sized {
 impl Written for bool {
     fn from_env_text(text: String) -> Option<Self> {
         lax_bool(&text.as_str().into())
+    }
+}
+
+impl Written for IsTrueFlag {
+    fn from_env_text(text: String) -> Option<Self> {
+        bool::from_env_text(text).map(Self::Bool)
     }
 }
 
