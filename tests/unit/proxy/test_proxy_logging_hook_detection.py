@@ -2,7 +2,7 @@ import asyncio
 import copy
 import logging
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping
 from itertools import chain
 from typing import ClassVar, Final, Literal
 
@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import ModelArmorGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.utils import ProxyLogging
@@ -2535,18 +2536,32 @@ class _KeepsItsOwnDuringCallHook(_AppliesGuardrail):
     use_native_during_call_hook: ClassVar[bool] = True
 
 
+def _bedrock_during_call() -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="applies",
+        guardrailIdentifier="test-guardrail-id",
+        guardrailVersion="1",
+        event_hook=GuardrailEventHooks.during_call,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", ("aextraction", "asystemone", "adecisions"))
 @pytest.mark.parametrize(
-    ("guardrail_type", "listed"), ((_AppliesGuardrail, ("applies",)), (_KeepsItsOwnDuringCallHook, ()))
+    ("make_guardrail", "listed"),
+    (
+        (lambda: _AppliesGuardrail(event_hook=GuardrailEventHooks.during_call), ("applies",)),
+        (lambda: _KeepsItsOwnDuringCallHook(event_hook=GuardrailEventHooks.during_call), ("applies",)),
+        (_bedrock_during_call, ()),
+    ),
 )
-async def test_requested_during_call_guardrail_is_listed_only_when_the_shared_scan_runs_it(
+async def test_requested_during_call_guardrail_is_listed_unless_a_shipped_own_hook_skips_the_route(
     monkeypatch: pytest.MonkeyPatch,
     call_type: CallTypesLiteral,
-    guardrail_type: type[_AppliesGuardrail],
+    make_guardrail: Callable[[], CustomGuardrail],
     listed: tuple[str, ...],
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [guardrail_type(event_hook=GuardrailEventHooks.during_call)])
+    monkeypatch.setattr(litellm, "callbacks", [make_guardrail()])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
