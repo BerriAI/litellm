@@ -76,9 +76,9 @@ def test_current_user_returns_the_saved_alias_without_email(caller, mocker):
 
 
 def test_current_user_returns_the_saved_email_when_the_session_carries_none(caller, mocker):
-    user_id = "adfs-user-1"
+    user_id: Final = "adfs-user-1"
     authenticate_as(UserAPIKeyAuth(user_id=user_id, user_role=LitellmUserRoles.PROXY_ADMIN))
-    find_unique = AsyncMock(
+    find_unique: Final = AsyncMock(
         return_value=SimpleNamespace(user_id=user_id, user_email="adfs.tester@example.com", user_alias="opaque-subject")
     )
     mocker.patch(
@@ -86,7 +86,7 @@ def test_current_user_returns_the_saved_email_when_the_session_carries_none(call
         SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_unique=find_unique))),
     )
 
-    response = client.get(USERS_ME_PATH)
+    response: Final = client.get(USERS_ME_PATH)
 
     assert response.status_code == 200, response.text
     assert response.json() == {
@@ -101,7 +101,7 @@ def test_current_user_keeps_the_session_email_without_reading_the_saved_row(call
     authenticate_as(
         UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER, user_email="u1@example.com")
     )
-    find_unique = AsyncMock(
+    find_unique: Final = AsyncMock(
         return_value=SimpleNamespace(user_id="u-1", user_email="other@example.com", user_alias="Saved Alias")
     )
     mocker.patch(
@@ -109,7 +109,7 @@ def test_current_user_keeps_the_session_email_without_reading_the_saved_row(call
         SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_unique=find_unique))),
     )
 
-    response = client.get(USERS_ME_PATH)
+    response: Final = client.get(USERS_ME_PATH)
 
     assert response.status_code == 200, response.text
     assert response.json() == {
