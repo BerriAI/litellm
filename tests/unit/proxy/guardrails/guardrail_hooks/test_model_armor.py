@@ -5732,6 +5732,49 @@ async def test_logging_only_logs_one_request_entry_with_every_scan_of_a_tool_out
     ]
 
 
+@pytest.mark.parametrize(
+    ("scan_answers", "expected_status"),
+    [
+        pytest.param(
+            [httpx.ConnectError("boom"), httpx.ConnectError("boom"), httpx.ConnectError("boom")],
+            "guardrail_failed_to_respond",
+            id="every-scan-fails",
+        ),
+        pytest.param(
+            [_clean_armor_response(), httpx.ConnectError("boom"), _clean_armor_response()],
+            "guardrail_failed_to_respond",
+            id="one-scan-fails",
+        ),
+        pytest.param(
+            [_clean_armor_response(), httpx.ConnectError("boom"), _flagged_armor_response()],
+            "guardrail_flagged",
+            id="one-fails-and-one-flags",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_only_logs_one_request_entry_when_a_tool_output_turn_scan_fails(
+    scan_answers: list[dict[str, object] | Exception], expected_status: str
+):
+    observing: Final = _logging_only_guardrail(scan_answers)
+    messages: Final = [
+        *_EARLIER_TURNS,
+        {"role": "tool", "tool_call_id": "call_0", "content": "first tool result"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "second tool result"},
+        {"role": "user", "content": "now summarize"},
+    ]
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": messages}, result=None, call_type="acompletion"
+    )
+
+    entries: Final = _metadata_entries(out_kwargs)
+    assert [(entry["guardrail_status"], entry["guardrail_provider"]) for entry in entries] == [
+        (expected_status, "model_armor")
+    ]
+    assert len(cast(list[object], entries[0]["guardrail_response"])) == len(scan_answers)
+
+
 @pytest.mark.asyncio
 async def test_a_post_call_model_armor_guardrail_logs_its_own_response_scan_after_a_pre_call_one():
     response_scan: Final[dict[str, object]] = {

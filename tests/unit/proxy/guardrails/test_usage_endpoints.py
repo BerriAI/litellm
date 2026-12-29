@@ -752,6 +752,9 @@ async def test_logs_reports_post_call_flag_when_pre_call_allowed():
 
 
 SCANS = [{"filterMatchState": "NO_MATCH_FOUND"}, {"filterMatchState": "NO_MATCH_FOUND"}]
+CLEAN_SCAN = {"sanitizationResult": {"filterMatchState": "NO_MATCH_FOUND", "filterResults": {}}}
+FLAGGED_SCAN = {"sanitizationResult": {"filterMatchState": "MATCH_FOUND", "filterResults": {}}}
+FAILED_SCAN = {"error": "Model Armor API error: 400"}
 
 
 @pytest.mark.asyncio
@@ -759,6 +762,7 @@ SCANS = [{"filterMatchState": "NO_MATCH_FOUND"}, {"filterMatchState": "NO_MATCH_
     ("provider", "response", "expected_reason"),
     [
         ("model_armor", SCANS, str(SCANS)),
+        ("model_armor", [CLEAN_SCAN, FAILED_SCAN, FLAGGED_SCAN], str([FLAGGED_SCAN, FAILED_SCAN, CLEAN_SCAN])),
         ("presidio", [{"entity_type": "EMAIL_ADDRESS", "score": 1.0}], None),
         ("litellm_content_filter", [], None),
         (None, [{"entity_type": "EMAIL_ADDRESS"}], None),

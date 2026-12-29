@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
@@ -1186,21 +1187,35 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise
             return None
 
+    @staticmethod
+    async def _scan_outcome(
+        text: str, scanned: Callable[[str], Awaitable[_ModelArmorResponse]]
+    ) -> _ModelArmorResponse | Exception:
+        try:
+            return await scanned(text)
+        except Exception as e:  # noqa: BLE001  # a logging_only scan that fails is logged in its request's one entry
+            return e
+
+    def _logged_outcome(self, outcome: _ModelArmorResponse | Exception, *, alone: bool) -> object:
+        if not isinstance(outcome, Exception):
+            return self._build_logging_response(outcome)
+        return str(outcome) if alone else {"error": str(outcome)}
+
     def _record_scans(
         self,
-        scans: tuple[_ModelArmorResponse, ...],
+        outcomes: tuple[_ModelArmorResponse | Exception, ...],
         *,
         request_data: dict[str, object],
         start_time: float,
         mask: bool,
         partial_scan_fails: bool,
     ) -> None:
-        logged: Final = tuple(self._build_logging_response(scan) for scan in scans)
+        logged: Final = tuple(self._logged_outcome(outcome, alone=len(outcomes) == 1) for outcome in outcomes)
         end_time: Final = time.time()
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response=logged[0] if len(logged) == 1 else list(logged),
             request_data=request_data,
-            guardrail_status=self._scans_status(scans, mask=mask, partial_scan_fails=partial_scan_fails),
+            guardrail_status=self._scans_status(outcomes, mask=mask, partial_scan_fails=partial_scan_fails),
             guardrail_provider="model_armor",
             start_time=start_time,
             end_time=end_time,
@@ -1208,11 +1223,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
     def _scans_status(
-        self, scans: tuple[_ModelArmorResponse, ...], *, mask: bool, partial_scan_fails: bool
+        self, outcomes: tuple[_ModelArmorResponse | Exception, ...], *, mask: bool, partial_scan_fails: bool
     ) -> Literal["guardrail_flagged", "guardrail_failed_to_respond", "success"]:
+        scans: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, Exception))
         if any(self._should_block_content(scan, allow_sanitization=mask) for scan in scans):
             return "guardrail_flagged"
-        if partial_scan_fails and any(self._skipped_a_filter(scan) for scan in scans):
+        if len(scans) < len(outcomes) or (partial_scan_fails and any(self._skipped_a_filter(scan) for scan in scans)):
             return "guardrail_failed_to_respond"
         return "success"
 
@@ -1591,11 +1607,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
         if logged_request:
-            logged_scans: Final = tuple(
-                scan for scan in [await scan_or_none(text) for text in contents] if scan is not None
-            )
-            if logged_scans:
-                record_scans(logged_scans)
+            record_scans(tuple(await asyncio.gather(*(self._scan_outcome(text, scanned) for text in contents))))
             return inputs
 
         content: Final = contents[0]
