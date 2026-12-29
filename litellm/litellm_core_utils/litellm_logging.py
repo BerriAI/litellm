@@ -506,6 +506,7 @@ _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
+COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -5331,7 +5332,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, ExtractionResponse)
             or (
                 isinstance(logging_result, InteractionsAPIResponse)
-                and logging_result.usage is not None
+                and (logging_result.usage is not None or logging_result.status == "completed")
                 and self._is_interactions_create_call_type()
             )
             or isinstance(logging_result, dict)
@@ -5355,9 +5356,10 @@ class Logging(LiteLLMLoggingBaseClass):
         (``create_interaction``/``acreate_interaction``); the SDK sets it from
         the decorated function name (``create``/``acreate``).
 
-        Recognition additionally requires a usage block (checked at the call
-        site): a ``background=true`` create returns ``in_progress`` without
-        usage, and billing it would write a $0 spend log under the interaction
+        Recognition additionally requires a usage block or a ``completed``
+        status (checked at the call site): a song is billed per output and
+        Vertex returns it without usage, while a ``background=true`` create
+        returns ``in_progress`` without usage, and billing it would write a $0 spend log under the interaction
         id that collides with the row the background poll task writes once the
         interaction completes (see
         ``litellm.interactions.background_cost_polling``).
@@ -7617,7 +7619,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         completed: Final = (
             InteractionsAPIResponse.model_validate(result.interaction)
-            if result.event_type == "interaction.completed" and result.interaction is not None
+            if result.event_type in COMPLETED_INTERACTION_EVENT_TYPES and result.interaction is not None
             else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
