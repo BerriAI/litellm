@@ -595,7 +595,7 @@ describe("MCPAppsPanel while roles are on", () => {
   it("lists only the servers the person can call, not the ones a role only lets them see", async () => {
     const callable: MCPServer = { ...servers[2], server_id: "s-callable", server_name: "callable" };
     const seenByRole: MCPServer = { ...servers[2], server_id: "s-seen", server_name: "seen_by_role" };
-    vi.mocked(getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(getUiSettings).mockResolvedValue({ enable_custom_roles: true });
     vi.mocked(listMCPTools).mockResolvedValue({ tools: [] });
     vi.mocked(fetchMCPServers).mockImplementation(async (_token, _team, connectedAppView) =>
       connectedAppView ? [callable] : [callable, seenByRole],
