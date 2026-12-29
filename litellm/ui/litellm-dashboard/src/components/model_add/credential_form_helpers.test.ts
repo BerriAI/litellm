@@ -129,6 +129,21 @@ describe("buildCredential", () => {
   });
 });
 
+describe("buildNewCredential", () => {
+  it("records when a pasted Claude setup token expires", () => {
+    const submission = {
+      credential_name: "work",
+      custom_llm_provider: "anthropic",
+      credential_values: { anthropic_auth_type: "claude_subscription", api_key: "<setup-token>" },
+    };
+
+    expect(buildNewCredential(submission, new Date("2030-01-01T00:00:00Z")).credential_info).toEqual({
+      custom_llm_provider: "anthropic",
+      claude_subscription_expires_at: "2031-01-01T00:00:00.000Z",
+    });
+  });
+});
+
 describe("a credential name with surrounding whitespace", () => {
   const padded = {
     credential_name: " Openrouter 11/08 ",

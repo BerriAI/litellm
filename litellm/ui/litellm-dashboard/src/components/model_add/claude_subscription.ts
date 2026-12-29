@@ -1,8 +1,12 @@
 import type { CredentialItem } from "@/components/networking";
+import { extractProxyErrorMessage } from "@/lib/http/client";
+import { isMaskedSecret } from "@/utils/maskedSecretUtils";
 
 import { inferAuthMethod } from "./credential_federation";
 
 type ClaudeSubscriptionAction = "connect" | "reconnect" | "disconnect";
+
+const SETUP_TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 
 export type ClaudeSubscriptionExpiry = { status: "active" | "expired"; expiresAt: Date };
 
@@ -28,4 +32,48 @@ export const claudeSubscriptionExpiry = (credential: CredentialItem, now: Date):
   const expiresAt = new Date(recorded);
   if (Number.isNaN(expiresAt.getTime())) return null;
   return { status: expiresAt <= now ? "expired" : "active", expiresAt };
+};
+
+/** Expiry to save with a newly pasted setup token. Anthropic does not report one, so it counts from now as `lite claude` does. */
+export const newSetupTokenInfo = (
+  credentialValues: Record<string, unknown>,
+  now: Date,
+): Pick<CredentialItem["credential_info"], "claude_subscription_expires_at"> => {
+  const token = credentialValues.api_key;
+  const pasted =
+    typeof token === "string" && token !== "" && !isMaskedSecret(token) && !token.startsWith("os.environ/");
+  if (!pasted || inferAuthMethod(credentialValues) !== "claude_subscription") return {};
+  return { claude_subscription_expires_at: new Date(now.getTime() + SETUP_TOKEN_LIFETIME_MS).toISOString() };
+};
+
+interface CredentialDeployment {
+  model_info?: { id?: string | null } | null;
+  litellm_params?: { litellm_credential_name?: string | null } | null;
+}
+
+interface SubscriptionGateway {
+  listDeployments: () => Promise<readonly CredentialDeployment[]>;
+  deleteModel: (modelId: string) => Promise<unknown>;
+  deleteCredential: (credentialName: string) => Promise<unknown>;
+}
+
+const isAlreadyDeleted = (error: unknown): boolean => /not found in db/i.test(extractProxyErrorMessage(error));
+
+/** Deletes the models first, so a failure leaves the credential in place to retry from. */
+export const disconnectClaudeSubscription = async (
+  credential: CredentialItem,
+  gateway: SubscriptionGateway,
+): Promise<void> => {
+  const listed = (await gateway.listDeployments())
+    .filter((deployment) => deployment.litellm_params?.litellm_credential_name === credential.credential_name)
+    .flatMap((deployment) => deployment.model_info?.id ?? []);
+  const recorded = credential.credential_info?.claude_subscription_model_ids ?? [];
+  for (const modelId of new Set([...listed, ...recorded])) {
+    try {
+      await gateway.deleteModel(modelId);
+    } catch (error) {
+      if (!isAlreadyDeleted(error)) throw error;
+    }
+  }
+  await gateway.deleteCredential(credential.credential_name);
 };

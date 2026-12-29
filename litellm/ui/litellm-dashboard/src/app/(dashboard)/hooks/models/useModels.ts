@@ -114,6 +114,7 @@ export interface AutoRouterCandidateDeployment {
 export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
   litellm_params?: {
     model?: string | null;
+    litellm_credential_name?: string | null;
     base_model?: string | null;
     custom_llm_provider?: string | null;
     switchyard_router_config?: unknown;

@@ -21210,6 +21210,7 @@
       "addCredential": "Add Credential",
       "deleteTitle": "Delete Credential?",
       "deleteMessage": "Are you sure you want to delete this credential? This action cannot be undone and may break existing integrations.",
+      "deleteSubscriptionMessage": "Are you sure you want to delete this Claude subscription? Every model that uses it is deleted too. This action cannot be undone.",
       "deleteInformationTitle": "Credential Information",
       "credentialName": "Credential Name",
       "provider": "Provider"

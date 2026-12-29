@@ -2,16 +2,19 @@
 
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { Plus } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useCredentials } from "@/app/(dashboard)/hooks/credentials/useCredentials";
+import { fetchAllModelDeployments, modelKeys } from "@/app/(dashboard)/hooks/models/useModels";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import {
   credentialCreateCall,
   credentialDeleteCall,
   CredentialItem,
   credentialUpdateCall,
+  modelDeleteCall,
 } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { extractProxyErrorMessage } from "@/lib/http/client";
@@ -22,12 +25,14 @@ import DeleteResourceModal from "../common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import CredentialModal from "./CredentialModal";
 import CredentialsTable from "./CredentialsTable";
+import { disconnectClaudeSubscription, isClaudeSubscription, newSetupTokenInfo } from "./claude_subscription";
 import { buildCredential, buildNewCredential, type CredentialSubmission } from "./credential_form_helpers";
 
 export default function CredentialsPanel() {
   const { t } = useTranslation();
   const term = useTerminology();
-  const { accessToken, userRole } = useAuthorized();
+  const { accessToken, userId, userRole } = useAuthorized();
+  const queryClient = useQueryClient();
   // Admin Viewer follows the read-parity rule: see credentials, do not modify.
   const canModifyCredentials = isProxyAdminRole(userRole ?? "");
   const { data: credentialsResponse, isLoading, refetch: refetchCredentials } = useCredentials();
@@ -45,7 +50,15 @@ export default function CredentialsPanel() {
       return;
     }
     try {
-      const newCredential = buildCredential(submission, stripMaskedSecrets(submission.credential_values));
+      const changedValues = stripMaskedSecrets(submission.credential_values);
+      const keptValues = Object.fromEntries(
+        Object.entries(selectedCredential?.credential_values ?? {}).filter(([key]) => !valuesToDelete.includes(key)),
+      );
+      const newCredential = buildCredential(
+        submission,
+        changedValues,
+        newSetupTokenInfo({ ...keptValues, ...changedValues }, new Date()),
+      );
       await credentialUpdateCall(accessToken, submission.credential_name, {
         ...newCredential,
         ...(valuesToDelete.length > 0 ? { credential_values_to_delete: valuesToDelete } : {}),
@@ -73,13 +86,33 @@ export default function CredentialsPanel() {
     }
   };
 
+  const deleteSubscription = async (token: string, credential: CredentialItem) => {
+    try {
+      await disconnectClaudeSubscription(credential, {
+        listDeployments: () =>
+          fetchAllModelDeployments(token, userId ?? "", userRole ?? "", {
+            includeTeamModels: false,
+            suppressToast: true,
+          }),
+        deleteModel: (modelId) => modelDeleteCall(token, modelId),
+        deleteCredential: (name) => credentialDeleteCall(token, name),
+      });
+    } finally {
+      await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+    }
+  };
+
   const handleDeleteCredential = async () => {
     if (!accessToken || !credentialToDelete) {
       return;
     }
     setIsCredentialDeleting(true);
     try {
-      await credentialDeleteCall(accessToken, credentialToDelete.credential_name);
+      if (isClaudeSubscription(credentialToDelete)) {
+        await deleteSubscription(accessToken, credentialToDelete);
+      } else {
+        await credentialDeleteCall(accessToken, credentialToDelete.credential_name);
+      }
       toast.success(t("modelAdd.credentialsPanel.deleted"));
       await refetchCredentials();
     } catch (error) {
@@ -149,7 +182,11 @@ export default function CredentialsPanel() {
         onCancel={closeDeleteModal}
         onOk={handleDeleteCredential}
         title={t("modelAdd.credentialsPanel.deleteTitle")}
-        message={t("modelAdd.credentialsPanel.deleteMessage")}
+        message={
+          credentialToDelete && isClaudeSubscription(credentialToDelete)
+            ? t("modelAdd.credentialsPanel.deleteSubscriptionMessage")
+            : t("modelAdd.credentialsPanel.deleteMessage")
+        }
         resourceInformationTitle={t("modelAdd.credentialsPanel.deleteInformationTitle")}
         resourceInformation={[
           { label: t("modelAdd.credentialsPanel.credentialName"), value: credentialToDelete?.credential_name },
