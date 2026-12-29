@@ -49,8 +49,8 @@ def test_a_single_worker_run_keeps_the_supplied_deployment(group: str) -> None:
 
 
 def test_a_schema_template_is_pushed_only_for_a_group_whose_owned_proxies_can_copy_it() -> None:
-    database = {"DATABASE_URL": "postgresql://localhost/integration"}
-    replica = {**database, "INTEGRATION_PROXY_READ_REPLICA_URL": "postgresql://localhost/replica"}
+    database: Final = {"DATABASE_URL": "postgresql://localhost/integration"}
+    replica: Final = {**database, "INTEGRATION_PROXY_READ_REPLICA_URL": "postgresql://localhost/replica"}
     assert {
         "providers": copies_schema_template("providers", database),
         "sdk": copies_schema_template("sdk", database),
