@@ -56,15 +56,18 @@ impl Database {
             self.events.as_ref(),
             call,
             litellm_db::within(self.socket_timeout, async {
-                match operation().await {
-                    Err(error) if self.pools.recycle_after(&error) => {
-                        if error.kind() == ErrorKind::StalePlan {
-                            operation().await
-                        } else {
-                            Err(error)
+                let mut retried = false;
+                loop {
+                    match operation().await {
+                        Err(error)
+                            if !retried
+                                && self.pools.recycle_after(&error)
+                                && error.kind() == ErrorKind::StalePlan =>
+                        {
+                            retried = true;
                         }
+                        result => return result,
                     }
-                    result => result,
                 }
             }),
         )

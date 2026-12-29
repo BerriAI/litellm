@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
@@ -22,12 +23,15 @@ tokio::task_local! {
 }
 
 /// Runs `operation` as the Python caller's database work: each query it reports is recorded inside the caller's
-/// `contextvars` context, so service logging parents the event under the caller's request span.
-pub(crate) fn for_caller<F: Future>(
+/// `contextvars` context, so service logging parents the event under the caller's request span. The future is boxed
+/// so the code that drives it is compiled once per answer type, not once per query.
+pub(crate) fn for_caller<T: 'static>(
     py: Python<'_>,
-    operation: F,
-) -> PyResult<impl Future<Output = F::Output> + use<F>> {
-    Ok(CALLER.scope(PythonContext::capture(py)?, operation))
+    operation: impl Future<Output = T> + Send + 'static,
+) -> PyResult<BoxFuture<'static, T>> {
+    Ok(Box::pin(
+        CALLER.scope(PythonContext::capture(py)?, operation),
+    ))
 }
 
 struct PythonEvents(Arc<Py<PyAny>>);
