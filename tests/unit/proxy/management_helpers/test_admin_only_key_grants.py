@@ -3,9 +3,13 @@ from typing import Final
 
 import pytest
 
+from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.models.verification_token import LiteLLM_VerificationToken
-from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
+from litellm.proxy.management_helpers.admin_only_key_grants import (
+    key_has_admin_only_grants,
+    key_has_budgets_that_restart_when_regenerated,
+)
 
 MEMBER_ROUTES: Final = frozenset({"llm_api_routes", "info_routes"})
 TEAM_GROUPS: Final = frozenset({"team-group"})
@@ -27,6 +31,14 @@ TEAM_GROUPS: Final = frozenset({"team-group"})
         {"metadata": {"customer_org_id": "customer-1"}},
         {"metadata": {"customer_team_id": "customer-team-1"}},
         {"metadata": {"customer_member_id": "customer-member-1"}},
+        {"metadata": {"end_user_budget_id": "budget-1"}},
+        {"metadata": {"default_estimated_output_tokens": 1}},
+        {"metadata": {"default_estimated_output_tokens_per_model": {"model-a": 1}}},
+        {"metadata": {"model_limit_max_borrow_multiple": 2}},
+        {"metadata": {"batch_enqueued_token_limit": 100}},
+        {"metadata": {"max_batch_file_records": 5}},
+        {"metadata": {"max_batch_file_uploads_per_day": 5}},
+        {"metadata": {"max_file_downloads_per_minute": 5}},
         {"access_group_ids": ["other-group"]},
         {"access_group_ids": ["team-group", "other-group"]},
     ],
@@ -75,3 +87,40 @@ def test_settings_a_member_could_have_chosen_are_not_reported(stored: Mapping[st
 def test_object_permission_grants(permission: Mapping[str, object], reported: bool) -> None:
     linked: Final = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "permission-1", **permission})
     assert key_has_admin_only_grants(LiteLLM_VerificationToken(), linked, MEMBER_ROUTES, TEAM_GROUPS) is reported
+
+
+@pytest.mark.parametrize(
+    "stored, restarts",
+    [
+        ({"budget_limits": [{"budget_duration": "1d", "max_budget": 10}]}, True),
+        ({"model_max_budget": {"model-a": {"budget_limit": 10, "time_period": "1d"}}}, True),
+        ({"model_max_budget": {"model-a": {"max_budget": 0, "budget_duration": "1d"}}}, True),
+        ({"model_max_budget": {"model-a": {"rpm_limit": 5}, "model-b": {"budget_limit": 10}}}, True),
+        ({"model_max_budget": {"model-a": 10}}, True),
+        ({"model_max_budget": {"model-a": {"rpm_limit": 5, "tpm_limit": 100}}}, False),
+        ({"max_budget": 10, "budget_duration": "1d", "rpm_limit": 5}, False),
+        ({"budget_limits": []}, False),
+        ({}, False),
+    ],
+)
+def test_only_budgets_counted_against_the_old_key_restart(stored: Mapping[str, object], restarts: bool) -> None:
+    key: Final = LiteLLM_VerificationToken.model_validate(stored)
+    assert key_has_budgets_that_restart_when_regenerated(key, None) is restarts
+
+
+@pytest.mark.parametrize(
+    "own, linked, restarts",
+    [
+        ({}, {"model-a": {"budget_limit": 10, "time_period": "1d"}}, True),
+        ({}, {"model-a": {"rpm_limit": 5}}, False),
+        ({}, None, False),
+        ({"model-a": {"rpm_limit": 5}}, {"model-a": {"budget_limit": 10, "time_period": "1d"}}, False),
+    ],
+    ids=["linked_budget", "linked_rate_limit", "linked_without_models", "own_entries_replace_the_linked_ones"],
+)
+def test_a_linked_budgets_per_model_budgets_restart_when_the_key_has_none(
+    own: Mapping[str, object], linked: Mapping[str, object] | None, restarts: bool
+) -> None:
+    key: Final = LiteLLM_VerificationToken.model_validate({"budget_id": "budget-1", "model_max_budget": own})
+    budget: Final = LiteLLM_BudgetTable.model_validate({"budget_id": "budget-1", "model_max_budget": linked})
+    assert key_has_budgets_that_restart_when_regenerated(key, budget) is restarts

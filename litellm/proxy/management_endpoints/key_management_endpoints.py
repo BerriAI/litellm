@@ -193,7 +193,10 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
-from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
+from litellm.proxy.management_helpers.admin_only_key_grants import (
+    key_has_admin_only_grants,
+    key_has_budgets_that_restart_when_regenerated,
+)
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.holder_permissions import (
@@ -738,6 +741,12 @@ async def _member_regenerate_denial(
     ):
         return (
             "This key has access that only an admin can grant, so a team member cannot regenerate it. "
+            "Ask a team admin or proxy admin to regenerate it."
+        )
+    linked_budget: Final = await BudgetRepository(prisma_client).find_by_id(key.budget_id) if key.budget_id else None
+    if key_has_budgets_that_restart_when_regenerated(key, linked_budget):
+        return (
+            "This key has a budget that starts over when the key is regenerated, so a team member cannot regenerate it. "
             "Ask a team admin or proxy admin to regenerate it."
         )
     return None

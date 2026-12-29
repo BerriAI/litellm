@@ -17244,6 +17244,11 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
     )
 
 
+_LINKED_BUDGET: Final = LiteLLM_BudgetTable(
+    budget_id="budget-1", model_max_budget={"model-a": {"budget_limit": 10, "time_period": "1d"}}
+)
+
+
 async def _regenerate_team_key(
     caller: str,
     key_owner: str | None,
@@ -17251,6 +17256,7 @@ async def _regenerate_team_key(
     body: Mapping[str, object],
     stored_fields: Mapping[str, object] = MappingProxyType({}),
     object_permission: LiteLLM_ObjectPermissionTable | None = None,
+    cache: UserApiKeyCache | None = None,
 ) -> Mapping[str, object]:
     from litellm.proxy._types import RegenerateKeyRequest
     from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
@@ -17260,18 +17266,22 @@ async def _regenerate_team_key(
     )
     database: Final = _make_regenerate_mock_prisma()
     database.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=stored)
-    read_team: Final = AsyncMock(return_value=_regenerate_team(permissions))
-    endpoints: Final = "litellm.proxy.management_endpoints.key_management_endpoints"
+    budgets: Final = MappingProxyType({_LINKED_BUDGET.budget_id: _LINKED_BUDGET})
+    database.db.litellm_budgettable.find_unique = AsyncMock(
+        side_effect=lambda where, **_: budgets.get(where["budget_id"])
+    )
+    stores: Final = RustAuthStores(team=FakeTeamStore({"team-1": _regenerate_team(permissions)}))
+    if object_permission is not None:
+        stores.object_permission.seed(object_permission.object_permission_id, object_permission)
     with (
+        pytest.MonkeyPatch.context() as rust,
         patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.master_key", None),
         patch("litellm.proxy.proxy_server.prisma_client", database),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
-        patch(f"{endpoints}.get_team_object", read_team),
-        patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", read_team),
-        patch(f"{endpoints}.get_object_permission", AsyncMock(return_value=object_permission)),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache if cache is not None else UserApiKeyCache()),
     ):
+        install_rust_auth_stores(rust, stores)
         await regenerate_key_fn(
             key=None,
             data=RegenerateKeyRequest(key="hashed-shared", **body),
@@ -17295,9 +17305,11 @@ async def _regenerate_team_key(
 async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(
     key_owner: str | None, body: Mapping[str, object]
 ) -> None:
-    written: Final = await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body)
+    stored: Final = MappingProxyType({"metadata": {"owner": "team"}})
+    written: Final = await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body, stored)
     assert written["token"] not in ("hashed-shared", None)
-    assert written.keys().isdisjoint({"team_id", "user_id", "key_alias", "rpm_limit", "models", "expires"})
+    assert written.keys().isdisjoint({"team_id", "user_id", "key_alias", "rpm_limit", "models", "expires", "spend"})
+    assert written.get("metadata", stored["metadata"]) == stored["metadata"]
 
 
 @pytest.mark.asyncio
@@ -17354,6 +17366,44 @@ async def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admi
         await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored_fields, object_permission)
     assert exc.value.code == "403"
     assert "only an admin can grant" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_member_is_refused_when_only_an_outdated_cached_permission_lacks_the_admin_grant() -> None:
+    cache, _ = shared_cache(FakeAuthCache())
+    await cache.async_set_cache(
+        key=AuthObject.object_permission("permission-1"),
+        value={"object_permission_id": "permission-1", "mcp_auth_profiles": None},
+    )
+    current: Final = LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", apps=["app-1"])
+    stored: Final = MappingProxyType({"object_permission_id": "permission-1"})
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored, current, cache)
+    assert exc.value.code == "403"
+    assert "only an admin can grant" in exc.value.message
+
+
+_DAILY_BUDGET: Final = MappingProxyType({"budget_limits": [{"budget_duration": "1d", "max_budget": 10}]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored", [_DAILY_BUDGET, MappingProxyType({"budget_id": "budget-1"})], ids=["own_budget", "linked_budget"]
+)
+async def test_member_cannot_restart_an_ownerless_keys_budget_by_rotating_it(stored: Mapping[str, object]) -> None:
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
+    assert exc.value.code == "403"
+    assert "budget that starts over" in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller, key_owner", [("team-admin", None), ("member", "member")])
+async def test_team_admins_and_owners_still_rotate_a_key_whose_budget_starts_over(
+    caller: str, key_owner: str | None
+) -> None:
+    written: Final = await _regenerate_team_key(caller, key_owner, ["/key/regenerate"], {}, _DAILY_BUDGET)
+    assert written["token"] not in ("hashed-shared", None)
 
 
 @pytest.mark.asyncio
