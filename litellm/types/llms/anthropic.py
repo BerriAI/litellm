@@ -102,6 +102,9 @@ class AnthropicHostedTools(TypedDict, total=False):  # for bash_tool and text_ed
     input_examples: list[dict[str, object]] | None
 
 
+CONTAINER_UPLOAD_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
+
+
 class AnthropicCodeExecutionTool(TypedDict, total=False):
     type: Required[str]
     name: Required[Literal["code_execution"]]
@@ -945,6 +948,7 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     FALLBACK_CREDIT_2026_06_01 = "fallback-credit-2026-06-01"
     FALLBACK_CREDIT_2026_07_01 = "fallback-credit-2026-07-01"
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
+    TASK_BUDGETS_2026_03_13 = "task-budgets-2026-03-13"
     MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"
     MESSAGE_THREADS_2026_08_12 = "message-threads-2026-08-12"
     RESUMPTION_2026_10_08 = "resumption-2026-10-08"

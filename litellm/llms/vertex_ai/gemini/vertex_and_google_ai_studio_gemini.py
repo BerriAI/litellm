@@ -435,6 +435,18 @@ def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], piec
     )
 
 
+def _own_origin(utf8_text: bytes, segment: GroundingSegment, piece_starts: Sequence[int], shared: int) -> int:
+    """
+    ``shared`` unless this segment's own text shows it is counted from another answer part:
+    with several cited parts, Gemini counts each part's segments from that part.
+    """
+    text: Final = segment.get("text", "").encode()
+    start: Final = segment.get("startIndex", 0)
+    if not text or utf8_text.startswith(text, shared + start):
+        return shared
+    return next((origin for origin in (0, *piece_starts) if utf8_text.startswith(text, origin + start)), shared)
+
+
 def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str, ...]:
     contents: Final = (VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
     return tuple(filter(None, contents))
@@ -3638,7 +3650,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         "title": web_data.get("title", ""),
                     }
 
-            origin = (
+            shared_origin = (
                 0
                 if utf8_text is None
                 else _segment_origin(
@@ -3656,6 +3668,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 chunk_indices = support.get("groundingChunkIndices", [])
 
                 if isinstance(start_index, int) and isinstance(end_index, int) and chunk_indices:
+                    origin = 0 if utf8_text is None else _own_origin(utf8_text, segment, piece_starts, shared_origin)
                     for chunk_index in chunk_indices:
                         if chunk_index not in chunk_to_uri_map:
                             continue

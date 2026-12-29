@@ -4308,6 +4308,55 @@ def test_gemini_citation_stays_on_the_first_of_two_identical_sentences_when_its_
 
 
 @pytest.mark.usefixtures("_gemini_httpx_transport")
+def test_gemini_citations_cover_the_cited_sentence_in_each_of_two_cited_answer_parts(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Gemini 3.5 Flash with search and code execution counts each cited part's offsets from that part."""
+    first: Final = ("Tokyo has 37 million people.", "Delhi has 34 million people.")
+    second: Final = ("Delhi grows faster.", "Tokyo — by contrast — shrinks.", "Delhi passes Tokyo by 2030.")
+    first_part: Final = "Here are the numbers. " + " ".join(first)
+    second_part: Final = "The ratio is 1.09. " + " ".join(second)
+    supports: Final = [
+        *_split_turn_grounding(first_part, first)["groundingSupports"],
+        *_split_turn_grounding(second_part, second)["groundingSupports"],
+    ]
+    respx_mock.post(f"{_GEMINI_3_STUDIO_URL}:generateContent").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": first_part},
+                                {"executableCode": {"language": "PYTHON", "code": "print(37 / 34)"}},
+                                {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "1.09"}},
+                                {"text": second_part},
+                            ],
+                        },
+                        "index": 0,
+                        "finishReason": "STOP",
+                        "groundingMetadata": {
+                            "groundingChunks": _split_turn_grounding(second_part, second)["groundingChunks"],
+                            "groundingSupports": supports,
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 12, "totalTokenCount": 18},
+            },
+        )
+    )
+
+    message: Final = litellm.completion(**_SEARCHED_REQUEST).choices[0].message
+
+    assert [
+        message.content[citation["start_index"] : citation["end_index"]]
+        for citation in (annotation["url_citation"] for annotation in message.annotations)
+    ] == [*first, *second], message.content
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
 @pytest.mark.parametrize("counted_from_last_part", [True, False], ids=["last_part", "whole_turn"])
 def test_gemini_responses_stream_sends_every_citation_on_the_answer_after_a_plan(
     respx_mock: respx.MockRouter, counted_from_last_part: bool

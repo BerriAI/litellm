@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
 _TIME: Final = TypeAdapter(datetime)
 # Deciding takes the time the submission was last changed, which only reading it gives.
-_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE}))
+_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_APPROVE}))
 
 
 @dataclass(frozen=True, slots=True)

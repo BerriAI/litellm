@@ -78,7 +78,7 @@ def is_managed_cloud_storage_uri(file_id: str) -> bool:
 
 _S3_SCHEME: Final = "s3://"
 _S3_MEDIA_PART_TYPES: Final = frozenset(
-    {"image_url", "file", "input_image", "input_file", "computer_screenshot", "image", "document"}
+    {"image_url", "file", "input_image", "input_file", "input_audio", "computer_screenshot", "image", "document"}
 )
 _GEMINI_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData"})
 _MEDIA_URI_KEYS: Final = frozenset({"url", "image_url", "file_id", "file_url", "file_data", "file_uri", "fileUri"})
