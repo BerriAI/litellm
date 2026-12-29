@@ -47,7 +47,8 @@ export const newSetupTokenInfo = (
 };
 
 interface CredentialDeployment {
-  model_info?: { id?: string | null } | null;
+  model_name?: string | null;
+  model_info?: { id?: string | null; db_model?: boolean | null } | null;
   litellm_params?: { litellm_credential_name?: string | null } | null;
 }
 
@@ -57,17 +58,39 @@ interface SubscriptionGateway {
   deleteCredential: (credentialName: string) => Promise<unknown>;
 }
 
+export class ConfigFileModelsError extends Error {
+  constructor(readonly modelNames: readonly string[]) {
+    super(`Models defined in config.yaml use this credential: ${modelNames.join(", ")}`);
+  }
+}
+
 const isAlreadyDeleted = (error: unknown): boolean => /not found in db/i.test(extractProxyErrorMessage(error));
 
-/** Deletes the models first, so a failure leaves the credential in place to retry from. */
+/**
+ * Deletes the models first, so a failure leaves the credential in place to retry from.
+ * The proxy cannot delete a model defined in config.yaml, so one of those stops it before anything is deleted.
+ */
 export const disconnectClaudeSubscription = async (
   credential: CredentialItem,
   gateway: SubscriptionGateway,
 ): Promise<void> => {
-  const listed = (await gateway.listDeployments())
-    .filter((deployment) => deployment.litellm_params?.litellm_credential_name === credential.credential_name)
-    .flatMap((deployment) => deployment.model_info?.id ?? []);
-  const recorded = credential.credential_info?.claude_subscription_model_ids ?? [];
+  const deployments = await gateway.listDeployments();
+  const using = deployments.filter(
+    (deployment) => deployment.litellm_params?.litellm_credential_name === credential.credential_name,
+  );
+  const fromConfigFile = using.filter((deployment) => deployment.model_info?.db_model === false);
+  if (fromConfigFile.length > 0) {
+    throw new ConfigFileModelsError([
+      ...new Set(fromConfigFile.map((deployment) => deployment.model_name ?? deployment.model_info?.id ?? "")),
+    ]);
+  }
+  const listed = using.flatMap((deployment) => deployment.model_info?.id ?? []);
+  const usedElsewhere = new Set(
+    deployments.filter((deployment) => !using.includes(deployment)).map((deployment) => deployment.model_info?.id),
+  );
+  const recorded = (credential.credential_info?.claude_subscription_model_ids ?? []).filter(
+    (modelId) => !usedElsewhere.has(modelId),
+  );
   for (const modelId of new Set([...listed, ...recorded])) {
     try {
       await gateway.deleteModel(modelId);

@@ -20798,6 +20798,7 @@
       "deleteTitle": "删除凭据？",
       "deleteMessage": "确定要删除此凭据吗？此操作不可撤销，可能导致现有集成无法使用。",
       "deleteSubscriptionMessage": "确定要删除此 Claude 订阅吗？所有使用它的模型也会一并删除。此操作不可撤销。",
+      "deleteBlockedByConfigModels": "未删除此 Claude 订阅，因为 config.yaml 中的模型正在使用它：{{models}}。请先从 config.yaml 中移除这些模型并重启代理，然后再次删除。",
       "deleteInformationTitle": "凭据信息",
       "credentialName": "凭据名称",
       "provider": "提供商"

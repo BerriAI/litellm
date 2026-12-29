@@ -25,7 +25,12 @@ import DeleteResourceModal from "../common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import CredentialModal from "./CredentialModal";
 import CredentialsTable from "./CredentialsTable";
-import { disconnectClaudeSubscription, isClaudeSubscription, newSetupTokenInfo } from "./claude_subscription";
+import {
+  ConfigFileModelsError,
+  disconnectClaudeSubscription,
+  isClaudeSubscription,
+  newSetupTokenInfo,
+} from "./claude_subscription";
 import { buildCredential, buildNewCredential, type CredentialSubmission } from "./credential_form_helpers";
 
 export default function CredentialsPanel() {
@@ -116,7 +121,11 @@ export default function CredentialsPanel() {
       toast.success(t("modelAdd.credentialsPanel.deleted"));
       await refetchCredentials();
     } catch (error) {
-      toast.error(t("modelAdd.credentialsPanel.deleteFailed"));
+      toast.error(
+        error instanceof ConfigFileModelsError
+          ? t("modelAdd.credentialsPanel.deleteBlockedByConfigModels", { models: error.modelNames.join(", ") })
+          : t("modelAdd.credentialsPanel.deleteFailed"),
+      );
     } finally {
       setCredentialToDelete(null);
       setIsDeleteModalOpen(false);

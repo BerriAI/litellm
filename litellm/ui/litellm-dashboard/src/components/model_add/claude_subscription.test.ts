@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CredentialItem } from "@/components/networking";
 
 import {
+  ConfigFileModelsError,
   claudeSubscriptionCommand,
   claudeSubscriptionExpiry,
   disconnectClaudeSubscription,
@@ -118,6 +119,42 @@ describe("disconnectClaudeSubscription", () => {
     await disconnectClaudeSubscription(connected, gateway);
 
     expect(gateway.calls.at(-1)).toBe("credential work");
+  });
+
+  it("leaves a recorded model that no longer uses the credential", async () => {
+    const gateway = gatewayWith(async () => undefined);
+    const moved: CredentialItem = {
+      ...connected,
+      credential_info: { claude_subscription_model_ids: ["listed", "other-account", "metered", "unlisted"] },
+    };
+
+    await disconnectClaudeSubscription(moved, gateway);
+
+    expect(gateway.calls).toEqual(["model listed", "model added-by-hand", "model unlisted", "credential work"]);
+  });
+
+  it("deletes nothing when a model defined in config.yaml uses the credential", async () => {
+    const gateway = {
+      ...gatewayWith(async () => undefined),
+      listDeployments: async () => [
+        { ...deployment("listed", "work"), model_name: "db-haiku", model_info: { id: "listed", db_model: true } },
+        {
+          ...deployment("in-file", "work"),
+          model_name: "config-haiku",
+          model_info: { id: "in-file", db_model: false },
+        },
+        {
+          ...deployment("other-file", "home"),
+          model_name: "home-haiku",
+          model_info: { id: "other-file", db_model: false },
+        },
+      ],
+    };
+
+    await expect(disconnectClaudeSubscription(connected, gateway)).rejects.toEqual(
+      new ConfigFileModelsError(["config-haiku"]),
+    );
+    expect(gateway.calls).toEqual([]);
   });
 
   it("keeps the credential when a model cannot be deleted", async () => {
