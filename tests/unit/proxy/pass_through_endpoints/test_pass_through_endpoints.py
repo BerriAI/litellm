@@ -9495,8 +9495,16 @@ async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypat
 
 
 @pytest.mark.parametrize("tagged_mode", ["pre_call", "during_call"])
+@pytest.mark.parametrize(
+    ("header", "value", "tag"),
+    [
+        (b"x-litellm-tags", b"audited", "audited"),
+        (b"user-agent", b"audited/1.0", "User-Agent: audited"),
+        (b"x-dept", b"audited", "x-dept: audited"),
+    ],
+)
 async def test_soniox_refuses_a_guardrail_that_a_header_tag_turns_on(
-    monkeypatch: pytest.MonkeyPatch, tagged_mode: str
+    monkeypatch: pytest.MonkeyPatch, tagged_mode: str, header: bytes, value: bytes, tag: str
 ) -> None:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.proxy import proxy_server
@@ -9504,14 +9512,15 @@ async def test_soniox_refuses_a_guardrail_that_a_header_tag_turns_on(
     from litellm.types.guardrails import Mode
 
     monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "extra_spend_tag_headers", ["x-dept"])
     guardrail: Final = CustomGuardrail(
         guardrail_name="audit-on-tag",
-        event_hook=Mode(tags={"audited": tagged_mode}, default="logging_only"),
+        event_hook=Mode(tags={tag: tagged_mode}, default="logging_only"),
         default_on=True,
     )
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
     untagged: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": []})
-    tagged: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": [(b"x-litellm-tags", b"audited")]})
+    tagged: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": [(header, value)]})
 
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", untagged, "")
     assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", tagged, "")
