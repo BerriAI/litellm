@@ -1,5 +1,6 @@
 import re
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -15,8 +16,30 @@ else:
     LiteLLMLoggingObj = Any
 
 
+_ACCOUNT_ID: Final = re.compile(r"[a-zA-Z0-9_-]+")
+_PAT_KEY_PREFIX: Final = "pat/"
+
+
 class SnowflakeException(BaseLLMException):
     """Snowflake AI Endpoints exception handling class"""
+
+
+def snowflake_account_api_base(account_id: str) -> str:
+    if _ACCOUNT_ID.fullmatch(account_id) is None:
+        raise ValueError("Invalid account_id format")
+    return f"https://{account_id}.snowflakecomputing.com/api/v2"
+
+
+def snowflake_auth_headers(api_key: str) -> Mapping[str, str]:
+    token: Final = api_key.removeprefix(_PAT_KEY_PREFIX)
+    return MappingProxyType(
+        {
+            "Authorization": f"Bearer {token}",
+            "X-Snowflake-Authorization-Token-Type": (
+                "PROGRAMMATIC_ACCESS_TOKEN" if api_key.startswith(_PAT_KEY_PREFIX) else "KEYPAIR_JWT"
+            ),
+        }
+    )
 
 
 class SnowflakeBaseConfig:
@@ -63,9 +86,7 @@ class SnowflakeBaseConfig:
                 account_id = get_secret_str("SNOWFLAKE_ACCOUNT_ID")
             if account_id is None:
                 raise ValueError("Missing snowflake account_id")
-            if not re.match(r"^[a-zA-Z0-9_-]+$", account_id):
-                raise ValueError("Invalid account_id format")
-            api_base = f"https://{account_id}.snowflakecomputing.com/api/v2"
+            api_base = snowflake_account_api_base(account_id)
 
         return ensure_api_route(api_base, "api/v2")
 
@@ -92,22 +113,14 @@ class SnowflakeBaseConfig:
         }
         """
 
-        auth_type = "KEYPAIR_JWT"
-
         if api_key is None:
             raise ValueError("Missing Snowflake JWT key")
-        else:
-            pat_key_prefix: Final = "pat/"
-            if api_key.startswith(pat_key_prefix):
-                api_key = api_key[len(pat_key_prefix) :]
-                auth_type = "PROGRAMMATIC_ACCESS_TOKEN"
 
         headers.update(
             {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "Authorization": "Bearer " + api_key,
-                "X-Snowflake-Authorization-Token-Type": auth_type,
+                **snowflake_auth_headers(api_key),
             }
         )
         return headers
