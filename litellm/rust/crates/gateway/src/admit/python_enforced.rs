@@ -30,6 +30,8 @@ pub enum PythonEnforced {
     DailyTagSpendRetentionPeriod,
     #[strum(serialize = "general_settings.maximum_spend_logs_size")]
     SpendLogsSize,
+    #[strum(serialize = "general_settings.background_health_checks")]
+    BackgroundHealthChecks,
 }
 
 /// What enforces a [`PythonEnforced`] setting, and how far porting it to Rust has come.
@@ -38,6 +40,11 @@ pub struct Enforcement {
     pub by: &'static str,
     pub port: &'static str,
 }
+
+const HEALTH_CHECKS: Enforcement = Enforcement {
+    by: "the Python health check loop, `_run_background_health_check` in litellm/proxy/proxy_server.py",
+    port: "not yet ported to Rust",
+};
 
 const SPEND_LOG_CLEANUP: Enforcement = Enforcement {
     by: "the Python job scheduler, litellm/proxy/db/db_transaction_queue/spend_log_cleanup.py",
@@ -52,6 +59,7 @@ impl PythonEnforced {
             | Self::HealthCheckRetentionPeriod
             | Self::DailyTagSpendRetentionPeriod
             | Self::SpendLogsSize => SPEND_LOG_CLEANUP,
+            Self::BackgroundHealthChecks => HEALTH_CHECKS,
         }
     }
 
@@ -76,6 +84,9 @@ impl PythonEnforced {
                 Some(Some(_))
             ),
             Self::SpendLogsSize => matches!(settings.maximum_spend_logs_size, Some(Some(_))),
+            Self::BackgroundHealthChecks => {
+                matches!(settings.background_health_checks, Some(true))
+            }
         }
     }
 
@@ -195,6 +206,14 @@ mod tests {
     )]
     #[case::audit_logs_only_routes_python_serves_write(
         "litellm_settings:\n  store_audit_logs: true\n",
+        vec![]
+    )]
+    #[case::health_checks_on(
+        "general_settings:\n  background_health_checks: true\n",
+        vec![PythonEnforced::BackgroundHealthChecks]
+    )]
+    #[case::health_checks_written_off(
+        "general_settings:\n  background_health_checks: false\n",
         vec![]
     )]
     #[case::unset("model_list: []\n", vec![])]
