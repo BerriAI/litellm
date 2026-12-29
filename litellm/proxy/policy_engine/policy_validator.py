@@ -119,10 +119,7 @@ class PolicyValidator:
             return True  # Can't validate without DB, assume valid
 
         try:
-            key: Final = await VerificationTokenRepository(self.prisma_client).table.find_first(
-                where={"key_alias": key_alias},
-            )
-            return key is not None
+            return await VerificationTokenRepository(self.prisma_client).alias_in_use(key_alias)
         except Exception as e:
             verbose_proxy_logger.warning("Could not check key alias '%s': %s", key_alias, e)
             return True  # Assume valid on error

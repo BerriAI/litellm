@@ -9,6 +9,7 @@ import pytest
 from litellm._internal_context import current_service_target
 from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 
 def _admin() -> UserAPIKeyAuth:
@@ -82,6 +83,8 @@ async def test_start_returns_connect_url_with_all_params(monkeypatch: pytest.Mon
 async def _exchange_env(monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy import proxy_server
 
+    install_rust_auth_stores(monkeypatch)
+
     cache: dict = {}
 
     async def _get(key: str):
@@ -99,7 +102,6 @@ async def _exchange_env(monkeypatch: pytest.MonkeyPatch):
 
     prisma = MagicMock()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings={}))
-    prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
 
     claimed_nonces: set = set()
 
