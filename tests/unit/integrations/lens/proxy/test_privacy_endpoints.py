@@ -1,4 +1,3 @@
-import json
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -21,39 +20,30 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.proxy._prisma import prisma_with_empty_config
-from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, FakeUserStore, RustAuthStores, install_rust_auth_stores
 
 
 class _ExclusionsDB:
-    def __init__(self, owner_id: str = "owner") -> None:
-        self.owner_id = owner_id
-        self.opted_out = True
-        self.excluded = False
-        self.excluded_users = ("alder", "birch", "cedar")
+    def __init__(self, owner_id: str = "owner", *, opted_out: bool = True) -> None:
+        self.owner_id: Final = owner_id
         self.allow_opt_out = False
-        self.writer_db = SimpleNamespace(litellm_uisettings=self, query_raw=self.query_raw)
+        self.users: Final = FakeUserStore(
+            lens={
+                owner_id: {"opted_out": opted_out, "excluded": False},
+                **{user: {"opted_out": False, "excluded": True} for user in ("cedar", "alder", "birch")},
+            }
+        )
+        self.writer_db: Final = SimpleNamespace(litellm_uisettings=self)
 
     async def find_unique(self, *, where: Mapping[str, str]) -> object:
         return SimpleNamespace(ui_settings={"allow_lens_self_opt_out": self.allow_opt_out})
 
-    async def query_raw(self, _sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        match args:
-            case (cursor, int(limit)):
-                return tuple(
-                    {"user_id": user} for user in self.excluded_users if not isinstance(cursor, str) or user > cursor
-                )[:limit]
-            case (user_id, opted_out, excluded) if user_id == self.owner_id:
-                if isinstance(opted_out, bool):
-                    self.opted_out = opted_out
-                if isinstance(excluded, bool):
-                    self.excluded = excluded
-            case (owners,) if owners == json.dumps([self.owner_id]):
-                return ({"user_id": self.owner_id},) if self.excluded or self.opted_out else ()
-            case (user_id,) if user_id == self.owner_id:
-                pass
-            case _:
-                return ()
-        return ({"opted_out": self.opted_out, "excluded": self.excluded},)
+    def privacy(self) -> Mapping[str, bool]:
+        return self.users.lens[self.owner_id]
+
+    def install(self, monkeypatch: pytest.MonkeyPatch, *, key: FakeKeyStore | None = None) -> None:
+        install_rust_auth_stores(monkeypatch, RustAuthStores(user=self.users, key=key or FakeKeyStore()))
+        monkeypatch.setattr(proxy_server, "prisma_client", self)
 
 
 def _client(role: LitellmUserRoles) -> TestClient:
@@ -84,7 +74,7 @@ def test_removing_exclusion_preserves_personal_preference(monkeypatch: pytest.Mo
     client: Final = _client(LitellmUserRoles.PROXY_ADMIN)
     db: Final = _ExclusionsDB()
 
-    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    db.install(monkeypatch)
     excluded: Final = client.put("/lens/admin/privacy/exclusions/owner")
     cleared: Final = client.delete("/lens/admin/privacy/exclusions/owner")
     assert (excluded.status_code, excluded.json(), cleared.status_code, cleared.json()) == (
@@ -93,7 +83,7 @@ def test_removing_exclusion_preserves_personal_preference(monkeypatch: pytest.Mo
         200,
         {"user_id": "owner", "excluded": False},
     )
-    assert db.opted_out and not db.excluded
+    assert db.privacy() == {"opted_out": True, "excluded": False}
 
 
 @pytest.mark.asyncio
@@ -102,10 +92,9 @@ async def test_admin_can_exclude_and_clear_a_user_whose_id_contains_a_slash(
     suffix: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner_id: Final = "org/owner"
-    db: Final = _ExclusionsDB(owner_id)
-    db.opted_out = False
+    db: Final = _ExclusionsDB(owner_id, opted_out=False)
     monkeypatch.delenv("LITELLM_LENS_URL", raising=False)
-    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    db.install(monkeypatch)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     app: Final = FastAPI()
     app.include_router(privacy_endpoints.router)
@@ -126,7 +115,7 @@ async def test_admin_can_exclude_and_clear_a_user_whose_id_contains_a_slash(
 
 def test_exclusion_cursor_does_not_skip_the_first_user_on_the_next_page(monkeypatch: pytest.MonkeyPatch) -> None:
     client: Final = _client(LitellmUserRoles.PROXY_ADMIN)
-    monkeypatch.setattr(proxy_server, "prisma_client", _ExclusionsDB())
+    _ExclusionsDB().install(monkeypatch)
     path: Final = "/lens/admin/privacy/exclusions"
     first: Final = client.get(path, params={"limit": 2})
     assert (first.status_code, first.json()) == (200, {"user_ids": ["alder", "birch"], "next_cursor": "birch"})
@@ -144,7 +133,7 @@ def test_self_service_only_changes_the_dashboard_users_preference(
         return UserAPIKeyAuth(user_id="owner")
 
     monkeypatch.setattr(privacy_endpoints, "dashboard_session", dashboard_session)
-    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    db.install(monkeypatch)
     path: Final = "/lens/privacy/me"
     same_origin: Final = {"origin": "http://testserver"}
     preference: Final = {"opted_out": False}
@@ -158,13 +147,13 @@ def test_self_service_only_changes_the_dashboard_users_preference(
     )
     cross_user: Final = client.patch(path, json={**preference, "user_id": "key-owner"}, headers=same_origin)
     assert cross_user.status_code == 422
-    assert db.opted_out
+    assert db.privacy()["opted_out"]
     saved: Final = client.patch(path, json=preference, headers=same_origin)
     enabled_status: Final = {"opted_out": False, "excluded": False, "allow_lens_self_opt_out": True}
     assert (saved.status_code, saved.json()) == (200, enabled_status)
     status: Final = client.get(path)
     assert (status.status_code, status.json()) == (200, enabled_status)
-    assert not db.opted_out
+    assert not db.privacy()["opted_out"]
 
 
 @pytest.mark.parametrize("header", ("authorization", "x-dashboard-key"))
@@ -178,19 +167,17 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
     now: Final = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
     key: Final = "-".join(("sk", "privacy", "session", "fixture"))
     hashed: Final = hash_token(key)
-    install_rust_auth_stores(
+    db.install(
         monkeypatch,
-        RustAuthStores(
-            key=FakeKeyStore(
-                rows={
-                    hashed: {
-                        "token": hashed,
-                        "user_id": "owner",
-                        "team_id": team_id,
-                        "expires": now + timedelta(hours=1),
-                    }
+        key=FakeKeyStore(
+            rows={
+                hashed: {
+                    "token": hashed,
+                    "user_id": "owner",
+                    "team_id": team_id,
+                    "expires": now + timedelta(hours=1),
                 }
-            )
+            }
         ),
     )
     cache: Final = UserApiKeyCache()
@@ -211,7 +198,7 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
     with time_machine.travel(now, tick=False):
         status: Final = client.get(path, headers=headers)
         saved: Final = client.patch(path, headers=headers, json={"opted_out": False})
-    assert (status.status_code, saved.status_code, db.opted_out) == (
+    assert (status.status_code, saved.status_code, db.privacy()["opted_out"]) == (
         expected,
         expected,
         expected != 200,
@@ -222,7 +209,7 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
 async def test_exports_follow_both_privacy_settings_after_each_edit(monkeypatch: pytest.MonkeyPatch) -> None:
     db: Final = _ExclusionsDB()
     db.allow_opt_out = True
-    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    db.install(monkeypatch)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     owner: Final = LensLoggingPolicy(enabled=True, owner_id="owner")
     assert not await lens_export_allowed(owner)
