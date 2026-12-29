@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.exceptions import RejectedRequestError
+from litellm.exceptions import ModifyResponseException, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1193,6 +1193,39 @@ async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_out_of_the_
     assert out["metadata"]["pii_tokens"] == {}
 
 
+class _PassthroughBlockGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="durian-passthrough", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if "durian" not in str(data["messages"]):
+            return data
+        raise ModifyResponseException(
+            message="That fruit is not allowed here",
+            model=data["model"],
+            request_data=data,
+            guardrail_name=self.guardrail_name,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_of_a_fallbacks_entry_answers_for_the_request_it_blocked(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_PassthroughBlockGuardrail()])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(ModifyResponseException) as blocked:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data=_request_with_fallback_entry("a bowl of durian"),
+            call_type="acompletion",
+        )
+    assert (blocked.value.model, blocked.value.guardrail_name) == ("primary-chat", "durian-passthrough")
+    assert blocked.value.request_data["model"] == "primary-chat"
+    assert blocked.value.request_data["messages"] == [{"role": "user", "content": "hello there"}]
+
+
 class _SensitiveRouteGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="sensitive-route", event_hook=GuardrailEventHooks.pre_call, default_on=True)
@@ -1292,7 +1325,7 @@ async def test_a_masked_fallbacks_entry_template_is_sent_as_its_masked_text_on_t
         call_type="acompletion",
     )
     (entry,) = out["fallbacks"]
-    assert "prompt_id" not in entry
+    assert entry["prompt_id"] is None
     assert entry["model"] == "backup-chat"
     assert [message["content"] for message in entry["messages"]] == [
         "Tell me about [KEYWORD_REDACTED]",

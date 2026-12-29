@@ -483,6 +483,23 @@ async def test_entries_that_change_an_earlier_entrys_template_are_scanned_and_co
     assert all(scan_input["prompt_id"] == "topic_prompt" for scan_input in scanner.inputs)
 
 
+async def _render_topic_template(entry_request: dict[str, object]) -> None:  # mutable-ok: rendered in place
+    variables: Final = entry_request.pop("prompt_variables")
+    entry_request.pop("prompt_id")
+    topic: Final = variables["topic"] if isinstance(variables, dict) else ""
+    entry_request["messages"] = [{"role": "user", "content": f"tell me about {topic}"}]  # writable-ok: rendered
+
+
+@pytest.mark.asyncio
+async def test_a_masked_entry_after_a_template_entry_clears_the_template_the_router_would_carry_over() -> None:
+    template: Final = {"model": "backup", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "mango"}}
+    variables_only: Final = {"model": "backup-2", "prompt_variables": {"topic": BLOCKED_WORD}}
+    rebuilt: Final = await scan_request_fallback_entries(
+        _request(fallbacks=[template, variables_only]), _RecordingScanner(), _render_topic_template
+    )
+    assert rebuilt["fallbacks"] == [template, {"model": "backup-2", "messages": MASKED_MESSAGES, "prompt_id": None}]
+
+
 class _LoggingObj:
     def __init__(self) -> None:
         self.call_type: Final = "anthropic_messages"

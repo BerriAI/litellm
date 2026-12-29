@@ -15,6 +15,7 @@ from litellm.constants import (
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
 )
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     PRE_CALL_CONTENT_KEYS,
@@ -111,7 +112,9 @@ def _is_content(key: str, value: object) -> bool:
 
 
 def _carries_own_content(entry: Mapping[str, object]) -> bool:
-    return "prompt_id" in entry or any(_is_content(key, value) for key, value in entry.items() if _overlaid(key))
+    return entry.get("prompt_id") is not None or any(
+        _is_content(key, value) for key, value in entry.items() if _overlaid(key)
+    )
 
 
 def _sets_template_fields(entry: Mapping[str, object]) -> bool:
@@ -119,7 +122,7 @@ def _sets_template_fields(entry: Mapping[str, object]) -> bool:
 
 
 def _renders_inherited_template(entry: Mapping[str, object], inherited: Mapping[str, object]) -> bool:
-    return "prompt_id" in inherited and _sets_template_fields(entry)
+    return inherited.get("prompt_id") is not None and _sets_template_fields(entry)
 
 
 def _extra_body_content(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -209,7 +212,7 @@ def _request_fallback_targets(request: Mapping[str, object]) -> Iterator[Mapping
 
 
 def _follows_a_template(chain: Sequence[Mapping[str, object]], index: int) -> bool:
-    return any("prompt_id" in entry for entry in chain[:index])
+    return any(entry.get("prompt_id") is not None for entry in chain[:index])
 
 
 def _scanned_chain_targets(chain: Sequence[Mapping[str, object]]) -> Iterator[Mapping[str, object]]:
@@ -374,6 +377,22 @@ async def _rendered_content(
     return {key: copy.deepcopy(scan_input[key]) for key in PRE_CALL_CONTENT_KEYS if key in scan_input}
 
 
+def _request_block(
+    blocked: ModifyResponseException,
+    request: dict[str, object],  # mutable-ok: the proxy request payload the block reply and its logs are built from
+) -> ModifyResponseException:
+    request_model: Final = request.get("model")
+    return ModifyResponseException(
+        message=blocked.message,
+        model=request_model if isinstance(request_model, str) else blocked.model,
+        request_data=request,
+        guardrail_name=blocked.guardrail_name,
+        detection_info=blocked.detection_info,
+        original_response=blocked.original_response,
+        log_as_failure=blocked.log_as_failure,
+    )
+
+
 async def _scan_once(
     request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
     overlay: Mapping[str, object],
@@ -383,12 +402,18 @@ async def _scan_once(
 ) -> _Scanned:
     scan_input: Final = _scan_input(request, overlay, left_out)
     rendered: Final = (
-        await _rendered_content(scan_input, renderer) if renderer is not None and "prompt_id" in overlay else None
+        await _rendered_content(scan_input, renderer)
+        if renderer is not None and overlay.get("prompt_id") is not None
+        else None
     )
     sent_model: Final = scan_input.get("model")
     try:
         with fallback_entry_scan():
             result: Final = await scanner(scan_input)
+    except ModifyResponseException as blocked:
+        _adopt_scan_log_records(request, scan_input)
+        _sync_guardrail_info_to_logging_obj(request, request.get("litellm_logging_obj"))
+        raise _request_block(blocked, request) from blocked
     except Exception:
         _adopt_scan_log_records(request, scan_input)
         _sync_guardrail_info_to_logging_obj(request, request.get("litellm_logging_obj"))
@@ -406,7 +431,7 @@ def _entry_after_rendered_scan(
     if all(scanned.get(key) == value for key, value in rendered.items()):
         return target
     kept: Final = {key: value for key, value in target.items() if key not in _TEMPLATE_FIELDS}
-    return {**kept, **{key: scanned[key] for key in rendered if key in scanned}}
+    return {**kept, **{key: scanned[key] for key in rendered if key in scanned}, "prompt_id": None}
 
 
 @dataclass(frozen=True, slots=True)
