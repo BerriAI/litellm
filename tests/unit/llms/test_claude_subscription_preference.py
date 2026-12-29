@@ -1,5 +1,7 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
+from datetime import datetime
 from typing import Final
 
 import httpx
@@ -8,11 +10,14 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.rules import Rules
 from litellm.llms.claude_subscription import MESSAGES_URL
 from litellm.llms.claude_subscription_preference import SubscriptionPauses, subscription_with_api_key
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.utils import CredentialItem
+from litellm.utils import function_setup
 
 MODEL: Final = "claude-sonnet-5-5"
 TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
@@ -319,6 +324,62 @@ async def test_an_aliased_model_spends_the_subscription_then_the_api_key(
     upstream: Final = mocked.post(MESSAGES_URL).mock(side_effect=[limited_response(), message_response()])
     litellm.completion(model="house-model", messages=MESSAGES, api_key=API_KEY, litellm_credential_name=subscription)
     assert used_credentials(upstream) == ["subscription", "api_key"]
+
+
+class _BilledCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: Final[asyncio.Queue[object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.costs.put_nowait(kwargs["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("entry", ["acompletion", "messages"])
+async def test_a_fallback_logged_through_the_proxys_logger_is_billed_at_the_api_key_price(
+    entry: str,
+    stream: bool,
+    subscription: str,
+    transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    billed: Final = _BilledCosts()
+    monkeypatch.setattr(litellm, "callbacks", [billed])
+    mocked, client = transport
+    upstream: Final = mocked.post(MESSAGES_URL).mock(
+        side_effect=[limited_response(), streaming_response() if stream else message_response()]
+    )
+    call: Final = litellm.acompletion if entry == "acompletion" else litellm.anthropic.messages.acreate
+    proxy_logger, _ = function_setup(
+        "acompletion" if entry == "acompletion" else "anthropic_messages",
+        Rules(),
+        datetime.now(),
+        model="claude",
+        messages=MESSAGES,
+        stream=stream,
+        litellm_call_id=subscription,
+    )
+    response: Final = await call(
+        model=f"anthropic/{MODEL}",
+        messages=MESSAGES,
+        max_tokens=16,
+        stream=stream,
+        api_key=API_KEY,
+        litellm_credential_name=subscription,
+        client=client,
+        litellm_call_id=subscription,
+        litellm_logging_obj=proxy_logger,
+    )
+    if stream:
+        assert [chunk async for chunk in response]
+    cost: Final = await asyncio.wait_for(billed.costs.get(), timeout=10)
+    assert used_credentials(upstream) == ["subscription", "api_key"]
+    assert isinstance(cost, float)
+    assert cost > 0
 
 
 def test_a_shorter_overlapping_limit_does_not_end_the_pause_early(subscription: str) -> None:

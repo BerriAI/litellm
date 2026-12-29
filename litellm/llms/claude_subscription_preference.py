@@ -130,6 +130,6 @@ def subscription_with_api_key(
     return SubscriptionWithApiKey(
         pause_key=f"{name}:{hashlib.sha256(token.encode()).hexdigest()}",
         subscription={**request, "api_key": None},
-        metered={key: value for key, value in request.items() if key != "litellm_credential_name"},
+        metered={**request, "litellm_credential_name": None, "anthropic_auth_type": "api_key"},
         pauses=pauses,
     )
