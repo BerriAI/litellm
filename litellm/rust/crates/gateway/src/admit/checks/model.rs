@@ -161,8 +161,8 @@ fn unserved_by_messages(admit: &Admit, group: &str) -> Option<Box<str>> {
 }
 
 /// What of a Decisions call to the group `reached` only Python serves: the pre-call checks it runs
-/// over the call's `input`, a deployment whose provider the Rust route declines, or audio, videos
-/// or JSON input in a group of several deployments, where Python's router skips the ones that
+/// over the call's `input`, `documents` Python refuses, a deployment whose provider the Rust route
+/// declines, or audio, videos, documents, or JSON or file input in a group of several deployments, where Python's router skips the ones that
 /// refuse them.
 fn unserved_by_decisions(
     admit: &Admit,
@@ -178,6 +178,12 @@ fn unserved_by_decisions(
     });
     if deployments.len() > 1 && decisions::carries_media(fields) {
         return Some("media in a group of several deployments".into());
+    }
+    if deployments
+        .iter()
+        .any(|deployment| !decisions::reads_documents(fields, deployment))
+    {
+        return Some("documents that are not PDFs".into());
     }
     let cost_map = admit
         .inference

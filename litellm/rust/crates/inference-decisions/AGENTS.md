@@ -2,6 +2,6 @@
 - This crate owns Decisions call orchestration, the port of `litellm/decisions/call.py`. Wire types belong in `litellm-llms-types/src/formats/decisions`, transformations in `llms/src/base_llm/decisions` and `llms/src/<provider>/decisions`
 - `DecisionsRoute::execute` returns the completed response directly. Decisions never streams, and there is no hosted route machine or response cache yet
 - Refusals before the send are `DecisionsRefusal`s in `llms/src/base_llm/decisions/error.rs`. A provider not ported yet is a `Decline`, so the gateway can forward the request to Python
-- The model catalog's answers (decisions mode, box, audio and video support) come in on the request, so this crate reads no catalog. `serves` takes the decisions mode because Python refuses a Vertex model that is no decisions model
+- The model catalog's answers (decisions mode, box, audio, video and PDF support) come in on the request, so this crate reads no catalog. `serves` takes the decisions mode because Python refuses a Vertex model that is no decisions model
 - `vertex.rs` signs a Vertex AI call in through the gateway's `VertexLoginService` once the request is checked, so a refused call mints no token
 - A call with no key that Python signs with a credential it mints (Azure Entra ID, Databricks OAuth, an AgentCore runtime's SigV4) is a `Decline` too

@@ -64,6 +64,10 @@ impl BaseDecisionsConfig for AzureDecisionsConfig {
         OPENAI_DECISIONS_CONFIG.supports_video_input(deployment_flag, in_catalog)
     }
 
+    fn supports_pdf_input(&self, deployment_flag: Option<bool>, in_catalog: bool) -> bool {
+        OPENAI_DECISIONS_CONFIG.supports_pdf_input(deployment_flag, in_catalog)
+    }
+
     fn mints_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
         true
     }
