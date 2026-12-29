@@ -1,8 +1,9 @@
 """Committed spend counters: twins of the entity spend counters that only ever take charged cost, never budget holds.
 
-The remaining budget gauges read them, so a request's worst-case reservation never shows as spent. They are kept
-only for entities with a budget, while a ``PrometheusLogger`` is registered, in the same ``SpendCounterStore`` as the
-counters they twin.
+The remaining budget gauges read them, so a request's worst-case reservation never shows as spent, and a cold counter
+seeds no lower than its twin, so a counter that expired while its charges wait on a batched DB write keeps them. They
+are kept only for entities with a budget, while Redis holds the counters or a ``PrometheusLogger`` is registered, in
+the same ``SpendCounterStore`` as the counters they twin.
 """
 
 from __future__ import annotations
@@ -51,7 +52,11 @@ def committed_spend_keys(counter_keys: Iterable[str]) -> tuple[str, ...]:
 
 
 def committed_spend_tracked() -> bool:
-    return litellm.logging_callback_manager.callback_is_active(callback_type=PrometheusLogger)
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    return spend_counter_store.has_redis or litellm.logging_callback_manager.callback_is_active(
+        callback_type=PrometheusLogger
+    )
 
 
 def bind_committed_admission_counters(token: UserAPIKeyAuth, end_user_id: str | None) -> None:
@@ -130,13 +135,16 @@ async def read_admission_committed_spend(
     )
 
 
-async def drop_committed_spend(spend_counter_store: SpendCounterStore, counter_keys: Sequence[str]) -> None:
-    """After a direct write to the stored spend the twin holds the old total, so the next charge seeds it again."""
+async def drop_committed_spend(
+    spend_counter_store: SpendCounterStore, counter_keys: Sequence[str], spend_after_reset: float
+) -> None:
+    """After a direct write to the stored spend the twin holds the old total, so the next charge seeds it again.
+    ``spend_after_reset`` caps a twin seed that read the row before the write, so it cannot bring the old total back."""
     twin_keys: Final = committed_spend_keys(counter_keys)
     if not twin_keys:
         return
     try:
-        await spend_counter_store.delete(twin_keys)
+        await spend_counter_store.delete_after_reset(tuple((twin_key, spend_after_reset) for twin_key in twin_keys))
     except Exception as e:  # noqa: BLE001  # the write already committed; a kept twin lasts until charges stop for its TTL
         verbose_proxy_logger.warning("committed spend drop failed: %s", e)
 

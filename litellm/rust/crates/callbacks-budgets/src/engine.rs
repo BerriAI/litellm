@@ -322,7 +322,7 @@ impl Admission<'_> {
             .iter()
             .map(|counter| (counter.counter.clone(), Number::Float(charged)))
             .collect();
-        let totals = match self.store.hold_many(&increments).await {
+        let totals = match self.store.increment_many(&increments).await {
             Ok(totals) => totals,
             Err(error) => {
                 tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");

@@ -79,9 +79,9 @@ impl PySpendCounters {
         self.0.redis_ttl().map(|ttl| ttl.as_secs_f64())
     }
 
-    /// The least TTL a Redis write gives a spend counter.
-    fn set_counter_ttl(&self, ttl_seconds: f64) -> PyResult<()> {
-        self.0.set_counter_ttl(duration(ttl_seconds)?);
+    /// The least TTL a Redis write gives a committed spend twin.
+    fn set_committed_ttl(&self, ttl_seconds: f64) -> PyResult<()> {
+        self.0.set_committed_ttl(duration(ttl_seconds)?);
         Ok(())
     }
 

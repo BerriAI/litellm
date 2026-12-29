@@ -19,7 +19,7 @@ use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
-    Error, ErrorKind, Number, Pending, RequestRedis, Send,
+    Error, Number, Pending, RequestRedis, Send,
     dual_cache::{DualCache, MemorySettings},
     memory::{Clock, system_clock},
     remote::{Remote, RemoteSlot},
@@ -27,8 +27,7 @@ use crate::{
 
 /// `RedisCache.async_set_max`, sent as `EVAL` like it: a counter only ever rises to the
 /// authoritative spend. While a spend reset's fence (`KEYS[2]`) stands, it rises no higher than the
-/// spend the reset left, or not at all when the reset left none it knew. A repair keeps the longer
-/// of its own TTL (`ARGV[2]` seconds) and the one charges gave the counter.
+/// spend the reset left, or not at all when the reset left none it knew.
 const SET_MAX: &str = concat!(
     "local spend = ARGV[1] ",
     "local cap = KEYS[2] and redis.call('GET', KEYS[2]) ",
@@ -36,32 +35,10 @@ const SET_MAX: &str = concat!(
     "if cap and tonumber(cap) < tonumber(spend) then spend = cap end ",
     "local cur = redis.call('GET', KEYS[1]) ",
     "if cur == false or tonumber(cur) < tonumber(spend) then ",
-    "local left = redis.call('PTTL', KEYS[1]) ",
-    "local ttl = tonumber(ARGV[2]) * 1000 ",
-    "if left > ttl then ttl = left end ",
     "redis.call('SET', KEYS[1], spend) ",
-    "if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end ",
+    "if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end ",
     "return spend end ",
     "return cur"
-);
-
-/// A budget hold's increment, which leaves the counter the longer of its TTL and the Redis TTL
-/// (`ARGV[2]` milliseconds): a hold waits on no DB write, so one a dead worker left behind expires
-/// with the counter's last charge or a Redis TTL after the hold.
-const HOLD: &str = concat!(
-    "local total = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]) ",
-    "local ttl = tonumber(ARGV[2]) ",
-    "if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) end ",
-    "return total"
-);
-
-/// A reservation lease's renewal, which leaves the counter the longer of its TTL and the Redis TTL
-/// (`ARGV[1]` milliseconds), and `0` for a counter Redis no longer holds.
-const RENEW: &str = concat!(
-    "local left = redis.call('PTTL', KEYS[1]) ",
-    "if left == -2 then return 0 end ",
-    "if left < tonumber(ARGV[1]) then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end ",
-    "return 1"
 );
 
 /// `SPEND_DB_FLOOR_CACHE_TTL_SECONDS`: how long a process answers a counter's floor from the row
@@ -109,7 +86,7 @@ impl SeedLocks<'_> {
 /// `DualCache` to its Redis and its memory.
 pub struct SpendCounters {
     cache: DualCache<Number>,
-    counter_ttl_millis: AtomicU64,
+    committed_ttl_millis: AtomicU64,
     /// The newest spend reset this process sent for each counter whose reset Redis has not taken
     /// yet, so a retry of an older reset never overwrites a newer one.
     pending_resets: std::sync::Mutex<HashMap<String, u64>>,
@@ -131,7 +108,7 @@ impl SpendCounters {
                 MemorySettings::default(),
                 now,
             ),
-            counter_ttl_millis: AtomicU64::new(0),
+            committed_ttl_millis: AtomicU64::new(0),
             pending_resets: std::sync::Mutex::new(HashMap::new()),
             reset_generation: AtomicU64::new(0),
             seed_locks: (0..SEED_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
@@ -162,17 +139,36 @@ impl SpendCounters {
         SeedLocks { held, waited }
     }
 
-    /// The least TTL a Redis write gives a counter, so it outlives the DB write that holds its
-    /// charges and its next seed never reads a row still missing them.
-    pub fn set_counter_ttl(&self, ttl: Duration) {
+    /// The least TTL a Redis write gives a [`SpendCounter::Committed`] twin, so it outlives the DB
+    /// write that holds its charges and its next seed never reads a total still missing them.
+    pub fn set_committed_ttl(&self, ttl: Duration) {
         let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        self.counter_ttl_millis.store(millis, Ordering::Relaxed);
+        self.committed_ttl_millis.store(millis, Ordering::Relaxed);
     }
 
-    fn ttl(&self, default_ttl: Duration) -> Duration {
-        default_ttl.max(Duration::from_millis(
-            self.counter_ttl_millis.load(Ordering::Relaxed),
-        ))
+    fn ttl(&self, counter: &SpendCounter, default_ttl: Duration) -> Duration {
+        match counter {
+            SpendCounter::Committed(_)
+            | SpendCounter::CustomerOrg(_)
+            | SpendCounter::CustomerTeam(_)
+            | SpendCounter::CustomerMember(_)
+            | SpendCounter::App(_)
+            | SpendCounter::AppCustomerOrg(_)
+            | SpendCounter::AppCustomerMember(_) => default_ttl.max(Duration::from_millis(
+                self.committed_ttl_millis.load(Ordering::Relaxed),
+            )),
+            _ => default_ttl,
+        }
+    }
+
+    /// A committed twin's expiry moves out on every charge, on a cluster too, so it never expires
+    /// while a charge it holds is still on its way to the DB.
+    fn post_call_expiry(&self, counter: &SpendCounter, default_ttl: Duration) -> Expiry {
+        let ttl = self.ttl(counter, default_ttl);
+        match counter {
+            SpendCounter::Committed(_) => Expiry::Refresh(ttl),
+            _ => Expiry::KeepExisting(ttl),
+        }
     }
 
     /// `DualCache.attach_redis_cache`: memory stays, and `false` means a Redis was already attached.
@@ -184,8 +180,7 @@ impl SpendCounters {
         self.cache.redis().get().is_some()
     }
 
-    /// The Redis client's TTL, which a seed, repair, or reset gives a counter, `None` without Redis.
-    /// A charge gives it at least the counter TTL.
+    /// The TTL every Redis write gives a counter, `None` without Redis.
     pub fn redis_ttl(&self) -> Option<Duration> {
         self.cache.redis().get().map(|remote| remote.default_ttl)
     }
@@ -259,7 +254,7 @@ impl SpendCounters {
         let increment = commands::incr_by_float(
             &key,
             amount.into(),
-            Some(Expiry::Refresh(self.ttl(remote.default_ttl))),
+            Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
         );
         match remote.client.send(increment).await {
             Ok(total) => {
@@ -293,54 +288,11 @@ impl SpendCounters {
             pipeline.add(commands::incr_by_float(
                 &counter.stored_key(),
                 (*amount).into(),
-                Some(Expiry::Refresh(self.ttl(remote.default_ttl))),
+                Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
             ))
         });
         let totals = Declared::all(totals.collect::<Vec<_>>()).await;
         increments
-            .iter()
-            .zip(totals)
-            .map(|((counter, _), total)| {
-                let total = Number::Float(total?);
-                self.cache
-                    .memory()
-                    .set(&counter.stored_key(), total, None)?;
-                Ok(total)
-            })
-            .collect()
-    }
-
-    /// Budget holds, every one in one round trip, totals in order, like [`Self::increment_many`]
-    /// but leaving each counter the longer of its TTL and the Redis TTL (see [`HOLD`]). A Redis
-    /// that refuses scripts takes them as [`Self::increment_many`].
-    pub async fn hold_many(&self, holds: &[(SpendCounter, Number)]) -> Result<Vec<Number>, Error> {
-        let Some(remote) = self.cache.redis().get() else {
-            return self.increment_many(holds).await;
-        };
-        let ttl = millis(remote.default_ttl);
-        let pipeline = RedisBatch::pipelined(remote.client.clone());
-        let declared: Vec<Declared<f64>> = holds
-            .iter()
-            .map(|(counter, amount)| {
-                pipeline.add(commands::eval_source(
-                    HOLD,
-                    &[&counter.stored_key()],
-                    (to_str(&amount.to_value()), ttl.clone()),
-                ))
-            })
-            .collect();
-        let totals: Vec<Result<f64, Error>> = Declared::all(declared)
-            .await
-            .into_iter()
-            .map(|total| total.map_err(Error::from))
-            .collect();
-        if totals
-            .iter()
-            .any(|total| matches!(total, Err(error) if error.kind() == ErrorKind::Rejected))
-        {
-            return self.increment_many(holds).await;
-        }
-        holds
             .iter()
             .zip(totals)
             .map(|((counter, _), total)| {
@@ -372,7 +324,7 @@ impl SpendCounters {
                 let total = batch.add(commands::incr_by_float(
                     &counter.stored_key(),
                     (*amount).into(),
-                    Some(Expiry::Refresh(self.ttl(remote.default_ttl))),
+                    Some(self.post_call_expiry(counter, remote.default_ttl)),
                 ));
                 (counter.clone(), total)
             })
@@ -415,10 +367,9 @@ impl SpendCounters {
     }
 
     /// `_repair_stale_spend_counter`: raise Redis to `spend`, never lowering it nor past a standing
-    /// spend reset's fence, and mirror what Redis then holds into memory. The repaired counter lives
-    /// the Redis TTL unless charges gave it longer, since its spend came from the row and only a
-    /// charge waits on a DB write. `None` without Redis, where memory alone rises, else what Redis
-    /// holds afterwards. When Redis fails, memory rises as it would without Redis.
+    /// spend reset's fence, and mirror what Redis then holds into memory. `None` without Redis,
+    /// where memory alone rises, else what Redis holds afterwards. When Redis fails, memory rises as
+    /// it would without Redis.
     pub async fn set_max(
         &self,
         counter: &SpendCounter,
@@ -440,7 +391,7 @@ impl SpendCounters {
             .collect();
         let args = (
             to_str(&spend.to_value()),
-            remote.default_ttl.as_secs().to_string(),
+            self.ttl(counter, remote.default_ttl).as_secs().to_string(),
         );
         let stored: Option<f64> = match remote
             .client
@@ -462,10 +413,10 @@ impl SpendCounters {
 
     /// `SpendCounterReseed.coalesced(_window)`: seed a cold counter with `SET NX` so one pod wins,
     /// answer with whatever the counter holds, and mirror it into memory. Without Redis, memory
-    /// keeps the larger of the seed and what it held. A seed lives the Redis TTL, since its spend
-    /// came from the row and only a charge waits on a DB write, and while a spend reset's fence
-    /// stands it is lowered to the spend the reset left, so a row read from before the reset cannot
-    /// come back.
+    /// keeps the larger of the seed and what it held. While a spend reset's fence stands, the seed is
+    /// lowered to the spend the reset left, so a row read from before the reset cannot come back. A
+    /// counter with a committed twin seeds no lower than the twin, so one that expired while its
+    /// charges wait on a batched DB write keeps them.
     pub async fn seed(
         &self,
         counter: &SpendCounter,
@@ -488,10 +439,15 @@ impl SpendCounters {
             })?);
         };
         let pipeline = RedisBatch::pipelined(client.clone());
-        let written = pipeline.add(commands::set_nx(&key, spend.to_json(), *default_ttl));
+        let ttl = self.ttl(counter, *default_ttl);
+        let written = pipeline.add(commands::set_nx(&key, spend.to_json(), ttl));
         let fence = client
             .sibling_key(&key, RESET_FENCE)
             .map(|fence| pipeline.add(commands::get::<Vec<u8>>(&fence)));
+        let twin = counter
+            .clone()
+            .committed_twin()
+            .map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin.stored_key())));
         let won = written.resolve().await?;
         let cap = match fence {
             Some(fence) => match fence.resolve().await? {
@@ -500,17 +456,20 @@ impl SpendCounters {
             },
             None => None,
         };
-        let capped = cap.filter(|cap| cap.as_f64() < spend.as_f64());
-        let ttl = *default_ttl;
+        let committed = match twin {
+            Some(twin) => types::decode(twin.resolve().await?)?,
+            None => None,
+        };
+        let target = seed_target(spend, committed, cap);
         let current = if won {
-            match capped {
-                Some(cap) => {
-                    let lowered = commands::incr_by_float(
+            match target {
+                Some(target) => {
+                    let moved = commands::incr_by_float(
                         &key,
-                        Number::Float(cap.as_f64() - spend.as_f64()).into(),
+                        Number::Float(target.as_f64() - spend.as_f64()).into(),
                         None,
                     );
-                    Number::Float(client.send(lowered).await?)
+                    Number::Float(client.send(moved).await?)
                 }
                 None => spend,
             }
@@ -522,7 +481,7 @@ impl SpendCounters {
                     LostSeed::Increment => {
                         let increment = commands::incr_by_float(
                             &key,
-                            capped.unwrap_or(spend).into(),
+                            target.unwrap_or(spend).into(),
                             Some(Expiry::KeepExisting(ttl)),
                         );
                         Number::Float(client.send(increment).await?)
@@ -552,8 +511,8 @@ impl SpendCounters {
             spend: Some(spend),
             cap: Some(spend),
         };
-        self.reset(remote, vec![reset], ttl.unwrap_or(remote.default_ttl))
-            .await
+        let ttl = ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl));
+        self.reset(remote, vec![reset], ttl).await
     }
 
     /// Drop counters from memory, then from Redis in one round trip.
@@ -587,11 +546,11 @@ impl SpendCounters {
         self.reset(remote, resets, remote.default_ttl).await
     }
 
-    /// Sends `resets` to Redis, fences first. A counter now lives as long as the DB write that
-    /// holds its charges, so a reset Redis refused would leave the spend from before it enforced
-    /// that long: until Redis takes it, the reset is sent again with a doubling wait, giving up once
-    /// the counter it left has had time to expire on its own or a newer reset of the counter was
-    /// sent from this process.
+    /// Sends `resets` to Redis, fences first. A committed twin lives as long as the DB write that
+    /// holds its charges, and an expired counter reseeds from it, so a reset Redis refused would
+    /// leave the spend from before it enforced that long: until Redis takes it, the reset is sent
+    /// again with a doubling wait, giving up once the twin it left has had time to expire on its
+    /// own or a newer reset of the counter was sent from this process.
     async fn reset(
         self: &Arc<Self>,
         remote: &Remote,
@@ -611,7 +570,10 @@ impl SpendCounters {
                 Ok(())
             }
             Err(error) => {
-                self.retry_resets(claimed, ttl, self.ttl(remote.default_ttl));
+                let give_up_after = remote.default_ttl.max(Duration::from_millis(
+                    self.committed_ttl_millis.load(Ordering::Relaxed),
+                ));
+                self.retry_resets(claimed, ttl, give_up_after);
                 Err(error)
             }
         }
@@ -687,30 +649,18 @@ impl SpendCounters {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// `refresh_spend_counter_ttl`, the reservation lease's renewal (see [`RENEW`]): `false` without
-    /// Redis or for a counter Redis no longer holds.
+    /// `refresh_spend_counter_ttl`: `false` without Redis or for a counter Redis no longer holds.
     pub async fn refresh_ttl(&self, counter: &SpendCounter) -> Result<bool, Error> {
         let Some(remote) = self.cache.redis().get() else {
             return Ok(false);
         };
-        let key = counter.stored_key();
-        let renewed: Result<i64, Error> = remote
+        Ok(remote
             .client
-            .send(commands::eval_source(
-                RENEW,
-                &[&key],
-                (millis(remote.default_ttl),),
+            .send(commands::expire(
+                &counter.stored_key(),
+                self.ttl(counter, remote.default_ttl),
             ))
-            .await
-            .map_err(Error::from);
-        match renewed {
-            Ok(renewed) => Ok(renewed == 1),
-            Err(error) if error.kind() == ErrorKind::Rejected => Ok(remote
-                .client
-                .send(commands::expire(&key, self.ttl(remote.default_ttl)))
-                .await?),
-            Err(error) => Err(error),
-        }
+            .await?)
     }
 
     /// The row spend this process last read for `counter`, or a spend reset announced for it, kept
@@ -771,6 +721,17 @@ impl SpendCounters {
             tracing::debug!(%error, "dropping spend counters from Redis failed");
         }
     }
+}
+
+/// What a cold counter's seed has to move to from the row's `spend`: down to the cap a reset fenced
+/// it at, as the row may have been read before the reset, then up to its committed twin, read live,
+/// whose charges can still be waiting on a batched DB write. `None` when the row's spend stands.
+fn seed_target(spend: Number, committed: Option<Number>, cap: Option<Number>) -> Option<Number> {
+    let capped = cap.filter(|cap| cap.as_f64() < spend.as_f64());
+    let row = capped.unwrap_or(spend);
+    committed
+        .filter(|committed| committed.as_f64() > row.as_f64())
+        .or(capped)
 }
 
 /// One counter's spend reset: set to `spend`, or dropped so the next read reseeds it from the row,
@@ -845,15 +806,32 @@ fn log_failed_fences(fences: Vec<Result<(), litellm_redis_client::Error>>) {
     }
 }
 
-fn millis(ttl: Duration) -> String {
-    u64::try_from(ttl.as_millis())
-        .unwrap_or(u64::MAX)
-        .to_string()
-}
-
 /// The seed lock stripe a counter's key hashes to.
 fn seed_stripe(counter: &SpendCounter) -> usize {
     let mut hasher = DefaultHasher::new();
     counter.stored_key().hash(&mut hasher);
     usize::try_from(hasher.finish() % SEED_LOCK_STRIPES as u64).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SpendCounter, SpendCounters};
+    use rstest::rstest;
+    use std::time::Duration;
+
+    #[rstest]
+    #[case::organization(SpendCounter::CustomerOrg("tenant:lifetime".into()))]
+    #[case::team(SpendCounter::CustomerTeam("team:lifetime".into()))]
+    #[case::member(SpendCounter::CustomerMember("member:lifetime".into()))]
+    #[case::app(SpendCounter::App("app:lifetime".into()))]
+    #[case::app_organization(SpendCounter::AppCustomerOrg("app:org:lifetime".into()))]
+    #[case::app_member(SpendCounter::AppCustomerMember("app:member:lifetime".into()))]
+    fn customer_counters_outlive_the_pending_database_flush(#[case] counter: SpendCounter) {
+        let store = SpendCounters::new(None);
+        store.set_committed_ttl(Duration::from_secs(120));
+        assert_eq!(
+            store.ttl(&counter, Duration::from_secs(1)),
+            Duration::from_secs(120)
+        );
+    }
 }

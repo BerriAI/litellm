@@ -1717,12 +1717,12 @@ async def _invalidate_user_spend_counter_if_changed(
     """
     spend: Final = non_default_values.get("spend")
     if isinstance(spend, int | float):
-        from litellm.proxy.proxy_server import drop_spend_counter_after_reset, invalidate_spend_counter
-        from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
+        from litellm.proxy.proxy_server import drop_spend_counter_after_reset, spend_counter_store
+        from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 
         counter_key: Final = user_counter(str(non_default_values["user_id"]))
         await drop_spend_counter_after_reset(counter_key=counter_key, spend_after_reset=float(spend))
-        await invalidate_spend_counter(counter_key=committed_spend_key(counter_key))
+        await drop_committed_spend(spend_counter_store, (counter_key,), spend_after_reset=float(spend))
 
 
 def _clears_object_permission(user_request: UpdateUserRequest) -> bool:

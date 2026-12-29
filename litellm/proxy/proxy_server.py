@@ -13176,7 +13176,7 @@ class ProxyStartupEvent:
 
         # Ensure minimum interval of 30 seconds for batch writing to prevent memory issues
         batch_writing_interval: Final = proxy_batch_write_at + random.randint(0, _BATCH_WRITE_JITTER_MAX_SECONDS)
-        spend_counter_store.set_counter_ttl(
+        spend_counter_store.set_committed_ttl(
             2 * (SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + _BATCH_WRITE_JITTER_MAX_SECONDS)
         )
 

@@ -87,8 +87,7 @@ class SpendCounterStore:
 
     @property
     def redis_ttl(self) -> float | None:
-        """The Redis client's TTL, which a seed, repair, or reset gives a counter, None when there is no Redis. A
-        charge gives it at least the counter TTL."""
+        """The TTL every Redis write gives a counter, None when there is no Redis."""
         return self._handle.redis_ttl_seconds
 
     @property
@@ -103,9 +102,10 @@ class SpendCounterStore:
     def has_redis(self) -> bool:
         return self._handle.has_redis
 
-    def set_counter_ttl(self, ttl: float) -> None:
-        """The least TTL a Redis write gives a counter, which keeps it past the DB write that holds its charges."""
-        self._handle.set_counter_ttl(ttl)
+    def set_committed_ttl(self, ttl: float) -> None:
+        """The least TTL a Redis write gives a committed twin, which keeps it past the DB write that holds its
+        charges."""
+        self._handle.set_committed_ttl(ttl)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
     async def read(self, counter: str) -> SpendReading:

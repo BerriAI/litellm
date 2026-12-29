@@ -45,6 +45,13 @@ def _native_store_takes_twin(twin: str) -> bool:
     return scope in _TWIN_SCOPES and not (scope in _WINDOWED_SCOPES and separator and window)
 
 
+def _committed_twin(counter: str) -> str | None:
+    twin: Final = counter.removeprefix("spend:")
+    if twin.startswith("committed:") or not _native_store_takes_twin(twin):
+        return None
+    return f"spend:committed:{twin}"
+
+
 def _check(counter: str) -> None:
     if not counter.startswith("spend:"):
         raise ValueError(f"{counter!r} is not a spend counter")
@@ -83,7 +90,7 @@ class FakeSpendCounters:
     failure: str = "transport"
     redis_default: float | None = None
     redis_ttl: float = 60
-    counter_ttl: float | None = None
+    committed_ttl: float | None = None
     fenced: dict[str, float | None] = field(default_factory=dict)
     batch_reads: bool = True
     read_hook: Callable[[str], Awaitable[None]] | None = None
@@ -103,8 +110,8 @@ class FakeSpendCounters:
     def redis_ttl_seconds(self) -> float | None:
         return None if self.redis is None else self.redis_ttl
 
-    def set_counter_ttl(self, ttl_seconds: float, /) -> None:
-        self.counter_ttl = ttl_seconds
+    def set_committed_ttl(self, ttl_seconds: float, /) -> None:
+        self.committed_ttl = ttl_seconds
 
     def lift_fences(self) -> None:
         self.fenced.clear()
@@ -215,7 +222,10 @@ class FakeSpendCounters:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SETNX {counter} {spend}")
         cap: Final = self.fenced.get(counter)
-        current: Final = self.redis.setdefault(counter, spend if cap is None else min(spend, cap))
+        row: Final = spend if cap is None else min(spend, cap)
+        twin: Final = _committed_twin(counter)
+        committed: Final = None if twin is None else self.redis.get(twin)
+        current: Final = self.redis.setdefault(counter, row if committed is None else max(row, float(committed)))
         self.memory[counter] = float(current)
         return _done(float(current))
 

@@ -897,7 +897,9 @@ async def update_organization(
         await drop_spend_counter_after_reset(
             counter_key=org_counter(data.organization_id), spend_after_reset=data.spend
         )
-        await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
+        await drop_committed_spend(
+            spend_counter_store, (org_counter(data.organization_id),), spend_after_reset=data.spend
+        )
 
     return organization_without_team_secrets(response)
 
