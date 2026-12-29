@@ -1135,9 +1135,9 @@ def _listed_from_the_request(
     data: dict[str, object],  # mutable-ok: the proxy's request dict
 ) -> bool:
     if runs_through_apply_guardrail(guardrail, call_type):
-        return (
-            guardrail.records_own_guardrail_information
-            or guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
+        return guardrail.records_own_guardrail_information or (
+            not guardrail.use_native_during_call_hook
+            and guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
         )
     return own_hooks_read_request_text(guardrail, call_type) or not type(guardrail).__module__.startswith(
         _SHIPPED_GUARDRAIL_MODULES

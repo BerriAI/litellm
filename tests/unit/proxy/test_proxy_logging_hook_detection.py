@@ -2531,12 +2531,22 @@ async def test_requested_guardrail_that_records_its_own_scans_stays_listed_on_de
     assert _applied_guardrails(result) == ("applies",)
 
 
+class _KeepsItsOwnDuringCallHook(_AppliesGuardrail):
+    use_native_during_call_hook: ClassVar[bool] = True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", ("aextraction", "asystemone", "adecisions"))
-async def test_requested_during_call_guardrail_stays_listed_on_decision_and_extraction_routes(
-    monkeypatch: pytest.MonkeyPatch, call_type: CallTypesLiteral
+@pytest.mark.parametrize(
+    ("guardrail_type", "listed"), ((_AppliesGuardrail, ("applies",)), (_KeepsItsOwnDuringCallHook, ()))
+)
+async def test_requested_during_call_guardrail_is_listed_only_when_the_shared_scan_runs_it(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    guardrail_type: type[_AppliesGuardrail],
+    listed: tuple[str, ...],
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [_AppliesGuardrail(event_hook=GuardrailEventHooks.during_call)])
+    monkeypatch.setattr(litellm, "callbacks", [guardrail_type(event_hook=GuardrailEventHooks.during_call)])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
@@ -2544,7 +2554,7 @@ async def test_requested_during_call_guardrail_stays_listed_on_decision_and_extr
         call_type=call_type,
     )
 
-    assert _applied_guardrails(result) == ("applies",)
+    assert _applied_guardrails(result) == listed
 
 
 class _ReroutesToPrivateModel(CustomGuardrail):
