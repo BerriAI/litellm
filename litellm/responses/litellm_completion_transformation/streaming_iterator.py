@@ -2,7 +2,7 @@ import time
 import uuid
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from itertools import chain, filterfalse
+from itertools import chain, filterfalse, groupby
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
@@ -62,6 +62,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    annotations_within_text,
     echoed_reasoning,
     hosted_tool_results_of,
 )
@@ -118,6 +119,15 @@ from litellm.types.utils import (
 from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _starts_thinking_after_text(block: Mapping[str, object]) -> bool:
+    """A fragment with a ``text_offset`` and nothing else places a block that already ended, so no thinking follows it."""
+    return bool(block.get("text_offset")) and any(block.get(key) for key in ("thinking", "signature", "data"))
+
+
+def _text_offset_of(delta: tuple[int, str]) -> int:
+    return delta[0]
 
 
 def _int_or_zero(value: object) -> int:
@@ -263,6 +273,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._sent_refusal_events: bool = False
         self._annotation_index: int = 0
         self._annotations_awaiting_message: tuple[ChatCompletionAnnotation, ...] = ()
+        self._open_message_annotations: tuple[GenericResponseOutputItemContentAnnotation, ...] = ()
         self.litellm_model_response: ModelResponse | TextCompletionResponse | None = None
         self.completed_response = None
         self.final_text: str = ""
@@ -299,6 +310,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
         self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
+        self._streamed_reasoning_deltas: list[tuple[int, str]] = []  # mutable-ok: appended once per delta
         self._reasoning_first_chunk: int = 0
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
@@ -318,6 +330,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._late_web_search_call_ids: set[str] = set()  # mutable-ok: calls an earlier response started
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
+        self._finished_web_search_call_ids: tuple[str, ...] = ()
+        self._in_progress_web_search_call_ids: frozenset[str] = frozenset()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
@@ -567,7 +581,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 output_index = self._get_or_assign_tool_output_index(call_id)
                 if isinstance(call_id, str) and call_id not in self._web_search_calls and status != "in_progress":
                     self._arrived_web_search_call_ids = (*self._arrived_web_search_call_ids, call_id)
+                elif status != "in_progress" and call_id in self._in_progress_web_search_call_ids:
+                    self._finished_web_search_call_ids = (*self._finished_web_search_call_ids, call_id)
                 self._web_search_calls[call_id] = item
+                self._in_progress_web_search_call_ids = (
+                    self._in_progress_web_search_call_ids | {call_id}
+                    if status == "in_progress"
+                    else self._in_progress_web_search_call_ids - {call_id}
+                )
                 if status == "in_progress":
                     self._pending_tool_events = [
                         event
@@ -783,9 +804,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
+        finished: Final = () if self.sent_message_item_added_event else self._finished_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        for call_id in arrived:
-            if call_id in claimed or call_id in self._queued_web_search_call_ids:
+        self._finished_web_search_call_ids = self._finished_web_search_call_ids[len(finished) :]
+        for call_id in (*(call_id for call_id in arrived if call_id not in claimed), *finished):
+            if call_id in self._queued_web_search_call_ids:
                 continue
             self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
             self._queued_web_search_call_ids.add(call_id)
@@ -1172,6 +1195,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         content: Final = getattr(litellm_complete_object.choices[0].message, "content", "") or ""
         return content[self._closed_message_text_length :]
 
+    def _reasoning_follows_open_text(self, delta: ChatCompletionDelta | None) -> bool:
+        blocks: Final = attribute_items(delta, "thinking_blocks")
+        if blocks:
+            return any(_starts_thinking_after_text(as_str_mapping(block) or {}) for block in blocks)
+        return bool(getattr(delta, "reasoning_content", None)) and any(self._open_message_text_parts)
+
     def _queue_reasoning_written_after_text(self, chunk: ModelResponseStream) -> None:
         """
         A model can write thinking, text, thinking in one turn, and each thinking
@@ -1182,10 +1211,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if (
             self._reasoning_active
             or not self.sent_content_part_added_event
-            or not any(
-                (as_str_mapping(block) or {}).get("text_offset")
-                for block in attribute_items(_first_delta(chunk), "thinking_blocks")
-            )
+            or not self._reasoning_follows_open_text(_first_delta(chunk))
         ):
             return
         self._close_open_message()
@@ -1194,6 +1220,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         item_id: Final = self._message_item_id()
         output_index: Final = self._message_index()
         text: Final = "".join(self._open_message_text_parts)
+        annotations: Final = annotations_within_text(self._open_message_annotations, 0, len(text))
         self._pending_response_events.extend(
             (
                 OutputTextDoneEvent(
@@ -1208,7 +1235,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     item_id=item_id,
                     output_index=output_index,
                     content_index=0,
-                    part=ContentPartDonePartOutputText(type="output_text", text=text, annotations=[], logprobs=None),
+                    part=ContentPartDonePartOutputText(
+                        type="output_text", text=text, annotations=[*annotations], logprobs=None
+                    ),
                 ),
                 OutputItemDoneEvent(
                     type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
@@ -1219,7 +1248,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "status": "completed",
                             "type": "message",
                             "role": "assistant",
-                            "content": [{"type": "output_text", "text": text, "annotations": []}],
+                            "content": [{"type": "output_text", "text": text, "annotations": [*annotations]}],
                         }
                     ),
                 ),
@@ -1238,6 +1267,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_text_length += len(text)
         self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
+        self._open_message_annotations = ()
+        self._annotation_index = 0
         self._cached_item_id = None
         self._message_output_index = None
         self.sent_message_item_added_event = False
@@ -1347,6 +1378,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if code.step_id in step_ids
         )
 
+    def _streamed_unsigned_reasoning_blocks(self) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            {
+                "type": "thinking",
+                "thinking": "".join(text for _, text in deltas),
+                **({"text_offset": offset} if offset else {}),
+            }
+            for offset, deltas in groupby(self._streamed_reasoning_deltas, key=_text_offset_of)
+        )
+
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
         """
         The terminal output splits a message at each thinking block's ``text_offset``
@@ -1361,11 +1402,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(choice, Choices):
             return response
-        thinking_update: Final = (
-            {"thinking_blocks": list(self._thinking_where_the_stream_split(blocks))}
-            if any("text_offset" in block for block in blocks)
-            else {}
-        )
+        thinking_update: Final = self._thinking_where_the_stream_closed_messages(blocks)
         code_step_update: Final = self._code_steps_where_the_stream_put_them(choice.message.provider_specific_fields)
         if not thinking_update and not code_step_update:
             return response
@@ -1373,6 +1410,22 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return response.model_copy(
             update={"choices": [choice.model_copy(update={"message": message}), *response.choices[1:]]}
         )
+
+    def _thinking_where_the_stream_closed_messages(
+        self, blocks: Sequence[Mapping[str, object]]
+    ) -> Mapping[str, object]:
+        if any("text_offset" in block for block in blocks):
+            return {"thinking_blocks": list(self._thinking_where_the_stream_split(blocks))}
+        if not self._closed_message_text_lengths:
+            return {}
+        unsigned: Final = self._streamed_unsigned_reasoning_blocks()
+        if not blocks and not unsigned:
+            return {}
+        return {
+            "thinking_blocks": [*blocks, *(block for block in unsigned if "text_offset" in block)]
+            if blocks
+            else list(unsigned)
+        }
 
     def _thinking_where_the_stream_split(
         self, blocks: Sequence[Mapping[str, object]]
@@ -1420,10 +1473,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         text: Final = self._open_message_text(litellm_complete_object)
         annotations: Final = getattr(litellm_complete_object.choices[0].message, "annotations", None)
 
-        response_annotations: Final = (
+        response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
-            )
+            ),
+            self._closed_message_text_length,
+            None,
         )
         part: Final[PART_UNION_TYPES] = ContentPartDonePartOutputText(
             type="output_text",
@@ -1448,10 +1503,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         text: Final = self._open_message_text(litellm_complete_object)
         annotations = getattr(message, "annotations", None)
 
-        response_annotations: Final = (
+        response_annotations: Final = annotations_within_text(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
-            )
+            ),
+            self._closed_message_text_length,
+            None,
         )
         text_parts: Final = (
             ({"type": "output_text", "text": text, "annotations": response_annotations},)
@@ -2008,14 +2065,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._queue_annotation_added_events(annotations)
 
     def _queue_annotation_added_events(self, annotations: Sequence[ChatCompletionAnnotation]) -> None:
+        response_annotations: Final = annotations_within_text(
+            LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
+                annotations=annotations
+            ),
+            self._closed_message_text_length,
+            None,
+        )
+        if not response_annotations:
+            return
         if not self.sent_message_item_added_event:
             self._queue_message_item_added_events()
         item_id: Final = self._message_item_id()
-        response_annotations: Final = (
-            LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
-                annotations=annotations
-            )
-        )
+        self._open_message_annotations = (*self._open_message_annotations, *response_annotations)
         self._pending_response_events.extend(
             self._annotation_added_event(item_id, annotation) for annotation in response_annotations
         )
@@ -2060,6 +2122,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
+            self._streamed_reasoning_deltas.append((self._closed_message_text_length, reasoning_content))
 
             return ReasoningSummaryTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,

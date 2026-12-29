@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -1617,6 +1618,12 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def gemini_file_detail(part: Mapping[str, object]) -> str | None:
+    file: Final = {**part, **(as_str_mapping(part.get("file")) or {})}
+    detail: Final = file.get("resolution") or file.get("detail")
+    return detail if isinstance(detail, str) else None
+
+
 def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
     processing: Final = fields.get("processing")
     return processing.upper() if isinstance(processing, str) and processing else None
@@ -1701,11 +1708,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     if source is None:
         return None
     file_format: Final = _gemini_media_format(file)
-    file_detail: Final = file.get("resolution") or file.get("detail")
     return GeminiMediaSource(
         url=_gemini_inline_url(source, file_format) if source == file_data else source,
         format=file_format,
-        detail=file_detail if isinstance(file_detail, str) else None,
+        detail=gemini_file_detail(content),
         video_metadata=as_str_mapping(file.get("video_metadata")),
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
@@ -3079,6 +3085,26 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    if file is None or not isinstance(file_id, str) or not file_id:
+        return False
+    format: Final = file.get("format", get_format_from_file_id(file_id))
+    return _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -3108,11 +3134,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None
@@ -6165,7 +6187,7 @@ def _thinking_follows_earlier_text(
     message followed by the message with the thinking, whose blocks keep
     ``text_offset`` to say they do not open the turn.
     """
-    thinking_blocks: Final = message.get("thinking_blocks")
+    thinking_blocks: Final = with_forwarded_text_offsets(message, message.get("thinking_blocks"))
     return (
         isinstance(thinking_blocks, (list, tuple))
         and any(
