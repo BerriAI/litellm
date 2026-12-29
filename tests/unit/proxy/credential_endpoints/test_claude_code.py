@@ -102,9 +102,15 @@ def test_other_principals_cannot_replay_the_owners_grant_even_with_a_misplaced_r
 
 @pytest.mark.parametrize("role", ["proxy_admin", "org_admin"])
 def test_an_admin_connects_and_uses_their_own_account(connected, role):
-    client, headers, auth, _, upstream = connected
+    client, headers, auth, table, upstream = connected
     auth.user_role = role
-    assert client.post("/credentials/personal/user_connection").status_code == 200
+    old = headers[_GRANT]
+    response = client.post("/credentials/personal/user_connection")
+    assert response.status_code == 200
+    table.find_unique.return_value = SimpleNamespace(**table.upsert.await_args.kwargs["data"]["create"])
+    assert client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"}).status_code == 403
+    headers[_GRANT] = response.json()["connection_token"]
+    assert headers[_GRANT] != old
     assert client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"}).status_code == 204
     upstream.assert_awaited_once()
 
