@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
@@ -151,6 +151,7 @@ def raise_on_upstream_abort(chunk: object) -> None:
 
 
 UPSTREAM_ERROR_WITHOUT_MESSAGE: Final = "The provider streamed an error event without a message"
+_STANDARD_ERROR_FIELDS: Final = frozenset({"type", "code", "param"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,9 +164,9 @@ class StreamErrorFrame:
 
 class _FrameUsage(BaseModel):
     model_config = ConfigDict(frozen=True)
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int | None = None
+    prompt_tokens: NonNegativeInt
+    completion_tokens: NonNegativeInt
+    total_tokens: NonNegativeInt | None = None
     prompt_tokens_details: PromptTokensDetailsWrapper | None = None
     completion_tokens_details: CompletionTokensDetailsWrapper | None = None
 
@@ -181,6 +182,12 @@ def _frame_usage(usage: object) -> Usage | None:
         total_tokens=validated.total_tokens,
         prompt_tokens_details=validated.prompt_tokens_details,
         completion_tokens_details=validated.completion_tokens_details,
+    )
+
+
+def _standard_error_fields(error_object: Mapping[str, object], message: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {**{key: value for key, value in error_object.items() if key in _STANDARD_ERROR_FIELDS}, "message": message}
     )
 
 
@@ -237,11 +244,7 @@ def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
     return StreamErrorFrame(
         status_code=_error_status_code(error_object),
         message=message,
-        body=(
-            error_object
-            if error_object.get("message") == message
-            else MappingProxyType({**error_object, "message": message})
-        ),
+        body=error_object if error_object.get("message") == message else _standard_error_fields(error_object, message),
         usage=usage,
     )
 

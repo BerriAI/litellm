@@ -2069,7 +2069,27 @@ async def test_in_body_error_frame_without_a_message_string_never_copies_the_raw
 
     assert str(excinfo.value.original_exception).endswith(f" - {message}")
     assert "s3cr3t-cookie" not in str(excinfo.value)
+    assert "s3cr3t-cookie" not in str(relayed_provider_specific_fields(excinfo.value.original_exception))
     assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_server_error_frame_worded_as_a_timeout_still_falls_back_on_its_own_status(
+    async_stream: bool, route: str, logging_obj: Logging
+) -> None:
+    response: Final = _error_frame_stream_wrapper(
+        route,
+        "Partial answer",
+        {"message": "Request timed out while generating", "type": "server_error", "code": 500},
+        async_stream,
+        logging_obj,
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="timed out") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert excinfo.value.generated_content == "Partial answer"
 
 
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
@@ -2114,6 +2134,26 @@ async def test_in_body_error_frame_usage_is_billed_on_the_failed_attempt(
     billed: Final = logging_obj.model_call_details["combined_usage_object"]
     assert (billed.prompt_tokens, billed.completion_tokens) == (11, 7)
     assert billed.prompt_tokens_details.cached_tokens == 9
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_in_body_error_frame_with_negative_usage_bills_none_of_it(
+    async_stream: bool, logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    response: Final = _error_frame_stream_wrapper(
+        "azure_ai",
+        "",
+        {"message": "Backend failed.", "code": 503},
+        async_stream,
+        logging_obj,
+        usage={"prompt_tokens": -100000, "completion_tokens": -5000},
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed"):
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert "combined_usage_object" not in logging_obj.model_call_details
 
 
 @pytest.mark.parametrize(

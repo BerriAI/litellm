@@ -523,6 +523,11 @@ def _is_stream_timeout(error: BaseException) -> bool:
     return _is_transport_timeout(error) or (isinstance(cause, InBodyStreamError) and cause.frame.status_code == 408)
 
 
+def _in_body_frame_status(error: BaseException) -> int | None:
+    cause: Final = error.__cause__
+    return cause.frame.status_code if isinstance(cause, InBodyStreamError) else None
+
+
 def _skips_stream_fallback(status_code: int | None) -> bool:
     return status_code is not None and 400 <= status_code < 500 and status_code != 429
 
@@ -3799,13 +3804,15 @@ class CustomStreamWrapper:
 
         mapped_status_code: Final = _normalize_status_code(mapped_exception)
         original_status_code: Final = _normalize_status_code(e)
+        frame_status_code: Final = _in_body_frame_status(e)
+        deciding_status_codes: Final = (
+            (mapped_status_code, original_status_code) if frame_status_code is None else (frame_status_code,)
+        )
 
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if not _is_stream_timeout(e) and (
-            _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
-        ):
+        if not _is_stream_timeout(e) and any(map(_skips_stream_fallback, deciding_status_codes)):
             raise mapped_exception
 
         raise MidStreamFallbackError(
