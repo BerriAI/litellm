@@ -21810,7 +21810,7 @@ def _malformed_stream_options(stream_options: object) -> bool:
     if stream_options is None:
         return False
     options: Final = as_str_mapping(stream_options)
-    return options is None or not isinstance(options.get("include_usage", False), bool)
+    return options is None or not isinstance(options.get("include_usage"), bool | None)
 
 
 def _queued_stream_usage_updates(
