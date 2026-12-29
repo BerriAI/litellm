@@ -124,6 +124,18 @@ pub(super) fn declared_per_turn_effort(model_info: Option<Bound<'_, PyAny>>) -> 
     declared_flags(model_info)("supports_per_turn_effort")
 }
 
+/// The deployment's `model_info.deferred_tools`, whatever its operator wrote there.
+pub(super) fn declared_deferred_tools(
+    model_info: Option<Bound<'_, PyAny>>,
+) -> PyResult<Option<serde_json::Value>> {
+    model_info
+        .and_then(|info| info.cast_into::<PyMapping>().ok())
+        .and_then(|info| info.get_item("deferred_tools").ok())
+        .filter(|setting| !setting.is_none())
+        .map(|setting| json_from_py(&setting))
+        .transpose()
+}
+
 pub(super) fn bedrock_capabilities(
     py: Python<'_>,
     model: &str,

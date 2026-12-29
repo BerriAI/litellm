@@ -14,6 +14,7 @@ pub mod route;
 mod safeguards;
 mod transport;
 mod types;
+mod unserved_fields;
 mod usage;
 mod workload_identity;
 
@@ -202,6 +203,7 @@ impl MessagesRoute {
         context: CallContext<'_, impl Interceptors<Error>>,
     ) -> Result<MessagesCallResponse, Error> {
         litellm_inference::diagnostic::call(async {
+            let call = unserved_fields::settle(call)?;
             let requested_stream = call.body.params.streams();
             let client_streams = call.body.params.stream == Some(Recognized::Known(true));
             let call = match &self.pre_request_hooks {
@@ -213,7 +215,7 @@ impl MessagesRoute {
                     {
                         return Ok(output);
                     }
-                    hooks.run(call).await?
+                    unserved_fields::settle(hooks.run(call).await?)?
                 }
             };
             let ResolvedProvider {
