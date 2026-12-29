@@ -8,6 +8,7 @@ import { z } from "zod";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { useUpdateUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUpdateUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { FormField } from "@/components/shared/form/FormField";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -20,7 +21,7 @@ import { toast } from "@/lib/toast";
 export default function GatewayUrlsSettings() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
-  const { data, isLoading } = useUISettings();
+  const { data, isLoading, error } = useUISettings();
   const { mutate: saveSettings, isPending } = useUpdateUISettings(accessToken);
   const savedUrls = parseGatewayUrls(data?.values);
 
@@ -31,9 +32,14 @@ export default function GatewayUrlsSettings() {
         <CardDescription>{t("adminPanel.gatewayUrls.description")}</CardDescription>
       </CardHeader>
       <CardContent>
-        {isLoading ? (
-          <Skeleton className="h-16 w-full" />
-        ) : (
+        {isLoading && <Skeleton className="h-16 w-full" />}
+        {!isLoading && !data && (
+          <Alert variant="error">
+            <AlertTitle>{t("adminPanel.uiSettings.errors.loadFailed")}</AlertTitle>
+            {error instanceof Error && <AlertDescription>{error.message}</AlertDescription>}
+          </Alert>
+        )}
+        {data && (
           <GatewayUrlsForm
             key={JSON.stringify(savedUrls)}
             savedUrls={savedUrls}

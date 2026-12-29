@@ -22,6 +22,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from pydantic import (
     BaseModel,
     ConfigDict,
+    HttpUrl,
     JsonValue,
     StrictBool,
     TypeAdapter,
@@ -326,7 +327,16 @@ def normalize_moyai_url(value: object) -> str | None:
     return stripped.rstrip("/")
 
 
-_SINGLE_HTTP_URL: Final = re.compile(r"https?://(?:[\w.-]+|\[[\da-f:.]+\])(?::\d{1,5})?(?:/[^\s,?#]*)?", re.IGNORECASE)
+_SINGLE_HTTP_URL: Final = re.compile(r"https?://(?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?(?:/[^\s,?#]*)?", re.IGNORECASE)
+_HTTP_URL: Final = TypeAdapter(HttpUrl)
+
+
+def _is_single_http_url(value: str) -> bool:
+    try:
+        _HTTP_URL.validate_python(value)
+    except ValidationError:
+        return False
+    return _SINGLE_HTTP_URL.fullmatch(value) is not None
 
 
 class GatewayUrl(LiteLLMBaseModel):
@@ -345,7 +355,7 @@ class GatewayUrl(LiteLLMBaseModel):
     @field_validator("url")
     @classmethod
     def _validate_url(cls, value: str) -> str:
-        if not _SINGLE_HTTP_URL.fullmatch(value):
+        if not _is_single_http_url(value):
             raise ValueError("Gateway URL must be a single http or https URL with no credentials, query, or fragment")
         return value.rstrip("/")
 

@@ -5375,6 +5375,7 @@ def test_gateway_urls_are_saved_trimmed_and_in_order(monkeypatch: pytest.MonkeyP
         ({"name": "US", "url": "https://"}, "single http or https URL"),
         ({"name": "US", "url": "https://:4000"}, "single http or https URL"),
         ({"name": "US", "url": "https://us.example.com:port"}, "single http or https URL"),
+        ({"name": "US", "url": "https://us.example.com:99999"}, "single http or https URL"),
         ({"name": "US", "url": "ftp://us.example.com"}, "single http or https URL"),
         ({"name": "US", "url": "javascript:alert(1)"}, "single http or https URL"),
         ({"name": "US", "url": "https://us.example.com,https://eu.example.com"}, "single http or https URL"),

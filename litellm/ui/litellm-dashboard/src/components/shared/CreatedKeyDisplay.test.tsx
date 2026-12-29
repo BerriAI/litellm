@@ -133,7 +133,7 @@ describe("CreatedKeyDisplay", () => {
 
     it("offers no region when the list is empty", () => {
       gateway.uiSettings = { gateway_urls: [] };
-      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
       expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
       expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
@@ -141,7 +141,7 @@ describe("CreatedKeyDisplay", () => {
 
     it("starts on the first region when none matches the current gateway URL", () => {
       gateway.uiSettings = { gateway_urls: [us, eu] };
-      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
       expect(regionSelect()).toHaveTextContent("US");
       expect(screen.getByText("https://us.example.com")).toBeInTheDocument();
@@ -150,7 +150,7 @@ describe("CreatedKeyDisplay", () => {
 
     it("starts on the region whose URL is the current gateway URL", () => {
       gateway.uiSettings = { gateway_urls: [us, { name: "AP", url: "http://gw.test:4000" }] };
-      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
       expect(regionSelect()).toHaveTextContent("AP");
       expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
@@ -159,7 +159,7 @@ describe("CreatedKeyDisplay", () => {
     it("uses the picked region for the URL, both copy buttons, and the agent instructions", async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       gateway.uiSettings = { gateway_urls: [us, eu] };
-      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
       await user.click(regionSelect());
       await user.click(await screen.findByRole("option", { name: "EU" }));
@@ -169,7 +169,7 @@ describe("CreatedKeyDisplay", () => {
       await user.click(screen.getByRole("button", { name: "Copy URL" }));
       expect(mockCopy).toHaveBeenLastCalledWith("https://eu.example.com");
       await user.click(screen.getByRole("button", { name: "Copy instructions" }));
-      expect(mockCopy).toHaveBeenLastCalledWith(buildAgentInstructions("https://eu.example.com", "sk-test-123"));
+      expect(mockCopy).toHaveBeenLastCalledWith(buildAgentInstructions("https://eu.example.com", "<API_KEY>"));
       await user.click(screen.getByRole("button", { name: "Show" }));
       expect(screen.getByText(/ANTHROPIC_BASE_URL=https:\/\/eu\.example\.com and/)).toBeInTheDocument();
       expect(screen.queryByText(/us\.example\.com/)).not.toBeInTheDocument();
@@ -178,7 +178,7 @@ describe("CreatedKeyDisplay", () => {
     it("keeps the worker URL and ignores the list when a control plane picks the gateway", () => {
       gateway.pinned = true;
       gateway.uiSettings = { gateway_urls: [us, eu] };
-      render(<CreatedKeyDisplay apiKey="sk-test-123" />);
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
       expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
       expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
