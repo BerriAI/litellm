@@ -377,10 +377,6 @@ spec:
   {{- end }}
 {{- end -}}
 
-{{/*
-Keep the Service and KEDA job names in sync. For long names, reserve 17 of
-63 characters for "-<8 hex digits>-metrics" so similar prefixes stay distinct.
-*/}}
 {{- define "litellm.workload.metricsServiceName" -}}
 {{- $name := printf "%s-metrics" . -}}
 {{- if le (len $name) 63 -}}
