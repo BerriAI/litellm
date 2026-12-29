@@ -7,6 +7,7 @@ Tests that invoke_agent_a2a properly integrates with add_litellm_data_to_request
 import asyncio
 import importlib.util
 import json
+import math
 import socket
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -14,7 +15,7 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final
+from typing import Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1425,14 +1426,14 @@ async def test_subscribe_to_task_streaming_hook_sees_the_reply_so_far(event_resu
 
 
 async def _frames_after_a_mid_reply_block(
-    detail: Mapping[str, object], event_result: Callable[[str], object]
+    detail: Mapping[str, object], event_result: Callable[[str], object], status_code: int = 400
 ) -> list[Mapping[str, object]]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
 
     class _KumquatBlocker(CustomGuardrail):
         async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
             if "kumquat" in response:
-                raise HTTPException(status_code=400, detail=detail)
+                raise HTTPException(status_code=status_code, detail=detail)
 
     return await _resubscribe_frames(
         _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call"), event_result
@@ -1563,6 +1564,446 @@ async def test_a_mid_reply_block_sends_read_only_mappings_at_any_depth_as_json_o
         "details": {"rule": "no-fruit"},
         "findings": [{"span": "kumquat"}],
         "error": {"categories": {"fruit": 0.97}},
+    }
+
+
+def _message_send_refused_with(refusal: HTTPException) -> httpx.Response:
+    return _a2a_app_refusing_with(refusal).post(
+        "/a2a/agent-1", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detail", "message", "data"),
+    [
+        pytest.param(
+            {
+                "error": {
+                    "message": "Response blocked by PANW Prisma AI Security policy (Category: dlp)",
+                    "type": "guardrail_violation",
+                    "code": "panw_prisma_airs_response_blocked",
+                    "category": "dlp",
+                    "report_id": "R-1",
+                }
+            },
+            "Response blocked by PANW Prisma AI Security policy (Category: dlp)",
+            {
+                "error": {
+                    "type": "guardrail_violation",
+                    "code": "panw_prisma_airs_response_blocked",
+                    "category": "dlp",
+                    "report_id": "R-1",
+                }
+            },
+            id="nested-airs-like-object",
+        ),
+        pytest.param(
+            {"error": {"category": "dlp", "action": "block"}},
+            '{"error": {"category": "dlp", "action": "block"}}',
+            {"error": {"category": "dlp", "action": "block"}},
+            id="nested-object-without-a-message",
+        ),
+        pytest.param(
+            {"error": "Keyword banned. Keyword=kumquat"}, "Keyword banned. Keyword=kumquat", {}, id="flat-string-error"
+        ),
+        pytest.param(
+            {"error": "content_policy_violation", "message": "Blocked by policy"},
+            "content_policy_violation",
+            {"message": "Blocked by policy"},
+            id="error-kind-beside-a-message",
+        ),
+        pytest.param(
+            {"error": 429, "message": "Too many requests"},
+            "Too many requests",
+            {"error": 429},
+            id="non-string-error-beside-a-message",
+        ),
+        pytest.param({"error": 7}, '{"error": 7}', {"error": 7}, id="error-7-alone"),
+        pytest.param(
+            MappingProxyType({"error": "Blocked", "details": MappingProxyType({"rule": "no-fruit"})}),
+            "Blocked",
+            {"details": {"rule": "no-fruit"}},
+            id="read-only-mapping-at-the-top",
+        ),
+        pytest.param(
+            {"error": MappingProxyType({"message": "Blocked", "categories": MappingProxyType({"fruit": 0.97})})},
+            "Blocked",
+            {"error": {"categories": {"fruit": 0.97}}},
+            id="read-only-mapping-under-error",
+        ),
+        pytest.param(
+            {"error": {"message": "Keyword banned", "blocked_at": datetime(2026, 12, 17, 21, 0, 0)}},
+            "Keyword banned",
+            {"error": {"blocked_at": "2026-12-17T21:00:00"}},
+            id="datetime-value",
+        ),
+        pytest.param(
+            {"error": ValueError("Prompt blocked by policy")}, "Prompt blocked by policy", {}, id="exception-as-error"
+        ),
+    ],
+)
+async def test_a_refusal_on_message_send_answers_the_message_and_data_the_stream_does(
+    detail: Mapping[str, object], message: str, data: Mapping[str, object]
+):
+    sent: Final = _message_send_refused_with(HTTPException(status_code=400, detail=detail))
+    streamed: Final = await _frames_after_a_mid_reply_block(detail, _v03_message_result)
+
+    assert sent.status_code == 400, sent.text
+    assert sent.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": message,
+            "data": {**data, "type": "invalid_request_error", "param": None, "code": "400"},
+        },
+    }
+    assert streamed[-1]["error"] == {"code": -32000, "message": message, "data": data}
+
+
+@pytest.mark.asyncio
+async def test_a_5xx_refusal_on_message_send_answers_an_internal_error_code_like_the_stream():
+    detail: Final = {"error": "Guardrail service unavailable"}
+
+    sent: Final = _message_send_refused_with(HTTPException(status_code=503, detail=detail))
+    streamed: Final = await _frames_after_a_mid_reply_block(detail, _v03_message_result, status_code=503)
+
+    assert sent.status_code == 503, sent.text
+    assert sent.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32603,
+            "message": "Guardrail service unavailable",
+            "data": {"type": "internal_server_error", "param": None, "code": "503"},
+        },
+    }
+    assert streamed[-1]["error"] == {"code": -32603, "message": "Guardrail service unavailable", "data": {}}
+
+
+@pytest.mark.parametrize(
+    ("refusal", "status_code", "error"),
+    [
+        pytest.param(
+            HTTPException(status_code=503, detail={"error": "No deployments available for model x"}),
+            429,
+            {
+                "code": -32000,
+                "message": "No deployments available for model x",
+                "data": {"type": "rate_limit_error", "param": None, "code": "429"},
+            },
+            id="raised-503-answered-429",
+        ),
+        pytest.param(
+            HTTPException(status_code=204, detail={"error": "Blocked"}),
+            500,
+            {
+                "code": -32603,
+                "message": "Blocked",
+                "data": {"type": "invalid_request_error", "param": None, "code": "500"},
+            },
+            id="raised-204-answered-500",
+        ),
+    ],
+)
+def test_the_jsonrpc_code_of_a_refusal_on_message_send_follows_the_http_status_it_answers(
+    refusal: HTTPException, status_code: int, error: Mapping[str, object]
+):
+    sent: Final = _message_send_refused_with(refusal)
+
+    assert sent.status_code == status_code, sent.text
+    assert sent.json() == {"jsonrpc": "2.0", "id": "req-1", "error": error}
+
+
+@pytest.mark.parametrize(
+    ("refusal", "error", "retry_after"),
+    [
+        pytest.param(
+            HTTPException(status_code=400, detail={"error": "Keyword banned. Keyword=" + chr(0xD83D)}),
+            {
+                "code": -32000,
+                "message": "Keyword banned. Keyword=" + chr(0xD83D),
+                "data": {"type": "invalid_request_error", "param": None, "code": "400"},
+            },
+            None,
+            id="lone-surrogate-in-error",
+        ),
+        pytest.param(
+            HTTPException(status_code=400, detail={"error": {"message": "Blocked", "match": "x" + chr(0xDC00) + "y"}}),
+            {
+                "code": -32000,
+                "message": "Blocked",
+                "data": {
+                    "error": {"match": "x" + chr(0xDC00) + "y"},
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "400",
+                },
+            },
+            None,
+            id="lone-surrogate-in-a-nested-field",
+        ),
+        pytest.param(
+            HTTPException(status_code=400, detail={"error": "Blocked", "score": float("inf")}),
+            {
+                "code": -32000,
+                "message": "Blocked",
+                "data": {"score": float("inf"), "type": "invalid_request_error", "param": None, "code": "400"},
+            },
+            None,
+            id="infinite-score",
+        ),
+        pytest.param(
+            HTTPException(status_code=400, detail="Blocked: " + chr(0xD800)),
+            {
+                "code": -32000,
+                "message": "Blocked: " + chr(0xD800),
+                "data": {"type": "invalid_request_error", "param": None, "code": "400"},
+            },
+            None,
+            id="lone-surrogate-in-a-plain-text-detail",
+        ),
+        pytest.param(
+            HTTPException(
+                status_code=503, detail={"error": "Blocked", "score": float("inf")}, headers={"Retry-After": "7"}
+            ),
+            {
+                "code": -32603,
+                "message": "Blocked",
+                "data": {"score": float("inf"), "type": "internal_server_error", "param": None, "code": "503"},
+            },
+            "7",
+            id="unavailable-with-retry-after",
+        ),
+    ],
+)
+def test_a_refusal_on_message_send_holding_a_lone_surrogate_or_infinity_still_answers_jsonrpc_with_its_status(
+    refusal: HTTPException, error: Mapping[str, object], retry_after: str | None
+):
+    sent: Final = _message_send_refused_with(refusal)
+
+    assert sent.status_code == refusal.status_code, sent.text
+    assert sent.headers["content-type"] == "application/json"
+    assert sent.headers.get("retry-after") == retry_after
+    assert sent.json() == {"jsonrpc": "2.0", "id": "req-1", "error": error}
+
+
+def test_litellms_url_valued_file_id_refusal_on_message_send_keeps_its_instruction():
+    from fastapi import FastAPI
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    def caller() -> UserAPIKeyAuth:
+        return UserAPIKeyAuth()
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = caller
+
+    with ExitStack() as stack:
+        for base_patch in _base_patches(_make_agent_mock(), add_litellm_data_to_request):
+            stack.enter_context(base_patch)
+        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
+        agent_call: Final = stack.enter_context(patch("litellm.a2a_protocol.asend_message", new=AsyncMock()))
+        sent: Final = TestClient(app).post(
+            "/a2a/test-agent",
+            json={
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "method": "message/send",
+                "params": _HELLO_MESSAGE_PARAMS,
+                "file_id": "https://internal.example/upload",
+            },
+        )
+
+    assert sent.status_code == 400, sent.text
+    assert sent.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": "invalid_request",
+            "data": {
+                "message": (
+                    "URL-valued 'file_id' is not allowed. Configure custom endpoints with api_base instead, or add "
+                    "the destination host to `provider_url_destination_allowed_hosts` in litellm_settings."
+                ),
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "400",
+                "detail": {"param": "file_id"},
+            },
+        },
+    }
+    agent_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        pytest.param({"error": "Too many requests"}, id="guardrail-detail"),
+        pytest.param("Too many requests", id="plain-text-detail"),
+    ],
+)
+def test_a_refusal_on_message_send_keeps_its_status_and_headers(detail: Mapping[str, object] | str):
+    sent: Final = _message_send_refused_with(
+        HTTPException(status_code=429, detail=detail, headers={"Retry-After": "3"})
+    )
+
+    assert sent.status_code == 429, sent.text
+    assert {name: value for name, value in sent.headers.items() if name != "content-length"} == {
+        "content-type": "application/json",
+        "retry-after": "3",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detail", "sent_data", "streamed_data"),
+    [
+        pytest.param(
+            {
+                "error": "Request blocked by semantic guardrail 'topics'. Matched route: fruit",
+                "route": "fruit",
+                "similarity_score": 0.91,
+                "type": "semantic_guard_violation",
+            },
+            {
+                "route": "fruit",
+                "similarity_score": 0.91,
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "400",
+                "detail": {"type": "semantic_guard_violation"},
+            },
+            {"route": "fruit", "similarity_score": 0.91, "type": "semantic_guard_violation"},
+            id="semantic-guard-type-differs",
+        ),
+        pytest.param(
+            {"error": "Blocked", "code": "pii_detected"},
+            {"type": "invalid_request_error", "param": None, "code": "400", "detail": {"code": "pii_detected"}},
+            {"code": "pii_detected"},
+            id="code-differs",
+        ),
+        pytest.param(
+            {"error": "Blocked", "type": "invalid_request_error", "param": None, "code": "400"},
+            {"type": "invalid_request_error", "param": None, "code": "400"},
+            {"type": "invalid_request_error", "param": None, "code": "400"},
+            id="same-values",
+        ),
+    ],
+)
+async def test_a_detail_field_litellm_also_sets_moves_to_data_detail_only_when_the_values_differ(
+    detail: Mapping[str, object], sent_data: Mapping[str, object], streamed_data: Mapping[str, object]
+):
+    sent: Final = _message_send_refused_with(HTTPException(status_code=400, detail=detail))
+    streamed: Final = await _frames_after_a_mid_reply_block(detail, _v03_message_result)
+
+    assert sent.json()["error"]["data"] == sent_data
+    assert streamed[-1]["error"]["data"] == streamed_data
+
+
+def test_a_nan_in_a_refusal_on_message_send_is_sent_and_never_taken_for_a_field_litellm_also_sets():
+    sent: Final = _message_send_refused_with(
+        HTTPException(status_code=400, detail={"error": "Blocked", "score": float("nan")})
+    )
+
+    data: Final = sent.json()["error"]["data"]
+    assert sent.status_code == 400, sent.text
+    assert math.isnan(data["score"])
+    assert {key: value for key, value in data.items() if key != "score"} == {
+        "type": "invalid_request_error",
+        "param": None,
+        "code": "400",
+    }
+
+
+@pytest.mark.parametrize(
+    ("event_hook", "message", "code"),
+    [
+        pytest.param(
+            "pre_call",
+            "Prompt blocked by PANW Prisma AI Security policy (Category: dlp)",
+            "panw_prisma_airs_blocked",
+            id="pre-call",
+        ),
+        pytest.param(
+            "post_call",
+            "Response blocked by PANW Prisma AI Security policy (Category: dlp)",
+            "panw_prisma_airs_response_blocked",
+            id="post-call",
+        ),
+    ],
+)
+def test_a_guardrail_blocking_message_send_sends_its_readable_message_and_fields(
+    event_hook: str, message: str, code: str
+):
+    from fastapi import FastAPI
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    def airs_like_block() -> HTTPException:
+        return HTTPException(
+            status_code=400,
+            detail={"error": {"message": message, "type": "guardrail_violation", "code": code, "category": "dlp"}},
+        )
+
+    class _AirsLikeBlocker(CustomGuardrail):
+        async def async_pre_call_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: Mapping[str, object], call_type: str
+        ) -> NoReturn:
+            raise airs_like_block()
+
+        async def async_post_call_success_hook(
+            self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+        ) -> NoReturn:
+            raise airs_like_block()
+
+    def caller() -> UserAPIKeyAuth:
+        return UserAPIKeyAuth()
+
+    agent_answer: Final = MagicMock()
+    agent_answer.model_dump.return_value = {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "message"}}
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = caller
+
+    with ExitStack() as stack:
+        for base_patch in _base_patches(_make_agent_mock()):
+            stack.enter_context(base_patch)
+        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
+        stack.enter_context(patch("litellm.a2a_protocol.asend_message", new=AsyncMock(return_value=agent_answer)))
+        stack.enter_context(
+            patch.object(
+                litellm, "callbacks", [_AirsLikeBlocker(guardrail_name="airs", default_on=True, event_hook=event_hook)]
+            )
+        )
+        sent: Final = TestClient(app).post(
+            "/a2a/test-agent",
+            json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send", "params": _HELLO_MESSAGE_PARAMS},
+        )
+
+    assert sent.status_code == 400, sent.text
+    assert sent.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": message,
+            "data": {
+                "guardrail_name": "airs",
+                "guardrail_mode": event_hook,
+                "error": {"type": "guardrail_violation", "code": code, "category": "dlp"},
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "400",
+            },
+        },
     }
 
 
