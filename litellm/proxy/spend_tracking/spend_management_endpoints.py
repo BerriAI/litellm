@@ -3209,7 +3209,7 @@ async def ui_view_spend_logs(
                 {_SPEND_LOG_LIST_COLUMNS}
             FROM "LiteLLM_SpendLogs"
             WHERE {joined_conditions}
-            ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}
+            ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}, request_id {_sql_dir}
             LIMIT ${p} OFFSET ${p + 1}
         """
         )

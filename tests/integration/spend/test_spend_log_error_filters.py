@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from datetime import datetime, timedelta, timezone
-from itertools import product
+from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -281,3 +281,48 @@ def test_a_non_ascii_error_code_is_found_through_the_index_on_a_sql_ascii_databa
             }
 
     assert listed == {session: frozenset({"failed-non-ascii"}) for session in SESSION_VIEWS}
+
+
+def _listed_ids(gateway: Gateway, window: Mapping[str, str], query: Mapping[str, str]) -> tuple[str, ...]:
+    page: Final = gateway.get("/spend/logs/ui", params={**window, **query})
+    return tuple(string_value(object_value(row)["request_id"]) for row in list_value(page["data"]))
+
+
+TIED_ROWS: Final = tuple(
+    ErrorRow(f"tied-long-code-{n}", "failure", LONG_CODE, "provider error with a long code") for n in range(20)
+)
+
+
+@pytest.mark.parametrize("sort_by", ("startTime", "spend"))
+def test_flat_pages_list_each_row_that_ties_on_the_sort_key_exactly_once(
+    gateway: Gateway, tmp_path: Path, sort_by: str
+) -> None:
+    now: Final = datetime.now(timezone.utc)
+    window: Final = {
+        "start_date": (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with scratch_database() as database_url:
+        with owned_proxy_process(
+            gateway, tmp_path, {"DATABASE_URL": database_url}, database_setup=MIGRATE_DEPLOY
+        ) as booted:
+            eventually(
+                lambda: booted.log.read_text(errors="replace"), lambda text: INDEXES_IN_PLACE in text, seconds=60
+            )
+            _seed(database_url, now - timedelta(hours=1), TIED_ROWS)
+            pages: Final = tuple(
+                _listed_ids(
+                    booted.gateway,
+                    window,
+                    {
+                        "error_code": LONG_CODE,
+                        "group_by_session": "false",
+                        "sort_by": sort_by,
+                        "page": page,
+                        "page_size": "3",
+                    },
+                )
+                for page in map(str, range(1, 8))
+            )
+
+    assert sorted(chain.from_iterable(pages)) == sorted(row.request_id for row in TIED_ROWS)
