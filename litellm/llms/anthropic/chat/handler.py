@@ -661,16 +661,17 @@ def _send_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
-        repaired_response: Final = _send_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
-        )
-        if repair.remember_unsigned_thinking_rejection:
-            _remember_unsigned_thinking_rejection(target)
-        if repair.remember_guessed_resend_answered:
-            _remember_guessed_resend_answered(target)
-        return repaired_response
-    _remember_unsigned_thinking_acceptance(request, target)
-    return response
+    else:
+        _remember_unsigned_thinking_acceptance(request, target)
+        return response
+    repaired_response: Final = _send_repairing_rejected_requests(
+        send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
+    )
+    if repair.remember_unsigned_thinking_rejection:
+        _remember_unsigned_thinking_rejection(target)
+    if repair.remember_guessed_resend_answered:
+        _remember_guessed_resend_answered(target)
+    return repaired_response
 
 
 async def _asend_repairing_rejected_requests(
@@ -694,16 +695,17 @@ async def _asend_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
-        repaired_response: Final = await _asend_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
-        )
-        if repair.remember_unsigned_thinking_rejection:
-            _remember_unsigned_thinking_rejection(target)
-        if repair.remember_guessed_resend_answered:
-            _remember_guessed_resend_answered(target)
-        return repaired_response
-    _remember_unsigned_thinking_acceptance(request, target)
-    return response
+    else:
+        _remember_unsigned_thinking_acceptance(request, target)
+        return response
+    repaired_response: Final = await _asend_repairing_rejected_requests(
+        send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
+    )
+    if repair.remember_unsigned_thinking_rejection:
+        _remember_unsigned_thinking_rejection(target)
+    if repair.remember_guessed_resend_answered:
+        _remember_guessed_resend_answered(target)
+    return repaired_response
 
 
 class AnthropicChatCompletion(BaseLLM):
