@@ -2267,12 +2267,14 @@ async def test_listed_issuers_without_an_audience_refuse_every_call() -> None:
     "accepted_issuers",
     [
         [{"issuer": "  "}],
+        [{"issuer": " ", "jwks_url": _OWN_KEYS_URL}],
+        [{"issuer": _OWN, "jwks_url": "ftp://idp-a.example/keys"}],
         [{"issuer": _OWN, "jwks_url": "file:///etc/keys"}],
         [{"issuer": _OWN, "jwks_url": "https:///keys"}],
         [{"issuer": _OWN}, {"issuer": _OWN, "jwks_url": _OWN_KEYS_URL}],
         [{"issuer": _OWN, "audience": _AUDIENCE}],
     ],
-    ids=["blank", "not-http", "no-host", "twice", "unknown-field"],
+    ids=["blank", "blank-with-keys", "not-http", "not-http-with-host", "no-host", "twice", "unknown-field"],
 )
 def test_a_malformed_accepted_issuer_is_refused(accepted_issuers: list[Mapping[str, str]]) -> None:
     fields: Final = {"server_id": "billing", "name": "billing", **_SERVER, "accepted_issuers": accepted_issuers}
@@ -2315,3 +2317,23 @@ def test_token_checks_need_an_audience_and_a_checked_token(fields: Mapping[str, 
     server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **fields})
     found: Final = token_check_error(server)
     assert found is None if error is None else (found or "").startswith(error)
+
+
+@pytest.mark.parametrize(
+    ("fields", "refused"),
+    [
+        ({}, False),
+        ({"auth_type": "none"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "true_passthrough"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "oauth_delegate"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "none"}, True),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "oauth2"}, True),
+    ],
+)
+def test_accepted_issuers_need_a_server_that_forwards_the_token(fields: Mapping[str, object], refused: bool) -> None:
+    from litellm.types.mcp_server.mcp_server_manager import unused_issuers_error
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **fields})
+    error: Final = "accepted_issuers needs auth_type true_passthrough or oauth_delegate"
+
+    assert unused_issuers_error(server) == (error if refused else None)
