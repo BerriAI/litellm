@@ -49,7 +49,8 @@ end
 local selected = 2
 if session == '1' then
     local moved = pin and not pinned
-    pinned = pinned or best
+    -- KEYS[2] is the pod this retry is due, so a pin replaced mid-request keeps the retry order.
+    pinned = pinned or (moved and retry > 0 and 2) or best
     selected = pinned
     if retry > 0 and not moved then
         selected = (pinned - 1) % (#KEYS - 1) + 2
@@ -258,6 +259,9 @@ class RouterPodSessionStore:
                 if not can_pin
                 else pinned
                 if expiry > now and pinned in pods
+                # pods[0] is the pod this retry is due, so a pin replaced mid-request keeps the retry order.
+                else pods[0]
+                if moved and retry > 0
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
             selected: Final = (

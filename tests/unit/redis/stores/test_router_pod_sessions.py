@@ -52,6 +52,21 @@ def test_a_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin()
     assert _reserve(store, "session", ("b", "c"), 0, "next").ip == retry.ip
 
 
+def test_a_retry_whose_pinned_pod_cooled_tries_the_untried_pod_even_when_it_is_the_busiest() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    ranked: Final = ("a", "b", "c")
+    for busy in range(3):
+        assert _reserve(store, f"busy-{busy}", ("c",), 0, f"busy-{busy}").ip == "c"
+    cooled_before_each_attempt: Final = (frozenset[str](), frozenset[str](), frozenset({"b"}))
+
+    tried: Final = [
+        _reserve(store, "session", _retry_ordered_live_ips(ranked, retry, cooled), retry, f"retry-{retry}").ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
+    ]
+
+    assert tried == ["a", "b", "c"]
+
+
 def test_abandoned_attempt_expires_even_if_the_pod_remains_busy() -> None:
     clock: Final = _Clock()
     store: Final = RouterPodSessionStore(clock)

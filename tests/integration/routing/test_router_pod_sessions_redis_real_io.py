@@ -10,6 +10,7 @@ import pytest_asyncio
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
 from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
+from litellm.router_utils.kubernetes_pod_discovery import _retry_ordered_live_ips
 from tests.integration._support.redis_process import OwnedRedis, owned_redis
 
 _PODS: Final = ("a", "b")
@@ -75,6 +76,34 @@ async def test_redis_retry_after_the_pinned_pod_left_the_candidates_lands_on_the
     followup: Final = _reserved(await first.async_reserve("pool", "session", ("b", "c"), 0, "next", first_cache))
 
     assert followup.ip == retry.ip
+
+
+@pytest.mark.asyncio
+async def test_redis_retry_whose_pinned_pod_cooled_tries_the_untried_pod_even_when_it_is_the_busiest(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    store: Final = RouterPodSessionStore()
+    ranked: Final = ("a", "b", "c")
+    for busy in range(3):
+        assert _reserved(store.reserve("pool", f"busy-{busy}", ("c",), 0, f"busy-{busy}", first_cache)).ip == "c"
+    cooled_before_each_attempt: Final = (frozenset[str](), frozenset[str](), frozenset({"b"}))
+
+    tried: Final = [
+        _reserved(
+            await store.async_reserve(
+                "pool",
+                "session",
+                _retry_ordered_live_ips(ranked, retry, cooled),
+                retry,
+                f"retry-{retry}",
+                (first_cache, second_cache)[retry % 2],
+            )
+        ).ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
+    ]
+
+    assert tried == ["a", "b", "c"]
 
 
 @pytest.mark.asyncio
