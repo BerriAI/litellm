@@ -1286,12 +1286,17 @@ async def test_ollama_unwraps_only_a_whole_or_cut_off_json_answer(
 
 
 @pytest.mark.parametrize(
-    "tail", [" " * 100_000 + ",", " " * 100_000 + "}" + " " * 100_000 + ","], ids=["before_brace", "after_brace"]
+    "reply",
+    [
+        '{"answer": "sunny"' + " " * 100_000 + ",",
+        '{"answer": "sunny"' + " " * 100_000 + "}" + " " * 100_000 + ",",
+        '```json\n{"answer": "sunny"}' + " " * 100_000 + ",",
+    ],
+    ids=["before_brace", "after_brace", "in_code_fence"],
 )
 async def test_ollama_reads_a_reply_padded_with_whitespace_in_reasonable_time(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tail: str
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reply: str
 ) -> None:
-    reply: Final = '{"answer": "sunny"' + tail
     started: Final = time.perf_counter()
 
     _, outcome = await _ask_ollama(respx_mock, monkeypatch, "sync", reply, tools=[_WEATHER_TOOL])
