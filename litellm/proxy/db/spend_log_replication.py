@@ -6,7 +6,7 @@ import signal
 import ssl
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from time import monotonic, time
+from time import monotonic
 from typing import Annotated, Final, TypeAlias
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
@@ -42,6 +42,8 @@ StreamClaim: TypeAlias = tuple[str, tuple[StreamEntry, ...]] | tuple[str, tuple[
 _STREAM_READ: Final = TypeAdapter(tuple[tuple[str, tuple[StreamEntry, ...]], ...])
 _STREAM_CLAIM: Final[TypeAdapter[StreamClaim]] = TypeAdapter(StreamClaim)
 _OUTBOX_BATCH: Final = TypeAdapter(tuple[tuple[int, str], ...])
+_REDIS_TIME: Final = TypeAdapter(tuple[int, int])
+_PERMANENT_REJECTIONS: Final = (psycopg.DataError, psycopg.IntegrityError, RejectedSpendLogRow)
 _REQUEST_ID_KEY_SETTING: Final = "LITELLM_SPEND_LOG_REQUEST_ID_KEY"
 _PRUNE_CONSUMERS: Final = """
 local key, group, current, min_idle = KEYS[1], ARGV[1], ARGV[2], tonumber(ARGV[3])
@@ -271,8 +273,11 @@ def _write_events(
             db.execute(query, (params,))
 
 
-def _past_retention(entry_id: str) -> bool:
-    return time() * 1000 - int(entry_id.partition("-")[0]) > _RETENTION_MS
+async def _past_retention(redis: Redis[str], entry_id: str) -> bool:
+    seconds, microseconds = _REDIS_TIME.validate_python(
+        await redis.time()  # pyright: ignore[reportUnknownMemberType]  # redis stubs do not type time
+    )
+    return seconds * 1000 + microseconds // 1000 - int(entry_id.partition("-")[0]) > _RETENTION_MS
 
 
 async def _ack_entries(redis: Redis[str], region: str, entry_ids: Sequence[str]) -> None:
@@ -314,7 +319,7 @@ async def consume_batch(
             except psycopg.OperationalError:
                 raise
             except (psycopg.Error, RejectedSpendLogRow) as error:
-                if not _past_retention(entry_id):
+                if not isinstance(error, _PERMANENT_REJECTIONS) or not await _past_retention(redis, entry_id):
                     verbose_proxy_logger.warning(
                         "Could not import spend-log stream entry %s (%s); leaving it pending",
                         entry_id,
