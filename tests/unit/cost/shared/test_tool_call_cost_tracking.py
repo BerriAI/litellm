@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.constants import OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -734,6 +735,102 @@ def test_responses_file_search_cost_stays_one_fee_for_other_providers(local_mode
     assert _file_search_tool_cost("grok-4", "xai", ["completed"] * 4) == pytest.approx(
         _file_search_tool_cost("grok-4", "xai", ["completed"])
     )
+
+
+def _file_search_calls(count: int) -> list[dict[str, object]]:
+    return [
+        {"type": "file_search_call", "id": f"fs_{i}", "status": "completed", "queries": ["test"]} for i in range(count)
+    ]
+
+
+def _code_run(container_id: str) -> dict[str, object]:
+    return {
+        "type": "code_interpreter_call",
+        "id": f"ci_{container_id}",
+        "status": "completed",
+        "code": "print(1)",
+        "container_id": container_id,
+        "outputs": [],
+    }
+
+
+def _code_interpreter(**container: object) -> dict[str, object]:
+    return {"type": "code_interpreter", "container": {"type": "auto", **container}}
+
+
+_CALLER_CREATED_CONTAINER: Final[dict[str, object]] = {"type": "code_interpreter", "container": "cntr_1"}
+# What the provider was sent when LiteLLM runs the code in its own sandbox
+_SANDBOX_FUNCTION_TOOL: Final[dict[str, object]] = {
+    "type": "function",
+    "name": "litellm_code_execution",
+    "parameters": {},
+    "strict": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("tool", "container_ids", "provider", "gigabytes_billed"),
+    [
+        pytest.param(_code_interpreter(), ("cntr_1",), "openai", 1, id="default-size"),
+        pytest.param(_code_interpreter(memory_limit=None), ("cntr_1",), "openai", 1, id="null-size"),
+        pytest.param(_code_interpreter(memory_limit="4g"), ("cntr_1",), "openai", 4, id="4g"),
+        pytest.param(_code_interpreter(memory_limit="64g"), ("cntr_1",), "openai", 64, id="64g"),
+        pytest.param(_code_interpreter(), ("cntr_1", "cntr_1"), "openai", 1, id="two-runs-in-one-container"),
+        pytest.param(_code_interpreter(), ("cntr_1", "cntr_2"), "openai", 2, id="two-containers"),
+        pytest.param(_code_interpreter(), (), "openai", 0, id="no-code-ran"),
+        pytest.param(_CALLER_CREATED_CONTAINER, ("cntr_1",), "openai", 0, id="charged-at-creation"),
+        pytest.param(_SANDBOX_FUNCTION_TOOL, ("cntr_1",), "openai", 0, id="litellm-sandbox"),
+        pytest.param(_code_interpreter(), ("cntr_1",), "azure", 0, id="azure-session-fee"),
+        pytest.param(_code_interpreter(), ("cntr_1",), "xai", 0, id="another-provider"),
+    ],
+)
+def test_responses_code_interpreter_bills_each_openai_container_once(
+    local_model_cost_map: None,
+    tool: dict[str, object],
+    container_ids: tuple[str, ...],
+    provider: str,
+    gigabytes_billed: int,
+) -> None:
+    cost: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model="gpt-6.3-astra",
+        response_object=_openai_responses_response(
+            "gpt-6.3-astra", [_code_run(container_id) for container_id in container_ids], tools=[tool]
+        ),
+        custom_llm_provider=provider,
+    )
+
+    session_price: Final = litellm.model_cost["openai/container"]["code_interpreter_cost_per_session"]
+    assert session_price > 0
+    assert cost == pytest.approx(gigabytes_billed * session_price * OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION)
+
+
+def test_responses_container_and_file_search_costs_are_additive(local_model_cost_map: None) -> None:
+    def cost(*output: dict[str, object]) -> float:
+        return litellm.completion_cost(
+            completion_response=_openai_responses_response("gpt-6.3-astra", list(output), tools=[_code_interpreter()]),
+            model="gpt-6.3-astra",
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=StandardBuiltInToolsParams(file_search=FileSearchTool(type="file_search")),
+        )
+
+    tokens: Final = cost()
+    container: Final = cost(_code_run("cntr_1")) - tokens
+    searches: Final = cost(*_file_search_calls(2)) - tokens
+    assert container > 0
+    assert searches > 0
+    assert cost(_code_run("cntr_1"), *_file_search_calls(2)) == pytest.approx(tokens + container + searches)
+
+
+def test_responses_container_without_a_configured_price_bills_zero(local_model_cost_map: None) -> None:
+    del litellm.model_cost["openai/container"]
+
+    cost: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model="gpt-6.3-astra",
+        response_object=_openai_responses_response("gpt-6.3-astra", [_code_run("cntr_1")], tools=[_code_interpreter()]),
+        custom_llm_provider="openai",
+    )
+
+    assert cost == 0.0
 
 
 def test_responses_incomplete_image_generation_call_not_billed(local_model_cost_map):
