@@ -1634,12 +1634,13 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         reports (reasoning tokens and the cached split included) instead of a local count; True when that
         event was logged as a success, here or before the consumer left. Otherwise close the stream.
         """
+        settled_before: Final = self._settled_after_consumer_left
         self._settled_after_consumer_left = True
         unclaimed_close: Final = self._unclaimed_close
         self._unclaimed_close = None
         if unclaimed_close is not None:
             unclaimed_close.cancel()
-        if not drain or not self._can_be_read_on():
+        if not drain or settled_before or not self._can_be_read_on():
             await self._close_upstream()
             return drain and self._success_handed_to_logging
         self._reading_on_after_consumer_left = True

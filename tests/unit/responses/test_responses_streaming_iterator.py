@@ -1051,6 +1051,26 @@ async def test_a_stream_cut_before_any_output_bills_the_usage_the_provider_repor
 
 
 @pytest.mark.asyncio
+async def test_a_stream_closed_for_a_retry_is_not_read_on_when_its_client_leaves_during_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _UpstreamThatReasonsUntilReleased()
+    iterator, recorder = _recorded_stream(monkeypatch, upstream)
+    iterator.outlive_consumer_until_settled()
+
+    await _cancel_the_consumer_while_the_provider_is_reasoning(iterator)
+    closed_for_the_retry: Final = await iterator.settle_after_consumer_left(drain=False)
+    upstream.released.set()
+    drained_when_the_client_left: Final = await iterator.settle_after_consumer_left(drain=True)
+    await iterator._await_pending_logging()
+
+    assert (closed_for_the_retry, drained_when_the_client_left) == (False, False)
+    assert upstream.closed is True
+    assert recorder.success_payloads == ()
+    assert iterator.partial_response_on_disconnect() is None, "the retried request bills its own row, not this attempt"
+
+
+@pytest.mark.asyncio
 async def test_a_stream_still_draining_when_shutdown_cuts_it_closes_the_provider_and_leaves_the_prompt_to_bill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
