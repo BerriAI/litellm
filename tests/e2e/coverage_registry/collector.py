@@ -289,23 +289,16 @@ def _title_pattern(template: str) -> re.Pattern[str] | None:
     return re.compile(".*".join(re.escape(segment) for segment in segments), re.DOTALL)
 
 
-def _spec_titles(spec_source: str) -> _SpecTitles:
-    """Every test title the spec can produce, read from the whole `test` family.
+@dataclass(frozen=True, slots=True)
+class _SpecReading:
+    """A spec's titles split by whether both readings of a `/` after a `}` see
+    their call as code, or only one of them does."""
 
-    A first argument that is not a string literal contributes nothing: that covers
-    `test.skip(condition, reason)`, which shares its name with the titled form, and
-    a title assembled from variables, which cannot be matched by text at all. A
-    declaration naming one of those fails loudly rather than being waved through.
+    confirmed: _SpecTitles
+    disputed: _SpecTitles
 
-    Calls are located in the code alone and their titles then read from the same
-    offsets in the comment-free source, so `test("title", ...)` written inside a
-    string, a template or a regex backs nothing. A call counts only when it is
-    code under both readings of a `/` after a `}`, so neither a regex after a
-    block nor a comment after a divided object literal can expose one."""
-    source = _without_comments(spec_source)
-    call_ends = _titled_call_ends(spec_source, brace_ends_block=True) & _titled_call_ends(
-        spec_source, brace_ends_block=False
-    )
+
+def _titles_at(source: str, call_ends: frozenset[int]) -> _SpecTitles:
     titles = tuple(
         (literal.group(1), literal.group(2))
         for end in sorted(call_ends)
@@ -322,6 +315,29 @@ def _spec_titles(spec_source: str) -> _SpecTitles:
     )
 
 
+def _spec_titles(spec_source: str) -> _SpecReading:
+    """Every test title the spec can produce, read from the whole `test` family.
+
+    A first argument that is not a string literal contributes nothing: that covers
+    `test.skip(condition, reason)`, which shares its name with the titled form, and
+    a title assembled from variables, which cannot be matched by text at all. A
+    declaration naming one of those fails loudly rather than being waved through.
+
+    Calls are located in the code alone and their titles then read from the same
+    offsets in the comment-free source, so `test("title", ...)` written inside a
+    string, a template or a regex backs nothing. A call is confirmed only when it
+    is code under both readings of a `/` after a `}`, so neither a regex after a
+    block nor a comment after a divided object literal can expose one. A call only
+    one reading sees is disputed, and reported as such instead of as missing."""
+    source = _without_comments(spec_source)
+    as_block = _titled_call_ends(spec_source, brace_ends_block=True)
+    as_object = _titled_call_ends(spec_source, brace_ends_block=False)
+    return _SpecReading(
+        confirmed=_titles_at(source, as_block & as_object),
+        disputed=_titles_at(source, as_block ^ as_object),
+    )
+
+
 def _unresolved_reason(cell: _UiCoveredCell, ui_dir: Path) -> str | None:
     """Why this row no longer resolves against the suite, or None when it holds.
 
@@ -332,8 +348,14 @@ def _unresolved_reason(cell: _UiCoveredCell, ui_dir: Path) -> str | None:
     spec = ui_dir / cell.spec
     if not spec.is_file():
         return f"{cell.id}: spec {cell.spec} does not exist"
-    if _spec_titles(spec.read_text(encoding="utf-8")).covers(cell.test):
+    reading = _spec_titles(spec.read_text(encoding="utf-8"))
+    if reading.confirmed.covers(cell.test):
         return None
+    if reading.disputed.covers(cell.test):
+        return (
+            f"{cell.id}: {cell.spec} has a `/` right after a `}}` that reads as either a regex or a division, "
+            f"so the test titled {cell.test!r} cannot be confirmed (wrap that regex or object literal in parentheses)"
+        )
     return f"{cell.id}: {cell.spec} has no test titled {cell.test!r}"
 
 

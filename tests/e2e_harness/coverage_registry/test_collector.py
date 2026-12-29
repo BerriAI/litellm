@@ -856,6 +856,7 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "const share = ({ wide: 4 }) / 2;",
         "const share = total ! / 2;",
         "const share = total /* known */ ! / 2;",
+        """function shape() {} (/"/).test(source);""",
     ],
     ids=[
         "after-a-call-paren",
@@ -868,6 +869,7 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "after-a-parenthesised-object",
         "after-a-spaced-non-null-assertion",
         "after-a-non-null-assertion-behind-a-comment",
+        "after-a-parenthesised-regex-following-a-block",
     ],
 )
 def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, statement: str) -> None:
@@ -883,6 +885,25 @@ def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, stat
 
     assert declared.ids == frozenset({"mgmt.key.update.happy_path"})
     assert declared.unresolved == ()
+
+
+def test_a_test_only_one_reading_of_a_brace_sees_is_reported_as_unconfirmed(tmp_path: Path) -> None:
+    """A regex opening a statement after a block is a division under the other
+    reading of the `}`, where its quote swallows the test beside it. The row is
+    held back, and the reason says the spec is ambiguous, not that the test is gone."""
+    spec = (
+        'import { test } from "@playwright/test";\n\n'
+        "function shape() {}\n"
+        '/"/.test(source); test("Update key TPM and RPM limits", async ({ page }) => {});\n'
+    )
+    declaration = _ui_suite(tmp_path, spec=spec, title="Update key TPM and RPM limits")
+
+    declared = load_ui_declarations(declaration)
+
+    assert declared.ids == frozenset()
+    assert len(declared.unresolved) == 1
+    assert "cannot be confirmed" in declared.unresolved[0]
+    assert "no test titled" not in declared.unresolved[0]
 
 
 def test_a_title_assembled_from_variables_backs_no_declaration(
