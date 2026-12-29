@@ -1641,8 +1641,10 @@ async def test_an_org_destination_is_laid_over_the_proxys_params_as_literal_valu
         ),
         ({"s3_server_side_encryption": "aws:kms"}, ("aws:kms", None), ("aws:kms", None)),
         ({"s3_server_side_encryption": "AES256", "s3_sse_kms_key_id": "kms-1"}, ("AES256", None), ("AES256", None)),
+        ({"s3_server_side_encryption": True, "s3_sse_kms_key_id": "kms-1"}, ("aws:kms", "kms-1"), (None, None)),
+        ({"s3_server_side_encryption": "aws:kms", "s3_sse_kms_key_id": 1}, ("aws:kms", None), ("aws:kms", None)),
     ],
-    ids=["key", "algorithm-and-key", "algorithm", "aes-ignores-key"],
+    ids=["key", "algorithm-and-key", "algorithm", "aes-ignores-key", "ignored-algorithm", "ignored-key"],
 )
 async def test_an_org_bucket_is_not_encrypted_with_the_proxys_kms_key(
     bucket: FakeBucket,

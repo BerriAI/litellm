@@ -241,9 +241,10 @@ def _for_destination(
     params: Mapping[str, object], org_destination: Mapping[str, str]
 ) -> dict[str, object]:  # mutable-ok: handed to Rust
     """An organization's bucket keeps its default encryption, as it may be in a region or account without the KMS key."""
-    uses_kms_key: Final = bool(params.get("s3_sse_kms_key_id")) and str(
-        params.get("s3_server_side_encryption") or "aws:kms"
-    ).startswith("aws:kms")
+    algorithm: Final = params.get("s3_server_side_encryption")
+    key_id: Final = params.get("s3_sse_kms_key_id")
+    ignores_key: Final = isinstance(algorithm, str) and algorithm != "" and not algorithm.startswith("aws:kms")
+    uses_kms_key: Final = isinstance(key_id, str) and key_id != "" and not ignores_key
     dropped: Final = _KMS_PARAMS if org_destination and uses_kms_key else frozenset[str]()
     return {**{name: value for name, value in params.items() if name not in dropped}, **org_destination}
 
