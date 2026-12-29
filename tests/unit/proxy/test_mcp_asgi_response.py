@@ -1047,6 +1047,37 @@ async def test_every_request_queued_behind_a_slow_tool_gets_30s_from_its_own_tur
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("slow_ends", "queued_until"), [(29.0, 55.0), (45.0, 75.0), (54.0, 84.0), (56.0, 86.0)])
+async def test_waiting_behind_a_slow_call_does_not_use_up_the_requests_own_30s(
+    monkeypatch: pytest.MonkeyPatch, slow_ends: float, queued_until: float
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    lock: Final = asyncio.Lock()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    slow: Final = MCPHeaderDeadline()
+    async with session_turn(lock, holders, "session", slow):
+        slow.extend(240.0)
+        now[0] = 25.0
+        queued: Final = MCPHeaderDeadline()
+
+        async def take_turn() -> float:
+            async with session_turn(lock, holders, "session", queued):
+                return queued.end
+
+        waiting: Final = asyncio.create_task(take_turn())
+        await asyncio.sleep(0)
+        now[0] = slow_ends
+        answered: Final = loop.create_future()
+        answered.set_result(None)
+        await slow.wait(answered)
+    assert await waiting == queued_until
+
+
+@pytest.mark.asyncio
 async def test_hang_after_a_finished_slow_tool_does_not_keep_the_next_request_past_30s(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

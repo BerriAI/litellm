@@ -89,9 +89,8 @@ class MCPHeaderDeadline:
         self._holder = holder
 
     def start_turn(self) -> None:
-        now: Final = asyncio.get_running_loop().time()
-        if now >= self._initial:
-            self._own_end = now + _HEADER_TIMEOUT
+        if self.end > self._own_end:
+            self._own_end = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
         self._holder = None
 
     async def wait(self, ready: asyncio.Future[_T]) -> _T:
