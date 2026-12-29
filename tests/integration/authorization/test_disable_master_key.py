@@ -12,6 +12,7 @@ import pytest
 import yaml
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
@@ -192,6 +193,7 @@ def test_disabled_master_key_boots_and_authorizes_like_a_proxy_with_one(
         minted: Final = candidate.post("/key/generate", {"models": [prepared.allowed]}, key=prepared.admin_key)
         minted_chat: Final = _chat(candidate, string_value(minted["key"]), prepared.allowed)
         monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        monkeypatch.setattr(proxy_server, "master_key", prepared.master_key)
         login_token_generate: Final = candidate.request(
             "POST", "/key/generate", {}, key=_login_token_for_an_unknown_admin()
         ).status_code

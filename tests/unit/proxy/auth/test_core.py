@@ -267,9 +267,11 @@ async def test_a_login_token_authenticates_only_while_the_master_key_is_on(
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
     monkeypatch.setattr(proxy_server, "user_custom_auth", None)
-    monkeypatch.setattr(proxy_server, "master_key", None if disabled else f"sk-{uuid.uuid4().hex}")
     monkeypatch.setattr(proxy_server, "ui_login_enabled", True)
+    master_key: Final = f"sk-{uuid.uuid4().hex}"
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
     token: Final = _login_token_for_an_unknown_admin()
+    monkeypatch.setattr(proxy_server, "master_key", None if disabled else master_key)
 
     if disabled:
         with pytest.raises(ProxyException) as denied:
