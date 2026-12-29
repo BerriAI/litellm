@@ -2142,6 +2142,13 @@ def _usage_the_success_left_unbilled(logging_obj: Logging) -> tuple[Usage, float
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _without_the_cost_the_success_log_bills(logged: object) -> object:
+    if not isinstance(logged, dict):
+        return logged
+    payload: Final = _REQUEST_FIELDS.validate_python(logged)
+    return {**payload, "cost_finalized": False} if payload.get("cost_finalized") is True else payload
+
+
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
     return isinstance(litellm_logging_obj, Logging) and (
         litellm_logging_obj.stream_success_refused or litellm_logging_obj.stream_success_claimed
@@ -2591,7 +2598,12 @@ def _failure_fields_to_lift(
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
-        ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        (
+            "standard_logging_object",
+            _without_the_cost_the_success_log_bills(_model_call_details.get("standard_logging_object"))
+            if _success_already_logged
+            else _model_call_details.get("standard_logging_object"),
+        ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         (

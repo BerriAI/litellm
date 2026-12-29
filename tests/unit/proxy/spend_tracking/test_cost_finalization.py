@@ -648,6 +648,77 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_call_rejected_after_its_success_log_was_enqueued_is_charged_once(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import create_autospec
+
+    from fastapi import Request, Response
+
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
+
+    class UnencodableHeader(CustomLogger):
+        async def async_post_call_response_headers_hook(
+            self,
+            data: dict[str, object],
+            user_api_key_dict: UserAPIKeyAuth,
+            response: object,
+            request_headers: dict[str, str] | None = None,
+            litellm_call_info: object = None,
+        ) -> dict[str, int]:
+            return {"x-not-a-string": 1}
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    monkeypatch.setattr(litellm, "callbacks", [UnencodableHeader(), ProxyDBLogger(spend_writer=lambda: writer)])
+    monkeypatch.setattr(litellm, "apply_search_free_tier", False)
+    data: Final = {
+        "model": MODEL,
+        "custom_llm_provider": "vertex_ai",
+        "messages": [{"role": "user", "content": "hello"}],
+        "mock_response": response(),
+        "litellm_logging_obj": logging_obj,
+        "litellm_call_id": logging_obj.litellm_call_id,
+    }
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", SpendCounterStore(connect(None).spend_counters()))
+    auth: Final = UserAPIKeyAuth(
+        request_route="/v1/chat/completions", api_key="completed-key", team_id="completed-team"
+    )
+    with pytest.raises(AttributeError) as rejection:
+        await processor._process_llm_request(
+            request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+            fastapi_response=Response(),
+            user_api_key_dict=auth,
+            route_type="acompletion",
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=ProxyConfig(),
+            user_model=MODEL,
+            skip_pre_call_logic=True,
+        )
+    assert logging_obj.async_success_log_enqueued, "the success log bills this call"
+    with pytest.raises(ProxyException):
+        await processor.handle_llm_api_exception(
+            e=rejection.value, user_api_key_dict=auth, proxy_logging_obj=proxy_logging
+        )
+    charged_by_the_failure: Final = [
+        call.kwargs["response_cost"]
+        for call in writer.update_database.call_args_list
+        if call.kwargs["completion_response"] is rejection.value
+    ]
+    assert charged_by_the_failure == [0.0], charged_by_the_failure
+
+
+@pytest.mark.asyncio
 async def test_redacted_completed_call_preserves_usage_and_search_allowance(
     logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
 ) -> None:
