@@ -3776,6 +3776,40 @@ class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
         return model, messages, self._render(non_default_params)
 
 
+class _ReasoningEffortPromptManager(_InPlaceExtraBodyPromptManager):
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        return {**non_default_params, "reasoning_effort": "low"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effort(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    prompt_manager: Final = _ReasoningEffortPromptManager()
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
+    assert [(body.get("reasoning") or {}).get("effort") for body in sent_bodies] == ["low", "low"]
+    assert prompt_manager.runs == ["render"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
 async def test_every_gateway_mcp_round_sends_what_the_prompt_manager_set_once(

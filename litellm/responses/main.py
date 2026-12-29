@@ -792,7 +792,7 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
 _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY: Final = _RESPONSES_REQUEST_FIELDS.difference(
     ("tools", "tool_choice", "reasoning", "stream")
-)
+).union(("reasoning_effort",))
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
