@@ -5,7 +5,6 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
-from integration.translation.case import TranslationTestCase
 from integration.translation.chat_completions.bases.azure import GPT_5_6_SOL_TEST_CASE, GPT_6_1_SOL_TEST_CASE
 from integration.translation.chat_completions.params.harness import (
     DROP_PARAMS_SETTINGS,
@@ -145,25 +144,18 @@ def test_azure_contracts_cover_every_shared_param() -> None:
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
-@pytest.mark.parametrize(
-    ("base", "param", "contract"),
-    [
-        pytest.param(base, param, contract, id=param)
-        for base, contracts in ((CHAT_BASE, CHAT_PARAM_CONTRACTS), (RESPONSES_BASE, RESPONSES_PARAM_CONTRACTS))
-        for param, contract in contracts.items()
-    ],
-)
+@pytest.mark.parametrize("param", (*CHAT_PARAM_CONTRACTS, *RESPONSES_PARAM_CONTRACTS))
 def test_chat_completions_params_azure(
-    base: TranslationTestCase,
-    param: str,
-    contract: ParamContract,
-    drop_params: bool | None,
-    gateway: Gateway,
-    provider: SharedProvider,
+    param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
     if param in KNOWN_BUGS:
         pytest.skip(f"BUG: {KNOWN_BUGS[param]}")
-    assert_param_contract(base, "azure", param, contract, drop_params, gateway, provider)
+    base, contracts = (
+        (RESPONSES_BASE, RESPONSES_PARAM_CONTRACTS)
+        if param in RESPONSES_PARAM_CONTRACTS
+        else (CHAT_BASE, CHAT_PARAM_CONTRACTS)
+    )
+    assert_param_contract(base, "azure", param, contracts[param], drop_params, gateway, provider)
 
 
 @pytest.mark.parametrize("drop_params", (None, False), ids=lambda value: f"drop_params-{value}")
