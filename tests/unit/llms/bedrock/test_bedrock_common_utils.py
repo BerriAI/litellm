@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 
 from litellm.llms.bedrock.common_utils import (
+    bedrock_converse_rejects_streamed_tools,
     bedrock_converse_resolves_tool_schema_defs,
     AmazonBedrockGlobalConfig,
     BedrockModelInfo,
@@ -31,6 +32,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_throughput_suffix,
 )
 from collections.abc import Iterator, Mapping
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.utils import bedrock_native_output_default
@@ -3009,3 +3011,63 @@ def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
     model: str, model_cost: dict[str, dict[str, object]], expected: bool
 ) -> None:
     assert bedrock_refuses_logit_bias(model, model_cost.get) is expected
+
+
+_NO_TOOL_STREAMING: Final = {"bedrock_supports_tool_call_streaming": False}
+
+
+@pytest.mark.parametrize(
+    ("model", "row_key", "row", "expected"),
+    [
+        ("acme.unlisted-v1:0", "acme.unlisted-v1:0", _NO_TOOL_STREAMING, True),
+        ("us.acme.unlisted-v1:0", "acme.unlisted-v1:0", _NO_TOOL_STREAMING, True),
+        ("acme.unlisted-v1:0", "bedrock/acme.unlisted-v1:0", _NO_TOOL_STREAMING, True),
+        (
+            "acme.unlisted-v1:0",
+            "acme.unlisted-v1:0",
+            {"bedrock_provider_config": {"supports_tool_call_streaming": False}},
+            True,
+        ),
+        (
+            "acme.unlisted-v1:0",
+            "acme.unlisted-v1:0",
+            AliasedCostEntry(
+                {
+                    "bedrock_provider_config": {"supports_tool_call_streaming": True},
+                    "bedrock_supports_tool_call_streaming": False,
+                },
+                ("acme.unlisted-v1:0",),
+                frozenset({"bedrock_supports_tool_call_streaming"}),
+            ),
+            True,
+        ),
+        ("acme.unlisted-v1:0", "acme.unlisted-v1:0", {"bedrock_supports_tool_call_streaming": True}, False),
+        ("acme.unlisted-v1:0", "acme.unlisted-v1:0", {"supports_function_calling": True}, False),
+        ("acme.unlisted-v1:0", "some.other-v1:0", _NO_TOOL_STREAMING, False),
+        ("us.meta.llama3-3-70b-instruct-v1:0", "some.other-v1:0", _NO_TOOL_STREAMING, True),
+        (
+            "meta.llama3-3-70b-instruct-v1:0",
+            "meta.llama3-3-70b-instruct-v1:0",
+            {"bedrock_supports_tool_call_streaming": True},
+            False,
+        ),
+    ],
+    ids=[
+        "flat_flag",
+        "regional_profile_of_a_flagged_row",
+        "bedrock_prefixed_row",
+        "flag_only_in_the_config_object",
+        "registered_flat_flag_over_the_config_object",
+        "flag_true",
+        "unrelated_flag",
+        "row_absent",
+        "llama_3_3_row_absent_keeps_the_replay",
+        "llama_3_3_flag_true",
+    ],
+)
+def test_streamed_tool_rejection_follows_the_cost_map_flag(
+    monkeypatch: pytest.MonkeyPatch, model: str, row_key: str, row: dict[str, object], expected: bool
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {row_key: row})
+
+    assert bedrock_converse_rejects_streamed_tools(model) is expected
