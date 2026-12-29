@@ -2494,8 +2494,8 @@ async def create_response(
 
 _TTFT_KEEPALIVE_HEADERS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
+        "cache-control": "no-cache",
+        "x-accel-buffering": "no",
     }
 )
 
@@ -3905,7 +3905,9 @@ class ProxyBaseLLMRequestProcessing:
             verbose_proxy_logger.error("Error setting custom headers: %s", e)
             return {}
         return {
-            key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
+            key.lower(): sendable
+            for key, value in present.items()
+            if (sendable := _sendable_header_value(value)) is not None
         }
 
     async def common_processing_pre_call_logic(
@@ -6254,11 +6256,13 @@ class ProxyBaseLLMRequestProcessing:
             # a failed request reports no timing, matching /v1/chat/completions
             read_timing_from_logging_obj=False,
         )
-        callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        callback_headers: Final = _safe_proxy_set_headers(
+            await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        )
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
         safe_headers: Final = (
-            {**relayed_headers, **proxy_set_headers}
+            {**under_caller_headers(relayed_headers, callback_headers), **proxy_set_headers}
             if isinstance(failure, ProxyException)
             else under_caller_headers(relayed_headers, proxy_set_headers)
         )

@@ -6548,11 +6548,16 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "x-frame-options" not in proxy_exc.headers
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
-    async def test_strips_unsafe_headers_added_by_response_headers_hook(self):
-        exc = litellm.RateLimitError(
-            message="Resource exhausted",
-            llm_provider="vertex_ai",
-            model="gemini-2.0-flash",
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_strips_unsafe_headers_added_by_response_headers_hook(self, raised_as_proxy_exception: bool):
+        from litellm.proxy._types import ProxyException
+
+        exc: Final = (
+            ProxyException(message="rejected", type="invalid_request_error", param=None, code=400)
+            if raised_as_proxy_exception
+            else litellm.RateLimitError(
+                message="Resource exhausted", llm_provider="vertex_ai", model="gemini-2.0-flash"
+            )
         )
         exc.headers = {"x-request-id": "abc-123"}
         proxy_exc = await self._invoke(
@@ -6621,9 +6626,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
         assert "x-api-key" not in proxy_exc.headers
 
-    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
-        raised: Final = HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(
+        self, raised_as_proxy_exception: bool
+    ) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {"Retry-After": "3", "X-Request-Id": "raised"}
+        raised: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=raised_headers)
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=raised_headers)
         )
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
@@ -6631,6 +6644,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
             "set-by-hook"
         ]
+
+    async def test_a_hook_header_replaces_a_proxy_one_that_carries_a_mixed_case_model_name(self) -> None:
+        metadata: Final = {"model_group": "GPT-4o", "litellm-key-remaining-requests-GPT-4o": 5}
+
+        proxy_exc: Final = await self._invoke(
+            ValueError("bad request"),
+            callback_headers={"x-litellm-key-remaining-requests-gpt-4o": "9"},
+            data={"metadata": metadata},
+        )
+
+        assert [value for name, value in proxy_exc.headers.items() if "remaining-requests" in name] == ["9"]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
