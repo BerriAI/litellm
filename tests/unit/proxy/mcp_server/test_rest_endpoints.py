@@ -22,6 +22,7 @@ from starlette.requests import Request
 from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
@@ -5274,6 +5275,48 @@ async def test_every_rest_route_dispatches_with_the_callers_selected_credential(
 
     assert response.status_code == 200
     assert {authorization for _, authorization in upstream.requests} == {f"Bearer {token}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [[1], [["title", "x"]], "x", 5, True])
+@pytest.mark.parametrize("tool_name", ["tickets-add", "mcp_tool_search", "mcp_tool_call"])
+async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, arguments: object
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": tool_name, "arguments": arguments}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"detail": {"error": "invalid_parameter", "message": "arguments must be an object"}},
+    )
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{}, {"arguments": None}, {"arguments": []}, {"arguments": 0}, {"arguments": ""}])
+async def test_omitted_or_empty_tool_arguments_still_run_the_tool(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": "tickets-add", **arguments}
+
+    response: Final = await _rest(stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
 
 
 @pytest.mark.asyncio
