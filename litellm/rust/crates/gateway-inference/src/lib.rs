@@ -255,6 +255,7 @@ impl<H: Host> Gateway<H> {
             decisions: DecisionsRoute::new(
                 provider.clone(),
                 MediaFetcher::new(&resources.pool, &http, UrlPolicy::default())?,
+                auth.clone(),
                 secrets.clone(),
             )
             .with_pricing(pricing),

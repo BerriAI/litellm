@@ -10,7 +10,7 @@ pub mod vertex;
 pub use auth::{VertexAuth, VertexEnvironment};
 pub use config::{
     CredentialSource, VertexConfig, get_vertex_ai_location, get_vertex_ai_project,
-    get_vertex_ai_project_from_credentials,
+    get_vertex_ai_project_from_credentials, vertex_credentials_json,
 };
 pub use constants::secret_names;
 pub use identity::{GcpAuth, GcpAuthFuture, GcpProviderLoader, GcpTokenSource};

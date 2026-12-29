@@ -16,6 +16,7 @@ use litellm_llms::base_llm::decisions::{
     },
 };
 use litellm_llms::openai::decisions::transformation::openai_request_to_ir;
+use litellm_llms::vertex_ai::common_utils::get_vertex_base_url;
 use litellm_llms_types::formats::decisions::{
     DecisionsIRInput, DecisionsIRQuestion, DecisionsIRRequest, DecisionsMedia,
     OpenAIDecisionRequest, OpenAIDecisionRole, SystemOneRequest,
@@ -30,6 +31,7 @@ use crate::{
     refuse,
     types::{CatalogFacts, DecisionsBody, DecisionsRequest, DeploymentCapabilities},
     validate::{self, unless_dropped},
+    vertex::VertexTarget,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub(crate) struct PreparedCall {
     pub caller_questions: Vec<DecisionsIRQuestion>,
     pub api_base: String,
     pub api_key: Option<SecretValue>,
+    pub vertex: Option<VertexTarget>,
     pub headers: Vec<(String, String)>,
     pub timeout: Option<Duration>,
     pub drop_params: bool,
@@ -66,6 +69,9 @@ impl PreparedCall {
 pub(crate) fn provider(request: &DecisionsRequest) -> Result<(DecisionsProvider, String), Error> {
     let (provider, model) =
         ported(&request.model, request.custom_llm_provider.as_deref()).map_err(Error::Declined)?;
+    if !provider.serves(model, request.catalog.decisions_mode) {
+        return Err(Error::Declined(Decline::new("not a decisions model")));
+    }
     Ok((provider, model.to_owned()))
 }
 
@@ -101,7 +107,8 @@ pub(crate) fn prepare(
         drop_params,
         deployment,
         catalog,
-        pricing,
+        vertex,
+        mut pricing,
     } = request;
     let provider_name: &'static str = provider.into();
     if upstream_model.is_empty() {
@@ -138,6 +145,19 @@ pub(crate) fn prepare(
         },
     )
     .map_err(invalid)?;
+    let vertex = (provider == DecisionsProvider::VertexAi)
+        .then(|| VertexTarget::new(&vertex, &catalog.supported_regions, secrets))
+        .transpose()?;
+    let api_base = match &vertex {
+        Some(target) => Some(match api_base.filter(|base| !base.is_empty()) {
+            Some(api_base) => api_base,
+            None => get_vertex_base_url(&target.location)?,
+        }),
+        None => api_base,
+    };
+    if let (Some(target), Some(pricing)) = (&vertex, &mut pricing) {
+        pricing.vertex_location = Some(target.location.clone());
+    }
     let (api_base, api_key) = config
         .resolve_connection(
             api_base.as_deref(),
@@ -183,6 +203,7 @@ pub(crate) fn prepare(
         caller_questions,
         api_base,
         api_key: api_key.map(SecretValue::new),
+        vertex,
         headers,
         timeout,
         drop_params,
