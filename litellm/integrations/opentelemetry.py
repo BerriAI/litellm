@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_in
 from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
 from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -1750,6 +1751,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
+        if is_redacted_no_log_call(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+            return
         metadata: Final = litellm_params.get("metadata") or {}
         generation_name: Final = metadata.get("generation_name")
 
