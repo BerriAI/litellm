@@ -6,7 +6,16 @@ from typing import Final
 
 import pytest
 from integration._support.client import Gateway
-from integration._support.mcp import McpCaller, McpPeer, call_tool, mcp_peer, register_mcp, tool_calls, tool_names
+from integration._support.mcp import (
+    ARTIFACTS_SERVER_ID,
+    McpCaller,
+    McpPeer,
+    call_tool,
+    mcp_peer,
+    register_mcp,
+    tool_calls,
+    tool_names,
+)
 from integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -119,6 +128,14 @@ def test_rest_call_naming_an_unknown_tool_answers_404_and_never_reaches_the_serv
         assert tool_calls(peer.drain()) == ()
         known: Final = call_tool(gateway, key, identity, "add", {"a": 3, "b": 5})
         assert known.status_code == 200 and known.json()["content"][0]["text"] == "8", known.text
+
+
+def test_rest_call_naming_an_unknown_tool_on_a_built_in_server_answers_404(gateway: Gateway) -> None:
+    refused: Final = call_tool(gateway, gateway.key, ARTIFACTS_SERVER_ID, "no-such-tool", {})
+    assert (refused.status_code, refused.json()) == (
+        404,
+        {"detail": {"error": "tool_not_found", "message": "Tool no-such-tool not found"}},
+    ), refused.text
 
 
 def test_rest_call_to_a_server_that_cannot_list_its_tools_stays_a_server_error(gateway: Gateway) -> None:

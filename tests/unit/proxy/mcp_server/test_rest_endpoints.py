@@ -5434,6 +5434,11 @@ async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_liste
             {"guardrails": ["not-loaded"]}, (500, "internal_server_error"), id="a-guardrail-withheld-every-tool"
         ),
         pytest.param({"allowed_tools": ["another-tool"]}, (404, "tool_not_found"), id="its-tools-are-hidden"),
+        pytest.param(
+            {"allowed_tools": ["another-tool"], "alias": "Plain Tools"},
+            (404, "tool_not_found"),
+            id="its-tools-are-hidden-and-its-alias-has-a-space",
+        ),
     ],
 )
 async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_published_some(
