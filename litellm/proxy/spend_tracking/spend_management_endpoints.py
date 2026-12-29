@@ -210,7 +210,7 @@ async def _error_code_index_is_ready(prisma_client: PrismaClient) -> bool:
 def _error_code_condition(placeholder: str, error_code: str, index_ready: bool) -> str:
     if not index_ready:
         return f"{_ERROR_CODE_SQL} = {placeholder}"
-    if len(error_code) < _INDEXED_ERROR_CODE_PREFIX_LENGTH:
+    if len(error_code.encode()) < _INDEXED_ERROR_CODE_PREFIX_LENGTH:
         return f"{_INDEXED_ERROR_CODE_PREFIX_SQL} = {placeholder}"
     return (
         f"{_INDEXED_ERROR_CODE_PREFIX_SQL} = left({placeholder}, {_INDEXED_ERROR_CODE_PREFIX_LENGTH}) "

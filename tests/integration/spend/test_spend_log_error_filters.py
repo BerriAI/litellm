@@ -1,18 +1,25 @@
+import json
+import os
 import secrets
 import time
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
 from integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from integration._support.database import scratch_database
 from integration._support.process import MIGRATE_DEPLOY, owned_proxy_process
+from psycopg import sql
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
@@ -212,3 +219,65 @@ def test_error_code_filters_read_only_the_rows_that_carry_an_error_code(
         (session, code): ERROR_CODES[code] for session, code in filters
     }
     assert {combo: index_scans > 0 for combo, _, index_scans in results} == {combo: True for combo in filters}
+
+
+NON_ASCII_CODE: Final = "\u00dc" * 70
+NON_ASCII_SIBLING: Final = "\u00dc" * 64 + "Y"
+
+
+@contextmanager
+def _sql_ascii_database() -> Iterator[str]:
+    name: Final = f"sql_ascii_{uuid.uuid4().hex}"
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("CREATE DATABASE {} ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0").format(
+                sql.Identifier(name)
+            )
+        )
+        try:
+            yield urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def _seed_raw_codes(database_url: str, started: datetime, codes: Mapping[str, str]) -> None:
+    utc: Final = started.astimezone(timezone.utc).replace(tzinfo=None)
+    dumps: Final = partial(json.dumps, ensure_ascii=False)
+    with psycopg.connect(database_url, autocommit=True, client_encoding="utf8") as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, "startTime", "endTime", metadata, status) '
+                "VALUES (%s, 'acompletion', %s, %s, %s, 'failure')",
+                tuple(
+                    (request_id, utc, utc, Jsonb({"error_information": {"error_code": code}}, dumps=dumps))
+                    for request_id, code in codes.items()
+                ),
+            )
+
+
+def test_a_non_ascii_error_code_is_found_through_the_index_on_a_sql_ascii_database(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    now: Final = datetime.now(timezone.utc)
+    window: Final = {
+        "start_date": (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with _sql_ascii_database() as database_url:
+        with owned_proxy_process(
+            gateway, tmp_path, {"DATABASE_URL": database_url}, database_setup=MIGRATE_DEPLOY
+        ) as booted:
+            eventually(
+                lambda: booted.log.read_text(errors="replace"), lambda text: INDEXES_IN_PLACE in text, seconds=60
+            )
+            _seed_raw_codes(
+                database_url,
+                now - timedelta(hours=1),
+                {"failed-non-ascii": NON_ASCII_CODE, "failed-non-ascii-sibling": NON_ASCII_SIBLING},
+            )
+            listed: Final = {
+                session: _listed(booted.gateway, window, {"error_code": NON_ASCII_CODE, "group_by_session": session})
+                for session in SESSION_VIEWS
+            }
+
+    assert listed == {session: frozenset({"failed-non-ascii"}) for session in SESSION_VIEWS}
