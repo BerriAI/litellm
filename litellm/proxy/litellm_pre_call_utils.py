@@ -1964,7 +1964,7 @@ def refused_request_logging_fields(
         return MappingProxyType(
             {
                 **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
-                **_key_disabled_callbacks_fields(user_api_key_dict),
+                **key_disabled_callbacks_fields(user_api_key_dict),
             }
         )
 
@@ -1976,12 +1976,12 @@ def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config:
     return MappingProxyType(
         {
             **(_callback_settings_fields(callback_settings_obj) if callback_settings_obj is not None else {}),
-            **_key_disabled_callbacks_fields(user_api_key_dict),
+            **key_disabled_callbacks_fields(user_api_key_dict),
         }
     )
 
 
-def _key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+def key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
     disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
     if disabled_callbacks and isinstance(disabled_callbacks, list):
         return MappingProxyType({"litellm_disabled_callbacks": disabled_callbacks})
@@ -2363,7 +2363,6 @@ def clean_headers(
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
             if header_lower == "authorization":
                 continue
-            # Never forward the litellm key or the Claude Code connection token (proxy auth only)
             if header_lower in ("x-litellm-api-key", "x-litellm-claude-connection-token"):
                 continue
             clean_headers[header] = value

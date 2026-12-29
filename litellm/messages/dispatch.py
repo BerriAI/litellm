@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+from litellm.llms.claude_subscription_preference import subscription_with_api_key
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
@@ -307,25 +308,35 @@ def anthropic_messages_handler(
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
-    return _DISPATCH.run(
-        call_args,
-        _subscription_credentials(call_kwargs, refused_by_logged_call=False),
-        python=_python_messages_handler,
-        binding=NATIVE_MESSAGES,
-        native=native_call_hook,
-    )
+
+    def dispatched(request: Mapping[str, object]) -> MessagesResult | Coroutine[object, object, MessagesResult]:
+        return _DISPATCH.run(
+            call_args,
+            _subscription_credentials(request, refused_by_logged_call=False),
+            python=_python_messages_handler,
+            binding=NATIVE_MESSAGES,
+            native=native_call_hook,
+        )
+
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
+    return dispatched(call_kwargs) if subscription_first is None else subscription_first.run(dispatched)
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
-    return await _ADISPATCH.arun(
-        call_args,
-        _subscription_credentials(call_kwargs, refused_by_logged_call=True),
-        python=_python_anthropic_messages,
-        binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
-    )
+
+    async def dispatched(request: Mapping[str, object]) -> MessagesResult:
+        return await _ADISPATCH.arun(
+            call_args,
+            _subscription_credentials(request, refused_by_logged_call=True),
+            python=_python_anthropic_messages,
+            binding=NATIVE_AMESSAGES,
+            native=native_acall_hook,
+        )
+
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
+    return await (dispatched(call_kwargs) if subscription_first is None else subscription_first.arun(dispatched))
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__
