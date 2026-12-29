@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_CredentialsTable\" (\n    credential_id,\n    credential_name,\n    display_name,\n    credential_values,\n    credential_info,\n    created_at,\n    created_by,\n    updated_at,\n    updated_by\n)\nVALUES (\n    gen_random_uuid(),\n    $1,\n    $2,\n    $3,\n    $4,\n    NOW() AT TIME ZONE 'UTC',\n    $5,\n    NOW() AT TIME ZONE 'UTC',\n    $5\n)\nON CONFLICT (credential_name) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc7e782be6c9c5ed37005f34de5335e5f5f35fb6355c5ca676a5f0495925905f"
+}

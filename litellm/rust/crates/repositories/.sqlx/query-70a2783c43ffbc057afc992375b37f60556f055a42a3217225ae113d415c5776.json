@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CredentialsTable\"\nSET display_name = $2,\n    credential_values = $3,\n    credential_info = $4,\n    updated_at = NOW() AT TIME ZONE 'UTC',\n    updated_by = $5\nWHERE credential_name = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "70a2783c43ffbc057afc992375b37f60556f055a42a3217225ae113d415c5776"
+}

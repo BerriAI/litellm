@@ -1,5 +1,5 @@
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -16,7 +16,7 @@ from litellm.types.utils import CredentialItem
 
 
 @pytest.mark.asyncio
-async def test_authoritative_hydrate_returns_an_encrypted_empty_value_as_empty(monkeypatch):
+async def test_authoritative_hydrate_returns_an_encrypted_empty_value_as_empty(monkeypatch, rust_auth_stores):
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-hydration-test-salt")
     row = {
         "credential_name": "openai-wif",
@@ -26,8 +26,8 @@ async def test_authoritative_hydrate_returns_an_encrypted_empty_value_as_empty(m
         },
         "credential_info": {"custom_llm_provider": "openai"},
     }
+    rust_auth_stores.credential.rows.append(row)
     prisma = MagicMock()
-    prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
 
     with patch.object(litellm, "credential_list", []):  # test-quality-ok: the row under test must win over memory
         resolved = await hydrate_named_credential_authoritative("openai-wif", prisma)
@@ -61,7 +61,9 @@ async def test_attaching_a_credential_is_server_owned_only_when_its_api_key_is_a
 
 
 @pytest.mark.asyncio
-async def test_a_stored_credential_whose_encrypted_api_key_is_an_oidc_reference_is_server_owned(monkeypatch):
+async def test_a_stored_credential_whose_encrypted_api_key_is_an_oidc_reference_is_server_owned(
+    monkeypatch, rust_auth_stores
+):
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-hydration-test-salt")
     row = {
         "credential_name": "admin-oidc",
@@ -70,8 +72,8 @@ async def test_a_stored_credential_whose_encrypted_api_key_is_an_oidc_reference_
         },
         "credential_info": {"custom_llm_provider": "mistral"},
     }
+    rust_auth_stores.credential.rows.append(row)
     prisma = MagicMock()
-    prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
 
     with patch.object(litellm, "credential_list", []):  # test-quality-ok: a pod that has not loaded the row yet
         fields = await named_credential_wif_fields("admin-oidc", prisma)
@@ -125,7 +127,9 @@ def test_an_unreadable_reference_stays_as_written_even_when_an_earlier_load_read
 
 
 @pytest.mark.asyncio
-async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_credential_read_from_the_db_has_its_reference_read(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores
+) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "hydration-test-salt")
     monkeypatch.setenv(_REFERENCE_ENV, "secret-from-the-reference")
     row = {
@@ -133,8 +137,8 @@ async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch:
         "credential_values": {"api_key": encrypt_value_helper(_REFERENCE)},
         "credential_info": {},
     }
+    rust_auth_stores.credential.rows.append(row)
     prisma = MagicMock()
-    prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
     monkeypatch.setattr(litellm, "credential_list", [])
 
     resolved: Final = await hydrate_named_credential_authoritative("vault-cred", prisma)
