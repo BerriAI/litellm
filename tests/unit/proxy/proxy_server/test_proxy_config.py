@@ -20,7 +20,7 @@ import ssl
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +72,7 @@ from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
+from tests.unit.proxy._prisma import serve_config_transactions
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.conftest import start_as_fips_build
 
@@ -1703,6 +1704,10 @@ def _install_fake_config_repo(monkeypatch, existing_row):
         def __init__(self, client, *, use_writer=False):
             self.table = _FakeTable()
 
+        @asynccontextmanager
+        async def locked_table(self, param_name):
+            yield self.table
+
     monkeypatch.setattr("litellm.proxy.proxy_server.ConfigRepository", _FakeRepo)
     monkeypatch.setattr("litellm.proxy.proxy_server.invalidate_config_param", AsyncMock())
     return captured
@@ -1744,6 +1749,7 @@ async def test_ProxyConfig_save_environment_variables_keeps_a_key_the_read_repli
     database = SimpleNamespace(
         writer_db=SimpleNamespace(litellm_config=writer_table), db=SimpleNamespace(litellm_config=replica_table)
     )
+    serve_config_transactions(database.writer_db)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", database)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
@@ -1751,7 +1757,7 @@ async def test_ProxyConfig_save_environment_variables_keeps_a_key_the_read_repli
 
     await ProxyConfig().save_environment_variables({"UI_LOGO_PATH": None})
 
-    written = replica_table.upsert.call_args.kwargs["data"]["update"]["param_value"]
+    written = writer_table.upsert.call_args.kwargs["data"]["update"]["param_value"]
     assert json.loads(written) == {"SAVED_A_MOMENT_AGO": "ciphertext-new"}
 
 

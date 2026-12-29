@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
+from weakref import WeakKeyDictionary
 
+import anyio
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, FallbackRulesEditor, SavedFallbackRule
@@ -53,12 +56,18 @@ class _ConfigTransaction(Protocol):
 
     async def query_raw(self, query: str, *args: object) -> object: ...
 
+    async def execute_raw(self, query: str, *args: object) -> int: ...
+
 
 class _ConfigWriter(_ConfigTransaction, Protocol):
     def tx(self) -> AbstractAsyncContextManager[_ConfigTransaction]: ...
 
 
 CONFIG_PARAM_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))"
+# Below the 5 s a transaction may last, so a stuck holder never keeps the connection
+_LOCK_TIMEOUT_SQL: Final = "SET LOCAL lock_timeout = '3s'"
+_EDIT_QUEUE_SECONDS: Final = 30.0
+_EDIT_QUEUES: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]] = WeakKeyDictionary()
 ROUTER_SETTINGS_PARAM: Final = "router_settings"
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_RULES: Final = TypeAdapter(list[JsonValue])
@@ -82,6 +91,37 @@ def _edited_router_settings(
     router_settings: Final = _stored_router_settings(param_value)
     edited: Final = edit(STORED_FALLBACKS.validate_python(router_settings.get(fallback_key) or []))
     return {**router_settings, fallback_key: _JSON_RULES.validate_python(edited.rules)}, edited
+
+
+class ConfigParamBusyError(Exception):
+    """Another edit of the parameter did not finish in time, so this one was not made."""
+
+
+@asynccontextmanager
+async def _edit_turn(param_name: str) -> AsyncGenerator[None]:
+    """Queue this worker's edits of ``param_name``, so only the one whose turn it is holds a database connection."""
+    turn: Final = _EDIT_QUEUES.setdefault(asyncio.get_running_loop(), {}).setdefault(param_name, asyncio.Lock())
+    try:
+        with anyio.fail_after(_EDIT_QUEUE_SECONDS):
+            await turn.acquire()
+    except TimeoutError as error:
+        raise ConfigParamBusyError(param_name) from error
+    try:
+        yield
+    finally:
+        turn.release()
+
+
+async def _lock_param(transaction: _ConfigTransaction, param_name: str) -> None:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    await transaction.execute_raw(_LOCK_TIMEOUT_SQL)
+    try:
+        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
+    except Exception as error:
+        if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+            raise ConfigParamBusyError(param_name) from error
+        raise
 
 
 class ConfigParam:
@@ -198,6 +238,14 @@ class ConfigRepository:
                 },
             )
         return result
+
+    @asynccontextmanager
+    async def locked_table(self, param_name: str) -> AsyncGenerator[_ConfigTable]:
+        """The config table for reading ``param_name`` and writing it back, with other edits of it held off until
+        the block ends. Raises ConfigParamBusyError when another edit holds it for too long."""
+        async with _edit_turn(param_name), self._writer.tx() as transaction:
+            await _lock_param(transaction, param_name)
+            yield transaction.litellm_config
 
     async def edit_param(self, param_name: str, edit: Callable[[object], tuple[object, EditedT]]) -> EditedT:
         """Change one parameter with other edits of it held off until this one commits, so two at once both

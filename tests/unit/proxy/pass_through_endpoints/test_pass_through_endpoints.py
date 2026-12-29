@@ -116,6 +116,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 from tests._master_key import MASTER_KEY
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.proxy._prisma import serve_config_transactions
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.test_router.core.scripted_host import ScriptedHost, completion_response, rust_core
 
@@ -14391,6 +14392,7 @@ class _InMemoryConfigTable:
         self.rows: dict[str, Mapping[str, object]] = dict(rows)
         self.db: Final = MagicMock(litellm_config=self)
         self.writer_db: Final = MagicMock(litellm_config=self)
+        serve_config_transactions(self.writer_db)
 
     def _row(self, param_name: str) -> _StoredConfigRow | None:
         value: Final = self.rows.get(param_name)

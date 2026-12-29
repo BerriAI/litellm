@@ -81,6 +81,7 @@ from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
+from tests.unit.proxy._prisma import serve_config_transactions
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -10660,6 +10661,7 @@ class _FakePrismaClient:
     def __init__(self, initial_rows=None, replica_rows=None):
         self.writer_db = mock.MagicMock()
         self.writer_db.litellm_config = _FakeLitellmConfig(initial_rows=initial_rows)
+        serve_config_transactions(self.writer_db)
         self.db = mock.MagicMock()
         self.db.litellm_config = (
             self.writer_db.litellm_config
@@ -13586,6 +13588,8 @@ def _fake_prisma_with_config(existing_param_value):
     fake.db.litellm_config.find_first = AsyncMock(return_value=config_row)
     fake.db.litellm_config.upsert = AsyncMock(return_value=config_row)
     fake.db.litellm_auditlog.create = AsyncMock()
+    fake.writer_db = fake.db
+    serve_config_transactions(fake.writer_db)
     return fake
 
 
