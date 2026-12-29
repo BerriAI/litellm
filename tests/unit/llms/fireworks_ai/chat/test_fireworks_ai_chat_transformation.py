@@ -16,7 +16,10 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.cost_calculator import response_cost_calculator
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
+from litellm.llms.fireworks_ai.chat.transformation import (
+    FireworksAIChatCompletionStreamingHandler,
+    FireworksAIConfig,
+)
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -2605,3 +2608,81 @@ def test_firerouter_reported_cost_is_billed_as_is_and_served_model_header_is_kep
         )
         == 0.004
     )
+
+
+def _think_response_body(content: str) -> dict:
+    return {
+        "id": "resp_think",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "accounts/fireworks/models/kimi-k2p6",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def test_transform_response_moves_think_block_into_reasoning_content():
+    result = _run_transform_response(_think_response_body("<think>The user is asking</think>**1,081**"))
+
+    message = result.choices[0].message
+    assert message.reasoning_content == "The user is asking"
+    assert message.content == "**1,081**"
+
+
+def test_transform_response_keeps_content_without_think_tags_unchanged():
+    result = _run_transform_response(_think_response_body("**1,081**"))
+
+    message = result.choices[0].message
+    assert message.content == "**1,081**"
+    assert not getattr(message, "reasoning_content", None)
+
+
+def _stream_fireworks_parts(parts: list[str]) -> tuple[str, str]:
+    handler = FireworksAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunks = [
+        {
+            "id": "chunk",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "accounts/fireworks/models/kimi-k2p6",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": part}, "finish_reason": None}],
+        }
+        for part in parts
+    ]
+    chunks.append(
+        {
+            "id": "chunk",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "accounts/fireworks/models/kimi-k2p6",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+    )
+    reasoning: list[str] = []
+    content: list[str] = []
+    for chunk in chunks:
+        delta = handler.chunk_parser(chunk).choices[0].delta
+        reasoning.append(getattr(delta, "reasoning_content", None) or "")
+        content.append(delta.content or "")
+    return "".join(reasoning), "".join(content)
+
+
+def test_streaming_splits_think_tags_across_chunks_into_reasoning_content():
+    reasoning, content = _stream_fireworks_parts(["<thi", "nk>The user", " is asking</th", "ink>", "**1,081**"])
+
+    assert reasoning == "The user is asking"
+    assert content == "**1,081**"
+
+
+def test_streaming_keeps_content_without_think_tags_unchanged():
+    reasoning, content = _stream_fireworks_parts(["**1,081**", " is the answer"])
+
+    assert reasoning == ""
+    assert content == "**1,081** is the answer"
+
+
+def test_streaming_releases_held_text_that_only_looked_like_a_think_tag():
+    reasoning, content = _stream_fireworks_parts(["<th", "e answer is <b>x</b>"])
+
+    assert reasoning == ""
+    assert content == "<the answer is <b>x</b>"

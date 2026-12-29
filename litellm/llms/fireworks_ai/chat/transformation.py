@@ -1,6 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
@@ -38,6 +39,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     ProviderSpecificModelInfo,
+    StreamingChoices,
 )
 from litellm.utils import (
     supports_function_calling,
@@ -100,6 +102,59 @@ def _extract_fireworks_hidden_params(payload: dict) -> dict[str, object]:
         if any(field in c for c in choices)
     }
     return {**top_level, **per_choice}
+
+
+_THINK_OPEN: Final = "<think>"
+_THINK_CLOSE: Final = "</think>"
+
+
+@dataclass(frozen=True, slots=True)
+class _ThinkState:
+    phase: Literal["start", "reasoning", "answer"] = "start"
+    held: str = ""
+
+
+def _held_close_tag_length(buffer: str) -> int:
+    longest_possible: Final = min(len(_THINK_CLOSE) - 1, len(buffer))
+    return next(
+        (size for size in range(longest_possible, 0, -1) if buffer.endswith(_THINK_CLOSE[:size])),
+        0,
+    )
+
+
+def _split_reasoning(buffer: str, final: bool) -> tuple[_ThinkState, str, str]:
+    close_at: Final = buffer.find(_THINK_CLOSE)
+    if close_at != -1:
+        return _ThinkState("answer"), buffer[:close_at], buffer[close_at + len(_THINK_CLOSE) :]
+    held_size: Final = 0 if final else _held_close_tag_length(buffer)
+    kept_from: Final = len(buffer) - held_size
+    return _ThinkState("reasoning", buffer[kept_from:]), buffer[:kept_from], ""
+
+
+def _split_think_text(state: _ThinkState, text: str, final: bool) -> tuple[_ThinkState, str, str]:
+    """Returns (next_state, reasoning_text, answer_text). Partial tags at the end of `text` are held back."""
+    buffer: Final = state.held + text
+    if state.phase == "reasoning":
+        return _split_reasoning(buffer, final)
+    if state.phase == "answer":
+        return _ThinkState("answer"), "", buffer
+    if buffer.startswith(_THINK_OPEN):
+        return _split_reasoning(buffer[len(_THINK_OPEN) :], final)
+    if not final and _THINK_OPEN.startswith(buffer):
+        return _ThinkState("start", buffer), "", ""
+    return _ThinkState("answer"), "", buffer
+
+
+def _split_think_tags_from_message(message: Message) -> Message:
+    content: Final = message.content
+    if (
+        not isinstance(content, str)
+        or not content.startswith(_THINK_OPEN)
+        or getattr(message, "reasoning_content", None)
+    ):
+        return message
+    _, reasoning, answer = _split_think_text(_ThinkState(), content, final=True)
+    return message.model_copy(update={"reasoning_content": reasoning, "content": answer})
 
 
 def _json_schema_response_format(schema: object, name: str) -> Mapping[str, object]:
@@ -792,6 +847,9 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
                 tool_calls=optional_params.get("tools", None),
             )
 
+        for choice in response.choices:
+            choice.message = _split_think_tags_from_message(choice.message)
+
         response.hidden_params = {
             "additional_headers": additional_headers,
             **_extract_fireworks_hidden_params(completion_fields),
@@ -877,6 +935,8 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
 
 
 class FireworksAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
+    _think_states: Mapping[int, _ThinkState] = MappingProxyType({})
+
     def chunk_parser(self, chunk: dict[str, object]) -> ModelResponseStream:
         parsed: Final = super().chunk_parser(chunk)
         fireworks_fields: Final = _extract_fireworks_hidden_params(chunk)
@@ -885,4 +945,21 @@ class FireworksAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHan
                 **(getattr(parsed, "provider_specific_fields", None) or {}),
                 **fireworks_fields,
             }
+        for index, choice in enumerate(parsed.choices):
+            self._split_think_tags_in_choice(index, choice)
         return parsed
+
+    def _split_think_tags_in_choice(self, index: int, choice: StreamingChoices) -> None:
+        delta: Final = choice.delta
+        content: Final = delta.content
+        if getattr(delta, "reasoning_content", None):
+            return
+        finished: Final = choice.finish_reason is not None
+        if content is None and not finished:
+            return
+        state: Final = self._think_states.get(index, _ThinkState())
+        next_state, reasoning, answer = _split_think_text(state, content or "", final=finished)
+        self._think_states = MappingProxyType({**self._think_states, index: next_state})
+        delta.content = answer or None
+        if reasoning:
+            delta.reasoning_content = reasoning
