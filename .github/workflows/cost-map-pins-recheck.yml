@@ -81,7 +81,6 @@ jobs:
                 echo "::warning::cost map guard run $run_id for #$number is over 30 days old, so GitHub cannot re-run it; #$number gets the pin checks on its next push"
                 continue
               fi
-              # A run can wait hours for launch tests, so cancel it. The re-run reads the launch test status again.
               gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || true
               gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" > /dev/null || true
               if ! gh run rerun "$run_id" --repo "$GITHUB_REPOSITORY"; then
