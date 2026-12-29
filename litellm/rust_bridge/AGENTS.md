@@ -63,6 +63,7 @@
 - The extension is built as `litellm_runtime._rust` and ships only in the `litellm-runtime` wheel. The `litellm` and `litellm-core` wheels hold no Rust, and each requires `litellm-runtime` at exactly its own version
 - `litellm.rust_bridge._rust` is still the name of the native API. The binary moved to another distribution and the API stayed where it was, on purpose
   - `__init__.py` loads `litellm_runtime._rust` and registers that one module object as `litellm.rust_bridge._rust`, so `from litellm.rust_bridge import _rust`, `from litellm.rust_bridge._rust import X`, and `import litellm.rust_bridge._rust` work as they did before the split
+  - It loads the extension with import statements, never `import_module`, because PyInstaller and other bundlers collect only the modules they can see imported in the source
   - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
   - `_rust.pyi` stays in this package and is the stub for that name
   - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`

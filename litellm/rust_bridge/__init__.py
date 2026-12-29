@@ -1,7 +1,6 @@
 """LiteLLM Rust bridge package."""
 
 import sys
-from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Final
 
@@ -24,8 +23,10 @@ else:
     if _refusal is not None:
         raise _refusal
 
-    _rust: Final = import_module("litellm_runtime._rust")
-    __path__ = [*import_module("litellm_runtime").__path__, *__path__]
+    import litellm_runtime
+    from litellm_runtime import _rust
+
+    __path__ = [*litellm_runtime.__path__, *__path__]
     sys.modules[f"{__name__}._rust"] = _rust
 
 __all__ = ["rust"]
