@@ -9,6 +9,7 @@ with a per-instance component name and the exporter's host, so each key or team 
 series, they carry no backend name, and they never reach ``/metrics``.
 """
 
+import threading
 import weakref
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -22,6 +23,7 @@ from opentelemetry.metrics import Meter
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
+from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
 
 if TYPE_CHECKING:
@@ -99,6 +101,15 @@ def _labels(target: ExportTarget) -> Mapping[str, str]:
     return {"destination": target.destination, "scope": target.scope}
 
 
+def _count_in_prometheus(counter: "PrometheusCounter | None", labels: Mapping[str, str], amount: int) -> None:
+    if counter is None:
+        return
+    try:
+        counter.labels(**labels).inc(amount)
+    except Exception as exc:  # noqa: BLE001  # a counter that cannot be written must not fail the span export it counts
+        verbose_logger.debug("OTel V2 export metrics: prometheus write failed: %s", exc)
+
+
 class SpanExportMetrics:
     def __init__(self, meter: Meter, prometheus: _PrometheusCounters | None) -> None:
         self._prometheus: Final = prometheus
@@ -113,28 +124,36 @@ class SpanExportMetrics:
     def exported(self, target: ExportTarget, spans: int) -> None:
         labels: Final = _labels(target)
         self._otel.exported.add(spans, labels)
-        if self._prometheus is not None:
-            self._prometheus.exported.labels(**labels).inc(spans)
+        _count_in_prometheus(self._prometheus.exported if self._prometheus is not None else None, labels, spans)
 
     def export_failed(self, target: ExportTarget, spans: int) -> None:
         labels: Final = _labels(target)
         self._otel.failures.add(1, labels)
-        if self._prometheus is not None:
-            self._prometheus.failures.labels(**labels).inc()
+        _count_in_prometheus(self._prometheus.failures if self._prometheus is not None else None, labels, 1)
         self.dropped(target, "export_failed", spans)
 
     def dropped(self, target: ExportTarget, reason: DropReason, spans: int) -> None:
         labels: Final = {**_labels(target), "reason": reason}
         self._otel.dropped.add(spans, labels)
-        if self._prometheus is not None:
-            self._prometheus.dropped.labels(**labels).inc(spans)
+        _count_in_prometheus(self._prometheus.dropped if self._prometheus is not None else None, labels, spans)
+
+
+_PROCESS_METRICS_LOCK: Final = threading.Lock()
 
 
 @lru_cache(maxsize=1)
+def _build_process_span_export_metrics() -> SpanExportMetrics:
+    return SpanExportMetrics(metrics.get_meter("litellm", litellm_version), prometheus_export_counters())
+
+
 def process_span_export_metrics() -> SpanExportMetrics:
     """The one recorder of this process. Its instruments come from the global meter provider, which forwards to
-    the provider OTel v2 publishes even when that happens after the first exporter is built."""
-    return SpanExportMetrics(metrics.get_meter("litellm", litellm_version), prometheus_export_counters())
+    the provider OTel v2 publishes even when that happens after the first exporter is built.
+
+    ``lru_cache`` lets concurrent first calls each run the body, and a second registration of the same collectors
+    raises, so the first call is taken under a lock."""
+    with _PROCESS_METRICS_LOCK:
+        return _build_process_span_export_metrics()
 
 
 class _CountingExporter(SpanExporter):

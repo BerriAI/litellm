@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import NoOpTracer, SpanContext, TraceFlags
 from prometheus_client import CollectorRegistry
+from prometheus_client import Counter as PrometheusCounter
 
 from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, OpenTelemetryV2Config
 from litellm.integrations.otel.model.destination import OtelDestination
@@ -25,12 +26,14 @@ from litellm.integrations.otel.plumbing.export_metrics import (
     ExportScope,
     ExportTarget,
     SpanExportMetrics,
+    _PrometheusCounters,
     counted_processor,
     prometheus_export_counters,
 )
 from litellm.integrations.otel.plumbing.providers import TenantFanOutSpanProcessor, build_tracer_provider, get_tracer
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
 from litellm.integrations.otel.presets.destinations import destination_for
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 EXPORTED: Final = "litellm_otel_spans_exported_total"
 FAILURES: Final = "litellm_otel_span_export_failures_total"
@@ -473,3 +476,58 @@ class TestBuiltExportersAreCounted:
             for value in sample.labels.values()
         }
         assert label_values == {destination, "tenant", "export_failed"}
+
+
+def test_a_prometheus_counter_that_cannot_be_written_does_not_cost_a_failed_batch_its_otel_drop_count():
+    registry: Final = CollectorRegistry()
+    reader: Final = InMemoryMetricReader()
+    unwritable: Final = PrometheusCounter("unwritable", "rejects the export labels", ("other",), registry=registry)
+    recorder: Final = SpanExportMetrics(
+        MeterProvider(metric_readers=[reader]).get_meter("litellm"),
+        _PrometheusCounters(exported=unwritable, failures=unwritable, dropped=unwritable),
+    )
+    counted: Final = Counted(recorder, registry, reader)
+    processor: Final = counted_processor(
+        _ScriptedExporter(SpanExportResult.FAILURE), False, counted.recorder, ARIZE_TENANT
+    )
+
+    _batch_ended_together(processor, ("a", "b", "c"))
+
+    assert counted.otel("litellm.otel.span.export.failures", **ARIZE_LABELS) == 1
+    assert counted.otel("litellm.otel.spans.dropped", **ARIZE_LABELS, reason="export_failed") == 3
+
+
+_CONCURRENT_FIRST_CALLS: Final = """
+import sys
+import threading
+
+from litellm.integrations.otel.plumbing.export_metrics import process_span_export_metrics
+
+sys.setswitchinterval(1e-6)
+callers = 16
+together = threading.Barrier(callers)
+outcomes = []
+
+
+def first_call():
+    together.wait()
+    try:
+        outcomes.append(process_span_export_metrics())
+    except Exception as exc:
+        outcomes.append(exc)
+
+
+threads = [threading.Thread(target=first_call) for _ in range(callers)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(len(outcomes), len({id(outcome) for outcome in outcomes}), sum(isinstance(o, Exception) for o in outcomes))
+"""
+
+
+def test_threads_that_ask_for_the_process_recorder_at_the_same_first_moment_all_get_the_one_recorder():
+    ran: Final = run_child_interpreter(_CONCURRENT_FIRST_CALLS, timeout=120)
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.split() == ["16", "1", "0"]
