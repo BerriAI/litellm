@@ -906,7 +906,9 @@ def test_strict_org_admin_adding_a_member_again_who_is_also_in_another_org_gets_
 ) -> None:
     with gateway.scenario() as scenario:
         actors: Final = _seed_org_team_actors(scenario)
-        joined: Final = _add_members(gateway, actors.org_a, {"user_id": actors.member_of_org_b, "role": "internal_user"})
+        joined: Final = _add_members(
+            gateway, actors.org_a, {"user_id": actors.member_of_org_b, "role": "internal_user"}
+        )
         assert joined.status_code == 200, joined.text
         before: Final = _membership_details(actors.org_a)
         response: Final = strict_membership_gateway.request(

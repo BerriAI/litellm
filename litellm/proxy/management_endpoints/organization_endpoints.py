@@ -1879,37 +1879,23 @@ def cross_organization_add_refusal(user_id: str, organization_id: str) -> HTTPEx
     )
 
 
-def _organizations_pulled_from(user_organization_ids: frozenset[str], organization_id: str) -> frozenset[str]:
-    """Organizations an add to ``organization_id`` pulls the user from, none for a user who is already in it"""
-    return frozenset() if organization_id in user_organization_ids else user_organization_ids
-
-
 async def refuse_members_of_unadministered_organizations(
     user_ids: Sequence[str],
     organization_id: str,
     caller_org_admin_scope: frozenset[str],
     prisma_client: PrismaClient,
 ) -> None:
-    """Refuse before any write when a listed user is in an organization the caller does not administer."""
+    """Refuse before any write to pull a listed user in from organizations the caller does not administer.
+
+    A user who is already in ``organization_id`` is not pulled in from anywhere, so they are never refused here.
+    """
     memberships: Final = await find_many_in(
         _table(OrganizationMembershipRepository(prisma_client, use_writer=True)), "user_id", user_ids
     )
     for user_id in user_ids:
-        other_org_ids = _organizations_pulled_from(
-            frozenset(row.organization_id for row in memberships if row.user_id == user_id), organization_id
-        )
-        if other_org_ids and not (other_org_ids & caller_org_admin_scope):
+        user_org_ids = frozenset(row.organization_id for row in memberships if row.user_id == user_id)
+        if user_org_ids and not (user_org_ids & {organization_id, *caller_org_admin_scope}):
             raise cross_organization_add_refusal(user_id, organization_id)
-
-
-async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, organization_id: str) -> frozenset[str]:
-    """Organization ids an add to ``organization_id`` pulls the user from, read from the writer."""
-    memberships: Final = await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
-        where={"user_id": user_id}
-    )
-    return _organizations_pulled_from(
-        frozenset(membership.organization_id for membership in memberships), organization_id
-    )
 
 
 async def add_member_to_organization(
@@ -1971,13 +1957,12 @@ async def add_member_to_organization(
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
         if caller_org_admin_scope is not None and existing_user is not None:
-            other_org_ids: Final = await _other_organization_ids(
-                prisma_client=prisma_client,
-                user_id=existing_user.user_id,
+            await refuse_members_of_unadministered_organizations(
+                user_ids=(existing_user.user_id,),
                 organization_id=organization_id,
+                caller_org_admin_scope=caller_org_admin_scope,
+                prisma_client=prisma_client,
             )
-            if other_org_ids and not (other_org_ids & caller_org_admin_scope):
-                raise cross_organization_add_refusal(existing_user.user_id, organization_id)
         if existing_user is not None and create_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
