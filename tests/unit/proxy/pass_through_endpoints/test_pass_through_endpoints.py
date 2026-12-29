@@ -4506,7 +4506,7 @@ async def _run_managed_responses_pass_through(
                 {"passthrough_managed_object_ids": True, **general_settings},
             ),
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.master_key", "sk-test-master-key"),
+            patch("litellm.proxy.proxy_server.master_key", "test-master-key"),
         ):
             response: Final = await pass_through_request(
                 request=mock_request,

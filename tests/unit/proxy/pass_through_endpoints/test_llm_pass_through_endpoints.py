@@ -10710,7 +10710,7 @@ class TestAzureRouterRelayManagedIds:
             proxy_server, "general_settings", {"passthrough_managed_object_ids": True, **general_settings}
         )
         monkeypatch.setattr(proxy_server, "prisma_client", store)
-        monkeypatch.setattr(proxy_server, "master_key", "sk-test-master-key")
+        monkeypatch.setattr(proxy_server, "master_key", "test-master-key")
         monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(get_proxy_hook=lambda name: object()))
         monkeypatch.delenv("AZURE_API_BASE", raising=False)
         return captured, store
@@ -10791,6 +10791,32 @@ class TestAzureRouterRelayManagedIds:
             await self._call("GET", f"gpt-5.4/openai/v1/responses/{issued_id}", "user-2")
         assert refusal.value.status_code == 403
         assert len(captured) == relayed_before_the_stranger
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("endpoint", "body"),
+        [
+            ("gpt-5.4/responses", {"input": "ping"}),
+            ("gpt-5.4/v1/responses", {"input": "ping"}),
+            ("responses", {"model": "gpt-5.4", "input": "ping"}),
+        ],
+        ids=["path_model", "path_model_v1", "body_model"],
+    )
+    async def test_a_create_on_a_route_relative_to_the_deployment_api_base_hands_out_an_owned_id(
+        self, monkeypatch, endpoint, body
+    ):
+        from litellm.proxy.pass_through_endpoints.managed_id_codec import decode
+
+        captured, store = self._install(monkeypatch, iter([body, {}]))
+
+        created = await self._call("POST", endpoint, "user-1")
+        issued_id = json.loads(created.body)["id"]
+        payload = decode(issued_id)
+        assert payload is not None and payload.raw_provider_id == "resp_1"
+        assert [(row.model_object_id, row.created_by) for row in store.rows] == [("passthrough:azure:resp_1", "user-1")]
+
+        await self._call("GET", f"gpt-5.4/responses/{issued_id}", "user-1")
+        assert captured[-1]["endpoint"] == "gpt-5.4/responses/resp_1"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
