@@ -111,9 +111,15 @@ def test_an_admin_connects_and_uses_their_own_account(connected, role):
 
 @pytest.mark.parametrize(
     "role,user_id",
-    [("proxy_admin", "default_user_id"), ("proxy_admin_viewer", "owner"), ("internal_user_viewer", "owner")],
+    [
+        ("proxy_admin", "default_user_id"),
+        ("proxy_admin", "env-admin"),
+        ("proxy_admin_viewer", "owner"),
+        ("internal_user_viewer", "owner"),
+    ],
 )
-def test_shared_admin_identity_and_view_only_accounts_cannot_connect(connected, role, user_id):
+def test_shared_admin_identity_and_view_only_accounts_cannot_connect(connected, role, user_id, monkeypatch):
+    monkeypatch.setenv("PROXY_ADMIN_ID", "env-admin")
     client, _, auth, table, _ = connected
     table.upsert.reset_mock()
     auth.user_id = user_id
