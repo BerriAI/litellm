@@ -344,6 +344,11 @@ def test_a_jwt_request_whose_organization_membership_fails_stays_off_the_team_un
         assert (seeded.newcomer in _organization_members(gateway, seeded.organization)) is identities.strict
 
 
+def _team_organization(gateway: Gateway, team: str) -> str:
+    rows: Final = gateway.rows('SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,))
+    return string_value(rows[0]["organization_id"])
+
+
 def _waiting_sessions(gateway: Gateway) -> int:
     return int(string_value(gateway.rows(_SESSIONS_WAITING_FOR_A_LOCK_SQL, ())[0]["waiting"]))
 
@@ -415,21 +420,21 @@ def test_a_user_added_while_a_team_update_moves_the_team_joins_the_organization_
             _ = eventually(
                 lambda: leading.done() or _waiting_sessions(gateway) >= 1, lambda settled: settled, seconds=30
             )
-            # Only a strict move waits for the team's lock, so with the flag off it is done while the add still waits
             trailing: Final = pool.submit(move if first == "add" else add)
             _ = eventually(
                 lambda: leading.done() + trailing.done() + _waiting_sessions(gateway) >= 2,
                 lambda settled: settled,
                 seconds=30,
             )
-            assert (leading.done() or trailing.done()) is not identities.strict
+            # Both moves wait for the team's lock, a strict one before it saves the team and any other one after
+            assert _team_organization(gateway, seeded.team) == (
+                seeded.organization if identities.strict else destination
+            )
             holder.rollback()
 
         assert leading.result().status_code == 200, leading.result().text
         assert trailing.result().status_code == 200, trailing.result().text
-        assert gateway.rows('SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (seeded.team,)) == [
-            {"organization_id": destination}
-        ]
+        assert _team_organization(gateway, seeded.team) == destination
         assert _team_members(gateway, seeded.team) == frozenset((seeded.newcomer,))
         assert _organization_members(gateway, destination) == (
             {seeded.newcomer: ("internal_user", None)} if identities.strict else {}
