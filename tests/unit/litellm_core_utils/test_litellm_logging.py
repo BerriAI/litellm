@@ -3643,6 +3643,8 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -6712,7 +6714,9 @@ async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_
 
     await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
 
-    stored: Final = TypeAdapter(dict[str, object]).validate_json(await asyncio.to_thread(stored_bodies.get, timeout=10))
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(
+        await asyncio.to_thread(stored_bodies.get, timeout=10)
+    )
     assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
@@ -11860,6 +11864,40 @@ def test_a_refused_tool_loop_bills_no_cached_round_and_survives_unreadable_usage
     price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
     assert cached[1] == 0
     assert live[1] == pytest.approx(20 * price["input_cost_per_token"] + price["output_cost_per_token"])
+
+
+@pytest.mark.parametrize("priced_by_route", [False, True])
+def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.MonkeyPatch, priced_by_route: bool) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    fee: Final = 0.5
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": fee}})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+    token_costs: Final = tuple(
+        tokens * price["input_cost_per_token"] + price["output_cost_per_token"] for tokens in (10, 20, 40)
+    )
+    for tokens, token_cost, cache_hit in zip((10, 20, 40), token_costs, (True, False, False)):
+        reply = {
+            **_upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1}),
+            "model": "claude-haiku-5-5",
+        }
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        if priced_by_route:
+            logging_obj.cost_breakdown = {"margin_fixed_amount": fee, "total_cost": token_cost + fee}
+            logging_obj.record_route_cost(token_cost + fee)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0, token_costs[1] + fee, token_costs[2]]
+    )
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:

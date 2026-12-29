@@ -429,8 +429,15 @@ class _ServedReply(NamedTuple):
     response: object
     upstream_charge: float | None
     route_cost: float | None
+    route_breakdown: CostBreakdown | None
     bridged: ModelResponse | None
     cache_hit: bool
+
+
+class _DiscardedRound(NamedTuple):
+    usage: Usage
+    cost: float
+    fixed_margin: float
 
 
 class BridgedChatRequest(NamedTuple):
@@ -4417,28 +4424,53 @@ class Logging(LiteLLMLoggingBaseClass):
     def _take_reply(self, response: object) -> _ServedReply:
         charge: Final = self._upstream_charge
         self._upstream_charge = None
-        cache_hit: Final = self._model_call_details_view.get("cache_hit") is True
-        return _ServedReply(response, charge, self._route_priced_cost, self.bridged_model_response, cache_hit)
+        route_cost: Final = self._route_priced_cost
+        return _ServedReply(
+            response=response,
+            upstream_charge=charge,
+            route_cost=route_cost,
+            route_breakdown=None if route_cost is None else self.cost_breakdown,
+            bridged=self.bridged_model_response,
+            cache_hit=self._model_call_details_view.get("cache_hit") is True,
+        )
 
     def record_tool_loop_reply(self, response: object) -> None:
         """Only the first reply of a gateway tool loop is parked, so each reply is kept with what it was served at, for
         a content policy fallback to owe them all."""
         self._tool_loop_replies = (*self._tool_loop_replies, self._take_reply(response))
 
-    def _priced_reply(self, reply: _ServedReply) -> ServedRound | None:
+    def _discarded_usage(self, response: object) -> Usage | None:
         try:
-            return self.served_round(reply.response, cache_hit=reply.cache_hit)
+            usage: Final = _billed_usage(response)
         except ValidationError:
             verbose_logger.warning("A discarded reply reported usage that cannot be read, so its tokens are not billed")
             return None
+        return None if usage is None else usage_with_service_tier(usage, served_service_tier(response, None))
 
-    def _discarded_round(self, discarded: _ServedReply) -> ServedRound | None:
+    def _discarded_round(self, discarded: _ServedReply) -> _DiscardedRound | None:
+        usage: Final = self._discarded_usage(discarded.response)
+        if discarded.upstream_charge:
+            return _DiscardedRound(usage or Usage(), discarded.upstream_charge, 0.0)
+        if usage is None:
+            return None
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
-        priced: Final = self._priced_reply(discarded)
-        if not discarded.upstream_charge:
-            return priced
-        return priced[0] if priced is not None else Usage(), discarded.upstream_charge
+        with self.pricing_left_unrecorded():
+            self.cost_breakdown = discarded.route_breakdown
+            price: Final = self._price_without_recording(
+                discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
+            )
+        cost: Final = price.cost or 0.0
+        return _DiscardedRound(usage, cost, min(_fixed_margin(price.cost_breakdown), cost))
+
+    def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
+        """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""
+        rounds: Final = tuple(each for each in map(self._discarded_round, replies) if each is not None)
+        fee_payer: Final = next((index for index, each in enumerate(rounds) if each.fixed_margin), None)
+        return tuple(
+            (each.usage, each.cost if index == fee_payer else each.cost - each.fixed_margin)
+            for index, each in enumerate(rounds)
+        )
 
     def _carry_parked_success(self, content_policy_fallback: bool, tool_loop_replies: tuple[_ServedReply, ...]) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
@@ -4447,12 +4479,12 @@ class Logging(LiteLLMLoggingBaseClass):
         last_reply: Final = self._take_reply(None if parked is None else parked[0])
         if parked is None or not self.unpark_success_log():
             return False
-        discarded: Final = (
-            tuple(self._discarded_round(each) for each in tool_loop_replies or (last_reply,))
+        parked_round: Final = None if content_policy_fallback else self.served_round(parked[0])
+        served: Final = (
+            self._discarded_rounds(tool_loop_replies or (last_reply,))
             if content_policy_fallback
-            else (self.served_round(parked[0]),)
+            else (() if parked_round is None else (parked_round,))
         )
-        served: Final = tuple(attempt for attempt in discarded if attempt is not None)
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
@@ -4621,11 +4653,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._stream_success_log is not None:
             await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
-    def served_round(self, response: object, *, cache_hit: bool | None = None) -> ServedRound | None:
+    def served_round(self, response: object) -> ServedRound | None:
         usage: Final = _billed_usage(response)
         if usage is None:
             return None
-        price: Final = self._price_without_recording(response, cache_hit=cache_hit, ignore_stamped_cost=False)
+        price: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False)
         return usage_with_service_tier(usage, served_service_tier(response, None)), price.cost or 0.0
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
