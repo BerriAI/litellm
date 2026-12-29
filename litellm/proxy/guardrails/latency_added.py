@@ -1,6 +1,6 @@
 """The wait a during_call or during_mcp_call guardrail adds: the part of its run past the end of the call it runs
-beside, since the caller waits for both, or the time its own steps held the event loop, which held that call back too,
-whichever is larger. Only guardrails litellm ships are timed this way, and only runs that keep their work in the
+beside, since the caller waits for both, plus the time its own steps held the event loop before that call ended, which
+held the call back too. Only guardrails litellm ships are timed this way, and only runs that keep their work in the
 hook's own task. Custom Code runs user code in tasks and threads of its own, any other guardrail class may too, and a
 shipped run that waits on a task or on gathered tasks hands its work to them; step timing cannot see that work, so
 those runs count their whole duration."""
@@ -65,7 +65,7 @@ class CallBeside:
             self._during_runs.append(record)
 
     def hold(self, record: Mapping[str, object], seconds: float) -> None:
-        """Note how long the guardrail run that logged ``record`` held the event loop while it was being timed."""
+        """Note how long the guardrail run that logged ``record`` held the event loop before this call ended."""
         if self._collecting:
             self._held[id(record)] = seconds
 
@@ -110,7 +110,7 @@ class CallBeside:
         held: Final = self._held.get(id(run))
         if held is None:
             return None
-        counted: Final = max(held, self._wait_past_call(run.get("start_time"), end))
+        counted: Final = held + self._wait_past_call(run.get("start_time"), end)
         whole: Final = run.get("duration")
         if isinstance(whole, float):
             return min(counted, whole)
@@ -173,15 +173,18 @@ class GuardrailRun:
             during_records.reset(collecting)
             self._collecting = False
             if not self.handed_off:
+                call_end: Final = self._beside.ended_at
                 for record in _records(self._records):
-                    self._beside.hold(record, self._held_within(record) if self.yielded else math.inf)
+                    self._beside.hold(record, self._held_within(record, call_end) if self.yielded else math.inf)
 
-    def _held_within(self, record: Mapping[str, object]) -> float:
+    def _held_within(self, record: Mapping[str, object], call_end: float | None) -> float:
+        """Loop time inside the record's own start and end, up to the end of the call; time after that call ended
+        is already part of the wait past it."""
         start: Final = record.get("start_time")
         end: Final = record.get("end_time")
-        if not isinstance(start, float) or not isinstance(end, float):
-            return sum(ended - began for began, ended in self._steps)
-        return sum(max(0.0, min(ended, end) - max(began, start)) for began, ended in self._steps)
+        since: Final = start if isinstance(start, float) else -math.inf
+        until: Final = min(end if isinstance(end, float) else math.inf, math.inf if call_end is None else call_end)
+        return sum(max(0.0, min(ended, until) - max(began, since)) for began, ended in self._steps)
 
     @types.coroutine
     def _timed_steps(self, run: Awaitable[_T]) -> Generator[object, object, _T]:

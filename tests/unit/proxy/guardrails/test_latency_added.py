@@ -385,6 +385,24 @@ async def test_stamping_a_record_never_changes_which_fields_it_has_once_logged()
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_holds_the_loop_before_the_call_ends_and_outlasts_it_counts_both() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1.375)
+
+    async def guardrail() -> None:
+        started: Final = clock.now
+        clock.now += 0.375
+        await _vendor_reply(clock, 1.625)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=2.0)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == 1.0
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_never_yields_and_logs_no_duration_is_left_unstamped() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
