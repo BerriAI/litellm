@@ -122,7 +122,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -550,7 +550,6 @@ in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
 
 _ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
 _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
-_FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 
 def _attribute_defined_on(owner: object, name: str) -> object:
@@ -558,7 +557,7 @@ def _attribute_defined_on(owner: object, name: str) -> object:
 
 
 def _is_first_party_module_name(module_name: str) -> bool:
-    return module_name.partition(".")[0] in _FIRST_PARTY_PACKAGES
+    return module_name.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _is_defined_by_litellm(definition: object) -> bool:

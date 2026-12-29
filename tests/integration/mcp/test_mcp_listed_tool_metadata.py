@@ -689,3 +689,48 @@ def test_direct_guarded_call_fails_closed_when_discovery_is_unavailable(rig: Gat
         accepted: Final = caller.call(name, {}, server_id=identity)
         assert accepted.text == "found", accepted.raw
         assert any(json.loads(request.body).get("method") == "tools/call" for request in wire.drain() if request.body)
+
+
+def _tool_object_count(worker: Gateway) -> int:
+    response: Final = worker.client.get(
+        "/debug/memory/details",
+        params={"top_n": 500, "include_process_info": "false"},
+        headers={"x-litellm-api-key": worker.key},
+    )
+    assert response.status_code == 200, response.text
+    top_types: Final = response.json()["objects"]["top_types"]
+    return next((int(row["count"]) for row in top_types if row["type"] == "Tool"), 0)
+
+
+def test_rotating_forwarded_headers_do_not_multiply_retained_tool_objects(rig: Gateway) -> None:
+    tools: Final = tuple(
+        ScriptedTool(
+            f"item_{index}",
+            lambda _: text_result("ok"),
+            description=f"Read item {index}",
+            input_schema=_LOOKUP_SCHEMA,
+        )
+        for index in range(20)
+    )
+    with scripted_peer(*tools) as peer, _pinned(rig) as worker, worker.scenario() as scenario:
+        pid: Final = _worker(worker)
+        alias: Final = "dedup" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias, extra_headers=["x-interaction-uid", "x-tenant"])
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        baseline: Final = _tool_object_count(worker)
+        for index in range(50):
+            caller = McpCaller(
+                worker,
+                key,
+                "server_mcp",
+                alias,
+                headers={"x-interaction-uid": f"req-{index}", "x-tenant": f"tenant-{index}"},
+            )
+            listing = caller.list_tools()
+            assert listing.ok and len(listing.tools) == len(tools), listing.raw
+        assert _worker(worker) == pid
+        retained_delta: Final = _tool_object_count(worker) - baseline
+        assert retained_delta <= len(tools), (
+            f"expected identical catalogs across 50 rotating-header callers to retain at most {len(tools)} Tool "
+            f"objects, observed delta {retained_delta}"
+        )

@@ -198,7 +198,12 @@ from litellm.integrations.custom_guardrail import (
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
-from litellm.integrations.custom_logger import NO_OP_STREAM_CHUNK_HOOK, CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import (
+    LITELLM_PACKAGES,
+    NO_OP_STREAM_CHUNK_HOOK,
+    CustomLogger,
+    subclass_overrides_hook,
+)
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -2645,6 +2650,20 @@ class _CallbackCapabilities:
     listed_models_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
 
 
+def _may_read_mcp_tool_definitions(callback: object) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        decides_itself: Final = subclass_overrides_hook(type(callback), "should_run_guardrail", CustomGuardrail)
+        return decides_itself or callback.runs_on_mcp_events((GuardrailEventHooks.pre_mcp_call,))
+    hook_owner: Final = next(
+        (cls for cls in type(callback).__mro__ if "async_pre_call_hook" in vars(cls)), CustomLogger
+    )
+    return not _ships_with_litellm(hook_owner)
+
+
+def _ships_with_litellm(cls: type) -> bool:
+    return cls.__module__.partition(".")[0] in LITELLM_PACKAGES
+
+
 def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
@@ -4248,6 +4267,27 @@ class ProxyLogging:
         """
         return self.request_has_pre_call_guardrails(
             {"metadata": dict(request_metadata), MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}, event_type
+        )
+
+    def may_read_mcp_tool_definitions(self) -> bool:
+        """Whether some tools/call could reach a hook that reads the tool's description and input schema.
+
+        Asked when tools are listed, before the call that would pick its guardrails exists, so any loaded guardrail
+        that can run on MCP calls counts, whoever it applies to. The hooks LiteLLM ships that are not guardrails
+        never read definitions, so they do not count.
+        """
+        capabilities: Final = ProxyLogging.callback_capabilities()
+        return (
+            capabilities.has_content_enforcer
+            or any(
+                not _ships_with_litellm(type(callback)) and hook_subscribers(Hook.pre_call, (callback,)).has_v2
+                for callback in capabilities.hook_callbacks
+            )
+            or any(_may_read_mcp_tool_definitions(callback) for callback in capabilities.resolved_callbacks)
+            or (
+                capabilities.has_guardrail
+                and any(policy.pipeline for policy in get_policy_registry().get_all_policies().values())
+            )
         )
 
     def request_has_pre_call_guardrails(

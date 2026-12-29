@@ -1242,6 +1242,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         return filtered_messages
 
 
+LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 NO_OP_STREAM_CHUNK_HOOK: Final = CustomLogger.async_post_call_streaming_hook
 
 
