@@ -1290,10 +1290,11 @@ def _names_claude(model: str) -> bool:
 
 
 def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
-    if _names_claude(model):
+    model_id: Final = _bedrock_model_id_without_region(without_bedrock_route_prefix(model))
+    if _names_claude(model_id):
         return True
-    arn: Final = without_bedrock_route_prefix(model.removeprefix("bedrock/"))
-    if not arn.startswith("arn:") or any(resource in arn for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL):
+    names_its_model: Final = any(resource in model_id for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
+    if not model_id.startswith("arn:") or names_its_model:
         return False
     if not isinstance(base_model, str) or not base_model:
         return True
