@@ -8284,7 +8284,6 @@ class TestOpentelemetryUnitTests:
         }
 
     def test_chat_response_tool_calls_are_recorded_per_call_on_the_span(self):
-        from litellm.types.utils import ModelResponse
 
         response: Final = ModelResponse(
             id="chatcmpl-tools",

@@ -1169,11 +1169,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         """
         from litellm.integrations.otel.plumbing.context import request_disabled_backends
         from litellm.litellm_core_utils.litellm_logging import callback_disabled_dynamically
+        from litellm.proxy.litellm_pre_call_utils import (
+            _dynamically_disabled_backends,  # pyright: ignore[reportPrivateUsage]  # one reader for the disabled list
+        )
 
-        stored: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
-        disabled: Final = [*request_disabled_backends(), *(stored if isinstance(stored, list) else ())]
+        disabled: Final = request_disabled_backends() | _dynamically_disabled_backends(user_api_key_dict, None)
         return bool(disabled) and callback_disabled_dynamically(
-            self, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=disabled)
+            self, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=sorted(disabled))
         )
 
     async def async_post_call_failure_hook(
@@ -1229,7 +1231,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             self.set_preprocessing_duration_attribute(parent_otel_span, request_data)
 
             if self._is_disabled_for_request(user_api_key_dict):
-                parent_otel_span.end(end_time=self._to_ns(datetime.now()))
+                parent_otel_span.end()
                 return
 
             _span_name: Final = "Failed Proxy Server Request"

@@ -507,7 +507,7 @@ class TestEnterpriseCallbackControls:
         ("listed", "stopped"),
         [
             ("custom_callback_api", {"generic_api"}),
-            ("generic_api", {"generic_api", "sumologic", "audit_webhook"}),
+            ("generic_api", {"generic_api", "sumologic", "audit_webhook", "luca"}),
             ("sumologic", set()),
         ],
     )
@@ -525,6 +525,7 @@ class TestEnterpriseCallbackControls:
         async def loggers() -> dict[str, object]:
             return {
                 "generic_api": GenericAPILogger(endpoint="http://generic.local"),
+                "luca": GenericAPILogger(endpoint="http://luca.local", callback_name="luca"),
                 **{
                     name: LoggingCallbackManager.add_custom_callback_generic_api_str(name)
                     for name in ("sumologic", "audit_webhook")
