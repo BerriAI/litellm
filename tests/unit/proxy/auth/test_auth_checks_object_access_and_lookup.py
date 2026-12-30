@@ -12953,6 +12953,50 @@ async def test_agent_key_acting_for_a_team_is_capped_at_that_teams_models():
     assert asked == ["team:team-a", "team:team-a"]
 
 
+def _router_with_only_team_bs_deployment_in(group: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "k"},
+                "model_info": {"team_id": "team-b", "access_groups": [group]},
+            }
+        ]
+    )
+
+
+async def _check_teamless_user_through_agent(user_role: str) -> list[str]:
+    load_team, load_user, asked = _caller_loaders(
+        None, LiteLLM_UserTable(user_id="u-1", user_role=user_role, models=["team-group"])
+    )
+    await _check_agent_caller_model_access(
+        model="model_name_team-b_1",
+        valid_token=_agent_key_acting_for(user_id="u-1", team_id=None),
+        llm_router=_router_with_only_team_bs_deployment_in("team-group"),
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        load_team=load_team,
+        load_user=load_user,
+    )
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_agent_key_acting_for_a_teamless_proxy_admin_reaches_another_teams_deployment_through_a_group():
+    asked: Final = await _check_teamless_user_through_agent(LitellmUserRoles.PROXY_ADMIN.value)
+
+    assert asked == ["team:None", "user:u-1"]
+
+
+@pytest.mark.asyncio
+async def test_agent_key_acting_for_a_teamless_internal_user_is_refused_another_teams_deployment():
+    with pytest.raises(ProxyException) as refused:
+        await _check_teamless_user_through_agent(LitellmUserRoles.INTERNAL_USER.value)
+
+    assert refused.value.code == str(status.HTTP_403_FORBIDDEN)
+
+
 @pytest.mark.asyncio
 async def test_agent_key_acting_for_a_team_member_is_capped_at_the_members_scope():
     agent_key: Final = _agent_key_acting_for(user_id="alice", team_id="team-a")

@@ -898,6 +898,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    strip_queued_request_callback_credentials,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -21979,6 +21980,7 @@ async def async_queue_request(
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
         drop_client_set_timeout_markers(data)
+        strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )

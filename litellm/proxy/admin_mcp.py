@@ -17,7 +17,7 @@ from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import JsonValue, TypeAdapter
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
@@ -34,6 +34,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
     hash_token,
 )
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
@@ -229,38 +230,46 @@ async def get_admin_mcp_permissions(
     *,
     scoped: bool = False,
     org_admin: bool = False,
+    connector_names: bool = True,
 ) -> AdminMCPPermissions:
     app: Final = _scope_app(request.scope)
     if isinstance(app, FastAPI):
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
-    allowed: Final = tuple(
-        operation.name
-        for operation in operations.values()
-        if (route := routes.get((operation.method, operation.path))) is not None
-        and _admin_tool_visible(auth, request, operation.method, route)
+    native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
+    # The hosted server lists its own names only: a connector name can match a hosted tool on another route
+    aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
+    connector: Final = tuple(
+        replace(native[target], name=name)
+        for name, target in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if target in native
+    )
+    usable: Final = tuple(
+        operation
+        for operation in dict.fromkeys((*operations.values(), *connector))
+        if _admin_tool_visible(auth, request, operation.method, route := routes[(operation.method, operation.path)])
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
+    allowed: Final = tuple(dict.fromkeys(operation.name for operation in usable))
     if tool is None:
         return AdminMCPPermissions(tools=allowed)
-    requested: Final = operations.get(tool)
-    if requested is None or tool not in allowed:
+    requested: Final = tuple(operation for operation in usable if operation.name == tool)
+    if not requested:
         return AdminMCPPermissions(tools=allowed, action_allowed=False)
     if path is None:
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
-    registered: Final = routes[(requested.method, requested.path)]
     decoded_path: Final = unquote(path)
-    matched: Final = next(
-        (
-            candidate
-            for (verb, _), candidate in routes.items()
-            if verb == requested.method and candidate.path_regex.fullmatch(decoded_path)
-        ),
-        None,
-    )
-    action_allowed: Final = matched is registered and _admin_route_allowed(
-        auth, request, requested.method, decoded_path
+    methods: Final = {operation.method for operation in requested}
+    matched: Final = {
+        verb: candidate
+        for (verb, _), candidate in reversed(routes.items())
+        if verb in methods and candidate.path_regex.fullmatch(decoded_path)
+    }
+    action_allowed: Final = any(
+        matched.get(operation.method) is routes[(operation.method, operation.path)]
+        and _admin_route_allowed(auth, request, operation.method, decoded_path)
+        for operation in requested
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
 
@@ -363,7 +372,7 @@ async def _authorize_hosted_caller(
             )
         )
         permissions: Final = await get_admin_mcp_permissions(
-            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
+            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin, connector_names=False
         )
         if tool is not None and permissions.action_allowed is not True:
             raise AdminError("This credential cannot access this operation.", 403)
@@ -698,7 +707,12 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             reset: Final = invoked.set("")
             try:
                 response: Final = await client.get(
-                    "/user/info", params={"admin_mcp": "true", **({"mcp_tool": tool, "mcp_path": path} if tool else {})}
+                    "/user/info",
+                    params={
+                        "admin_mcp": "true",
+                        "mcp_names": "native",
+                        **({"mcp_tool": tool, "mcp_path": path} if tool else {}),
+                    },
                 )
             finally:
                 invoked.reset(reset)
