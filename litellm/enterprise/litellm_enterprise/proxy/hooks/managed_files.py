@@ -2342,6 +2342,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             ):
                 await self.check_managed_file_id_access({"file_id": file_id}, user_api_key_dict)
 
+    async def check_chat_messages_file_access(
+        self, messages: Sequence[object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        await self.check_file_ids_access(
+            tuple(self._iter_file_ids_from_messages(messages)), user_api_key_dict, include_gemini_files_api_uris=True
+        )
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2375,11 +2382,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             messages = data.get("messages")
             model = data.get("model", "")
             if messages:
+                await self.check_chat_messages_file_access(messages, user_api_key_dict)
                 file_ids = self.get_file_ids_from_messages(messages)
                 if file_ids:
-                    # Check user has access to all managed files
-                    await self.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
-
                     # Check if any files are stored in storage backends and need base64 conversion
                     # This is needed for Vertex AI/Gemini which requires base64 content
                     is_vertex_ai = model and ("vertex_ai" in model or "gemini" in model.lower())
@@ -2579,7 +2584,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         return list(self._iter_file_ids_from_messages(messages))
 
     @staticmethod
-    def _iter_file_ids_from_messages(messages: Sequence[AllMessageValues]) -> Iterator[str]:
+    def _iter_file_ids_from_messages(messages: Sequence[object]) -> Iterator[str]:
         for message in messages:
             if not isinstance((role := _keyed_get(message, "role")), str) or role not in (
                 "user",

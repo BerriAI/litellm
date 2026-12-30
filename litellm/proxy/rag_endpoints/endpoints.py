@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import meteorjson
@@ -461,6 +461,25 @@ def _first_choice_search_results(response: ModelResponse) -> Mapping[str, object
     if not isinstance(first_choice, Choices) or first_choice.message.provider_specific_fields is None:
         return None
     return _as_string_keyed_mapping(first_choice.message.provider_specific_fields.get("search_results"))
+
+
+@runtime_checkable
+class _ChatMessageFileAccessChecker(Protocol):
+    async def check_chat_messages_file_access(
+        self, messages: Sequence[object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None: ...
+
+
+async def _refuse_files_the_key_may_not_read(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
+    managed_files_obj: object | None,
+) -> None:
+    await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
+    messages: Final = _as_list(data.get("messages"))
+    if messages is not None and isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
+        await managed_files_obj.check_chat_messages_file_access(messages, user_api_key_dict)
 
 
 async def _with_managed_search_result_ids(
@@ -1201,9 +1220,8 @@ async def rag_query(
                 {key: value for key, value in retrieval_config.items() if key not in EXPLICIT_CREDENTIAL_KEYS}
             )
         )
-        await refuse_s3_media_the_key_may_not_read(
-            data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
-        )
+        managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+        await _refuse_files_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
         request_data: Final[dict[str, object]] = await add_litellm_data_to_request(
             data={},
             request=request,
@@ -1276,9 +1294,7 @@ async def rag_query(
 
         response: Final = await query()
         fastapi_response.headers.update(custom_headers_for(response))
-        return await _with_managed_search_result_ids(
-            response, proxy_logging_obj.get_proxy_hook("managed_files"), user_api_key_dict
-        )
+        return await _with_managed_search_result_ids(response, managed_files_obj, user_api_key_dict)
 
     except HTTPException:
         raise
