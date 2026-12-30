@@ -56,7 +56,7 @@ from typing import Final
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.token_auth import (
     DatabaseTokenAuth,
     IAMEndpoint,
@@ -436,14 +436,14 @@ class PgBouncerTokenRefresher:
     def _refresh_and_report(self) -> float:
         outcome: Final = self.refresh()
         if isinstance(outcome, PgBouncerError):
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "In-container pgbouncer keeps its current %s (%s); retrying in %.0fs.",
                 self._source.auth.label,
                 outcome.reason,
                 self._retry_seconds,
             )
             return self._retry_seconds
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "In-container pgbouncer picked up a fresh %s; the next one is due in %.0fs.",
             self._source.auth.label,
             outcome,
@@ -609,7 +609,7 @@ class PgBouncerProcess:
         status: Final = process.wait()
         if self._stopping.is_set():
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "In-container pgbouncer (pid %s) exited with status %s; restarting in %.1fs.",
             process.pid,
             status,
@@ -642,7 +642,7 @@ class PgBouncerProcess:
     def _retry_restart(self, reason: str) -> None:
         if self._stopping.is_set():
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "In-container pgbouncer could not be restarted (%s); retrying in %.1fs.", reason, self.restart_delay_seconds
         )
         threading.Thread(target=self._restart_after_delay, daemon=True, name="litellm-pgbouncer-supervisor").start()
@@ -753,7 +753,7 @@ def start_in_container_pgbouncer(
     register_exit_hook(_only_in_this_process(pooler.stop))
     if refresher is not None:
         register_exit_hook(_only_in_this_process(refresher.stop))
-    verbose_proxy_logger.info(
+    verbose_db_logger.info(
         "In-container pgbouncer (pid %s) listening on %s:%s; capping this pod at %s upstream database connections%s.",
         pooler.pid,
         PGBOUNCER_LISTEN_ADDR,

@@ -2764,6 +2764,46 @@ class TestHandleInvalidParallelToolCalls:
         assert result[1].function.name == "get_time"
         assert result[1].id == "call_1_1"
 
+    def test_every_multi_tool_use_parallel_call_is_expanded(self):
+        from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+            handle_invalid_parallel_tool_calls,
+        )
+        from litellm.types.utils import ChatCompletionMessageToolCall, Function
+
+        def parallel_call(call_id: str, names: list[str]) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id,
+                type="function",
+                function=Function(
+                    name="multi_tool_use.parallel",
+                    arguments=json.dumps(
+                        {"tool_uses": [{"recipient_name": f"functions.{name}", "parameters": {}} for name in names]}
+                    ),
+                ),
+            )
+
+        def plain_call(call_id: str, name: str) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id, type="function", function=Function(name=name, arguments="{}")
+            )
+
+        result = handle_invalid_parallel_tool_calls(
+            [
+                parallel_call("p1", ["get_weather", "get_time"]),
+                plain_call("c1", "get_news"),
+                parallel_call("p2", ["search"]),
+                plain_call("c2", "get_forecast"),
+            ]
+        )
+
+        assert [(tool_call.id, tool_call.function.name) for tool_call in result] == [
+            ("p1_0", "get_weather"),
+            ("p1_1", "get_time"),
+            ("c1", "get_news"),
+            ("p2_0", "search"),
+            ("c2", "get_forecast"),
+        ]
+
     def test_invalid_json_returns_original(self):
         from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
             handle_invalid_parallel_tool_calls,

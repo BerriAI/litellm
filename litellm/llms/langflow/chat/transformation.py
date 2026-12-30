@@ -1,18 +1,20 @@
 """LangFlow run API: POST {api_base}/api/v1/run/{flow_id}"""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -330,3 +332,10 @@ class LangFlowConfig(BaseConfig):
         custom_llm_provider: str | None = None,
     ) -> bool:
         return stream is True
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base, api_key = self.get_openai_compatible_provider_info(
+            api_base=target.api_base or litellm.api_base,
+            api_key=target.api_key or litellm.api_key,
+        )
+        return replace(target, api_base=api_base, api_key=api_key, headers=target.headers or litellm.headers)

@@ -210,10 +210,11 @@ async def acompletion_with_mcp(
     # For auto-execute: handle streaming vs non-streaming differently
     stream: Final[object] = kwargs.get("stream", False)
     mock_tool_calls: Final = base_call_args.pop("mock_tool_calls", None)
+    round_call_args: Final = LiteLLM_Proxy_MCP_Handler.gateway_round_params(base_call_args)
 
     if stream:
         # Streaming mode: make initial call with streaming, collect chunks, detect tool calls
-        initial_call_args = dict(base_call_args)
+        initial_call_args = dict(round_call_args)
         initial_call_args["stream"] = True
         if mock_tool_calls is not None:
             initial_call_args["mock_tool_calls"] = mock_tool_calls
@@ -527,6 +528,7 @@ async def acompletion_with_mcp(
                             litellm_trace_id=self.litellm_trace_id,
                             request_tags=self.request_tags,
                             guardrail_context=context.guardrail_context,
+                            request_logging_obj=kwargs.get("litellm_logging_obj"),
                         )
 
             async def _prepare_follow_up_call(self):
@@ -593,7 +595,7 @@ async def acompletion_with_mcp(
             litellm_call_id=context.litellm_call_id,
             litellm_trace_id=context.litellm_trace_id,
             openai_tools=openai_tools,
-            base_call_args=base_call_args,
+            base_call_args=round_call_args,
             request_tags=request_tags,
         )
 
@@ -675,7 +677,7 @@ async def acompletion_with_mcp(
 
         return cast(CustomStreamWrapper, MCPStreamWrapper(initial_stream, iterator))
 
-    initial_call_args = dict(base_call_args)
+    initial_call_args = dict(round_call_args)
     initial_call_args["stream"] = False
     if mock_tool_calls is not None:
         initial_call_args["mock_tool_calls"] = mock_tool_calls
@@ -717,6 +719,7 @@ async def acompletion_with_mcp(
             litellm_trace_id=context.litellm_trace_id,
             request_tags=request_tags,
             guardrail_context=context.guardrail_context,
+            request_logging_obj=logging_obj,
         )
 
         if not tool_results:
@@ -734,8 +737,8 @@ async def acompletion_with_mcp(
         )
 
         follow_up_call_args: Final = {
-            **base_call_args,
-            **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
+            **round_call_args,
+            **allowed_tools_tool_choice_kept_on_follow_up(round_call_args.get("tool_choice")),
             "messages": follow_up_messages,
             "stream": stream,
         }
