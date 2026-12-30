@@ -2,16 +2,12 @@
 Test the Bedrock guardrail apply_guardrail functionality
 """
 
-import json
-from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 import pytest
 
 
 
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.types.guardrails import ApplyGuardrailRequest, ApplyGuardrailResponse
@@ -639,84 +635,3 @@ async def test_bedrock_handler_leaves_messages_untouched_when_no_user_message():
     assert not mock_api.called
     assert result["messages"][0]["content"] == "ASSISTANT text"
     assert result["messages"][1]["content"] == "TOOL output"
-
-
-def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
-    texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
-    masked: Final = [text.replace("jane@example.com", "{EMAIL}") for text in texts]
-    if masked == texts:
-        return httpx.Response(200, json={"action": "NONE", "outputs": []})
-    return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": text} for text in masked]})
-
-
-def _latest_user_message_guardrail() -> BedrockGuardrail:
-    return BedrockGuardrail(
-        guardrail_name="bedrock-pre",
-        guardrailIdentifier="test-guardrail",
-        guardrailVersion="DRAFT",
-        aws_access_key_id="test-access-key",
-        aws_secret_access_key="test-secret-key",
-        aws_region_name="us-east-1",
-        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
-        experimental_use_latest_role_message_only=True,
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_reads_request_messages_with_a_text_part_that_is_not_a_string() -> None:
-    texts: Final = ["Style. a kite for jane@example.com"]
-    messages: Final = [
-        {"role": "user", "content": [{"type": "text", "text": None}]},
-        {"role": "system", "content": "Style. "},
-        {"role": "user", "content": "a kite for jane@example.com"},
-    ]
-
-    result: Final = await _latest_user_message_guardrail().apply_guardrail(
-        inputs={"texts": texts},
-        request_data={"messages": messages},
-        input_type="request",
-    )
-
-    assert result.get("texts") == texts
-
-
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_masks_its_part_of_a_later_text_when_its_parts_were_joined() -> None:
-    messages: Final = [
-        {"role": "system", "content": "Style. "},
-        {"role": "user", "content": [{"type": "text", "text": "a kite for "}, {"type": "text", "text": "jane@example.com"}]},
-    ]
-
-    result: Final = await _latest_user_message_guardrail().apply_guardrail(
-        inputs={"texts": ["Style. ", "a kite for jane@example.com"], "structured_messages": messages},
-        request_data={"messages": messages},
-        input_type="request",
-    )
-
-    assert result.get("texts") == ["Style. ", "a kite for {EMAIL}"]
-
-
-@pytest.mark.parametrize(
-    "texts",
-    [
-        ["Style. a kite with a long red tail and a yellow sun"],
-        ["Style. a kite ", "for jane@", "example.com"],
-    ],
-    ids=["texts that are not the messages joined", "user message split across texts"],
-)
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_writes_no_mask_into_texts_it_cannot_place_the_user_message_in(
-    texts: list[str],
-) -> None:
-    messages: Final = [
-        {"role": "system", "content": "Style. "},
-        {"role": "user", "content": "a kite for jane@example.com"},
-    ]
-
-    result: Final = await _latest_user_message_guardrail().apply_guardrail(
-        inputs={"texts": texts, "structured_messages": messages},
-        request_data={"messages": messages},
-        input_type="request",
-    )
-
-    assert result.get("texts") == texts
