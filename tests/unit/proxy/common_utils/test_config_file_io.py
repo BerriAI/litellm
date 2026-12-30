@@ -1,3 +1,4 @@
+import logging
 import os
 import stat
 import sys
@@ -69,6 +70,64 @@ def test_a_save_still_writes_a_config_file_whose_directory_takes_no_new_files(tm
         directory.chmod(0o755)
 
     assert yaml.safe_load(config_file.read_text()) == _SAVED
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="this platform has no file owners")
+def test_a_save_keeps_the_config_files_group(tmp_path: Path) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    _write_original(config_file)
+    other_groups: Final = [group for group in os.getgroups() if group != config_file.stat().st_gid]
+    if not other_groups:
+        pytest.skip("the test user belongs to no second group to give the file")
+    os.chown(config_file, -1, other_groups[0])
+
+    write_config_file(str(config_file), _SAVED)
+
+    assert config_file.stat().st_gid == other_groups[0]
+    assert yaml.safe_load(config_file.read_text()) == _SAVED
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "posix_fallocate"),
+    reason="needs RLIMIT_FSIZE and posix_fallocate to fail the write before it starts",
+)
+def test_a_save_that_must_write_in_place_and_runs_out_of_space_leaves_the_config_file_whole(tmp_path: Path) -> None:
+    import errno
+    import resource
+    import signal
+
+    config_file: Final = tmp_path / "config.yaml"
+    original: Final = yaml.dump({"model_list": [{"model_name": f"model-{index}"} for index in range(200)]})
+    config_file.write_text(original)
+    os.link(config_file, tmp_path / "linked.yaml")
+    bigger: Final = {"model_list": [{"model_name": f"renamed-model-{index}"} for index in range(200)]}
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    previous_handler: Final = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(original) // 2, hard_limit))
+    try:
+        with pytest.raises(OSError, match=os.strerror(errno.EFBIG)):
+            write_config_file(str(config_file), bigger)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft_limit, hard_limit))
+        signal.signal(signal.SIGXFSZ, previous_handler)
+
+    assert config_file.read_text() == original
+
+
+def test_a_save_that_must_write_in_place_warns_once_with_the_reason(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    _write_original(config_file)
+    os.link(config_file, tmp_path / "linked.yaml")
+
+    with caplog.at_level(logging.WARNING):
+        write_config_file(str(config_file), _SAVED)
+        write_config_file(str(config_file), {**_SAVED, "litellm_settings": {"drop_params": True}})
+
+    warnings: Final = [record.getMessage() for record in caplog.records if str(config_file) in record.getMessage()]
+    assert len(warnings) == 1
+    assert "other hard links" in warnings[0]
 
 
 def test_a_save_through_a_symlinked_config_file_keeps_the_link(tmp_path: Path) -> None:
