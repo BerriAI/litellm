@@ -8,6 +8,7 @@
 mod check;
 mod destination;
 mod form;
+mod gigachat;
 mod grant;
 mod names;
 mod policy;

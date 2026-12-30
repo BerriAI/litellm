@@ -61,6 +61,12 @@ api_base instead, or add the destination host to `provider_url_destination_allow
         "Rejected Request: {field} cannot be read, so it cannot be checked for parameters a caller may not set."
     )]
     UnreadableMetadata { field: String },
+    #[error(
+        "Rejected Request: a request that sets gigachat_auth_url must send its own non-empty api_key or \
+gigachat_access_token wherever it sets one, so the model's own GigaChat credentials never go to a token URL the \
+request chose."
+    )]
+    GigachatAuthUrlWithoutOwnCredential,
 }
 
 /// The settings that admit single values of an override, named in its rejection.
@@ -80,6 +86,8 @@ pub enum Allowlist {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum ServerOwnedKind {
+    #[strum(serialize = "Anthropic authentication")]
+    AnthropicAuthentication,
     #[strum(serialize = "GitHub Copilot authentication")]
     GitHubCopilot,
     #[strum(serialize = "workload identity federation or OAuth token exchange")]

@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
@@ -29,7 +30,9 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
+    _BANNED_REQUEST_BODY_PARAMS,
     _allow_model_level_clientside_configurable_parameters,
+    _build_banned_observability_params,
     _check_valid_ip,
     _warn_ip_allowlist_trusts_every_forwarder,
     _warn_ip_allowlist_trusts_loopback_forwarders,
@@ -61,11 +64,16 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.llms.gigachat import authenticator as gigachat_authenticator
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
-from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
+from litellm.types.utils import (
+    CustomPricingLiteLLMParams,
+    oauth_token_exchange_litellm_params,
+    server_owned_wif_litellm_params,
+)
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 
 
@@ -5881,6 +5889,27 @@ def test_observability_ban_covers_canonical_supported_callback_params():
         assert param in banned, (
             f"{param} is in _request_blocked_callback_params but is not banned at the proxy request-body boundary."
         )
+
+
+RUST_BODY_CHECK_FIXTURE: Final = (
+    Path(__file__).parents[4] / "litellm/rust/crates/gateway-auth-core/tests/fixtures/banned_request_body_params.json"
+)
+
+
+def _rust_body_check_fixture_document() -> str:
+    from_host_tables: Final = (
+        _build_banned_observability_params()
+        | frozenset(CustomPricingLiteLLMParams.model_fields)
+        | {PRICING_CURRENCY_FIELD}
+    )
+    document: Final = {"banned_request_body_params": sorted(frozenset(_BANNED_REQUEST_BODY_PARAMS) - from_host_tables)}
+    return json.dumps(document, indent=2) + "\n"
+
+
+def test_the_rust_body_check_is_pinned_to_every_param_python_bans_beside_callback_and_pricing_fields() -> None:
+    assert _rust_body_check_fixture_document() == RUST_BODY_CHECK_FIXTURE.read_text(), (
+        f"regenerate {RUST_BODY_CHECK_FIXTURE} from _rust_body_check_fixture_document()"
+    )
 
 
 # ── pricing injection (global model cost registry poisoning) ──────────────────

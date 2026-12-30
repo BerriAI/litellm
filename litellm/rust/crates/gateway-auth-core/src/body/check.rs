@@ -16,10 +16,12 @@ use std::{
 use super::{
     destination::url_destination_allowed,
     form::form_metadata,
+    gigachat::reject_gigachat_auth_url_without_own_credential,
     grant::{MAX_OPT_IN_FALLBACK_MODELS, Reachable},
     names::{
-        API_KEY, BUCKET_PARAMS, CREDENTIAL_NAME, FALLBACK_FIELDS, METADATA_KEYS,
-        NESTED_CONFIG_KEYS, Names, ROUTER_SETTINGS_OVERRIDE, VERTEX_TARGET_PARAMS,
+        ANTHROPIC_AUTH_TYPE, API_KEY, BUCKET_PARAMS, CHATGPT_AUTH_FILE, CREDENTIAL_NAME,
+        FALLBACK_FIELDS, METADATA_KEYS, NESTED_CONFIG_KEYS, Names, ROUTER_SETTINGS_OVERRIDE,
+        VERTEX_TARGET_PARAMS,
     },
     policy::{Deferred, Policy, allowlist},
     surface::Surface,
@@ -28,8 +30,8 @@ use super::{
 use crate::error::body::{Rejection, ServerOwnedKind};
 
 const USER_CONFIG: &str = "user_config";
+const USER_CONFIG_DEFAULT_FALLBACKS: &str = "default_fallbacks";
 const LITELLM_PARAMS: &str = "litellm_params";
-const CHATGPT_AUTH_FILE: &str = "chatgpt_auth_file";
 const EXTRA_BODY: &str = "extra_body";
 const USER_CONFIG_REDIS_SETTINGS: [&str; 5] = [
     "redis_url",
@@ -302,7 +304,7 @@ impl Check<'_> {
             self.reject_api_key_secret_reference(&user_config_params)?;
             reject_user_config_secret_references(&user_config_params)?;
         }
-        Ok(())
+        reject_gigachat_auth_url_without_own_credential(request.body)
     }
 
     fn check_banned_params(&self, body: &Params, judged: Judged) -> Checked {
@@ -364,7 +366,9 @@ impl Check<'_> {
         match found {
             Some(param) => Err(Rejection::ServerOwned {
                 param: param.clone(),
-                kind: if self.names.is_github_copilot(param) {
+                kind: if param == ANTHROPIC_AUTH_TYPE {
+                    ServerOwnedKind::AnthropicAuthentication
+                } else if self.names.is_github_copilot(param) {
                     ServerOwnedKind::GitHubCopilot
                 } else {
                     ServerOwnedKind::Federation
@@ -489,7 +493,7 @@ impl Check<'_> {
 
 /// `iter_request_fallback_targets`: every target the body's fallback lists name, at the root and
 /// in `router_settings_override`, through targets that carry fallbacks of their own.
-fn request_fallback_targets(body: &Params) -> Result<Vec<&CallerValue>, Rejection> {
+pub(super) fn request_fallback_targets(body: &Params) -> Result<Vec<&CallerValue>, Rejection> {
     let override_settings = body
         .get(ROUTER_SETTINGS_OVERRIDE)
         .and_then(CallerValue::map);
@@ -503,7 +507,7 @@ fn request_fallback_targets(body: &Params) -> Result<Vec<&CallerValue>, Rejectio
 }
 
 /// `_iter_fallback_targets`. A mapping whose values are all lists is a keyed entry, not a target.
-fn collect_fallback_targets<'v>(
+pub(super) fn collect_fallback_targets<'v>(
     value: Option<&'v CallerValue>,
     depth: usize,
     targets: &mut Vec<&'v CallerValue>,
@@ -542,12 +546,32 @@ fn collect_fallback_targets<'v>(
 /// `litellm.ROUTER_MAX_FALLBACKS`.
 const MAX_FALLBACKS: usize = 5;
 
-/// The `litellm_params` of a caller-supplied router config: its defaults, then each
-/// deployment's.
+/// `_iter_user_config_fallback_targets`: every target a caller-supplied router config's fallback
+/// lists name, its `default_fallbacks` among them.
+pub(super) fn user_config_fallback_targets(
+    user_config: &Params,
+) -> Result<Vec<&CallerValue>, Rejection> {
+    let mut targets = Vec::new();
+    for field in FALLBACK_FIELDS
+        .into_iter()
+        .chain([USER_CONFIG_DEFAULT_FALLBACKS])
+    {
+        collect_fallback_targets(user_config.get(field), 0, &mut targets)?;
+    }
+    Ok(targets)
+}
+
+/// The `litellm_params` of a caller-supplied router config: its fallback targets, its defaults,
+/// then each deployment's.
 fn iter_user_config_litellm_params(body: &Params) -> Result<Vec<Params>, Rejection> {
     let Some(config) = mapping_at(body, USER_CONFIG)? else {
         return Ok(Vec::new());
     };
+    let targets: Vec<Params> = user_config_fallback_targets(&config)?
+        .into_iter()
+        .filter_map(CallerValue::map)
+        .cloned()
+        .collect();
     let defaults = mapping_at(&config, "default_litellm_params")?;
     let model_list = config
         .get("model_list")
@@ -558,10 +582,9 @@ fn iter_user_config_litellm_params(body: &Params) -> Result<Vec<Params>, Rejecti
         .filter_map(CallerValue::map)
         .filter_map(|deployment| mapping_at(deployment, "litellm_params").transpose())
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(defaults
+    Ok(targets
         .into_iter()
-        .chain(deployments)
-        .map(Cow::into_owned)
+        .chain(defaults.into_iter().chain(deployments).map(Cow::into_owned))
         .collect())
 }
 
@@ -628,14 +651,17 @@ fn data_source_parameters(litellm_params: &Params) -> Result<Vec<Params>, Reject
         .collect()
 }
 
-fn nested_configs(params: &Params) -> Result<Vec<Cow<'_, Params>>, Rejection> {
+pub(super) fn nested_configs(params: &Params) -> Result<Vec<Cow<'_, Params>>, Rejection> {
     NESTED_CONFIG_KEYS
         .into_iter()
         .filter_map(|key| mapping_at(params, key).transpose())
         .collect()
 }
 
-fn mappings_in<'a>(params: &'a Params, key: &str) -> Result<Vec<Cow<'a, Params>>, Rejection> {
+pub(super) fn mappings_in<'a>(
+    params: &'a Params,
+    key: &str,
+) -> Result<Vec<Cow<'a, Params>>, Rejection> {
     params
         .get(key)
         .and_then(CallerValue::list)
@@ -645,7 +671,10 @@ fn mappings_in<'a>(params: &'a Params, key: &str) -> Result<Vec<Cow<'a, Params>>
         .collect()
 }
 
-fn mapping_at<'a>(params: &'a Params, key: &str) -> Result<Option<Cow<'a, Params>>, Rejection> {
+pub(super) fn mapping_at<'a>(
+    params: &'a Params,
+    key: &str,
+) -> Result<Option<Cow<'a, Params>>, Rejection> {
     params
         .get(key)
         .map_or(Ok(None), |value| coerce_metadata_to_dict(key, value))
@@ -947,6 +976,65 @@ mod tests {
         #[case] param: &str,
     ) {
         assert_eq!(Case::new(body).run(&names), refused(param));
+    }
+
+    #[rstest]
+    #[case::proxy_wide(open(json!({"model": "gigachat", "gigachat_auth_url": "https://caller.example/token"})))]
+    #[case::by_the_deployment(routed(
+        &["gigachat_auth_url"],
+        json!({"model": "azure-group", "gigachat_auth_url": "https://caller.example/token"})
+    ))]
+    fn a_granted_gigachat_token_url_still_needs_the_requests_own_credential(
+        names: Names,
+        #[case] case: Case<'static>,
+    ) {
+        assert_eq!(
+            case.run(&names),
+            Err(Rejection::GigachatAuthUrlWithoutOwnCredential)
+        );
+    }
+
+    const PYTHON_BANNED_PARAMS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/banned_request_body_params.json"
+    ));
+
+    /// Python bans these through rules the gateway has no port of yet: the AWS fields only for a
+    /// group that reads them, and a stored credential name for every caller but a proxy admin.
+    const NOT_PORTED: [&str; 5] = [
+        "aws_access_key_id",
+        "aws_region_name",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "litellm_credential_name",
+    ];
+
+    #[rstest]
+    #[case::root(None)]
+    #[case::extra_body(Some("extra_body"))]
+    #[case::embedding_config(Some("litellm_embedding_config"))]
+    fn the_gateway_refuses_every_param_python_bans_but_the_rules_it_has_not_ported(
+        #[case] nested_key: Option<&str>,
+    ) {
+        let names = Names::new(HostTables::default());
+        let python: Value = serde_json::from_str(PYTHON_BANNED_PARAMS).unwrap();
+        let carrying = |param: &str| {
+            let set = json!({ param: "caller" });
+            match nested_key {
+                None => json!({"model": "claude", param: "caller"}),
+                Some(key) => json!({"model": "claude", key: set}),
+            }
+        };
+
+        let admitted: Vec<&str> = python["banned_request_body_params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|param| on("/v1/messages", carrying(param)).run(&names).is_ok())
+            .collect();
+
+        assert_eq!(admitted, NOT_PORTED);
     }
 
     #[rstest]
@@ -1311,8 +1399,54 @@ mod tests {
     }
 
     #[rstest]
+    #[case::subscription_billing(
+        json!({"model": "claude", "anthropic_auth_type": "claude_subscription"}),
+        "anthropic_auth_type",
+        ServerOwnedKind::AnthropicAuthentication
+    )]
+    #[case::subscription_billing_in_extra_body(
+        json!({"model": "claude", "extra_body": {"anthropic_auth_type": "claude_subscription"}}),
+        "anthropic_auth_type",
+        ServerOwnedKind::AnthropicAuthentication
+    )]
+    #[case::subscription_billing_in_an_embedding_config(
+        json!({"model": "claude", "litellm_embedding_config": {"anthropic_auth_type": "api_key"}}),
+        "anthropic_auth_type",
+        ServerOwnedKind::AnthropicAuthentication
+    )]
+    #[case::subscription_billing_in_a_fallback_target(
+        json!({"model": "claude", "fallbacks": [{"model": "claude", "anthropic_auth_type": "claude_subscription"}]}),
+        "anthropic_auth_type",
+        ServerOwnedKind::AnthropicAuthentication
+    )]
+    #[case::subscription_billing_in_a_user_config_fallback_target(
+        json!({"model": "claude", "user_config": {"default_fallbacks": [{"model": "claude", "anthropic_auth_type": "claude_subscription"}]}}),
+        "anthropic_auth_type",
+        ServerOwnedKind::AnthropicAuthentication
+    )]
+    #[case::chatgpt_login(
+        json!({"model": "gpt-5", "chatgpt_auth_file": "/home/proxy/.codex/auth.json"}),
+        "chatgpt_auth_file",
+        ServerOwnedKind::Federation
+    )]
+    fn a_setting_the_gateway_owns_as_server_owned_is_refused_despite_a_proxy_wide_opt_in(
+        #[case] body: Value,
+        #[case] param: &str,
+        #[case] kind: ServerOwnedKind,
+    ) {
+        assert_eq!(
+            open(body).run(&Names::new(HostTables::default())),
+            Err(Rejection::ServerOwned {
+                param: param.to_owned(),
+                kind
+            })
+        );
+    }
+
+    #[rstest]
     #[case::federation_field(json!({"anthropic_issuer_url": "https://idp.example"}), "anthropic_issuer_url")]
     #[case::oidc_api_key(json!({"api_key": "oidc/google/aud"}), "api_key")]
+    #[case::subscription_billing(json!({"anthropic_auth_type": "claude_subscription"}), "anthropic_auth_type")]
     fn a_body_cannot_name_a_federated_credential(
         names: Names,
         #[case] federated_credential: Value,

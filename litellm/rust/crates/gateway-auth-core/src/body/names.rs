@@ -32,6 +32,15 @@ pub(crate) const BUCKET_PARAMS: [&str; 2] = ["s3_bucket_name", "s3_output_bucket
 pub(crate) const ENDPOINT_URL_PARAM: &str = "s3_endpoint_url";
 pub(crate) const CREDENTIAL_NAME: &str = "litellm_credential_name";
 pub(crate) const API_KEY: &str = "api_key";
+pub(crate) const GIGACHAT_AUTH_URL: &str = "gigachat_auth_url";
+pub(crate) const GIGACHAT_ACCESS_TOKEN: &str = "gigachat_access_token";
+pub(crate) const ANTHROPIC_AUTH_TYPE: &str = "anthropic_auth_type";
+pub(crate) const CHATGPT_AUTH_FILE: &str = "chatgpt_auth_file";
+
+/// The server-owned names Python adds to `server_owned_wif_litellm_params` itself, after the
+/// federation and token exchange tables: a deployment or its stored credential decides Claude
+/// subscription billing and the ChatGPT login a call runs on.
+const SERVER_OWNED_PARAMS: [&str; 2] = [ANTHROPIC_AUTH_TYPE, CHATGPT_AUTH_FILE];
 
 /// The lists a body names its fallbacks in.
 pub(crate) const FALLBACK_FIELDS: [&str; 3] = [
@@ -98,7 +107,7 @@ const OVERRIDE_PARAMS: &[&str] = &[
     "allow_legacy_cloud_file_ids",
     "sagemaker_base_url",
     "deployment_url",
-    "gigachat_auth_url",
+    GIGACHAT_AUTH_URL,
     "nvcf_function_id",
     "use_ssl",
     "riva_offline",
@@ -106,6 +115,7 @@ const OVERRIDE_PARAMS: &[&str] = &[
     "fireworks_forward_user_id",
     "model_list",
     "vertex_ai_credentials",
+    ANTHROPIC_AUTH_TYPE,
     "github_copilot_auth_type",
     "github_copilot_host",
     "user_provider_credentials",
@@ -202,13 +212,22 @@ impl Names {
             .cloned()
             .chain([FALLBACK_FIELDS[0].to_owned()])
             .collect();
+        let own_server_owned: Vec<String> = SERVER_OWNED_PARAMS
+            .iter()
+            .filter(|param| !tables.federation_params.iter().any(|name| name == *param))
+            .map(|param| (*param).to_owned())
+            .collect();
         Self {
             overrides,
             extra_body_overrides,
             fallbacks_only: vec![FALLBACK_FIELDS[0].to_owned()],
             metadata_overrides,
             secret_resolving,
-            federation: tables.federation_params,
+            federation: tables
+                .federation_params
+                .into_iter()
+                .chain(own_server_owned)
+                .collect(),
             token_exchange: tables.token_exchange_params,
             github_copilot: tables.github_copilot_params,
         }
@@ -240,7 +259,9 @@ impl Names {
     pub fn reading(&self, key: &str) -> Reading {
         if is_container_key(key) {
             Reading::Deep
-        } else if self.resolves_secrets(key) || key == CREDENTIAL_NAME || key == API_KEY {
+        } else if self.resolves_secrets(key)
+            || [CREDENTIAL_NAME, API_KEY, GIGACHAT_ACCESS_TOKEN].contains(&key)
+        {
             Reading::Shallow
         } else {
             Reading::Unread
