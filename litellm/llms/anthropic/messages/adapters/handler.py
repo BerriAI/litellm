@@ -948,14 +948,21 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         target_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
+        allowed_openai_params: Final = allowed_openai_param_names(provider_kwargs.get("allowed_openai_params"))
         route_stripping_mcp_servers: Final = (
             target_provider
             if target_provider in ROUTES_WITHOUT_MCP_SERVERS
-            or (target_provider not in (None, "litellm_proxy") and drops_mcp_servers(provider_kwargs))
+            or (
+                target_provider not in (None, "litellm_proxy")
+                and drops_mcp_servers(provider_kwargs, allowed_openai_params)
+            )
             else None
         )
         drops_inference_geo: Final = (
-            drop_params and target_provider != "litellm_proxy" and provider_kwargs.get("inference_geo") is not None
+            drop_params
+            and target_provider != "litellm_proxy"
+            and "inference_geo" not in allowed_openai_params
+            and provider_kwargs.get("inference_geo") is not None
         )
         request_tools: Final = (
             tools_without_mcp_servers(
@@ -1044,7 +1051,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             deployment_model_info=deployment_model_info,
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
-            allowed_openai_params=allowed_openai_param_names(provider_kwargs.get("allowed_openai_params")),
+            allowed_openai_params=allowed_openai_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
             default_effort=deployment_effort,
         )

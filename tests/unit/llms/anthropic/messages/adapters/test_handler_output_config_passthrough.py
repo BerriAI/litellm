@@ -335,6 +335,25 @@ def test_inference_geo_drops_only_under_drop_params_and_always_reaches_litellm_p
     assert completion_kwargs.get("inference_geo") == ("us" if forwards else None)
 
 
+@pytest.mark.parametrize("allowed_openai_params", [["inference_geo"], "inference_geo"], ids=["list", "string"])
+def test_drop_params_keeps_an_inference_geo_the_deployment_allows(
+    monkeypatch: pytest.MonkeyPatch, allowed_openai_params: object
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={
+            "inference_geo": "us",
+            "custom_llm_provider": "azure",
+            "drop_params": True,
+            "allowed_openai_params": allowed_openai_params,
+        },
+        model="some-model",
+    )
+
+    assert completion_kwargs["inference_geo"] == "us"
+
+
 @pytest.mark.parametrize("route", ["azure", "litellm_proxy"])
 def test_speed_reaches_the_shared_chat_param_check(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -469,6 +488,42 @@ def test_drop_params_drops_mcp_servers_and_their_toolsets_on_every_chat_route(
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route, **_DROP_FORMS[drop_params]},
         model=model,
+        tools=[_DEEPWIKI_TOOLSET, _WEATHER_TOOL],
+    )
+
+    assert "mcp_servers" not in completion_kwargs
+    assert [tool["function"]["name"] for tool in completion_kwargs["tools"]] == ["get_weather"]
+
+
+@pytest.mark.parametrize("drop_params", ["request", "global"])
+@_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS
+def test_drop_params_forwards_mcp_servers_the_deployment_allows(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str, drop_params: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params == "global")
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={
+            "mcp_servers": [_DEEPWIKI_SERVER],
+            "custom_llm_provider": route,
+            "allowed_openai_params": ["mcp_servers"],
+            **_DROP_FORMS[drop_params],
+        },
+        model=model,
+    )
+
+    assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]
+
+
+def test_additional_drop_params_drops_mcp_servers_the_deployment_also_allows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={
+            "mcp_servers": [_DEEPWIKI_SERVER],
+            "custom_llm_provider": "azure",
+            "allowed_openai_params": ["mcp_servers"],
+            "additional_drop_params": ["mcp_servers"],
+        },
+        model="gpt-5.4",
         tools=[_DEEPWIKI_TOOLSET, _WEATHER_TOOL],
     )
 
