@@ -188,6 +188,7 @@ impl StreamOrigin {
             first: self.deployment_id.clone(),
             ids: self.deployment_id.iter().cloned().collect(),
             unsupported: Vec::new(),
+            model_refused: Vec::new(),
             free_retries: self.free_retries,
             resumes_output: self.resumes_output,
         }
@@ -599,7 +600,8 @@ impl<H: RouterHost> Call<'_, H> {
             level.failures.record(&failed);
             if failure.is_unsupported_openrouter_request() {
                 let known = inputs.refused_ids.len();
-                inputs.refused_ids = union_of(&inputs.refused_ids, &level.failures.unsupported);
+                let refused = level.refused_for_the_request(&healthy_deployments);
+                inputs.refused_ids = union_of(&inputs.refused_ids, &refused);
                 if inputs.refused_ids.len() > known {
                     budget += 1;
                     level.failures.free_retries += 1;

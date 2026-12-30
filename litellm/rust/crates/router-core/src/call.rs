@@ -185,6 +185,8 @@ struct LevelFailures {
     ids: Vec<String>,
     /// The ones OpenRouter had no provider on for the request, never asked again.
     unsupported: Vec<String>,
+    /// Those of them whose model OpenRouter cannot serve the request on, whatever the deployment.
+    model_refused: Vec<String>,
     /// The retries of the level that took nothing from its budget.
     free_retries: u32,
     /// The level's stream failed after sending part of its answer, which only a deployment
@@ -207,6 +209,15 @@ impl LevelFailures {
             && !self.unsupported.contains(id)
         {
             self.unsupported.push(id.clone());
+        }
+        if let Some(id) = &failed.deployment_id
+            && failed
+                .error
+                .attempt()
+                .is_some_and(AttemptError::is_refused_by_the_openrouter_model)
+            && !self.model_refused.contains(id)
+        {
+            self.model_refused.push(id.clone());
         }
     }
 }
@@ -404,16 +415,18 @@ fn listed_members(
 /// without them only leaves out the last one.
 fn failed_in_order_levels(level: &Level<'_>, routed: Option<&str>) -> Arc<[String]> {
     let target = &level.target;
-    let known: Arc<[String]> =
-        union_of(&target.failover_excluded, &level.failures.unsupported).into();
+    let group = routed.unwrap_or(target.group.as_str());
+    let members = || listed_members(level.snapshot, level.request, group);
+    let refused = if level.failures.model_refused.is_empty() {
+        level.failures.unsupported.clone()
+    } else {
+        level.refused_for_the_request(&members())
+    };
+    let known: Arc<[String]> = union_of(&target.failover_excluded, &refused).into();
     if level.failures.ids.is_empty() {
         return known;
     }
-    let group = routed.unwrap_or(target.group.as_str());
-    let orders: BTreeSet<i64> = listed_members(level.snapshot, level.request, group)
-        .iter()
-        .filter_map(|d| d.order())
-        .collect();
+    let orders: BTreeSet<i64> = members().iter().filter_map(|d| d.order()).collect();
     if orders.len() < 2 {
         return known;
     }
@@ -1133,11 +1146,14 @@ impl<H: RouterHost> Call<'_, H> {
         let Some(failed_id) = failed_id else {
             return Ok(None);
         };
-        let mut excluded = union_of(&target.failover_excluded, &level.failures.unsupported);
+        let members = listed_members(snapshot, request, &target.group);
+        let mut excluded = union_of(
+            &target.failover_excluded,
+            &level.refused_for_the_request(&members),
+        );
         if !excluded.iter().any(|id| id == failed_id) {
             excluded.push(failed_id.to_owned());
         }
-        let members = listed_members(snapshot, request, &target.group);
         let skip_batch_only = skips_batch_only(request, &members);
         let ids: Vec<String> = members
             .iter()
@@ -1470,7 +1486,8 @@ impl<H: RouterHost> Call<'_, H> {
                 self.log_retry(level, retry, &failed.error);
             }
             let mut healthy_deployments = self.healthy_deployments(level, &counting).await;
-            healthy_deployments.retain(|d| !level.failures.unsupported.contains(&d.id));
+            let refused = level.refused_for_the_request(&healthy_deployments);
+            healthy_deployments.retain(|d| !refused.contains(&d.id));
             let healthy = healthy_deployments.len();
             // A pick's error is retried as Python's loop retries any exception: a retry policy
             // keeps going, else `should_retry_this_error` decides (it raises when nothing is
@@ -1504,7 +1521,7 @@ impl<H: RouterHost> Call<'_, H> {
                 target,
                 request,
             );
-            inputs.refused_ids = union_of(&inputs.refused_ids, &level.failures.unsupported);
+            inputs.refused_ids = union_of(&inputs.refused_ids, &refused);
             // Asking the next deployment after such a refusal takes no retry from the budget,
             // whatever the budget or retry policy, since the refused request never ran.
             level.failures.free_retries = level.failures.unsupported.len() as u32;
@@ -2449,6 +2466,23 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
 }
 
 impl Level<'_> {
+    /// The deployments the request's refusals rule out of `candidates`: each one that refused,
+    /// and every copy (same model and `api_base`) of a model OpenRouter cannot serve it on.
+    fn refused_for_the_request(&self, candidates: &[Arc<Deployment>]) -> Vec<String> {
+        let refusers: Vec<Arc<Deployment>> = self
+            .failures
+            .model_refused
+            .iter()
+            .filter_map(|id| self.snapshot.registry.deployment(id))
+            .collect();
+        let copies: Vec<String> = candidates
+            .iter()
+            .filter(|d| refusers.iter().any(|refuser| same_model(refuser, d)))
+            .map(|d| d.id.clone())
+            .collect();
+        union_of(&self.failures.unsupported, &copies)
+    }
+
     fn refuses_uncertain(&self) -> bool {
         self.chain.provider_refused_window
             || (!self.target.last_resort && context_window_fallback_resolves(self))
@@ -2484,6 +2518,10 @@ impl Level<'_> {
             floor: self.snapshot.settings.retry_after,
         })
     }
+}
+
+fn same_model(a: &Deployment, b: &Deployment) -> bool {
+    a.params.model == b.params.model && a.params.api_base == b.params.api_base
 }
 
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.

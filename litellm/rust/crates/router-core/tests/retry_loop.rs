@@ -445,6 +445,58 @@ async fn a_refusal_takes_no_retry_from_the_budget(
     assert_eq!(response.max_retries, max_retries);
 }
 
+fn copies(ids: &[&str], api_bases: &[Option<&str>]) -> RouterConfig {
+    let model_list: Vec<Value> = ids
+        .iter()
+        .zip(api_bases)
+        .map(|(id, api_base)| json!({"model_name": "mixed", "litellm_params": {"model": "openrouter/x/model", "api_base": api_base}, "model_info": {"id": id}}))
+        .collect();
+    serde_json::from_value(json!({ "model_list": model_list })).unwrap()
+}
+
+/// Every copy of a model shares what OpenRouter's providers of it support, while a provider
+/// preference can also come from the account behind one copy's key.
+#[rstest]
+#[case::the_model_cannot_serve_it(NO_TOOL_USE, false, 2)]
+#[case::the_model_cannot_serve_it_with_weighted_failover(NO_TOOL_USE, true, 2)]
+#[case::a_provider_preference_no_provider_meets(
+    "All providers have been ignored. To change your default ignored providers, visit the settings",
+    false,
+    0
+)]
+#[tokio::test]
+async fn a_model_refusal_rules_out_every_copy_of_that_model(
+    #[case] message: &str,
+    #[case] weighted_failover: bool,
+    #[case] unasked: usize,
+) {
+    let host = SleepingHost::failing("mixed", vec![openrouter_404(message); 3]);
+    let config = RouterConfig {
+        enable_weighted_failover: weighted_failover,
+        ..copies(&["a", "b", "c"], &[None, None, None])
+    };
+    let failed = router(config, json!({"num_retries": 2}), Arc::default())
+        .call(&host, Op::from("acompletion"), request_for("mixed"))
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(host.script.lock()[0].1.len(), unasked);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_same_model_behind_another_api_base_is_still_asked() {
+    let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE)]);
+    let config = copies(
+        &["a", "b"],
+        &[Some("https://one.test/v1"), Some("https://two.test/v1")],
+    );
+    let response = router(config, json!({"num_retries": 2}), Arc::default())
+        .call(&host, Op::from("acompletion"), request_for("mixed"))
+        .await
+        .unwrap();
+    assert_eq!(response.attempted_retries, 1);
+}
+
 /// Each deployment is asked once: the scripted fourth attempt would succeed.
 #[rstest]
 #[case::a_lone_deployment(&["a"], json!({"num_retries": 5}), Value::Null, 0)]

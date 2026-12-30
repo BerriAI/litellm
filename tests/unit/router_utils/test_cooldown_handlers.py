@@ -3612,7 +3612,7 @@ async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
     )
 
     assert await _served_by(router, "g", unsupported, 3) == ["NotFoundError"] * 3
-    assert openrouter.call_count == 3 * len(ids)
+    assert openrouter.call_count == 3
     ctx: Final = RoutingContext(router)
     assert [get_deployment_failures_for_current_minute(ctx, each) for each in ids] == [0] * len(ids)
     assert await _cooling(router) == []
@@ -3746,6 +3746,8 @@ ALL_IGNORED: Final = "All providers have been ignored. To change your default ig
 REMOVED_DURING_ROUTING: Final = (
     "No endpoints found for example/basic. Every candidate endpoint was removed during routing"
 )
+NO_DATA_POLICY: Final = "No endpoints found matching your data policy (Zero data retention)"
+ZDR: Final = {"provider": {"zdr": True}}
 MODALITIES: Final = {"modalities": ["image", "text"]}
 MAX_PRICE: Final = {"provider": {"max_price": {"prompt": 0.0000001}}}
 ORDER_ONLY: Final = {"provider": {"order": ["a"], "allow_fallbacks": False}}
@@ -3766,6 +3768,7 @@ ORDER_ONLY: Final = {"provider": {"order": ["a"], "allow_fallbacks": False}}
         (NO_ALLOWED_PROVIDERS, {"extra_body": {"provider": {"only": ["a"]}}}),
         (ALL_IGNORED, {"extra_body": {"provider": {"ignore": ["a"]}}}),
         (REMOVED_DURING_ROUTING, {"extra_body": ORDER_ONLY}),
+        (NO_DATA_POLICY, {"extra_body": ZDR}),
     ],
 )
 async def test_every_refusal_of_what_the_caller_sent_goes_to_the_sibling_without_a_cooldown(
@@ -3825,6 +3828,10 @@ async def test_every_refusal_of_what_the_caller_sent_goes_to_the_sibling_without
         (REMOVED_DURING_ROUTING, ORDER_ONLY, {}, True),
         (REMOVED_DURING_ROUTING, ORDER_ONLY, ORDER_ONLY, False),
         (REMOVED_DURING_ROUTING, {}, {}, False),
+        (NO_DATA_POLICY, ZDR, {}, True),
+        (NO_DATA_POLICY, {"provider": {"data_collection": "deny"}}, {}, True),
+        (NO_DATA_POLICY, {}, ZDR, False),
+        (NO_DATA_POLICY, {}, {}, False),
         *((message, TOOLS, {}, False) for message in ABOUT_THE_MODEL),
     ],
 )

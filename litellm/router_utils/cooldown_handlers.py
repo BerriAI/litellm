@@ -1033,6 +1033,7 @@ _NO_PROVIDER_FOR_PREFERENCE: Final = MappingProxyType(
     {
         "No endpoints found that satisfy the max price": frozenset({"max_price"}),
         "No endpoints found for the request with quantization": frozenset({"quantizations"}),
+        "No endpoints found matching your data policy": frozenset({"zdr", "data_collection"}),
         "No allowed providers are available": frozenset({"only"}),
         "All providers have been ignored": frozenset({"ignore"}),
     }

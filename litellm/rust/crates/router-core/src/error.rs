@@ -467,15 +467,21 @@ pub struct FailedPod {
     pub siblings: Arc<[String]>,
 }
 
-const UNSUPPORTED_OPENROUTER_REQUEST: [&str; 11] = [
+/// What the model itself cannot do on OpenRouter, so every deployment of that model refuses it.
+const OPENROUTER_MODEL_REFUSALS: [&str; 6] = [
     "No endpoints found that support tool use",
     "No endpoints found that support image input",
     "No endpoints found that support input audio",
     "No endpoints found that support input video",
     "No endpoints found that support the requested output modalities",
     "No endpoints found that can handle the requested parameters",
+];
+
+/// A provider preference no provider meets, which an account's own settings can also cause.
+const OPENROUTER_PREFERENCE_REFUSALS: [&str; 6] = [
     "No endpoints found that satisfy the max price",
     "No endpoints found for the request with quantization",
+    "No endpoints found matching your data policy",
     "No allowed providers are available",
     "All providers have been ignored",
     "Every candidate endpoint was removed during routing",
@@ -594,12 +600,22 @@ impl AttemptError {
     /// may serve. `is_unsupported_openrouter_request` in `cooldown_handlers.py` reads the same
     /// messages.
     pub fn is_unsupported_openrouter_request(&self) -> bool {
+        self.is_refused_by_the_openrouter_model()
+            || self.openrouter_refused(&OPENROUTER_PREFERENCE_REFUSALS)
+    }
+
+    /// OpenRouter has no provider of the model for what the request asks, so no other deployment
+    /// of that model can serve it either.
+    pub fn is_refused_by_the_openrouter_model(&self) -> bool {
+        self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
+    }
+
+    fn openrouter_refused(&self, messages: &[&str]) -> bool {
         self.status == Some(404)
-            && self.detail.as_deref().is_some_and(|detail| {
-                UNSUPPORTED_OPENROUTER_REQUEST
-                    .iter()
-                    .any(|message| detail.contains(message))
-            })
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(|detail| messages.iter().any(|message| detail.contains(message)))
     }
 
     pub fn is_retried_refusal(&self) -> bool {
