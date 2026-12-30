@@ -214,7 +214,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(), "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG},
+        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs()},
     )
     def test_messages_conversation_that_searches_the_web(
         self,
@@ -232,7 +232,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(), "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG},
+        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs()},
     )
     def test_streamed_messages_conversation_that_searches_the_web(
         self,
