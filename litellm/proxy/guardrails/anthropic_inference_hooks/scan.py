@@ -189,30 +189,31 @@ def _redacted_kinds(entries: Sequence[StandardLoggingGuardrailInformation]) -> t
     return tuple(sorted(frozenset(chain.from_iterable(map(_masked_kinds, entries)))))
 
 
+def _applied_outcome(name: str, request_data: Mapping[str, object], *, rewritten: bool) -> Outcome:
+    if _failed_to_respond(request_data):
+        return Failed(name, "guardrail_failed_to_respond")
+    if rewritten:
+        return Redacted(name, _redacted_kinds(guardrail_log_entries(request_data)))
+    return Passed(name)
+
+
 async def _outcome(
     guardrail: _AskedGuardrail,
     name: str,
     frame: TranscriptFrame,
     request_data: dict[str, object],  # mutable-ok: the guardrail rewrites it and records its verdict on it
 ) -> Outcome:
-    rewritten: Final[bool]
     try:
         await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes a bare dict
             data=request_data,
             guardrail_to_apply=cast("CustomGuardrail", guardrail),  # cast-ok: it forwards every attribute to one
         )
+        rewritten: Final = request_data["messages"] != anthropic_request(frame)["messages"]
+        return _applied_outcome(name, request_data, rewritten=rewritten)
     except UnappliableRequestRewrite:
-        rewritten = True
+        return _applied_outcome(name, request_data, rewritten=True)
     except Exception as error:  # noqa: BLE001  # guardrail code raises anything, and what it raised decides the outcome
         return Blocked(name) if is_content_block(error) else Failed(name, type(error).__name__)
-    else:
-        rewritten = request_data["messages"] != anthropic_request(frame)["messages"]
-
-    if _failed_to_respond(request_data):
-        return Failed(name, "guardrail_failed_to_respond")
-    if rewritten:
-        return Redacted(name, _redacted_kinds(guardrail_log_entries(request_data)))
-    return Passed(name)
 
 
 def _failed_to_respond(request_data: Mapping[str, object]) -> bool:
