@@ -5511,12 +5511,42 @@ def _add_guardrails_from_policies_in_metadata(
     )
 
 
+def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, dict):
+        keys: Final = cast("dict[object, object]", entry)  # cast-ok: keys are narrowed to str below
+        return tuple(key for key in keys if isinstance(key, str))
+    return ()
+
+
+def _guardrail_names(bucket: object) -> frozenset[str]:
+    if not isinstance(bucket, Mapping):
+        return frozenset()
+    guardrails: Final = cast("Mapping[str, object]", bucket).get("guardrails")  # cast-ok: request buckets are str-keyed
+    if not isinstance(guardrails, list):
+        return frozenset()
+    entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+
+
+def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enabled by name, as the request buckets list them right now."""
+    return (
+        _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
+    )
+
+
 def add_guardrails_from_auth_metadata(
     user_api_key_dict: UserAPIKeyAuth,
     data: dict[str, object],  # mutable-ok: writes guardrails into the live request dict, same contract as helpers
     metadata_variable_name: str,
-) -> None:
-    """Resolve key, team, and project guardrails, direct and via policies, onto the request metadata."""
+) -> frozenset[str]:
+    """
+    Resolve key, team, and project guardrails, direct and via policies, onto the request metadata.
+
+    Returns the guardrails enabled by name, read before the key, team, and project policies add theirs.
+    """
     add_guardrails_from_key_or_team_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5524,6 +5554,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    directly_enabled: Final = _directly_enabled_guardrail_names(data)
     _add_guardrails_from_policies_in_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5531,6 +5562,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    return directly_enabled
 
 
 async def move_guardrails_to_metadata(
@@ -5569,7 +5601,7 @@ async def move_guardrails_to_metadata(
             data.pop("policies", None)
             return
 
-    add_guardrails_from_auth_metadata(
+    directly_enabled_guardrails: Final = add_guardrails_from_auth_metadata(
         user_api_key_dict=user_api_key_dict,
         data=data,  # pyright: ignore[reportUnknownArgumentType]  # request data retains a legacy dynamic shape
         metadata_variable_name=_metadata_variable_name,
@@ -5582,6 +5614,7 @@ async def move_guardrails_to_metadata(
         data=data,
         metadata_variable_name=_metadata_variable_name,
         user_api_key_dict=user_api_key_dict,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     #########################################################################################
@@ -5630,9 +5663,13 @@ def _match_and_track_policies(
     request_body_policies: Sequence[str],
     policies_override: dict[str, "Policy"] | None = None,
     attachment_registry_override: "AttachmentRegistry | None" = None,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """
     Match policies via attachments and request body, track them in metadata.
+
+    `directly_enabled_guardrails` is the set read before key, team, and project policies added theirs. Without
+    it the request buckets are read as they are, for callers that resolve no such policies first.
 
     Returns:
         Tuple of (applied_policy_names, policy_reasons)
@@ -5650,7 +5687,16 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override), PolicyMatcher.policy_hooks(policies_override)
+        context,
+        PolicyMatcher.policy_applies(context, policies_override),
+        PolicyMatcher.policy_hooks(policies_override),
+        PolicyMatcher.pipeline_steps_any_of(
+            _guardrail_names(data) | directly_enabled_guardrails
+            if directly_enabled_guardrails is not None
+            else _directly_enabled_guardrail_names(data),
+            context,
+            policies_override,
+        ),
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5776,6 +5822,7 @@ async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
     user_api_key_dict: UserAPIKeyAuth,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> None:
     """
     Add guardrails from the policy engine based on request context.
@@ -5794,6 +5841,8 @@ async def add_guardrails_from_policy_engine(
         data: The request data to update
         metadata_variable_name: The name of the metadata field in data
         user_api_key_dict: The user's API key authentication info
+        directly_enabled_guardrails: Guardrails enabled by name, read before key, team, and project policies
+            added theirs. Without it the request buckets are read as they are
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
@@ -5857,6 +5906,7 @@ async def add_guardrails_from_policy_engine(
         context,
         request_body_policies,
         policies_override=merged_policies if request_body_version_ids else None,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     # Resolve and apply guardrails. Use applied_policy_names so request-body policies
