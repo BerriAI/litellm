@@ -517,7 +517,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         if not self._uploads_with_the_stock_methods():
             return
         self._forget_older_logs_of(log)
-        self._held.append(log if tried else replace(log, first_failed_at=self._clock()))
+        stamped: Final = log if tried else replace(log, first_failed_at=self._clock())
+        self._held.append(replace(stamped, date_folder=stamped.date_folder or _date_folder()))
         self._dropped_over_the_limit += len(self._held[:-_MAX_LOGS_HELD_FOR_RETRY])
         del self._held[:-_MAX_LOGS_HELD_FOR_RETRY]
         if self._retries is None or self._retries.done():

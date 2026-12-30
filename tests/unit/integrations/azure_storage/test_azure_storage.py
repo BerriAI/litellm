@@ -2131,6 +2131,21 @@ async def test_log_retried_on_a_later_day_is_written_to_the_file_its_first_attem
 
 
 @pytest.mark.asyncio
+async def test_log_held_untried_is_written_on_a_later_day_to_the_date_folder_of_the_day_it_was_held(
+    data_lake, monkeypatch
+):
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger: Final = _logger_holding_a_token()
+    logger._hold(_queued_log(*_success_event(_request_from_a_key("analytics", "svc"))), tried=False)
+
+    monkeypatch.setattr(azure_storage_module, "datetime", _TheNextDay)
+    await logger.retry_held_logs()
+
+    assert sorted(data_lake.files) == ["analytics/2026-09-29/chatcmpl-folders.json"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("setting", [None, "false", "yes"])
 async def test_without_a_folder_setting_on_each_auth_mode_keeps_its_path(data_lake, monkeypatch, setting):
     if setting is not None:
