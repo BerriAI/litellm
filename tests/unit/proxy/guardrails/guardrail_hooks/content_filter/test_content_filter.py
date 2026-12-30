@@ -2,10 +2,11 @@
 Tests for the Content Filter Guardrail
 """
 
+import asyncio
 import json
 import os
-from datetime import datetime
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -21,8 +22,11 @@ from litellm.constants import (
     CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
     CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS,
 )
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
 )
@@ -4084,6 +4088,26 @@ def _anthropic_messages_stream_body(*deltas: str) -> bytes:
     )
 
 
+class _SuccessRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.rows = (*self.rows, kwargs)
+
+
+async def _settle_logging(running_before: frozenset["asyncio.Task[object]"], rounds_left: int = 5) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
+    unfinished: Final = tuple(task for task in asyncio.all_tasks() - running_before if not task.done())
+    if not unfinished or rounds_left == 0:
+        return
+    await asyncio.wait(unfinished, timeout=5)
+    await _settle_logging(running_before, rounds_left - 1)
+
+
 async def _events_before_the_block(stream: AsyncIterator[object]) -> tuple[tuple[str, ...], HTTPException]:
     delivered: Final[list[str]] = []  # mutable-ok: keeps every event the client got before the block raised
     try:
@@ -4117,7 +4141,8 @@ async def test_proxy_blocks_a_streamed_responses_api_reply_before_its_text_reach
         event_hook=GuardrailEventHooks.post_call,
         default_on=True,
     )
-    monkeypatch.setattr(litellm, "callbacks", [content_filter])
+    success_rows: Final = _SuccessRows()
+    monkeypatch.setattr(litellm, "callbacks", [content_filter, success_rows])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     provider: Final = respx_mock.post(provider_url).mock(
@@ -4137,18 +4162,24 @@ async def test_proxy_blocks_a_streamed_responses_api_reply_before_its_text_reach
         litellm_metadata={},
     )
     request_data: Final[dict[str, object]] = {**request, "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
     upstream: Final = await router.aresponses(**request_data)
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        upstream, "aresponses", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
     guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
-        response=upstream,
-        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
-        request_data=request_data,
+        response=upstream, user_api_key_dict=user_api_key_dict, request_data=request_data
     )
     delivered, block = await _events_before_the_block(guarded)
+    await _settle_logging(running_before)
 
     assert provider.call_count == 1
     assert block.status_code == 400
     assert "kumquat" in str(block.detail)
     assert [event for event in delivered if "kum" in event] == []
+    assert success_rows.rows == ()
     logged_metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
     assert [entry["guardrail_status"] for entry in logged_metadata["standard_logging_guardrail_information"]] == [
         "guardrail_intervened"
