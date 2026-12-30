@@ -1538,6 +1538,38 @@ async def test_aresponses_mints_the_service_principal_token_for_the_project_scop
 
 @pytest.mark.asyncio
 @respx.mock
+@pytest.mark.parametrize(
+    "env_scope",
+    ["https://cognitiveservices.azure.com/.default", "https://cognitiveservices.azure.us/.default"],
+)
+async def test_aresponses_ignores_a_server_azure_openai_scope_for_an_agents_own_login(monkeypatch, env_scope):
+    monkeypatch.setenv("AZURE_SCOPE", env_scope)
+    monkeypatch.setenv("AZURE_AI_API_KEY", "server-key")
+    route = respx.post(url__regex=r".*/openai/v1/responses(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=_responses_payload("gpt-4.1"))
+    )
+
+    with (
+        patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mock_entra_id
+    ):  # test-quality-ok: stubs the Entra token fetch to assert the scope requested for the agent's own app
+        mock_entra_id.return_value = lambda: "agent-sp-token"
+        await litellm.aresponses(
+            model="azure_ai/agents/support-agent",
+            input="What is 2+2?",
+            api_base=FOUNDRY_PROJECT_BASE,
+            tenant_id="tenant",
+            client_id="client",
+            client_secret="secret",
+        )
+
+    mock_entra_id.assert_called_once_with(
+        tenant_id="tenant", client_id="client", client_secret="secret", scope=AZURE_AI_AGENTS_SCOPE
+    )
+    assert route.calls.last.request.headers["Authorization"] == "Bearer agent-sp-token"
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_aget_responses_mints_the_service_principal_token_for_the_project_scope():
     route = respx.get(url__regex=r".*/api/projects/proj/openai/v1/responses/resp_123(\?.*)?$").mock(
         return_value=httpx.Response(200, json=_responses_payload("gpt-4.1"))

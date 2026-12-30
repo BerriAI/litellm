@@ -144,13 +144,14 @@ def auth_method_for_new_client(
 ) -> MCPTokenEndpointAuthMethod | None:
     """The catalog entry's way of sending a client that is being saved on a server with none, when neither names one.
 
-    A server added by hand has nothing stored, and Zoom's and Docusign's entries ask for client_secret_basic."""
+    A server added by hand has nothing stored, and Zoom's and Docusign's entries ask for client_secret_basic,
+    which a client saved without a secret cannot use."""
     missing: Final = missing_client_detail(server)
     if server is None or missing is None or server.token_endpoint_auth_method:
         return None
     if not submitted.get("client_id") or submitted.get("token_endpoint_auth_method"):
         return None
-    return next(
+    method: Final[MCPTokenEndpointAuthMethod | None] = next(
         (
             preset["oauth_client"].get("token_endpoint_auth_method")
             for preset in load_mcp_catalog()["servers"]
@@ -158,3 +159,7 @@ def auth_method_for_new_client(
         ),
         None,
     )
+    secret: Final = submitted.get("client_secret", server.client_secret)
+    if method == "client_secret_basic" and not secret:
+        return None
+    return method

@@ -8,6 +8,7 @@ import functools
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import accumulate, chain, takewhile
@@ -17,7 +18,7 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
-from litellm._internal_context import current_request_parent_otel_span
+from litellm._internal_context import request_parent_otel_span_in, service_call_for
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
@@ -396,13 +397,21 @@ def _audit_write_label(write: _AuditWrite) -> str:
 class _QueuedAuditWrite:
     write: _AuditWrite
     outcome: asyncio.Future[Exception | None]
-    request_span: object
+    request: Context
     may_be_stored: bool = False
 
 
-async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception | None:
+def _requests_with_own_trace(queued: tuple[_QueuedAuditWrite, ...]) -> tuple[Context, ...]:
+    return tuple({id(request_parent_otel_span_in(entry.request)): entry.request for entry in queued}.values())
+
+
+async def _insert_failure(
+    insert: Callable[[], Awaitable[object]], queued: tuple[_QueuedAuditWrite, ...]
+) -> Exception | None:
+    """Runs the insert that stores these writes, showing it in the trace of every request that made one of them."""
     try:
-        await insert()
+        with service_call_for(_requests_with_own_trace(queued)):
+            await insert()
     except Exception as e:
         return e
     return None
@@ -428,15 +437,12 @@ class _AuditWriteQueue:
         return failure
 
     def take_next(self) -> tuple[_QueuedAuditWrite, ...]:
-        """The oldest write plus those of the same request right behind it that fit in one insert.
+        """The oldest write plus those right behind it that fit in one insert.
 
-        Writes of other requests wait for their own insert, so each request's trace shows its database step.
         While the database is failing only the oldest is taken, so a failed insert uses up one write's attempt."""
         if self._last_insert_can_be_retried:
             return (self._entries.popleft(),)
-        request_span: Final = self._entries[0].request_span
-        same_request: Final = takewhile(lambda entry: entry.request_span is request_span, self._entries)
-        row_totals: Final = accumulate(len(entry.write.rows) for entry in same_request)
+        row_totals: Final = accumulate(len(entry.write.rows) for entry in self._entries)
         fitting: Final = sum(1 for _ in takewhile(lambda total: total <= _MAX_ROWS_PER_AUDIT_INSERT, row_totals))
         return tuple(self._entries.popleft() for _ in range(max(fitting, 1)))
 
@@ -454,7 +460,7 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
         if len(queued) > 1:
             rows: Final = tuple(chain.from_iterable(entry.write.rows for entry in queued))
             failure: Final = queue.record_insert(
-                await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
+                await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows), queued)
             )
             if failure is None:
                 for entry in queued:
@@ -465,7 +471,9 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
                 return
         for entry in queued:
             entry.outcome.set_result(
-                _failure_of_queued_insert(entry, queue.record_insert(await _insert_failure(entry.write.insert)))
+                _failure_of_queued_insert(
+                    entry, queue.record_insert(await _insert_failure(entry.write.insert, (entry,)))
+                )
             )
     finally:
         queue.put_back(tuple(replace(entry, may_be_stored=True) for entry in queued if not entry.outcome.done()))
@@ -473,9 +481,7 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
 
 async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
     queue: Final = _audit_task_registry.queued_writes()
-    queued: Final = _QueuedAuditWrite(
-        write, asyncio.get_running_loop().create_future(), current_request_parent_otel_span()
-    )
+    queued: Final = _QueuedAuditWrite(write, asyncio.get_running_loop().create_future(), copy_context())
     queue.add(queued)
     async with _audit_task_registry.write_lock():
         while not queued.outcome.done():
