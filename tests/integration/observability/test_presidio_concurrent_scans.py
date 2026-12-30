@@ -192,7 +192,8 @@ def test_concurrent_requests_reach_the_analyzer_one_at_a_time_per_worker_without
         assert tuple(response.status_code for response in responses) == (200,) * callers, tuple(
             response.text for response in responses
         )
-        assert len(analyzer.drain()) == callers
+        scanned: Final = tuple(json.loads(request.body)["text"] for request in analyzer.drain())
+        assert all(f"{mark} card {CARD}" in scanned for mark in marks), scanned
         assert meeting.peak <= gateway.workers, (
             f"the analyzer held {meeting.peak} of {callers} concurrent requests at once "
             f"on a proxy with {gateway.workers} worker(s)"

@@ -8357,6 +8357,7 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
         presidio_analyzer_api_base="http://presidio.test/",
         presidio_anonymizer_api_base="http://presidio.test/",
         pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        presidio_concurrent_calls=True,
     )
     guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets))
 
@@ -8376,6 +8377,42 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
 
     assert scanned == ("first <PHONE_NUMBER>", "second <PHONE_NUMBER>")
     assert dropped == ["/anonymize"], "the first scan's anonymize call should have gone out on a dropped connection"
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_scan_is_not_sent_again_without_presidio_concurrent_calls(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dropped: Final[list[str]] = []
+    resent: Final[list[str]] = []
+    monkeypatch.setattr(
+        _NEW_CONNECTION_SESSION,
+        lambda: aiohttp.ClientSession(connector=_DroppingPresidioConnector(resent, resets=False)),
+    )
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://presidio.test/",
+        presidio_anonymizer_api_base="http://presidio.test/",
+        pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+    )
+    guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets=False))
+
+    async def masked(text: str) -> str:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data={"messages": [{"role": "user", "content": text}]},
+            call_type="completion",
+        )
+        return result["messages"][0]["content"]
+
+    try:
+        with pytest.raises(Exception, match="anonymization failed: ServerDisconnectedError"):
+            await masked(f"first {_PHONE}")
+    finally:
+        await guardrail._close_http_session()
+
+    assert dropped == ["/anonymize"]
+    assert resent == []
 
 
 @pytest.mark.asyncio

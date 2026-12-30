@@ -609,16 +609,23 @@ async def _posted_to_presidio(
     url: str,
     payload: Mapping[str, object],
     timeout: aiohttp.ClientTimeout,
+    *,
+    retry_dropped: bool,
 ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
-    """The response to the POST, sent once more on a new connection when Presidio drops the pooled one it went out on.
+    """The response to the POST. With ``retry_dropped``, sent once more on a new connection when Presidio drops the
+    pooled one it went out on.
 
-    Every connection pooled after a burst has idled as long as the dropped one, so the retry never reuses one.
+    Every connection pooled after a burst of concurrent calls has idled as long as the dropped one, so the retry
+    never reuses one.
     """
 
     def post(through: aiohttp.ClientSession) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
         return through.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
 
     async with AsyncExitStack() as stack:
+        if not retry_dropped:
+            yield await stack.enter_async_context(post(session))
+            return
         pooled: Final = await _pooled_response(stack, post(session))
         if pooled is not None:
             yield pooled
@@ -1119,6 +1126,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         if isinstance(self.timeout, (int, float))
                         else aiohttp.client.DEFAULT_TIMEOUT
                     ),
+                    retry_dropped=self.presidio_concurrent_calls,
                 ) as response:
                     # Validate HTTP status
                     if response.status >= 400:
@@ -1410,6 +1418,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     if isinstance(self.timeout, (int, float))
                     else aiohttp.client.DEFAULT_TIMEOUT
                 ),
+                retry_dropped=self.presidio_concurrent_calls,
             ) as response:
                 if response.status >= 400:
                     error_body = await response.text()
