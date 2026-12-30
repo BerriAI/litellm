@@ -1109,12 +1109,15 @@ async def test_post_call_stream_logs_every_token_id_when_no_guardrail_runs_on_th
     assert await _logged_stream_token_ids(monkeypatch, guardrail_default_on=False) == [16, 11, 17, 20]
 
 
-def _completion_chunk(text: str, token_ids: list[int], finish_reason: str | None = None) -> object:
+def _completion_chunk(
+    text: str, token_ids: list[int], finish_reason: str | None = None, prompt_token_ids: list[int] | None = None
+) -> object:
     from litellm.types.utils import TextChoices, TextCompletionResponse
 
+    prompt_fields: Final = {} if prompt_token_ids is None else {"prompt_token_ids": prompt_token_ids}
     return TextCompletionResponse(
         object="text_completion",
-        choices=[TextChoices(index=0, text=text, finish_reason=finish_reason, token_ids=token_ids)],
+        choices=[TextChoices(index=0, text=text, finish_reason=finish_reason, token_ids=token_ids, **prompt_fields)],
     )
 
 
@@ -1149,10 +1152,20 @@ def _guarded_completions_stream(monkeypatch, action: str, held_back: tuple[objec
     )
 
 
+_PROMPT_TOKEN_ID_CASES: Final = pytest.mark.parametrize(
+    "prompt_token_ids", [None, [9707, 11, 220]], ids=["without_prompt_token_ids", "with_prompt_token_ids"]
+)
+
+
 @pytest.mark.asyncio
-async def test_post_call_stream_guardrail_blocks_completions_before_serving_token_id_only_chunks(monkeypatch):
+@_PROMPT_TOKEN_ID_CASES
+async def test_post_call_stream_guardrail_blocks_completions_before_serving_token_id_only_chunks(
+    monkeypatch, prompt_token_ids
+):
     stream = _guarded_completions_stream(
-        monkeypatch, "BLOCK", (_completion_chunk("", [11]), _completion_chunk("", [220]))
+        monkeypatch,
+        "BLOCK",
+        (_completion_chunk("", [11], prompt_token_ids=prompt_token_ids), _completion_chunk("", [220])),
     )
 
     with pytest.raises(HTTPException):
@@ -1160,15 +1173,68 @@ async def test_post_call_stream_guardrail_blocks_completions_before_serving_toke
 
 
 @pytest.mark.asyncio
-async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_token_id_drop(monkeypatch):
-    held_back = (_completion_chunk("", [11]), _completion_chunk("", [220]))
+@_PROMPT_TOKEN_ID_CASES
+async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_token_id_drop(
+    monkeypatch, prompt_token_ids
+):
+    held_back = (_completion_chunk("", [11], prompt_token_ids=prompt_token_ids), _completion_chunk("", [220]))
 
     served = [chunk async for chunk in _guarded_completions_stream(monkeypatch, "MASK", held_back)]
 
-    assert [(chunk.choices[0].text, chunk.choices[0].token_ids) for chunk in served] == [
-        (", 6, [KEYWORD_REDACTED]", None)
-    ]
+    assert [
+        (chunk.choices[0].text, chunk.choices[0].token_ids, getattr(chunk.choices[0], "prompt_token_ids", None))
+        for chunk in served
+    ] == [(", 6, [KEYWORD_REDACTED]", None, prompt_token_ids)]
     assert [chunk.choices[0].token_ids for chunk in held_back] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_iterator_stream_guardrail_moves_each_choices_prompt_token_ids_to_its_first_served_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import TextChoices, TextCompletionResponse
+
+    class PassesEachChunkThrough(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            response: AsyncIterable[object],
+            request_data: dict[str, object],
+        ) -> AsyncGenerator[object, None]:
+            async for chunk in response:
+                yield chunk
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [PassesEachChunkThrough(guardrail_name="pass-through", event_hook="post_call", default_on=True)],
+    )
+
+    def chunk(*choices: TextChoices) -> TextCompletionResponse:
+        return TextCompletionResponse(object="text_completion", choices=list(choices))
+
+    async def upstream() -> AsyncIterator[TextCompletionResponse]:
+        yield chunk(
+            TextChoices(index=0, text="", token_ids=[11], prompt_token_ids=[1, 2]),
+            TextChoices(index=1, text="", token_ids=[12], prompt_token_ids=[1, 2, 3]),
+        )
+        yield chunk(TextChoices(index=0, text="Hi", token_ids=[13]))
+        yield chunk(TextChoices(index=0, text=" there", token_ids=[14], finish_reason="stop"))
+        yield chunk(TextChoices(index=1, text="Yo", token_ids=[15], finish_reason="length"))
+
+    served: Final = [
+        served_chunk
+        async for served_chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/completions"),
+            request_data={"model": "qwen3", "metadata": {}},
+        )
+    ]
+
+    assert [
+        [(choice.index, choice.text, getattr(choice, "prompt_token_ids", None)) for choice in served_chunk.choices]
+        for served_chunk in served
+    ] == [[(0, "Hi", [1, 2])], [(0, " there", None)], [(1, "Yo", [1, 2, 3])]]
 
 
 @pytest.mark.asyncio
