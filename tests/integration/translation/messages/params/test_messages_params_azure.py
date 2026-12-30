@@ -170,6 +170,8 @@ KNOWN_BUGS: Final[Mapping[str, str]] = {
     "diagnostics": _reaches_azure("diagnostics", "Unknown parameter: 'diagnostics'."),
 }
 
+DROPPED_BY_DROP_PARAMS: Final = frozenset({"speed"})
+
 
 def test_azure_contracts_cover_every_shared_param() -> None:
     assert {"thread", *CHAT_PARAM_CONTRACTS, *RESPONSES_PARAM_CONTRACTS} == set(MESSAGES_PARAMS)
@@ -178,7 +180,7 @@ def test_azure_contracts_cover_every_shared_param() -> None:
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
 @pytest.mark.parametrize("param", (*CHAT_PARAM_CONTRACTS, *RESPONSES_PARAM_CONTRACTS))
 def test_messages_params_azure(param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider) -> None:
-    if param in KNOWN_BUGS:
+    if param in KNOWN_BUGS and not (drop_params and param in DROPPED_BY_DROP_PARAMS):
         pytest.skip(f"BUG: {KNOWN_BUGS[param]}")
     base, contracts = (
         (RESPONSES_BASE, RESPONSES_PARAM_CONTRACTS)
