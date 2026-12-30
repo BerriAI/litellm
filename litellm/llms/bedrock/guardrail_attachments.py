@@ -6,6 +6,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, TypeAlias, TypeGuard  # noqa: TID251  # narrows request JSON to str keys
 
+from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsMedia, google_carry
 from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentItem,
     BedrockImageContent,
@@ -115,7 +116,19 @@ def _decisions_media(data: Mapping[str, object], call_type: str) -> tuple[_Image
         *(_Unscannable("audio") for _ in _list_items(data.get("audio"))),
         *(_Unscannable("video") for _ in _list_items(data.get("videos"))),
         *(_Unscannable("document") for _ in _list_items(data.get("documents"))),
+        *_google_untranslated_media(data.get(GOOGLE_REQUEST_KEY)),
     )
+
+
+def _google_untranslated_media(google_request: object) -> tuple[_Image | _Unscannable, ...]:
+    carried: Final = google_carry(google_request)
+    return () if carried is None else tuple(map(_classify_google_media, carried.untranslated_media))
+
+
+def _classify_google_media(block: GoogleDecisionsMedia) -> _Image | _Unscannable:
+    if block.type == "image":
+        return _classify_base64(block.mime_type, block.data, "image")
+    return _Unscannable(block.type)
 
 
 def _classify_decisions_image(image: object) -> _Image | _Unscannable:

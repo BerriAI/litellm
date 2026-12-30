@@ -782,6 +782,17 @@ def test_decisions_top_level_media_is_not_checked_when_only_tool_results_are_sca
         ),
         pytest.param({"type": "image", "data": PNG_B64, "mime_type": "image/png"}, (_png_item(),), (), id="inline-png"),
         pytest.param({"type": "audio", "data": "UklGRg==", "mime_type": "audio/wav"}, (), ("audio",), id="audio"),
+        pytest.param(
+            {"type": "audio", "uri": "https://example.com/clip.wav", "mime_type": "audio/wav"},
+            (),
+            ("audio",),
+            id="audio-uri",
+        ),
+        pytest.param({"type": "video", "uri": "https://www.youtube.com/watch?v=abc"}, (), ("video",), id="video-uri"),
+        pytest.param({"type": "audio", "data": "UklGRg=="}, (), ("audio",), id="audio-without-mime-type"),
+        pytest.param({"type": "image", "data": PNG_B64}, (), ("image",), id="image-without-mime-type"),
+        pytest.param({"type": "audio", "uri": "gs://bucket/clip.wav"}, (), (), id="non-http-audio-is-never-sent"),
+        pytest.param({"type": "video"}, (), (), id="block-with-no-media"),
     ],
 )
 def test_google_decisions_media_blocks_reach_the_bedrock_attachment_check(
@@ -799,3 +810,23 @@ def test_google_decisions_media_blocks_reach_the_bedrock_attachment_check(
     attachments = find_request_attachments(translated, CallTypes.asystemone.value, False, False)
 
     assert (attachments.images, attachments.unscannable) == (images, unscannable)
+
+
+def test_google_decisions_media_is_not_checked_when_only_tool_results_are_scanned() -> None:
+    translated = systemone_request(
+        {
+            "model": "gemini-decision-2",
+            "input": [
+                {"type": "text", "text": "check this"},
+                {"type": "audio", "uri": "https://example.com/clip.wav", "mime_type": "audio/wav"},
+            ],
+            "questions": {"answer": {"type": "noul", "instructions": "Is anything attached?"}},
+        }
+    )
+    assert isinstance(translated, Mapping)
+
+    attachments = find_request_attachments(
+        translated, CallTypes.asystemone.value, False, False, scan_only_tool_results=True
+    )
+
+    assert (attachments.images, attachments.unscannable) == ((), ())
