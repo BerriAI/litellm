@@ -927,26 +927,26 @@ def test_closing_a_generate_content_stream_early_closes_the_provider_stream(
         model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
     )
 
-    async def read_async_frames() -> list[bytes]:
+    async def read_async_frames() -> tuple[list[bytes], bool]:
         stream: Final = await agenerate_content_stream(**request)
         frames: Final = [await stream.__anext__() for _ in range(frames_read)]
         await stream.aclose()
-        return frames
+        return frames, upstream_body.closed
 
-    def read_sync_frames() -> list[bytes]:
+    def read_sync_frames() -> tuple[list[bytes], bool]:
         stream: Final = generate_content_stream(**request)
         frames: Final = [next(stream) for _ in range(frames_read)]
         stream.close()
-        return frames
+        return frames, upstream_body.closed
 
     with respx.mock() as upstream:
         upstream.post("http://upstream.test/v1/chat/completions").mock(
             return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
         )
-        frames: Final = asyncio.run(read_async_frames()) if is_async else read_sync_frames()
+        frames, closed_when_the_caller_closed = asyncio.run(read_async_frames()) if is_async else read_sync_frames()
 
     assert all(frame.startswith(b"data: ") for frame in frames) and len(frames) == frames_read
-    assert upstream_body.closed
+    assert closed_when_the_caller_closed
 
 
 def test_sync_generate_content_stream_answers_a_full_response_when_the_completion_is_not_streamed():
