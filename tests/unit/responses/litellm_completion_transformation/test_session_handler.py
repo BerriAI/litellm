@@ -4595,8 +4595,9 @@ def test_a_sync_resend_of_a_code_call_beside_a_client_call_shows_the_code_its_la
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
 async def test_a_previous_response_id_turn_offering_no_code_tool_sends_no_code_steps(
-    monkeypatch: pytest.MonkeyPatch,
+    stored_as_responses_output: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logged_turns: Final = _LoggedTurns()
     monkeypatch.setattr(litellm, "callbacks", [logged_turns])
@@ -4608,7 +4609,9 @@ async def test_a_previous_response_id_turn_offering_no_code_tool_sends_no_code_s
     stored: Final = _StoredSpendLogs(
         (
             _turn_stored_like_the_proxy(
-                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}, first
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
             ),
         )
     )

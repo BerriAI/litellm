@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, repeat
+from itertools import accumulate, chain, filterfalse, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -50,7 +50,10 @@ from litellm.responses.litellm_completion_transformation.code_execution_containe
     containers_of_stored_turn,
     deployment,
 )
-from litellm.responses.litellm_completion_transformation.code_execution_steps import code_execution_blocks
+from litellm.responses.litellm_completion_transformation.code_execution_steps import (
+    code_execution_blocks,
+    is_code_execution_result,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     holds_compaction_summary,
     input_items,
@@ -59,6 +62,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 )
 from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.anthropic import ANTHROPIC_CODE_EXECUTION_TOOL_NAMES, CODE_EXECUTION_POSITIONS_FIELD
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
     AllMessageValues,
@@ -195,9 +199,39 @@ def _with_only_the_newest_thinking_block(message: Message) -> Message:
     )
 
 
+_CODE_RUN_FIELDS: Final = frozenset((CODE_EXECUTION_POSITIONS_FIELD, "code_interpreter_results"))
+
+
+def _is_code_call(call: object) -> bool:
+    function: Final = as_str_mapping((as_str_mapping(call) or {}).get("function")) or {}
+    return function.get("name") in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+
+
+def _is_code_result(result: object) -> bool:
+    fields: Final = as_str_mapping(result)
+    return fields is not None and is_code_execution_result(fields)
+
+
+def _without_code_runs(message: Message) -> Message:
+    """A stored reply that goes back without its code runs, as a resent one does when the request cannot run them."""
+    fields: Final = as_str_mapping(message.provider_specific_fields) or {}
+    calls: Final = as_object_list(fields.get("server_tool_calls")) or ()
+    results: Final = as_object_list(fields.get("tool_results")) or ()
+    if not any(map(_is_code_call, calls)) and not any(map(_is_code_result, results)):
+        return message
+    kept: Final = {
+        **{key: value for key, value in fields.items() if key not in _CODE_RUN_FIELDS},
+        **({"server_tool_calls": list(filterfalse(_is_code_call, calls))} if calls else {}),
+        **({"tool_results": list(filterfalse(_is_code_result, results))} if results else {}),
+    }
+    return _with_only_the_newest_thinking_block(message.model_copy(update={"provider_specific_fields": kept}))
+
+
 def _replayed_stored_message(message: Message, replay_code_execution: bool, request_has_remote_mcp: bool) -> Message:
     """The Anthropic request builder puts a reply's recorded code steps back where Claude wrote them."""
-    keeps_every_block: Final = replay_code_execution and bool(code_execution_blocks(message.provider_specific_fields))
+    if not replay_code_execution:
+        return _without_code_runs(_with_only_the_newest_thinking_block(message) if request_has_remote_mcp else message)
+    keeps_every_block: Final = bool(code_execution_blocks(message.provider_specific_fields))
     return (
         _with_only_the_newest_thinking_block(message) if request_has_remote_mcp and not keeps_every_block else message
     )
