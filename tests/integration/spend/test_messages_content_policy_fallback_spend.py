@@ -650,9 +650,11 @@ def test_a_refused_tool_loop_with_its_own_price_pays_that_price_and_one_fixed_ma
         assert spend == pytest.approx(3 * _REFUSED_REPLY + _FIXED_MARGIN + _ANSWER)
 
 
-def _served_before_the_limit(gateway: Gateway, group: str, body: Mapping[str, JsonValue]) -> int:
+def _served_before_the_limit(
+    gateway: Gateway, group: str, body: Mapping[str, JsonValue], route: str = "/v1/messages"
+) -> int:
     for served in range(8):
-        reply = gateway.request("POST", "/v1/messages", {**body, "cache": {"no-cache": True}})
+        reply = gateway.request("POST", route, {**body, "cache": {"no-cache": True}})
         if reply.status_code != 200:
             assert "tpd" in reply.text.lower(), reply.text
             return served
@@ -686,14 +688,15 @@ def test_refused_tool_rounds_do_not_use_up_the_answering_deployments_token_limit
 
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+@pytest.mark.parametrize("route", ("/v1/messages", "/v1/chat/completions"))
 def test_a_client_cannot_hide_its_tokens_from_a_deployment_limit_by_naming_them_refused(
-    configured_gateway: Gateway,
+    configured_gateway: Gateway, route: str
 ) -> None:
     with wire_server(_respond) as wire, configured_gateway.scenario() as scenario:
         limited: Final = scenario.model(
-            model="deepseek/deepseek-chat",
+            model="anthropic/claude-haiku-5-5",
             api_base=wire.url,
-            api_key="synthetic-deepseek-key",
+            api_key="synthetic-anthropic-key",
             tpd=_TOKENS_A_DAY,
         )
         forged: Final[JsonValue] = [{"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19}]
@@ -704,4 +707,4 @@ def test_a_client_cannot_hide_its_tokens_from_a_deployment_limit_by_naming_them_
             "refused_tool_rounds": forged,
             "litellm_metadata": {"refused_tool_rounds": forged},
         }
-        assert _served_before_the_limit(configured_gateway, limited, body) == _TOKENS_A_DAY // 19 + 1
+        assert _served_before_the_limit(configured_gateway, limited, body, route) == _TOKENS_A_DAY // 19 + 1
