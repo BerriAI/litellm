@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import jwt
@@ -15,10 +16,12 @@ from jwt.algorithms import RSAAlgorithm
 from pydantic import JsonValue, TypeAdapter
 from redis import Redis
 
+from tests.integration._support.anthropic_sse import message_json
 from tests.integration._support.client import Gateway, eventually, gateway_from_environment
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import owned_proxy
 from tests.integration._support.redis_process import OwnedRedis, owned_redis
+from tests.integration._support.rust_forward import EntryPoint, forwarded_proxy
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _KEY_ID: Final = "stale-fallback-signing-key"
@@ -243,6 +246,116 @@ def _held_idp_respond(private_key: rsa.RSAPrivateKey, idp: _HeldIdp) -> Callable
         return Reply(body=keys)
 
     return respond
+
+
+def test_jwt_request_during_a_jwks_refresh_behind_oidc_discovery_is_served_the_stale_keys_without_waiting(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    keys_reply: Final = _held_idp_respond(private_key, idp)
+
+    def respond(request: Request) -> Reply:
+        if request.target == _DISCOVERY_TARGET:
+            return Reply(body=json.dumps({"jwks_uri": f"http://{request.headers['host']}/jwks"}).encode())
+        return keys_reply(request)
+
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as provider,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{provider.url}{_DISCOVERY_TARGET}"},
+            config=_proxy_config(tmp_path, _REFRESH_WINDOW_TTL_SECONDS),
+        ) as gateway,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def models() -> httpx.Response:
+            return gateway.request("GET", "/v1/models", key=token)
+
+        warm: Final = models()
+        assert warm.status_code == 200, warm.text
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, models, lambda _: idp.refresh_held.is_set(), _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = gateway.client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=_DURING_REFRESH_TIMEOUT_SECONDS
+            )
+        finally:
+            idp.released.set()
+        refreshed: Final = refreshing.result()
+
+        assert during.status_code == 200, during.text
+        assert refreshed.status_code == 200, refreshed.text
+
+
+def test_messages_jwt_request_behind_the_rust_gateway_during_a_jwks_refresh_is_served_without_waiting(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    model: Final = "claude-haiku-5-5"
+    body: Final = {"model": "local", "max_tokens": 12, "messages": [{"role": "user", "content": "hello"}]}
+    with (
+        wire_server(_held_idp_respond(private_key, idp)) as jwks,
+        wire_server(lambda _: Reply(body=message_json(f"msg_{uuid4().hex}", model, "ok"))) as provider,
+        forwarded_proxy(
+            EntryPoint.LITELLM,
+            {
+                "model_list": [
+                    {
+                        "model_name": "local",
+                        "litellm_params": {"model": f"anthropic/{model}", "api_base": provider.url, "api_key": "local"},
+                    }
+                ],
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "enable_jwt_auth": True,
+                    "litellm_jwtauth": {
+                        "admin_allowed_routes": ["/v1/messages"],
+                        "public_key_ttl": _REFRESH_WINDOW_TTL_SECONDS,
+                    },
+                },
+            },
+            tmp_path,
+            environment={"JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks"},
+        ) as proxy,
+        httpx.Client(
+            base_url=proxy.url,
+            headers={"Authorization": f"Bearer {_admin_jwt(private_key)}"},
+            timeout=30,
+            trust_env=False,
+        ) as client,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def message_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = client.post("/v1/messages", json=body)
+            return response, jwks.received.qsize()
+
+        warm, fetched = message_then_fetches()
+        assert (warm.status_code, warm.headers["x-litellm-gateway"]) == (200, "rust"), warm.text
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, message_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = client.post("/v1/messages", json=body, timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+            fetches_during: Final = jwks.received.qsize()
+        finally:
+            idp.released.set()
+        refreshed, _ = refreshing.result()
+
+        assert (during.status_code, during.headers["x-litellm-gateway"]) == (200, "rust"), during.text
+        assert fetches_during == fetched + 1
+        assert (refreshed.status_code, refreshed.headers["x-litellm-gateway"]) == (200, "rust"), refreshed.text
 
 
 @contextmanager
