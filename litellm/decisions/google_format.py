@@ -390,6 +390,11 @@ def _google_usage(usage: DecisionsUsage) -> Mapping[str, JsonValue]:
     }
 
 
+def _block_reason(fields: Mapping[str, JsonValue]) -> JsonValue:
+    feedback: Final = fields.get("prompt_feedback")
+    return feedback.get("block_reason") if isinstance(feedback, dict) else None
+
+
 def google_response(response: DecisionsResponse) -> Mapping[str, JsonValue]:
     usage: Final = response.usage
     fields: Final = _JSON_OBJECT.validate_python(
@@ -399,7 +404,7 @@ def google_response(response: DecisionsResponse) -> Mapping[str, JsonValue]:
         **fields,
         **(
             {}
-            if not response.answers and "prompt_feedback" in fields
+            if not response.answers and _block_reason(fields) is not None
             else {"answers": {name: dict(_google_answer(answer)) for name, answer in response.answers.items()}}
         ),
         **({} if usage is None else {"usage": dict(_google_usage(usage))}),

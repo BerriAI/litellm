@@ -105,10 +105,16 @@ def test_a_multi_select_choice_answer_keeps_its_choices_and_gets_no_single_confi
     assert google["answers"]["q"] == answer
 
 
-
-def test_a_reply_whose_every_question_was_refused_still_carries_answers_a_google_reader_accepts() -> None:
+@pytest.mark.parametrize(
+    "feedback",
+    ({}, {"prompt_feedback": {"safety_ratings": []}}, {"prompt_feedback": {"block_reason": None}}),
+    ids=("no_feedback", "feedback_without_block_reason", "null_block_reason"),
+)
+def test_a_reply_whose_every_question_was_refused_still_carries_answers_a_google_reader_accepts(
+    feedback: Mapping[str, object],
+) -> None:
     response: Final = DecisionsResponse.model_validate(
-        {"model": "decider", "answers": {}, "usage": {"input_tokens": 9, "output_tokens": 1}}
+        {"model": "decider", "answers": {}, "usage": {"input_tokens": 9, "output_tokens": 1}, **feedback}
     )
     request: Final = systemone_request_to_ir(
         DecisionsRequestBody.model_validate({"state": "text", "questions": {"q": _NOUL}})
@@ -137,6 +143,7 @@ def test_a_blocked_reply_leaves_answers_out_and_keeps_its_block_reason() -> None
 
     assert "answers" not in google
     assert google["prompt_feedback"] == {"block_reason": "SAFETY"}
+
 
 @pytest.mark.parametrize(
     ("usage", "total_tokens"),
