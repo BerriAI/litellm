@@ -119,10 +119,9 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
             [TextChoices(index=0, text="Hi"), {"index": 1, "text": "Hey", "finish_reason": "stop"}],
             [(0, "Hi", None), (1, "Hey", "stop")],
         ),
-        ([], []),
         (None, [(0, None, None)]),
     ),
-    ids=("instance", "dict", "several", "empty", "omitted"),
+    ids=("instance", "dict", "several", "omitted"),
 )
 @pytest.mark.parametrize("stream", (False, True))
 def test_text_completion_response_keeps_supplied_choices(
@@ -134,6 +133,15 @@ def test_text_completion_response_keeps_supplied_choices(
 
     assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == expected
     assert response.object == ("text_completion.chunk" if stream else "text_completion")
+
+
+@pytest.mark.parametrize(("stream", "expected"), ((False, []), (True, [{"index": 0}])), ids=("response", "chunk"))
+def test_text_completion_chunk_built_from_no_choices_has_one_blank_choice_to_write_to(
+    stream: bool, expected: list[dict[str, int]]
+) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=[], stream=stream)
+
+    assert [choice.model_dump(exclude_none=True) for choice in response.choices] == expected
 
 
 @pytest.mark.parametrize(
