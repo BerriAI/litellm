@@ -16453,6 +16453,56 @@ async def test_converse_fallback_prices_the_current_attempt(
     configuration.reset_rust_configuration()
 
 
+def test_cached_fallback_does_not_log_the_failed_attempts_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import Cache
+    from litellm.rust_bridge import configuration
+
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    configuration.rust(False)
+    monkeypatch.setattr(litellm, "cache", Cache())
+    failed_profile: Final = "us.amazon.nova-micro-v1:0"
+    fallback: Final = {
+        "model": "bedrock/converse/openai.gpt-6-sol",
+        "messages": [{"role": "user", "content": "hi"}],
+        "caching": True,
+    }
+    litellm.completion(**fallback, mock_response="hello")
+    logging_obj: Final = LiteLLMLogging(
+        model="amazon.nova-micro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="bedrock-cached-fallback",
+        function_id="bedrock-cached-fallback",
+    )
+    refusing: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(400, json={"message": "Input is too long for requested model."})
+            )
+        )
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="bedrock/converse/amazon.nova-micro-v1:0",
+            model_id=failed_profile,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-bearer",
+            aws_region_name="us-east-1",
+            client=refusing,
+            litellm_logging_obj=logging_obj,
+            num_retries=0,
+        )
+    assert logging_obj.model_call_details["model_id"] == failed_profile
+
+    cached: Final = litellm.completion(**fallback, litellm_logging_obj=logging_obj)
+
+    assert cached._hidden_params["cache_hit"] is True, "the fallback must be served from the cache for this test"
+    assert logging_obj.model_call_details.get("model_id") is None
+    configuration.reset_rust_configuration()
+
+
 def _openai_chat_answer() -> httpx.Response:
     return httpx.Response(
         200,
