@@ -51,7 +51,15 @@ def test_coreweave_accepts_fallback_credentials_and_explicit_overrides(monkeypat
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("model", [_ROUTE, "coreweave/Qwen/Qwen4-35B-A3B", "wandb/Qwen/Qwen4-35B-A3B"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        _ROUTE,
+        "coreweave/Qwen/Qwen4-35B-A3B",
+        "wandb/Qwen/Qwen4-35B-A3B",
+        "coreweave/thinkingmachines/Inkling-2-Small",
+    ],
+)
 def test_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx.MockRouter, model: str) -> None:
     model_id: Final = model.split("/", 1)[1]
     route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
