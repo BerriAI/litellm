@@ -38,6 +38,7 @@ from litellm.constants import (
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TRUNCATED_BASE64_MARKER,
 )
+from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
@@ -1017,6 +1018,30 @@ def test_token_counter_counts_a_gemini_declaration_schema_once_for_chat_template
     assert token_counter_new(
         model=model, messages=list(_USER_MESSAGES), tools=[_gemini_tool(declaration)]
     ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(chat_function)])
+
+
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize(
+    "schema_fields",
+    [
+        {"parameters": {}},
+        {"parametersJsonSchema": {}, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters_json_schema": None, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters": "not a schema"},
+    ],
+)
+def test_token_counter_counts_the_gemini_declaration_schema_the_generate_content_bridge_sends(
+    model: str, schema_fields: Mapping[str, object]
+):
+    google_tool: Final = _gemini_tool({"name": _WEATHER_FUNCTION["name"], **schema_fields})
+    bridged: Final = generate_content_body_to_completion(
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [google_tool]}, model
+    )
+    assert bridged is not None
+
+    assert token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[google_tool]) == token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=list(bridged["tools"])
+    )
 
 
 @pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])

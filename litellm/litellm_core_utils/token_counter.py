@@ -2899,9 +2899,10 @@ _GOOGLE_DECLARATION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameter
 
 
 def _google_declaration_definition(declaration: Mapping[str, object]) -> Mapping[str, object]:
-    parameters: Final = next(
-        (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key)), None
+    selected: Final = next(
+        (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key) is not None), None
     )
+    parameters: Final = as_str_mapping(selected)
     fields: Final = {key: value for key, value in declaration.items() if key not in _GOOGLE_DECLARATION_PARAMETERS_KEYS}
     return fields if parameters is None else {**fields, "parameters": parameters}
 
