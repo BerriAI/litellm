@@ -614,6 +614,30 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "root_path", "expected_base"),
+    [
+        ("https://gateway.example", "/platform/litellm", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/", "/platform/litellm/", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/platform/litellm", "/platform/litellm", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example", "/", "https://gateway.example"),
+    ],
+)
+async def test_every_artifact_link_opens_under_the_dashboard_path_prefix(
+    prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, base_url: str, root_path: str, expected_base: str
+) -> None:
+    monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    monkeypatch.setenv("SERVER_ROOT_PATH", root_path)
+
+    published: Final = await _publish()
+    listed: Final = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)))
+
+    expected: Final = f"{expected_base}/ui/artifact?id={published['artifact_id']}"
+    assert published["url"] == expected
+    assert [artifact["url"] for artifact in listed["artifacts"]] == [expected]
+
+
+@pytest.mark.asyncio
 async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
     first = await _publish()
     second = await _publish(artifact_id=first["artifact_id"], content="<p>v2</p>")
