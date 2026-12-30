@@ -61,6 +61,7 @@ from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums, Usage
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -889,7 +890,9 @@ def tag_limited_limiter(monkeypatch: pytest.MonkeyPatch, limits: Mapping[str, Ta
     async def resolve(tag_names: Sequence[str]) -> Mapping[str, TagRateLimit]:
         return {name: limits[name] for name in tag_names if name in limits}
 
-    return ParallelRequestLimiterHook(internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolve)
+    return PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolve
+    )
 
 
 def charging(limiter: ParallelRequestLimiterHook) -> TagRateLimitCharge:
