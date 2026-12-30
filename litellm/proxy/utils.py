@@ -355,7 +355,10 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     resolve_database_token_auth,
 )
-from litellm.proxy.guardrails.client_system_prompt import folded_client_system_prompt
+from litellm.proxy.guardrails.client_system_prompt import (
+    folded_client_system_prompt,
+    unfolded_client_system_prompt,
+)
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     A2A_CALL_TYPES,
@@ -4423,8 +4426,8 @@ class ProxyLogging:
                 caller_aws_fields, model_before_template, request_fields, user_api_key_dict
             )
 
-        if not guardrails_only:
-            data.update(folded_client_system_prompt(data, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # data is the untyped request body
+        client_system_prompt_fold: Final = folded_client_system_prompt(data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # data is the untyped request body
+        data.update(client_system_prompt_fold)  # pyright: ignore[reportUnknownMemberType]  # data is the untyped request body
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in
         # this hook has run, so a scan_raw_request guardrail's block/pass
@@ -4444,7 +4447,7 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        return await self._dispatch_pre_call(
+        guarded: Final = await self._dispatch_pre_call(
             _PreCallRun(
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
@@ -4455,6 +4458,9 @@ class ProxyLogging:
                 latest=data,
             )
         )
+        if guarded is not None:
+            guarded.update(unfolded_client_system_prompt(guarded, client_system_prompt_fold))
+        return guarded
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:

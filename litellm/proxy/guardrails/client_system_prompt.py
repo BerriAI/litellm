@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 
-from litellm.litellm_core_utils.prompt_templates.common_utils import add_system_prompt_to_messages
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -26,19 +26,24 @@ def _client_system_prompt(request: Mapping[str, object]) -> str | None:
 
 def folded_client_system_prompt(request: Mapping[str, object], call_type: CallTypesLiteral) -> Mapping[str, object]:
     prompt: Final = _client_system_prompt(request)
-    messages: Final = request.get("messages")
-    if call_type not in _CHAT_CALL_TYPES or prompt is None or not isinstance(messages, list):
+    messages: Final = as_object_list(request.get("messages"))
+    if call_type not in _CHAT_CALL_TYPES or prompt is None or messages is None:
         return MappingProxyType({})
     return MappingProxyType(
-        {
-            "messages": add_system_prompt_to_messages(
-                messages,  # pyright: ignore[reportUnknownArgumentType]  # request messages arrive untyped and stay as sent
-                prompt,
-                merge_with_first_system=True,
-            ),
-            CLIENT_SYSTEM_PROMPT_FIELD: "",
-        }
+        {"messages": [{"role": "system", "content": prompt}, *messages], CLIENT_SYSTEM_PROMPT_FIELD: ""}
     )
+
+
+def unfolded_client_system_prompt(request: Mapping[str, object], fold: Mapping[str, object]) -> Mapping[str, object]:
+    folded_messages: Final = as_object_list(fold.get("messages"))
+    messages: Final = as_object_list(request.get("messages"))
+    if folded_messages is None or messages is None or len(messages) != len(folded_messages):
+        return MappingProxyType({})
+    match messages[0]:
+        case {"role": "system", "content": str() as prompt}:
+            return MappingProxyType({"messages": list(messages[1:]), CLIENT_SYSTEM_PROMPT_FIELD: prompt})
+        case _:
+            return MappingProxyType({})
 
 
 async def scanned_client_system_prompt(
@@ -46,6 +51,9 @@ async def scanned_client_system_prompt(
     request_data: dict[str, object],  # mutable-ok: guardrails annotate the hook's request dict in place
     logging_obj: "LiteLLMLoggingObj | None",
 ) -> Mapping[str, object]:
+    sent: Final = request_data.get(CLIENT_SYSTEM_PROMPT_FIELD)
+    if sent is not None and not isinstance(sent, str):
+        raise HTTPException(status_code=400, detail=f"{CLIENT_SYSTEM_PROMPT_FIELD} must be a string")
     prompt: Final = _client_system_prompt(request_data)
     if (
         prompt is None

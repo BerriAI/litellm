@@ -1639,6 +1639,21 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
             {"input": False},
             "/responses: Invalid type for 'input': expected a string or an array, but got a boolean instead.",
         ),
+        (
+            "acompletion",
+            {"litellm_system_prompt": [{"type": "text", "text": "Answer in French."}]},
+            "/chat/completions: Invalid type for 'litellm_system_prompt': expected a string, but got an array instead.",
+        ),
+        (
+            "atext_completion",
+            {"litellm_system_prompt": [{"type": "text", "text": "Answer in French."}]},
+            "/completions: Invalid type for 'litellm_system_prompt': expected a string, but got an array instead.",
+        ),
+        (
+            "aresponses",
+            {"litellm_system_prompt": [{"type": "text", "text": "Answer in French."}]},
+            "/responses: Invalid type for 'litellm_system_prompt': expected a string, but got an array instead.",
+        ),
     ],
 )
 def test_wrong_typed_conversation_field_is_a_400_naming_it(
@@ -1666,6 +1681,12 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
         ("aresponses", {"previous_response_id": "resp_1"}),
         ("atext_completion", {"messages": 123}),
+        ("acompletion", {"litellm_system_prompt": "Answer in French."}),
+        ("acompletion", {"litellm_system_prompt": None}),
+        ("atext_completion", {"litellm_system_prompt": "Answer in French."}),
+        ("atext_completion", {"litellm_system_prompt": None}),
+        ("aresponses", {"litellm_system_prompt": "Answer in French."}),
+        ("aresponses", {"litellm_system_prompt": None}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:

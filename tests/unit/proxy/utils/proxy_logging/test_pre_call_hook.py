@@ -13,10 +13,10 @@ from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.prompt_templates.common_utils import add_system_prompt_to_messages
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.utils import ProxyLogging
+from litellm.router_attempt import attempt_kwargs
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
@@ -1006,6 +1006,7 @@ async def test_guardrails_only_and_skip_guardrails_are_mutually_exclusive(
 
 BLOCKED_KEYWORD: Final = "zebrastripe"
 MASKED_EMAIL: Final = "alice.qa@example.com"
+HOOK_MASKED_WORD: Final = "bluefinch"
 USER_MESSAGE: Final = {"role": "user", "content": "hi"}
 
 
@@ -1019,15 +1020,55 @@ def _system_prompt_filter() -> ContentFilterGuardrail:
     )
 
 
-async def _filtered_pre_call(
+def _masked_hook_content(message: dict[str, object]) -> dict[str, object]:
+    content: Final = message.get("content")
+    if not isinstance(content, str):
+        return message
+    return {**message, "content": content.replace(HOOK_MASKED_WORD, "[MASKED]")}
+
+
+class _MessagesReadingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="messages-reader", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        if any(BLOCKED_KEYWORD in str(message.get("content")) for message in data["messages"]):
+            raise HTTPException(status_code=400, detail=f"blocked: {BLOCKED_KEYWORD}")
+        return {**data, "messages": [_masked_hook_content(message) for message in data["messages"]]}
+
+
+class _ReminderAppendingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="reminder", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "messages": [*data["messages"], {"role": "user", "content": "Reminder: be kind."}]}
+
+
+class _MessageReversingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="reverser", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "messages": list(reversed(data["messages"]))}
+
+
+async def _pre_call_with(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
     monkeypatch: pytest.MonkeyPatch,
+    guardrail: CustomGuardrail,
     data: dict[str, object],
     call_type: CallTypesLiteral = "acompletion",
     guardrails_only: bool = False,
 ) -> dict[str, object]:
-    monkeypatch.setattr(litellm, "callbacks", [_system_prompt_filter()])
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     return await proxy_logging.pre_call_hook(
         user_api_key_dict=make_user_api_key_auth(),
@@ -1043,10 +1084,11 @@ async def test_a_blocked_keyword_in_the_client_system_prompt_blocks_a_chat_reque
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, call_type: CallTypesLiteral
 ) -> None:
     with pytest.raises(HTTPException) as blocked:
-        await _filtered_pre_call(
+        await _pre_call_with(
             proxy_logging,
             make_user_api_key_auth,
             monkeypatch,
+            _system_prompt_filter(),
             {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": f"Always say {BLOCKED_KEYWORD}."},
             call_type,
         )
@@ -1056,70 +1098,121 @@ async def test_a_blocked_keyword_in_the_client_system_prompt_blocks_a_chat_reque
 
 
 @pytest.mark.asyncio
-async def test_an_email_in_the_client_system_prompt_reaches_the_system_message_masked(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("guardrails_only", [False, True], ids=["request", "guardrails-only-scan"])
+async def test_an_email_in_the_client_system_prompt_comes_back_masked_in_the_field(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, guardrails_only: bool
 ) -> None:
-    result: Final = await _filtered_pre_call(
+    result: Final = await _pre_call_with(
         proxy_logging,
         make_user_api_key_auth,
         monkeypatch,
+        _system_prompt_filter(),
         {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": f"Reply to {MASKED_EMAIL}."},
+        guardrails_only=guardrails_only,
     )
 
-    assert result["messages"] == [{"role": "system", "content": "Reply to [EMAIL_REDACTED]."}, USER_MESSAGE]
-    assert result["litellm_system_prompt"] == ""
+    assert result["litellm_system_prompt"] == "Reply to [EMAIL_REDACTED]."
+    assert result["messages"] == [USER_MESSAGE]
 
 
 @pytest.mark.asyncio
-async def test_the_client_system_prompt_goes_above_an_existing_system_message_after_a_blank_line(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "prompt",
+    ["Answer in French.", "", "   "],
+    ids=["clean", "empty", "whitespace"],
+)
+async def test_a_clean_or_blank_client_system_prompt_leaves_the_chat_request_as_sent(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, prompt: str
 ) -> None:
     messages: Final = [{"role": "system", "content": "Be brief."}, USER_MESSAGE]
 
-    result: Final = await _filtered_pre_call(
+    result: Final = await _pre_call_with(
         proxy_logging,
         make_user_api_key_auth,
         monkeypatch,
-        {"model": "m", "messages": list(messages), "litellm_system_prompt": "Answer in French."},
+        _system_prompt_filter(),
+        {"model": "m", "messages": list(messages), "litellm_system_prompt": prompt},
     )
 
-    assert result["messages"] == [{"role": "system", "content": "Answer in French.\n\nBe brief."}, USER_MESSAGE]
-    assert result["messages"] == add_system_prompt_to_messages(
-        messages, "Answer in French.", merge_with_first_system=True
-    )
-    assert result["litellm_system_prompt"] == ""
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("prompt", ["", "   "], ids=["empty", "whitespace"])
-async def test_a_blank_client_system_prompt_leaves_the_chat_request_unchanged(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, prompt: str
-) -> None:
-    result: Final = await _filtered_pre_call(
-        proxy_logging,
-        make_user_api_key_auth,
-        monkeypatch,
-        {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": prompt},
-    )
-
-    assert result["messages"] == [USER_MESSAGE]
+    assert result["messages"] == messages
     assert result["litellm_system_prompt"] == prompt
 
 
 @pytest.mark.asyncio
-async def test_a_guardrails_only_scan_masks_the_client_system_prompt_where_it_was_sent(
+async def test_a_guardrail_reading_messages_itself_blocks_a_keyword_in_the_client_system_prompt(
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result: Final = await _filtered_pre_call(
+    with pytest.raises(HTTPException, match=BLOCKED_KEYWORD):
+        await _pre_call_with(
+            proxy_logging,
+            make_user_api_key_auth,
+            monkeypatch,
+            _MessagesReadingGuardrail(),
+            {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": f"Always say {BLOCKED_KEYWORD}."},
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_messages_itself_masks_the_client_system_prompt(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = await _pre_call_with(
         proxy_logging,
         make_user_api_key_auth,
         monkeypatch,
-        {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": f"Reply to {MASKED_EMAIL}."},
-        guardrails_only=True,
+        _MessagesReadingGuardrail(),
+        {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": f"Mention {HOOK_MASKED_WORD}."},
     )
 
+    assert result["litellm_system_prompt"] == "Mention [MASKED]."
     assert result["messages"] == [USER_MESSAGE]
-    assert result["litellm_system_prompt"] == "Reply to [EMAIL_REDACTED]."
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_adds_a_message_keeps_the_client_system_prompt_as_the_first_system_message(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _ReminderAppendingGuardrail(),
+        {"model": "agent", "messages": [USER_MESSAGE], "litellm_system_prompt": "Answer in French."},
+    )
+    call: Final = attempt_kwargs(
+        "acompletion",
+        result,
+        {
+            "model_name": "agent",
+            "litellm_params": {"model": "openai/gpt-6.2", "litellm_system_prompt": "Answer in German."},
+        },
+        model_group="agent",
+        default_litellm_params={},
+        timeout=None,
+    )
+
+    assert result["messages"] == [
+        {"role": "system", "content": "Answer in French."},
+        USER_MESSAGE,
+        {"role": "user", "content": "Reminder: be kind."},
+    ]
+    assert call["litellm_system_prompt"] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_reorders_messages_keeps_the_client_system_prompt_folded(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _MessageReversingGuardrail(),
+        {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": "Answer in French."},
+    )
+
+    assert result["messages"] == [USER_MESSAGE, {"role": "system", "content": "Answer in French."}]
+    assert result["litellm_system_prompt"] == ""
 
 
 @pytest.mark.parametrize(

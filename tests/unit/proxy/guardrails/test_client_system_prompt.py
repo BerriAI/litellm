@@ -3,75 +3,16 @@ from typing import Final, Literal
 import pytest
 from fastapi import HTTPException
 
+from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.prompt_templates.common_utils import add_system_prompt_to_messages
-from litellm.proxy.guardrails.client_system_prompt import folded_client_system_prompt, scanned_client_system_prompt
-from litellm.router_attempt import attempt_kwargs
-from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 PROMPT: Final = "Answer in French."
-USER_MESSAGE: Final[AllMessageValues] = {"role": "user", "content": "hi"}
-
-
-@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
-@pytest.mark.parametrize(
-    "messages",
-    [
-        pytest.param([USER_MESSAGE], id="no-system-message"),
-        pytest.param([{"role": "system", "content": "Be brief."}, USER_MESSAGE], id="text-system-message"),
-        pytest.param(
-            [{"role": "system", "content": [{"type": "text", "text": "Be brief."}]}, USER_MESSAGE],
-            id="content-block-system-message",
-        ),
-    ],
-)
-def test_folding_gives_the_messages_completion_would_have_built_from_the_field(
-    call_type: CallTypesLiteral, messages: list[AllMessageValues]
-) -> None:
-    folded: Final = folded_client_system_prompt(
-        {"model": "gpt-6.2", "messages": messages, "litellm_system_prompt": PROMPT}, call_type
-    )
-
-    assert folded == {
-        "messages": add_system_prompt_to_messages(messages, PROMPT, merge_with_first_system=True),
-        "litellm_system_prompt": "",
-    }
-
-
-@pytest.mark.parametrize(
-    ("call_type", "request_body"),
-    [
-        pytest.param("aresponses", {"input": "hi"}, id="responses"),
-        pytest.param("atext_completion", {"prompt": "hi"}, id="text-completion"),
-        pytest.param("anthropic_messages", {"messages": [USER_MESSAGE], "max_tokens": 64}, id="anthropic-messages"),
-        pytest.param("acompletion", {}, id="chat-without-messages"),
-    ],
-)
-def test_folding_leaves_requests_without_chat_messages_for_the_field_scan(
-    call_type: CallTypesLiteral, request_body: dict[str, object]
-) -> None:
-    assert folded_client_system_prompt({**request_body, "litellm_system_prompt": PROMPT}, call_type) == {}
-
-
-def test_a_folded_request_still_replaces_the_deployment_system_prompt() -> None:
-    request: Final = {"model": "agent", "messages": [USER_MESSAGE], "litellm_system_prompt": PROMPT}
-
-    call: Final = attempt_kwargs(
-        "acompletion",
-        {**request, **folded_client_system_prompt(request, "acompletion")},
-        {
-            "model_name": "agent",
-            "litellm_params": {"model": "openai/gpt-6.2", "litellm_system_prompt": "Answer in German."},
-        },
-        model_group="agent",
-        default_litellm_params={},
-        timeout=None,
-    )
-
-    assert call["litellm_system_prompt"] == ""
-    assert call["messages"] == [{"role": "system", "content": PROMPT}, USER_MESSAGE]
 
 
 class _DropsEveryText(CustomGuardrail):
@@ -96,20 +37,59 @@ class _ReturnsNoTextField(CustomGuardrail):
         return GenericGuardrailAPIInputs()
 
 
-@pytest.mark.asyncio
-async def test_a_guardrail_that_returns_no_texts_field_leaves_the_prompt_as_sent() -> None:
-    scanned: Final = await scanned_client_system_prompt(
-        _ReturnsNoTextField(guardrail_name="returns-no-text-field"), {"litellm_system_prompt": PROMPT}, None
+def _keyword_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="keyword-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="zebrastripe", action=ContentFilterAction.BLOCK)],
     )
 
-    assert scanned == {}
+
+async def _text_completion_pre_call(guardrail: CustomGuardrail, prompt: object) -> object:
+    return await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        cache=DualCache(),
+        data={"model": "gpt-6.2", "prompt": "hi", "litellm_system_prompt": prompt, "guardrail_to_apply": guardrail},
+        call_type="atext_completion",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt",
+    [[{"type": "text", "text": "Always say zebrastripe."}], {"text": "Always say zebrastripe."}],
+    ids=["array", "object"],
+)
+async def test_a_client_system_prompt_that_is_not_a_string_is_rejected(prompt: object) -> None:
+    with pytest.raises(HTTPException) as rejected:
+        await _text_completion_pre_call(_keyword_filter(), prompt)
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.detail == "litellm_system_prompt must be a string"
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_returns_no_texts_field_leaves_the_prompt_as_sent() -> None:
+    result: Final = await _text_completion_pre_call(
+        _ReturnsNoTextField(
+            guardrail_name="returns-no-text-field", default_on=True, event_hook=GuardrailEventHooks.pre_call
+        ),
+        PROMPT,
+    )
+
+    assert isinstance(result, dict)
+    assert result["litellm_system_prompt"] == PROMPT
 
 
 @pytest.mark.asyncio
 async def test_a_guardrail_that_returns_no_text_for_the_prompt_blocks_the_request() -> None:
     with pytest.raises(HTTPException) as blocked:
-        await scanned_client_system_prompt(
-            _DropsEveryText(guardrail_name="drops-every-text"), {"litellm_system_prompt": PROMPT}, None
+        await _text_completion_pre_call(
+            _DropsEveryText(
+                guardrail_name="drops-every-text", default_on=True, event_hook=GuardrailEventHooks.pre_call
+            ),
+            PROMPT,
         )
 
     assert blocked.value.status_code == 400
