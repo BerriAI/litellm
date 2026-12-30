@@ -63,6 +63,7 @@ _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _SHARE_OF_CALL_TIMEOUT: Final = 0.25
 _PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
 _DROP_PARAMS: Final = "drop_params"
+_REFUSAL_STATUSES: Final = frozenset({400, 422})
 _LITELLM_DROP_PARAMS_HINT: Final = "litellm.drop_params"
 _Slotted = TypeVar("_Slotted")
 
@@ -396,7 +397,7 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     def refused_drop_params(self, error: Exception) -> bool:
         return (
             isinstance(error, BaseLLMException)
-            and error.status_code == 400
+            and error.status_code in _REFUSAL_STATUSES
             and _DROP_PARAMS in error.message
             and _LITELLM_DROP_PARAMS_HINT not in error.message
         )

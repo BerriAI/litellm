@@ -842,7 +842,9 @@ def _mock_liveness(respx_mock: respx.MockRouter, root: str, *replies: _Liveness)
         pytest.param("global", (200, "<html>" + "x" * 4096 + "</html>"), None, 1, id="global_to_a_large_page"),
         pytest.param("global", (401, {"error": "bad key"}), None, 1, id="global_to_a_server_refusing_the_key"),
         pytest.param("global", (429, {"error": "slow down"}), None, 1, id="global_to_a_rate_limited_server"),
-        pytest.param("global", (503, {"status": "shutting_down"}), None, 1, id="global_to_a_server_that_did_not_answer"),
+        pytest.param(
+            "global", (503, {"status": "shutting_down"}), None, 1, id="global_to_a_server_that_did_not_answer"
+        ),
         pytest.param("global", httpx.ConnectError("refused"), None, 1, id="global_to_an_unreachable_server"),
     ],
 )
@@ -1071,7 +1073,12 @@ def test_a_check_that_outlasts_its_callers_is_shared_until_it_finishes_instead_o
 
 
 async def _asked_about(
-    asker: str, root: str, timeout: float | None, cache: InMemoryCache, checks: InMemoryCache, executor: ThreadPoolExecutor
+    asker: str,
+    root: str,
+    timeout: float | None,
+    cache: InMemoryCache,
+    checks: InMemoryCache,
+    executor: ThreadPoolExecutor,
 ) -> bool:
     if asker == "async":
         return await _ais_litellm_proxy(root, timeout, cache, checks, executor=executor)
@@ -1285,10 +1292,12 @@ _STRICT_SERVER_REFUSAL: Final = {
 }
 
 
-def _refusing_drop_params_with(refusal: dict[str, object]) -> Callable[[httpx.Request], httpx.Response]:
+def _refusing_drop_params_with(
+    refusal: dict[str, object], status: int = 400
+) -> Callable[[httpx.Request], httpx.Response]:
     def reply(request: httpx.Request) -> httpx.Response:
         if "drop_params" in json.loads(request.content):
-            return httpx.Response(400, json=refusal, request=request)
+            return httpx.Response(status, json=refusal, request=request)
         return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request)
 
     return reply
@@ -1302,18 +1311,24 @@ def _needing_drop_params(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scope", "refusal", "sent"),
+    ("scope", "refusal", "status", "sent"),
     [
-        pytest.param("call", _REFUSED_DROP_PARAMS_BODY, [True, None, True, None], id="per_call_is_sent_every_time"),
         pytest.param(
-            "global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, [True, None, None], id="global_is_then_left_off"
+            "call", _REFUSED_DROP_PARAMS_BODY, 400, [True, None, True, None], id="per_call_is_sent_every_time"
         ),
-        pytest.param("global", _STRICT_SERVER_REFUSAL, [True, None, None], id="global_to_a_strict_server"),
+        pytest.param(
+            "global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, 400, [True, None, None], id="global_is_then_left_off"
+        ),
+        pytest.param("global", _STRICT_SERVER_REFUSAL, 400, [True, None, None], id="global_to_a_strict_server"),
+        pytest.param(
+            "global", _STRICT_SERVER_REFUSAL, 422, [True, None, None], id="global_to_a_strict_server_answering_422"
+        ),
     ],
 )
 async def test_a_hop_whose_next_server_refuses_drop_params_is_resent_without_it(
     scope: str,
     refusal: dict[str, object],
+    status: int,
     sent: list[bool | None],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -1321,7 +1336,7 @@ async def test_a_hop_whose_next_server_refuses_drop_params_is_resent_without_it(
     monkeypatch.setattr(litellm, "drop_params", scope == "global")
     root: Final = _unique_proxy_root()
     _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
-    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_with(refusal))
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_with(refusal, status))
 
     for _ in range(2):
         response = await litellm.adecisions(
