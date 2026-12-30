@@ -100,6 +100,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    routes_to_snowflake,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -133,6 +134,7 @@ from litellm.types.llms.openai import (
 if TYPE_CHECKING:
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -650,6 +652,7 @@ async def aresponses_api_with_mcp(
                         tool_results=tool_results,
                         original_input=input,
                         preserve_reasoning=not chains_on_first_round,
+                        text_before_reasoning=routes_to_snowflake(model, custom_llm_provider),
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)
@@ -763,6 +766,7 @@ def _bridges_to_chat_completions(
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
+_BACKGROUND_FIELDS_THE_BRIDGE_DROPS: Final = frozenset({"background_options"})
 
 
 def follows_a_bridged_model_router_turn(
@@ -830,8 +834,9 @@ def _bridge_kwargs(
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
+    background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
     candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(lost_fields).difference(
-        forwarded_keys, _explicitly_dropped_fields(kwargs)
+        forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
     )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
@@ -840,7 +845,7 @@ def _bridge_kwargs(
     )
     if (untranslatable or lost_in_extra_body) and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(tuple(sorted(lost_in_extra_body.union(untranslatable))))
-    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable)
+    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable, background_fields)
     kept_extra_body: Final = (
         {"extra_body": {key: value for key, value in extra_body.items() if key not in lost_in_extra_body}}
         if lost_in_extra_body
@@ -2136,6 +2141,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,
@@ -3541,6 +3547,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_socket_model_check: "ResponsesWsModelCheck | None" = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3652,5 +3659,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        socket_model_check=responses_ws_socket_model_check,
         **remaining_kwargs,
     )

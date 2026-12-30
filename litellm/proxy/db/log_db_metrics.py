@@ -15,7 +15,7 @@ from typing import Final, TypeVar
 
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm._service_logger import ServiceTypes, Span
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -229,5 +229,5 @@ async def _handle_logging_db_exception(
             event_metadata=metadata_of(kwargs),
         )
     except Exception as hook_error:
-        verbose_proxy_logger.debug("log_db_metrics: failure hook raised for %s: %s", func.__name__, hook_error)
+        verbose_db_logger.debug("log_db_metrics: failure hook raised for %s: %s", func.__name__, hook_error)
     return True

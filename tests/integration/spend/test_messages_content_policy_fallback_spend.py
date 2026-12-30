@@ -1,0 +1,181 @@
+import json
+import uuid
+from collections.abc import Callable, Iterator
+from itertools import count
+from typing import Final
+
+import pytest
+from integration._support.client import Gateway, eventually
+from integration._support.database import read_rows
+from integration._support.mcp import mcp_peer, register_mcp
+from integration._support.wire import Reply, Request, wire_server
+from pydantic import JsonValue
+
+_BLOCKED: Final[dict[str, JsonValue]] = {
+    "candidates": [{"finishReason": "SAFETY", "index": 0}],
+    "usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9},
+}
+_ANSWERED: Final[dict[str, JsonValue]] = {
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": "Waves fold light."}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 12, "output_tokens": 7},
+}
+
+
+def _respond(request: Request) -> Reply:
+    answered: Final = {**_ANSWERED, "id": f"msg_{uuid.uuid4().hex}"}
+    return Reply(body=json.dumps(_BLOCKED if "generateContent" in request.target else answered).encode())
+
+
+@pytest.mark.parametrize("route", ("/v1/messages", "/v1/chat/completions"))
+def test_a_blocked_reply_rescued_by_claude_logs_claudes_tokens_on_top_of_the_blocked_attempt(
+    gateway: Gateway, route: str
+) -> None:
+    with wire_server(_respond) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(
+            model="gemini/gemini-2.5-flash",
+            api_base=wire.url,
+            api_key="synthetic-gemini-key",
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
+        rescuer: Final = scenario.model(
+            model="anthropic/claude-haiku-5-5",
+            api_base=wire.url,
+            api_key="synthetic-anthropic-key",
+            input_cost_per_token=0.01,
+            output_cost_per_token=0.02,
+        )
+        response: Final = gateway.request(
+            "POST",
+            route,
+            {
+                "model": blocked,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "describe a lighthouse"}],
+                "content_policy_fallbacks": [{blocked: [rescuer]}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert "Waves fold light." in response.text
+        rows: Final = eventually(
+            lambda: read_rows(
+                "SELECT model_group, custom_llm_provider, prompt_tokens, completion_tokens, spend "
+                'FROM "LiteLLM_SpendLogs" WHERE model_group IN (%s, %s)',
+                (blocked, rescuer),
+            ),
+            lambda values: len(values) >= 1,
+            seconds=70,
+        )
+
+        assert [(row["model_group"], row["custom_llm_provider"]) for row in rows] == [(rescuer, "anthropic")]
+        assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (9 + 12, 7)
+        assert float(str(rows[0]["spend"])) == pytest.approx(9 * 0.001 + 12 * 0.01 + 7 * 0.02)
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(float(str(rows[0]["spend"])))
+
+
+def _row_of(group: str) -> dict[str, JsonValue]:
+    return eventually(
+        lambda: read_rows(
+            'SELECT prompt_tokens, completion_tokens, spend FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,)
+        ),
+        lambda values: len(values) >= 1,
+        seconds=70,
+    )[0]
+
+
+def test_a_rescue_with_a_gateway_mcp_tool_still_bills_the_blocked_attempt_at_the_models_built_in_price(
+    gateway: Gateway,
+) -> None:
+    with wire_server(_respond) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(
+            model="gemini/gemini-2.5-flash",
+            api_base=wire.url,
+            api_key="synthetic-gemini-key",
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
+        rescuer, direct = (
+            scenario.model(model="anthropic/claude-haiku-5-5", api_base=wire.url, api_key="synthetic-anthropic-key")
+            for _ in range(2)
+        )
+        body: Final[dict[str, JsonValue]] = {
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "describe a lighthouse"}],
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "litellm",
+                    "server_url": "litellm_proxy",
+                    "require_approval": "never",
+                }
+            ],
+        }
+        rescued: Final = gateway.request(
+            "POST", "/v1/messages", {**body, "model": blocked, "content_policy_fallbacks": [{blocked: [rescuer]}]}
+        )
+        unblocked: Final = gateway.request("POST", "/v1/messages", {**body, "model": direct})
+        assert (rescued.status_code, unblocked.status_code) == (200, 200), rescued.text + unblocked.text
+
+        row: Final = _row_of(rescuer)
+        own: Final = _row_of(direct)
+        assert float(str(own["spend"])) > 0
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (9 + 12, 7)
+        assert float(str(row["spend"])) == pytest.approx(9 * 0.001 + float(str(own["spend"])))
+
+
+def _calls_the_tool_then_fails_once(turns: Iterator[int]) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        turn: Final = next(turns) if "/failing/" in request.target else 2
+        if turn == 1:
+            return Reply(status=500, body=b'{"type":"error","error":{"type":"api_error","message":"down"}}')
+        if turn > 1:
+            return Reply(body=json.dumps({**_ANSWERED, "id": f"msg_{uuid.uuid4().hex}"}).encode())
+        tool: Final = json.loads(request.body)["tools"][0]["name"]
+        call: Final = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex}", "name": tool, "input": {"a": 2, "b": 3}}
+        reply: Final = {"id": f"msg_{uuid.uuid4().hex}", "content": [call], "stop_reason": "tool_use"}
+        return Reply(body=json.dumps({**_ANSWERED, **reply}).encode())
+
+    return respond
+
+
+@pytest.mark.parametrize("recovery", ("fallback", "retry"))
+def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_answers_row_like_a_direct_request(
+    gateway: Gateway, recovery: str
+) -> None:
+    respond: Final = _calls_the_tool_then_fails_once(count())
+    with wire_server(respond) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "math" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias)
+        failing: Final = scenario.model(
+            model="anthropic/claude-haiku-5-5", api_base=f"{wire.url}/failing", api_key="synthetic-anthropic-key"
+        )
+        answering, direct = (
+            scenario.model(model="anthropic/claude-haiku-5-5", api_base=wire.url, api_key="synthetic-anthropic-key")
+            for _ in range(2)
+        )
+        body: Final[dict[str, JsonValue]] = {
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "add 2 and 3"}],
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "litellm",
+                    "server_url": f"litellm_proxy/mcp/{alias}",
+                    "require_approval": "never",
+                }
+            ],
+        }
+        settings: Final[dict[str, JsonValue]] = (
+            {"num_retries": 1} if recovery == "retry" else {"num_retries": 0, "fallbacks": [{failing: [answering]}]}
+        )
+        recovered: Final = gateway.request("POST", "/v1/messages", {**body, **settings, "model": failing})
+        unfailed: Final = gateway.request("POST", "/v1/messages", {**body, "num_retries": 0, "model": direct})
+        assert (recovered.status_code, unfailed.status_code) == (200, 200), recovered.text + unfailed.text
+        assert "tools/call" in str(peer.drain())
+
+        assert _row_of(failing if recovery == "retry" else answering) == _row_of(direct)

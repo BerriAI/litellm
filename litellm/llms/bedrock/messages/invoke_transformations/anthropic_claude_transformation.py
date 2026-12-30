@@ -53,6 +53,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
     targets_govcloud,
+    task_budget_betas,
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
@@ -162,6 +163,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._flags_resumption(model, litellm_params)),
         )
         return frozenset(beta.value for beta, supported in served if supported)
+
+    def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
+        return task_budget_betas(optional_params.get("output_config"))
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
@@ -636,7 +640,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         if "tool-search-tool-2025-10-19" in beta_set:
             beta_set.add("tool-examples-2025-10-29")
 
-        model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
+        model_supported_betas: Final = (
+            self.model_specific_anthropic_betas(model, litellm_params)
+            | self.request_specific_anthropic_betas(anthropic_messages_request)  # pyright: ignore[reportUnknownArgumentType]  # built from the base signature's bare dict
+        ) & user_beta_set
         resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
         resumption_requested: Final = resumption in beta_set
         resumption_served: Final = resumption_requested and self.supports_resumption(model, litellm_params)

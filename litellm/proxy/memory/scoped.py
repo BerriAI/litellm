@@ -277,21 +277,29 @@ def _embedding_check(
         caller_within_model_rate_limit,
     )
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.auth_checks import required_customer_header_names
+    from litellm.proxy.auth.auth_checks import TeamNotFoundError, required_customer_header_names
     from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, replacement_model_allowed
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
+
+    async def required_headers() -> tuple[str, ...]:
+        try:
+            return await required_customer_header_names(
+                embedding_caller, proxy_server.prisma_client, proxy_server.user_api_key_cache
+            )
+        except TeamNotFoundError:
+            # Custom auth can name a team LiteLLM has no row for. Such a team requires no headers of its own.
+            return await required_customer_header_names(
+                embedding_caller.model_copy(update={"team_id": None}),
+                proxy_server.prisma_client,
+                proxy_server.user_api_key_cache,
+            )
 
     async def memory_request() -> Mapping[str, object]:
         # The embeddings route requires customer headers and a user field, so the memory request supplies those
         # and nothing else: its other headers (tags, a customer id, a trace id) are not part of the embedding call.
         # Memory routes are not held to a trace requirement, so the embedding they make gets its own trace.
-        required: Final = frozenset(
-            name.lower()
-            for name in await required_customer_header_names(
-                embedding_caller, proxy_server.prisma_client, proxy_server.user_api_key_cache
-            )
-        )
+        required: Final = frozenset(name.lower() for name in await required_headers())
         sent: Final = tuple((name.lower(), value) for name, value in headers.items() if value.strip())
         return {
             "headers": {
