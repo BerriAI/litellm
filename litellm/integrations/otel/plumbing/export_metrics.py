@@ -209,10 +209,17 @@ class _CountingExporter(SpanExporter):
         return self._inner.force_flush(timeout_millis)
 
 
-def _call_if_alive(method: "weakref.WeakMethod[Callable[[], None]]") -> None:
-    alive: Final = method()
-    if alive is not None:
-        alive()
+_LIVE_BATCH_PROCESSORS: Final["weakref.WeakSet[_CountedBatchProcessor]"] = weakref.WeakSet()
+
+
+def _forget_spans_inherited_by_fork() -> None:
+    """One hook for every processor: a fork hook cannot be unregistered, so one per processor would outlive it."""
+    for processor in tuple(_LIVE_BATCH_PROCESSORS):
+        processor.forget_inherited()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_spans_inherited_by_fork)
 
 
 class _CountedBatchProcessor(BatchSpanProcessor):
@@ -235,9 +242,7 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         self._shut_down = False
         self._destination_exporter: Final = exporter
         super().__init__(_CountingExporter(exporter, recorder, target, self._handed_to_exporter))
-        if hasattr(os, "register_at_fork"):
-            forget_inherited: Final = weakref.WeakMethod(self._forget_inherited)
-            os.register_at_fork(after_in_child=lambda: _call_if_alive(forget_inherited))
+        _LIVE_BATCH_PROCESSORS.add(self)
 
     @property
     def span_exporter(self) -> SpanExporter:
@@ -267,7 +272,7 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         super().shutdown()
         self._record_lost(self._forget_awaiting())
 
-    def _forget_inherited(self) -> None:
+    def forget_inherited(self) -> None:
         """A forked child holds copies of the parent's queued spans, which the parent exports, not the child."""
         self._being_queued.clear()
         self._forget_awaiting()

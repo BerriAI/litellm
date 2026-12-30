@@ -1,7 +1,9 @@
 """OTel v2 counts what each span exporter delivered, failed to send, and dropped, in Prometheus and in OTel."""
 
 import contextvars
+import gc
 import threading
+import tracemalloc
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -583,6 +585,33 @@ def test_a_prometheus_counter_that_cannot_be_written_does_not_cost_a_failed_batc
 
     assert counted.otel("litellm.otel.span.export.failures", **ARIZE_LABELS) == 1
     assert counted.otel("litellm.otel.spans.dropped", **ARIZE_LABELS, reason="export_failed") == 3
+
+
+def _kept_by_discarded_processors(counted: Counted, discarded: int) -> int:
+    """The bytes ``export_metrics`` still holds once ``discarded`` batch processors were shut down and collected."""
+    source: Final = (tracemalloc.Filter(True, export_metrics.__file__),)
+    gc.collect()
+    before: Final = tracemalloc.take_snapshot().filter_traces(source)
+    for _ in range(discarded):
+        counted_processor(_ScriptedExporter(SpanExportResult.SUCCESS), False, counted.recorder, ARIZE_TENANT).shutdown()
+    gc.collect()
+    after: Final = tracemalloc.take_snapshot().filter_traces(source)
+    return sum(difference.size_diff for difference in after.compare_to(before, "filename"))
+
+
+def test_a_batch_processor_that_was_shut_down_and_collected_leaves_nothing_behind(counted: Counted):
+    """A key or team destination builds a processor and discards it on eviction, as often as tenants rotate."""
+    was_tracing: Final = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        _kept_by_discarded_processors(counted, 20)
+        after_a_few: Final = _kept_by_discarded_processors(counted, 20)
+        after_many: Final = _kept_by_discarded_processors(counted, 220)
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert after_many == after_a_few
 
 
 SPAN_EXPORT_COUNTERS: Final = frozenset(
