@@ -194,6 +194,43 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer,held", [("anthropic/*", False), ("bedrock/*", True)])
+async def test_subscription_oauth_holds_budget_when_a_wildcard_peer_bills_elsewhere(
+    peer: str, held: bool, spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "anthropic/*", "litellm_params": {"model": model, "input_cost_per_token": 0.001}}
+            for model in ("anthropic/*", peer)
+        ]
+    )
+    result: Final = await reserve_budget_for_request(
+        request_body={"model": "anthropic/claude-sonnet-4-5", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
+        route="/v1/messages",
+        llm_router=router,
+        valid_token=_budgeted_token(),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        request=Request(
+            {
+                "type": "http",
+                "path": "/v1/messages",
+                "headers": [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", b"sk-test")],
+            }
+        ),
+    )
+    assert (result is not None) is held, f"anthropic/* served by anthropic/* and {peer}"
+    if result is not None:
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
 @pytest.mark.parametrize(
     "source",
