@@ -351,9 +351,9 @@ _REPLAY_CHOICE_METADATA_FIELDS: Final = ("enhancements", *TEXT_COMPLETION_CHUNK_
 def _choice_metadata(choice: StreamingChoices) -> Mapping[str, object]:
     return MappingProxyType(
         {
-            name: deepcopy(value)
+            name: deepcopy(stored_attribute(choice, name))
             for name in _REPLAY_CHOICE_METADATA_FIELDS
-            if (value := stored_attribute(choice, name)) is not None
+            if hasattr(choice, name)
         }
     )
 

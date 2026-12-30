@@ -163,6 +163,21 @@ async def test_a_replayed_stream_carries_a_cached_choices_prompt_token_ids_on_it
     assert getattr(rebuilt.choices[0], "prompt_token_ids", None) == prompt_token_ids
 
 
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_keeps_a_cached_choices_null_token_ids_on_its_first_chunk_only(replay):
+    cached: Final = _async_payload()
+    cached["choices"][0]["token_ids"] = None
+
+    chunks = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+    rebuilt = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert [chunk.choices[0].model_dump(include={"token_ids"}) for chunk in chunks] == [{"token_ids": None}] + [{}] * (
+        len(chunks) - 1
+    )
+    assert rebuilt.choices[0].model_dump(include={"token_ids"}) == {"token_ids": None}
+
+
 class _PromptTokenIdsCountingTheirCopies(list[int]):
     def __init__(self, ids: range, copies: Iterator[int]) -> None:
         super().__init__(ids)
