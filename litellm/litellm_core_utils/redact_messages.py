@@ -147,7 +147,7 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         **(
             {
                 "litellm_params": _without_vertex_ai_metadata(
-                    redacted_litellm_params(_with_redacted_metadata_hidden_params(litellm_params), call_type=call_type)
+                    redacted_litellm_params(litellm_params, call_type=call_type)
                 )
             }
             if litellm_params is not None
@@ -1391,7 +1391,6 @@ def _redacted_proxy_server_request(
 
 
 def _redacted_hidden_params(hidden_params: Mapping[str, object]) -> Mapping[str, object]:
-    """Copy of hidden_params without the prompt and output text a provider returned in them."""
     fields: Final = _as_mapping(hidden_params.get("provider_specific_fields"))
     return {
         **{key: value for key, value in hidden_params.items() if key not in PROMPT_AND_OUTPUT_HIDDEN_PARAMS},
@@ -1406,7 +1405,6 @@ def _hidden_params_carry_text(hidden_params: Mapping[str, object]) -> bool:
 
 
 def _metadata_with_redacted_hidden_params(details: Mapping[str, object]) -> Mapping[str, object]:
-    """Copies of the metadata buckets whose hidden_params carry provider text, with that text redacted."""
     return {
         key: {**metadata, "hidden_params": _redacted_hidden_params(hidden_params)}
         for key in ("metadata", "litellm_metadata")
@@ -1417,7 +1415,6 @@ def _metadata_with_redacted_hidden_params(details: Mapping[str, object]) -> Mapp
 
 
 def _redact_metadata_hidden_params(params: Mapping[str, object]) -> None:
-    """Redact the hidden_params success_handler copied into metadata, keeping each metadata dict."""
     for metadata in (params.get("metadata"), params.get("litellm_metadata")):
         if (
             (readable := _as_mapping(metadata)) is not None
@@ -1426,11 +1423,6 @@ def _redact_metadata_hidden_params(params: Mapping[str, object]) -> None:
             and isinstance(metadata, dict)
         ):
             metadata["hidden_params"] = _redacted_hidden_params(hidden_params)
-
-
-def _with_redacted_metadata_hidden_params(params: Mapping[str, object]) -> Mapping[str, object]:
-    """Copy of litellm_params whose metadata hidden_params carry no provider text."""
-    return {**params, **_metadata_with_redacted_hidden_params(params)}
 
 
 def _redact_response_hidden_params(response: object) -> None:
@@ -1495,15 +1487,17 @@ def redacted_litellm_params(
 ) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
-    redact_request_body also redacts the request instructions and the nested proxy_server_request body.
+    redact_request_body also redacts the request instructions, the nested proxy_server_request body, and the
+    provider text a response left in metadata hidden_params.
     A rerank call_type also redacts the rerank query, documents, and instruction.
     """
-    request: Final = _as_mapping(params.get("proxy_server_request"))
+    source: Final = {**params, **_metadata_with_redacted_hidden_params(params)} if redact_request_body else params
+    request: Final = _as_mapping(source.get("proxy_server_request"))
     return {
-        **(_with_redacted_request_fields(params, call_type) if redact_request_body else params),
+        **(_with_redacted_request_fields(source, call_type) if redact_request_body else source),
         **{
             key: _redacted_baseline_metadata(value)
-            for key, value in params.items()
+            for key, value in source.items()
             if key in ("metadata", "litellm_metadata") and isinstance(value, Mapping)
         },
         **(

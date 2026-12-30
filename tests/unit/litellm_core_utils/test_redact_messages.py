@@ -4454,11 +4454,16 @@ def _fireworks_raw_output_reply(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redaction", ["global", "header", "custom_logger"])
+@pytest.mark.parametrize(
+    "redaction, checks_response_obj",
+    [("global", True), ("header", True), ("custom_logger", True), ("callback_turn_off", False)],
+)
 async def test_redaction_hides_fireworks_raw_output_from_loggers_but_not_from_the_caller(
-    redaction: str, monkeypatch: pytest.MonkeyPatch
+    redaction: str, checks_response_obj: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_custom_logger: Final = TestCustomLogger(message_logging=redaction != "custom_logger")
+    test_custom_logger: Final = TestCustomLogger(
+        message_logging=redaction != "custom_logger", turn_off_message_logging=redaction == "callback_turn_off"
+    )
     monkeypatch.setattr(litellm, "turn_off_message_logging", redaction == "global")
     monkeypatch.setattr(litellm, "callbacks", [test_custom_logger])
 
@@ -4474,12 +4479,16 @@ async def test_redaction_hides_fireworks_raw_output_from_loggers_but_not_from_th
     await asyncio.wait_for(test_custom_logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
     kwargs: Final = test_custom_logger.logged_kwargs
     assert kwargs is not None
+    response_obj: Final = test_custom_logger.response_obj
     logged: Final = json.dumps(
         {
             "litellm_params": kwargs["litellm_params"],
             "standard_logging_object": kwargs["standard_logging_object"],
-            "response_obj": test_custom_logger.response_obj,
-            "response_hidden_params": get_hidden_params(test_custom_logger.response_obj),
+            **(
+                {"response_obj": response_obj, "response_hidden_params": get_hidden_params(response_obj)}
+                if checks_response_obj
+                else {}
+            ),
         },
         default=str,
     )
