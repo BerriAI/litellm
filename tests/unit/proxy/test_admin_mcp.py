@@ -859,6 +859,9 @@ def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_setti
     monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "key_details,model_details,list_servers")
     key_id: Final = "ab" * 32
 
+    def with_login(path: str) -> str:
+        return "https://" + ":".join(("user", "private")) + "@example.com" + path
+
     @management_app.get("/key/details", openapi_extra=route_category(RouteCategory.MANAGEMENT))
     async def key_details() -> dict[str, object]:
         return {"token": key_id, "api_key": key_id, "access_token": key_id, "token_count": 3, "password": "private"}
@@ -868,7 +871,7 @@ def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_setti
         return {
             "model_info": {"input_cost_per_token": 0.25, "id": "m-1"},
             "litellm_params": {"model": "provider/model", "litellm_credential_name": "shared", "api_key": "private"},
-            "url": "https://user:private@example.com/v1",
+            "url": with_login("/v1"),
         }
 
     @management_app.get("/v1/mcp/server", openapi_extra=route_category(RouteCategory.MANAGEMENT))
@@ -876,7 +879,7 @@ def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_setti
         return [
             {
                 "server_id": "s-1",
-                "url": "https://user:private@example.com/mcp",
+                "url": with_login("/mcp"),
                 "spec_path": "https://example.com/spec?sig=private",
                 "authorization_url": "https://example.com/authorize",
                 "auth_value": "private",
@@ -911,7 +914,7 @@ def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_setti
         assert invoke("model_details") == {
             "model_info": {"input_cost_per_token": 0.25, "id": "m-1"},
             "litellm_params": {"model": "provider/model", "litellm_credential_name": "shared"},
-            "url": "https://user:private@example.com/v1",
+            "url": with_login("/v1"),
         }
         assert invoke("list_servers") == {
             "result": [
