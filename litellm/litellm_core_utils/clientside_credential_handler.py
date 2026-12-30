@@ -101,14 +101,16 @@ _LOGGED_MASKED_PARAMS: Final = frozenset(
 
 def _with_credential_params_masked(fields: Mapping[str, object]) -> Mapping[str, object]:
     credential_params: Final = {name: value for name, value in fields.items() if name in _LOGGED_MASKED_PARAMS}
-    return {**fields, **(as_str_mapping(mask_credentials_in_payload(credential_params)) or {})}
+    masked: Final = as_str_mapping(mask_credentials_in_payload(credential_params)) or {}
+    return {**fields, **{name: value for name, value in masked.items() if value != fields[name]}}
 
 
 def with_caller_credentials_masked(request: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = as_str_mapping(request.get("extra_body"))
+    masked_extra_body: Final = _with_credential_params_masked(extra_body) if extra_body is not None else None
     return {
         **_with_credential_params_masked(request),
-        **({"extra_body": _with_credential_params_masked(extra_body)} if extra_body is not None else {}),
+        **({"extra_body": masked_extra_body} if masked_extra_body != extra_body else {}),
     }
 
 

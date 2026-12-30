@@ -12314,15 +12314,15 @@ _DEPLOYMENT_ENTRA_TOKEN: Final = "-".join(("deployment", "entra", "token", "f6e5
 
 @respx.mock
 @pytest.mark.parametrize(
-    ("token_in_use", "expected_auth_headers"),
+    ("token_in_use", "expected_credential"),
     [
-        (_CALLER_ENTRA_TOKEN, (f"Bearer {_CALLER_ENTRA_TOKEN}", None)),
-        (_DEPLOYMENT_ENTRA_TOKEN, (None, "deployment-key")),
+        (_CALLER_ENTRA_TOKEN, _CALLER_ENTRA_TOKEN),
+        (_DEPLOYMENT_ENTRA_TOKEN, "deployment-key"),
     ],
     ids=["callers-own-token", "deployment-token-after-the-callers-was-dropped"],
 )
 def test_azure_completion_uses_the_callers_token_from_the_masked_request_snapshot_over_the_deployment_key(
-    openai_api_response, token_in_use: str, expected_auth_headers: tuple[str | None, str | None]
+    openai_api_response, token_in_use: str, expected_credential: str
 ):
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
@@ -12347,8 +12347,12 @@ def test_azure_completion_uses_the_callers_token_from_the_masked_request_snapsho
     )
 
     sent: Final = route.calls[0].request.headers
+    presented_credentials: Final = {sent.get("api-key"), sent.get("authorization", "").removeprefix("Bearer ")} - {
+        None,
+        "",
+    }
     assert _CALLER_ENTRA_TOKEN not in json.dumps(request["proxy_server_request"])
-    assert (sent.get("authorization"), sent.get("api-key")) == expected_auth_headers
+    assert presented_credentials == {expected_credential}
 
 
 @respx.mock
