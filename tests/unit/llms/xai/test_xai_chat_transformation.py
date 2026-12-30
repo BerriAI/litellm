@@ -670,6 +670,8 @@ def test_the_proxy_wide_drop_params_drops_a_reasoning_effort_xai_refuses(monkeyp
         ("grok-4.7", {"reasoning_effort_levels": ["none", "low", "high"]}, True),
         ("grok-4.3", {"supports_none_reasoning_effort": False}, False),
         ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
+        ("grok-4.7", {"base_model": "xai/grok-4.3"}, True),
+        ("grok-4.3", {"base_model": "xai/grok-4.7"}, False),
     ],
 )
 def test_a_deployments_own_declaration_decides_whether_drop_params_drops_none(

@@ -31,10 +31,13 @@ def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = 
     declared_levels: Final = deployment_reasoning_effort_levels(deployment_model_info)
     if declared_levels is not None:
         return "none" in declared_levels
-    declared_none: Final = (as_str_mapping(deployment_model_info) or {}).get("supports_none_reasoning_effort")
+    own_info: Final = as_str_mapping(deployment_model_info) or {}
+    declared_none: Final = own_info.get("supports_none_reasoning_effort")
     if isinstance(declared_none, bool):
         return declared_none
-    version: Final = _GROK_VERSION.match(model.removeprefix("xai/"))
+    base_model: Final = own_info.get("base_model")
+    named_model: Final = base_model if isinstance(base_model, str) and base_model else model
+    version: Final = _GROK_VERSION.match(named_model.removeprefix("xai/"))
     return (
         version is not None and Decimal(f"{version[1]}.{version[2] or 0}") < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
     )

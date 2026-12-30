@@ -135,6 +135,8 @@ def test_get_valid_models_lists_xai_models_and_falls_back_to_empty_on_a_malforme
     assert models == expected
 
 
+# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3,
+# grok-4-latest, and grok-4.20-multi-agent, checked 2026-12-26 and 2026-12-30
 @pytest.mark.parametrize(
     "model, takes_none",
     [
@@ -163,6 +165,8 @@ def test_grok_4_5_and_later_and_unversioned_names_refuse_reasoning_effort_none(m
         ("grok-4.7", {"reasoning_effort_levels": ["none", "low"]}, True),
         ("grok-4.3", {"supports_none_reasoning_effort": False}, False),
         ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
+        ("my-grok", {"base_model": "xai/grok-4.3"}, True),
+        ("grok-4-latest", {"base_model": "xai/grok-4.7"}, False),
     ],
 )
 def test_a_deployments_own_declaration_beats_the_version(
