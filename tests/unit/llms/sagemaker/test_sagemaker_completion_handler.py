@@ -1015,15 +1015,25 @@ def _signature_rejection(request: httpx.Request) -> httpx.Response:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
-@pytest.mark.parametrize(("sync_mode", "dropped_connection"), [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize(
+    ("model", "sync_mode", "dropped_connection"),
+    [
+        ("sagemaker/my-endpoint", True, False),
+        ("sagemaker/my-endpoint", False, False),
+        ("sagemaker/my-endpoint", False, True),
+        ("sagemaker_chat/my-endpoint", False, False),
+        ("sagemaker_chat/my-endpoint", False, True),
+        ("sagemaker_nova/my-endpoint", False, True),
+    ],
+)
 async def test_a_signature_rejection_never_returns_the_session_token_it_echoes(
-    respx_mock: respx.MockRouter, sync_mode: bool, dropped_connection: bool
+    respx_mock: respx.MockRouter, model: str, sync_mode: bool, dropped_connection: bool
 ) -> None:
     rejections: Final = (httpx.ConnectError("connection reset by peer"),) if dropped_connection else ()
     route: Final = respx_mock.post(_ENDPOINT_URL).mock(side_effect=[*rejections, _signature_rejection])
 
     with pytest.raises(litellm.PermissionDeniedError) as exc_info:
-        await _complete_sagemaker(sync_mode, aws_session_token=_SESSION_TOKEN)
+        await _complete_sagemaker(sync_mode, model=model, aws_session_token=_SESSION_TOKEN)
 
     assert route.calls.last.request.headers["x-amz-security-token"] == _SESSION_TOKEN
     assert exc_info.value.status_code == 403

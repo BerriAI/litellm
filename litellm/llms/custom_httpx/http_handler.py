@@ -1660,8 +1660,6 @@ class AsyncHTTPHandler:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            if not stream:
-                raise
             await _raise_masked_async_error(e, stream)
         return response
 
