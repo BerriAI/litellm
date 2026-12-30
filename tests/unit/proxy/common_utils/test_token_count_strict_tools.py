@@ -66,6 +66,7 @@ def test_perplexity_bills_the_schema_its_strict_setting_enforces_without_the_str
     assert json.dumps(billed) == json.dumps({"type": "function", "name": "get_weather", "parameters": billed_schema})
 
 
+# Measured on 2026-12-30: Perplexity bills a schema with an unreferenced $defs the same as without it (309 and 309)
 def test_perplexity_requires_every_property_and_closes_every_object_its_schema_reaches() -> None:
     sent: Final = {
         "type": "object",
@@ -125,7 +126,6 @@ def test_perplexity_requires_every_property_and_closes_every_object_its_schema_r
                 },
                 "meta": {"allOf": [{"type": "object", "additionalProperties": False}]},
             },
-            "$defs": {"kept": {"type": "object", "properties": {"x": {"type": "string"}}}},
             "additionalProperties": False,
         }
     )
@@ -252,3 +252,65 @@ def test_an_anthropic_tool_reaches_perplexity_with_its_strict_coerced_to_a_bool(
     billed: Final = perplexity_responses_billed_tool({"name": "get_weather", "input_schema": _WEATHER_SCHEMA, **strict})
 
     assert json.dumps(billed) == json.dumps({"name": "get_weather", "input_schema": billed_schema})
+
+
+_ADDRESS_SCHEMA: Final = {"type": "object", "properties": {"city": {"type": "string"}, "zip": {"type": "string"}}}
+
+
+# Measured on 2026-12-30 against POST /v1/responses bills through Perplexity xai/grok-4.3: a tool whose two properties
+# $ref one $defs entry billed 457, the same as the tool with both written out
+@pytest.mark.parametrize("definitions_key", ["$defs", "definitions"])
+def test_perplexity_bills_a_referenced_definition_as_if_it_were_written_out(definitions_key: str) -> None:
+    ref: Final = {"$ref": f"#/{definitions_key}/Address"}
+    referenced: Final = {
+        "type": "object",
+        "properties": {"ship_to": ref, "bill_to": ref},
+        definitions_key: {"Address": _ADDRESS_SCHEMA},
+    }
+    written_out: Final = {"type": "object", "properties": {"ship_to": _ADDRESS_SCHEMA, "bill_to": _ADDRESS_SCHEMA}}
+
+    assert _perplexity_parameters(referenced) == _perplexity_parameters(written_out)
+
+
+def test_perplexity_writes_a_recursive_definition_out_once_and_keeps_its_inner_reference() -> None:
+    node_ref: Final = {"$ref": "#/$defs/Node"}
+    sent: Final = {
+        "type": "object",
+        "properties": {"root": node_ref},
+        "$defs": {"Node": {"type": "object", "properties": {"child": node_ref}}},
+    }
+
+    assert json.loads(_perplexity_parameters(sent))["properties"]["root"]["properties"]["child"] == node_ref
+
+
+def test_perplexity_keeps_properties_named_like_definition_keys() -> None:
+    sent: Final = {"type": "object", "properties": {"$defs": {"type": "string"}, "definitions": {"type": "string"}}}
+
+    assert json.loads(_perplexity_parameters(sent))["required"] == ["$defs", "definitions"]
+
+
+_NULLABLE_FILTER_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"filter": {"type": ["object", "null"], "properties": {"status": {"type": "string"}}}},
+}
+
+
+# Measured on 2026-12-30 against POST /v1/responses bills: Perplexity bills an object typed ["object", "null"] the way
+# it bills the same object under anyOf with null, closed with every property required, while Azure grok-4-1 bills a
+# schema holding one as sent (188 with strict unset and with strict false) and still rewrites ["string", "null"]
+def test_perplexity_closes_an_object_typed_with_null_and_requires_its_properties() -> None:
+    nullable: Final = json.loads(_perplexity_parameters(_NULLABLE_FILTER_SCHEMA))["properties"]["filter"]
+
+    assert (nullable["required"], nullable["additionalProperties"]) == (["status"], False)
+
+
+def test_azure_bills_a_schema_with_an_object_typed_with_null_as_sent_and_rewrites_a_nullable_string() -> None:
+    nullable_object: Final = {"type": "function", "name": "f", "parameters": _NULLABLE_FILTER_SCHEMA}
+    nullable_string: Final = {
+        "type": "function",
+        "name": "f",
+        "parameters": {"type": "object", "properties": {"note": {"type": ["string", "null"]}}},
+    }
+
+    assert azure_responses_billed_tool(nullable_object) == nullable_object
+    assert azure_responses_billed_tool(nullable_string)["parameters"]["required"] == ["note"]

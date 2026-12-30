@@ -7,8 +7,10 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.llms.anthropic.messages.utils import fits_openai_strict_mode, openai_strict_json_schema
 
 _EMPTY_PARAMETERS: Final[Mapping[str, object]] = MappingProxyType({"type": "object", "properties": {}})
-_NAMED_SUBSCHEMAS: Final = ("properties", "$defs", "definitions")
+_DEFINITION_KEYS: Final = ("$defs", "definitions")
+_NAMED_SUBSCHEMAS: Final = ("properties", *_DEFINITION_KEYS)
 _LISTED_SUBSCHEMAS: Final = ("anyOf", "oneOf", "allOf")
+_REF_PREFIXES: Final = tuple(f"#/{key}/" for key in _DEFINITION_KEYS)
 
 
 def _subschemas(schema: Mapping[str, object]) -> Iterable[object]:
@@ -22,6 +24,60 @@ def _closes_every_object(schema: object) -> bool:
     return node is None or (
         node.get("additionalProperties", False) is False and all(map(_closes_every_object, _subschemas(node)))
     )
+
+
+def _types_an_object(node_type: object) -> bool:
+    return node_type == "object" or (isinstance(node_type, list) and "object" in node_type)
+
+
+def _lists_object_among_types(schema: object) -> bool:
+    node: Final = as_str_mapping(schema)
+    return node is not None and (
+        (isinstance(node.get("type"), list) and _types_an_object(node.get("type")))
+        or any(map(_lists_object_among_types, _subschemas(node)))
+    )
+
+
+def _ref_name(node: Mapping[str, object]) -> str | None:
+    ref: Final = node.get("$ref")
+    if not isinstance(ref, str):
+        return None
+    return next((ref.removeprefix(prefix) for prefix in _REF_PREFIXES if ref.startswith(prefix)), None)
+
+
+def _inlined_schema(value: object, definitions: Mapping[str, object], expanding: frozenset[str]) -> object:
+    node: Final = as_str_mapping(value)
+    if node is None:
+        return value
+    name: Final = _ref_name(node)
+    target: Final = None if name is None or name in expanding else as_str_mapping(definitions.get(name))
+    if name is not None and target is not None:
+        resolved: Final = {**target, **{key: child for key, child in node.items() if key != "$ref"}}
+        return _inlined_schema(resolved, definitions, expanding | {name})
+    return {key: _inlined_child(key, child, definitions, expanding) for key, child in node.items()}
+
+
+def _inlined_child(key: str, value: object, definitions: Mapping[str, object], expanding: frozenset[str]) -> object:
+    if key == "items":
+        return _inlined_schema(value, definitions, expanding)
+    properties: Final = as_str_mapping(value) if key == "properties" else None
+    if properties is not None:
+        return {name: _inlined_schema(schema, definitions, expanding) for name, schema in properties.items()}
+    branches: Final = as_object_list(value) if key in _LISTED_SUBSCHEMAS else None
+    return value if branches is None else [_inlined_schema(branch, definitions, expanding) for branch in branches]
+
+
+def _definition_entries(schema: Mapping[str, object]) -> Iterable[tuple[str, object]]:
+    return chain.from_iterable((as_str_mapping(schema.get(key)) or {}).items() for key in _DEFINITION_KEYS)
+
+
+def _with_refs_inlined(schema: Mapping[str, object]) -> Mapping[str, object]:
+    definitions: Final = MappingProxyType(dict(_definition_entries(schema)))
+    if not definitions:
+        return schema
+    without_definitions: Final = {key: value for key, value in schema.items() if key not in _DEFINITION_KEYS}
+    inlined: Final = as_str_mapping(_inlined_schema(without_definitions, definitions, frozenset()))
+    return without_definitions if inlined is None else inlined
 
 
 def _without_strict(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -47,7 +103,7 @@ def _perplexity_child(key: str, value: object, requires_every_property: bool) ->
 
 def _perplexity_schema(schema: Mapping[str, object], requires_every_property: bool) -> Mapping[str, object]:
     walked: Final = {key: _perplexity_child(key, value, requires_every_property) for key, value in schema.items()}
-    if walked.get("type") != "object":
+    if not _types_an_object(walked.get("type")):
         return walked
     properties: Final = as_str_mapping(walked.get("properties"))
     required: Final = {"required": list(properties)} if requires_every_property and properties is not None else {}
@@ -60,7 +116,10 @@ def _perplexity_function(holder: Mapping[str, object], schema_key: str, sent_str
     schema: Final = as_str_mapping(holder.get(schema_key))
     if schema is None:
         return without_strict
-    return {**without_strict, schema_key: _perplexity_schema(schema, requires_every_property=sent_strict is not False)}
+    return {
+        **without_strict,
+        schema_key: _perplexity_schema(_with_refs_inlined(schema), requires_every_property=sent_strict is not False),
+    }
 
 
 def azure_responses_billed_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -73,6 +132,8 @@ def azure_responses_billed_tool(tool: Mapping[str, object]) -> Mapping[str, obje
         return _without_strict(tool) if tool["strict"] is True else tool
     parameters: Final = tool.get("parameters", _EMPTY_PARAMETERS)
     if not (fits_openai_strict_mode(parameters) and _closes_every_object(parameters)):
+        return tool
+    if _lists_object_among_types(parameters):
         return tool
     return {**tool, "parameters": openai_strict_json_schema(parameters)}
 
