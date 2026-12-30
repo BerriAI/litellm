@@ -107,6 +107,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases
+from litellm.proxy.common_utils.openai_endpoint_utils import litellm_params_with_stored_secrets
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
@@ -1672,7 +1673,10 @@ def update_db_model(
     if updated_patch.litellm_params:
         # Encrypt any sensitive values
         encrypted_params: Final = _encrypted_litellm_params(
-            updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+            litellm_params_with_stored_secrets(
+                updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+                _decrypted_litellm_params(db_model.litellm_params),
+            ),
             updated_patch.litellm_params,
             db_model.litellm_params,
         )

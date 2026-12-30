@@ -1,8 +1,17 @@
 import copy
+import json
+import uuid
+from collections.abc import Mapping
+from functools import reduce
+from typing import Final
 
 import pytest
 
 from litellm.proxy.common_utils.openai_endpoint_utils import (
+    MODEL_INFO_EXCLUDED_KEYS,
+    SENSITIVE_DATA_MASKER,
+    litellm_params_with_stored_secrets,
+    masked_litellm_params,
     remove_sensitive_info_from_deployment,
 )
 
@@ -137,3 +146,83 @@ def test_remove_sensitive_info_from_deployment_keeps_nested_nulls():
 
     assert "api_key" not in sanitized["litellm_params"]
     assert sanitized["litellm_params"]["switchyard_router_config"] == router_config
+
+
+def _probe() -> str:
+    return f"probe{uuid.uuid4().hex}"
+
+
+def test_model_info_masks_every_watsonx_credential_field():
+    secret: Final = _probe()
+    stored: Final = {"apikey": secret, "url": "https://us-south.ml.cloud.ibm.com", "project_id": "granite-project"}
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "granite",
+            "litellm_params": {"model": "watsonx/ibm/granite-4-h-small", "watsonx_credentials": dict(stored)},
+        }
+    )
+
+    credentials: Final = sanitized["litellm_params"]["watsonx_credentials"]
+    assert secret not in json.dumps(sanitized)
+    assert credentials == {name: SENSITIVE_DATA_MASKER.mask_value(value) for name, value in stored.items()}
+
+
+def test_model_info_masks_an_apikey_header_and_keeps_plain_headers_readable():
+    apikey, x_api_key, authorization = _probe(), _probe(), _probe()
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "gpt",
+            "litellm_params": {
+                "model": "openai/gpt-5.6",
+                "extra_headers": {
+                    "apikey": apikey,
+                    "X-Api-Key": x_api_key,
+                    "Authorization": authorization,
+                    "X-Request-Source": "dashboard",
+                },
+            },
+        }
+    )
+
+    headers: Final = sanitized["litellm_params"]["extra_headers"]
+    assert all(secret not in json.dumps(sanitized) for secret in (apikey, x_api_key, authorization))
+    assert headers["apikey"] == SENSITIVE_DATA_MASKER.mask_value(apikey)
+    assert headers["X-Request-Source"] == "dashboard"
+
+
+@pytest.mark.parametrize("field", ["extra_headers", "headers"])
+def test_model_info_masks_headers_stored_as_json_text_whole(field: str):
+    secret: Final = _probe()
+    text: Final = json.dumps({"X-Api-Key": secret, "X-Request-Source": "dashboard"})
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", field: text}}
+    )
+
+    assert secret not in json.dumps(sanitized)
+    assert sanitized["litellm_params"][field] == SENSITIVE_DATA_MASKER.mask_value(text)
+
+
+def _nested(levels: int, leaf: Mapping[str, object]) -> Mapping[str, object]:
+    return reduce(lambda inner, _: {"layer": inner}, range(levels), leaf)
+
+
+def test_restoring_reaches_the_deepest_masked_value_and_writes_deeper_values_as_sent():
+    secret: Final = _probe()
+    stored: Final = {
+        "routing": _nested(8, {"token": secret, "note": "stored"}),
+        "deep": _nested(12, {"note": "stored"}),
+    }
+    shown: Final = masked_litellm_params(stored, MODEL_INFO_EXCLUDED_KEYS)
+    shown_leaf: Final = reduce(lambda node, _: node["layer"], range(8), shown["routing"])
+    sent: Final = {
+        "routing": _nested(8, {**shown_leaf, "note": "edited"}),
+        "deep": _nested(12, {"note": "edited"}),
+    }
+
+    restored: Final = litellm_params_with_stored_secrets(sent, stored)
+
+    assert shown_leaf["token"] != secret
+    assert restored == {"routing": _nested(8, {"token": secret, "note": "edited"}), "deep": sent["deep"]}

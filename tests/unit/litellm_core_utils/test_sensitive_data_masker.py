@@ -2,7 +2,9 @@
 Unit tests for SensitiveDataMasker - List Preservation
 """
 
+import uuid
 from functools import reduce
+from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -677,3 +679,74 @@ def test_redact_credentials_in_payload_drops_listed_keys_at_any_depth_with_the_g
         "nested": {"keep": 1, "deeper": [{"apiKey": "REDACTED"}]},
     }
     assert redact_credentials_in_payload(payload)["cost_center_api_key"] == "sk-cost"
+
+
+def _probe() -> str:
+    return f"probe{uuid.uuid4().hex}"
+
+
+def test_every_leaf_under_a_sensitive_key_is_masked_like_a_top_level_secret():
+    masker: Final = SensitiveDataMasker()
+    apikey, project, scoped, held, rotated = _probe(), _probe(), _probe(), _probe(), _probe()
+
+    masked: Final = masker.mask_dict(
+        {
+            "watsonx_credentials": {
+                "apikey": apikey,
+                "nested": {"project_id": project},
+                "scopes": [{"value": scoped}],
+                "rotations": [[rotated]],
+                "holder": SimpleNamespace(value=held),
+                "port": 443,
+                "region": None,
+            }
+        }
+    )
+
+    credentials: Final = masked["watsonx_credentials"]
+    top_level: Final = masker.mask_dict({"secret_port": 443, "secret_region": None})
+    assert all(secret not in str(masked) for secret in (apikey, project, scoped, held, rotated))
+    assert credentials["apikey"] == masker.mask_value(apikey)
+    assert credentials["rotations"] == [[masker.mask_value(rotated)]]
+    assert credentials["nested"] == {"project_id": masker.mask_value(project)}
+    assert credentials["scopes"] == [{"value": masker.mask_value(scoped)}]
+    assert credentials["holder"] == {"value": masker.mask_value(held)}
+    assert (credentials["port"], credentials["region"]) == (top_level["secret_port"], top_level["secret_region"])
+
+
+def test_a_dict_under_a_plain_key_still_judges_each_child_by_its_own_name():
+    masker: Final = SensitiveDataMasker()
+    secret: Final = _probe()
+
+    masked: Final = masker.mask_dict(
+        {"extra_headers": {"X-Request-Source": "dashboard", "X-Api-Key": secret}, "tags": [{"team": "search"}]}
+    )
+
+    assert masked["extra_headers"] == {"X-Request-Source": "dashboard", "X-Api-Key": masker.mask_value(secret)}
+    assert masked["tags"] == [{"team": "search"}]
+
+
+def test_excluded_keys_stay_readable_under_a_sensitive_parent():
+    masker: Final = SensitiveDataMasker()
+    secret: Final = _probe()
+
+    masked: Final = masker.mask_dict(
+        {"credentials": {"litellm_credential_name": "shared-watsonx", "region": secret}},
+        excluded_keys={"litellm_credential_name"},
+    )
+
+    assert masked["credentials"] == {"litellm_credential_name": "shared-watsonx", "region": masker.mask_value(secret)}
+
+
+class _Unprintable:
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        raise ValueError("no text form")
+
+
+def test_a_value_that_cannot_become_text_is_replaced_instead_of_failing_the_mask():
+    masked: Final = SensitiveDataMasker().mask_dict({"credentials": {"signer": _Unprintable(), "region": "us-south"}})
+
+    assert masked["credentials"]["signer"] == "<unable to serialize>"
+    assert masked["credentials"]["region"] == SensitiveDataMasker().mask_value("us-south")

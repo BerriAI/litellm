@@ -110,25 +110,28 @@ class SensitiveDataMasker:
         values: Sequence[object],
         depth: int,
         max_depth: int,
-        excluded_keys: set[str] | None,
+        excluded_keys: AbstractSet[str] | None,
         key_is_sensitive: bool,
     ) -> Sequence[object]:
-        masked_items: Final[list[object]] = []
         if depth >= max_depth:
             return values
+        return [self._masked_item(item, depth, max_depth, excluded_keys, key_is_sensitive) for item in values]
 
-        for item in values:
-            if isinstance(item, Mapping):
-                masked_items.append(self.mask_dict(dict(item), depth + 1, max_depth, excluded_keys))
-            elif isinstance(item, list):
-                masked_items.append(self._mask_sequence(item, depth + 1, max_depth, excluded_keys, key_is_sensitive))
-            elif key_is_sensitive and isinstance(item, str):
-                masked_items.append(self.mask_value(item))
-            else:
-                masked_items.append(
-                    item if item is None or isinstance(item, (int, float, bool, str, list)) else str(item)
-                )
-        return masked_items
+    def _masked_item(
+        self,
+        item: object,
+        depth: int,
+        max_depth: int,
+        excluded_keys: AbstractSet[str] | None,
+        key_is_sensitive: bool,
+    ) -> object:
+        if isinstance(item, Mapping):
+            return self._mask_mapping(dict(item), depth + 1, max_depth, excluded_keys, key_is_sensitive)
+        if isinstance(item, list):
+            return self._mask_sequence(item, depth + 1, max_depth, excluded_keys, key_is_sensitive)
+        if key_is_sensitive and isinstance(item, str):
+            return self.mask_value(item)
+        return item if item is None or isinstance(item, (int, float, bool, str)) else str(item)
 
     def mask_dict(
         self,
@@ -137,28 +140,46 @@ class SensitiveDataMasker:
         max_depth: int = DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER,
         excluded_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        return self._mask_mapping(data, depth, max_depth, excluded_keys, False)
+
+    def _mask_mapping(
+        self,
+        data: dict[str, object],
+        depth: int,
+        max_depth: int,
+        excluded_keys: AbstractSet[str] | None,
+        parent_is_sensitive: bool,
+    ) -> dict[str, object]:
         if depth >= max_depth:
             return data
+        return {
+            k: self._masked_entry(k, v, depth, max_depth, excluded_keys, parent_is_sensitive)
+            for k, v in _object_items(data)
+        }
 
-        masked_data: Final[dict[str, object]] = {}
-        for k, v in _object_items(data):
-            try:
-                key_is_sensitive = self.is_sensitive_key(k, excluded_keys)
-                if isinstance(v, Mapping):
-                    masked_data[k] = self.mask_dict(dict(v), depth + 1, max_depth, excluded_keys)
-                elif isinstance(v, list):
-                    masked_data[k] = self._mask_sequence(v, depth + 1, max_depth, excluded_keys, key_is_sensitive)
-                elif hasattr(v, "__dict__") and not isinstance(v, type):
-                    masked_data[k] = self.mask_dict(vars(v), depth + 1, max_depth, excluded_keys)
-                elif key_is_sensitive:
-                    str_value = str(v) if v is not None else ""
-                    masked_data[k] = self.mask_value(str_value)
-                else:
-                    masked_data[k] = v if v is None or isinstance(v, (int, float, bool, str, list)) else str(v)
-            except Exception:
-                masked_data[k] = "<unable to serialize>"
-
-        return masked_data
+    def _masked_entry(
+        self,
+        key: str,
+        value: object,
+        depth: int,
+        max_depth: int,
+        excluded_keys: AbstractSet[str] | None,
+        parent_is_sensitive: bool,
+    ) -> object:
+        try:
+            excluded: Final = excluded_keys is not None and key in excluded_keys
+            key_is_sensitive: Final = not excluded and (parent_is_sensitive or self.is_sensitive_key(key))
+            if isinstance(value, Mapping):
+                return self._mask_mapping(dict(value), depth + 1, max_depth, excluded_keys, key_is_sensitive)
+            if isinstance(value, list):
+                return self._mask_sequence(value, depth + 1, max_depth, excluded_keys, key_is_sensitive)
+            if hasattr(value, "__dict__") and not isinstance(value, type):
+                return self._mask_mapping(vars(value), depth + 1, max_depth, excluded_keys, key_is_sensitive)
+            if key_is_sensitive:
+                return self.mask_value(str(value) if value is not None else "")
+            return value if value is None or isinstance(value, (int, float, bool, str)) else str(value)
+        except Exception:
+            return "<unable to serialize>"
 
     def mask(self, data: object) -> object:
         if isinstance(data, Mapping):

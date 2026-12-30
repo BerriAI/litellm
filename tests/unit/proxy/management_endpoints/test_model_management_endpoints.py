@@ -10090,6 +10090,35 @@ class TestAccessGroupModelSync:
         evict.assert_not_awaited()
 
 
+def _watsonx_credentials(secret: str) -> Mapping[str, object]:
+    return {
+        "watsonx_credentials": {
+            "apikey": secret,
+            "url": "https://us-south.ml.cloud.ibm.com",
+            "project_id": "granite-project",
+        }
+    }
+
+
+def _extra_headers_dict(secret: str) -> Mapping[str, object]:
+    return {"extra_headers": {"apikey": secret, "X-Request-Source": "dashboard"}}
+
+
+def _extra_headers_text(secret: str) -> Mapping[str, object]:
+    return {"extra_headers": json.dumps({"X-Api-Key": secret})}
+
+
+_STORED_CREDENTIAL_SHAPES: Final = (
+    pytest.param(_watsonx_credentials, id="watsonx_credentials"),
+    pytest.param(_extra_headers_dict, id="extra_headers_dict"),
+    pytest.param(_extra_headers_text, id="extra_headers_text"),
+)
+
+
+def _probe_secret() -> str:
+    return f"probe{uuid.uuid4().hex}"
+
+
 class TestTeamMemberAutoRouterWrites:
     @pytest.fixture(autouse=True)
     def _salt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -11035,6 +11064,128 @@ class TestTeamMemberAutoRouterWrites:
         write: Final = table.create if endpoint == "create" else table.update
         saved: Final = json.loads(write.await_args.kwargs["data"]["litellm_params"])
         assert decrypt_value_helper(value=saved["api_key"], key="api_key") == "os.environ/TEAM_VALUE"
+
+    @staticmethod
+    def _model_info_view(row: LiteLLM_ProxyModelTable) -> Mapping[str, object]:
+        from litellm.proxy.common_utils.openai_endpoint_utils import MODEL_INFO_EXCLUDED_KEYS, masked_litellm_params
+
+        return masked_litellm_params(row.litellm_params, MODEL_INFO_EXCLUDED_KEYS)
+
+    @staticmethod
+    def _saved_litellm_params(database: MagicMock) -> Mapping[str, object]:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        written: Final = json.loads(
+            database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"]
+        )
+        return {
+            name: (
+                decrypt_value_helper(value=value, key=name, return_original_value=True)
+                if isinstance(value, str)
+                else value
+            )
+            for name, value in written.items()
+        }
+
+    async def _admin_saves(
+        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str
+    ) -> Mapping[str, object]:
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(sent), model_info=ModelInfo(id=row.model_id)
+        )
+        with self._environment(database, row):
+            await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
+        return self._saved_litellm_params(database)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    @pytest.mark.parametrize("stored_credentials", _STORED_CREDENTIAL_SHAPES)
+    async def test_saving_the_masked_model_info_view_keeps_the_stored_credentials(
+        self, endpoint: str, stored_credentials: Callable[[str], Mapping[str, object]]
+    ) -> None:
+        stored: Final = stored_credentials(_probe_secret())
+        row: Final = self._plain_row(stored)
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), "rpm": 10}, endpoint)
+
+        assert ({name: saved[name] for name in stored}, saved["rpm"]) == (stored, 10)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_credentials", _STORED_CREDENTIAL_SHAPES)
+    async def test_saving_a_changed_credential_writes_it_as_sent(
+        self, stored_credentials: Callable[[str], Mapping[str, object]]
+    ) -> None:
+        row: Final = self._plain_row(stored_credentials(_probe_secret()))
+        changed: Final = stored_credentials(_probe_secret())
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), **changed}, "patch")
+
+        assert {name: saved[name] for name in changed} == changed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_credentials", _STORED_CREDENTIAL_SHAPES)
+    async def test_saving_a_masked_looking_value_that_is_not_the_shown_mask_writes_it_as_sent(
+        self, stored_credentials: Callable[[str], Mapping[str, object]]
+    ) -> None:
+        from litellm.proxy.common_utils.openai_endpoint_utils import SENSITIVE_DATA_MASKER
+
+        row: Final = self._plain_row(stored_credentials(_probe_secret()))
+        lookalike: Final = stored_credentials(SENSITIVE_DATA_MASKER.mask_value(_probe_secret()))
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), **lookalike}, "patch")
+
+        assert {name: saved[name] for name in lookalike} == lookalike
+
+    @pytest.mark.asyncio
+    async def test_rotating_the_watsonx_apikey_keeps_the_masked_fields_beside_it_stored(self) -> None:
+        stored: Final = _watsonx_credentials(_probe_secret())
+        row: Final = self._plain_row(stored)
+        shown: Final = self._model_info_view(row)
+        rotated: Final = _probe_secret()
+        sent: Final = {**shown, "watsonx_credentials": {**shown["watsonx_credentials"], "apikey": rotated}}
+
+        saved: Final = await self._admin_saves(row, sent, "patch")
+
+        assert saved["watsonx_credentials"] == {**stored["watsonx_credentials"], "apikey": rotated}
+
+    @staticmethod
+    def _data_source(endpoint: str, key: str) -> Mapping[str, object]:
+        return {"type": "azure_search", "parameters": {"endpoint": endpoint, "key": key}}
+
+    @pytest.mark.asyncio
+    async def test_editing_one_data_source_keeps_every_masked_search_key_stored(self) -> None:
+        stored: Final = {
+            "dataSources": [
+                self._data_source("https://first.search.windows.net", _probe_secret()),
+                self._data_source("https://second.search.windows.net", _probe_secret()),
+            ]
+        }
+        row: Final = self._plain_row(stored)
+        first_shown, second_shown = self._model_info_view(row)["dataSources"]
+        moved: Final = "https://moved.search.windows.net"
+        edited: Final = {**first_shown, "parameters": {**first_shown["parameters"], "endpoint": moved}}
+
+        saved: Final = await self._admin_saves(row, {"dataSources": [edited, second_shown]}, "patch")
+
+        first_stored, second_stored = stored["dataSources"]
+        assert saved["dataSources"] == [
+            {**first_stored, "parameters": {**first_stored["parameters"], "endpoint": moved}},
+            second_stored,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_data_source_list_whose_length_changed_is_written_as_sent(self) -> None:
+        row: Final = self._plain_row(
+            {"dataSources": [self._data_source("https://first.search.windows.net", _probe_secret())]}
+        )
+        added: Final = self._data_source("https://added.search.windows.net", _probe_secret())
+        sent: Final = {"dataSources": [*self._model_info_view(row)["dataSources"], added]}
+
+        saved: Final = await self._admin_saves(row, sent, "patch")
+
+        assert saved["dataSources"] == sent["dataSources"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
