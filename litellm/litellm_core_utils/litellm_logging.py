@@ -5100,6 +5100,13 @@ class Logging(LiteLLMLoggingBaseClass):
             return self._with_full_tool_names(response)
         return self._bridged_chat_response(response, request)
 
+    def _as_served_streaming_response(
+        self, response: _LoggedResponse
+    ) -> _LoggedResponse | ModelResponse | ModelResponseStream:
+        return with_served_output_texts(
+            self._as_served_chat_response(response), self.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
+        )
+
     def _as_served_response(
         self, response: _LoggedResponse
     ) -> _LoggedResponse | ModelResponse | ModelResponseStream | TextCompletionResponse:
@@ -5628,7 +5635,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 self._add_failed_attempts_spend(self._add_continued_partial_spend(complete_streaming_response))
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
                 logged_streaming_response: Final = self._client_facing_streaming_response(
-                    self._as_served_chat_response(complete_streaming_response)
+                    self._as_served_streaming_response(complete_streaming_response)
                 )
                 self.model_call_details["complete_streaming_response"] = logged_streaming_response
                 ## STANDARDIZED LOGGING PAYLOAD
@@ -6317,7 +6324,7 @@ class Logging(LiteLLMLoggingBaseClass):
             await self._prepare_baseline_cache_estimate(complete_streaming_response)
 
             logged_streaming_response: Final = self._client_facing_streaming_response(
-                self._as_served_chat_response(complete_streaming_response)
+                self._as_served_streaming_response(complete_streaming_response)
             )
             self.model_call_details["async_complete_streaming_response"] = logged_streaming_response
 
