@@ -237,6 +237,7 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -1599,9 +1600,9 @@ def _estimated_prompt_usage(
     (e.g. /v1/messages on a chat-completions provider) without filling optional_params."""
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
-    resent_input: Final = _resent_responses_input(model_call_details, request_body, dispatched_call_type)
+    sent_input: Final = _sent_responses_input(model_call_details, request_body, dispatched_call_type)
     dispatched_input: Final = (
-        _unredacted_request_input(model_call_details, request_body) if resent_input is None else resent_input
+        _unredacted_request_input(model_call_details, request_body) if sent_input is None else sent_input
     )
     optional_params: Final = model_call_details.get("optional_params")
     dispatched_params: Final = object_mapping(optional_params) or {}
@@ -1625,14 +1626,18 @@ def _estimated_prompt_usage(
     )
 
 
-def _resent_responses_input(
+def _sent_responses_input(
     model_call_details: Mapping[str, object], request_body: Mapping[str, object], dispatched_call_type: str | None
 ) -> object:
     logging_obj: Final = request_body.get("litellm_logging_obj")
     if dispatched_call_type not in _RESPONSES_CALL_TYPES or not isinstance(logging_obj, Logging):
         return None
-    resent_body: Final = object_mapping(model_call_details.get("retried_request_body"))
-    return resent_body.get("input") if logging_obj.current_attempt_resent and resent_body is not None else None
+    sent_body: Final = object_mapping(
+        model_call_details.get("retried_request_body")
+        if logging_obj.current_attempt_resent
+        else (object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict")
+    )
+    return None if sent_body is None else as_object_list(sent_body.get("input"))
 
 
 def _unredacted_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:

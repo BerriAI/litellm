@@ -5839,6 +5839,50 @@ def test_an_earlier_timed_out_responses_attempt_counts_its_input_from_the_newest
     assert sent == earlier_attempt_prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
 
 
+def test_a_timed_out_responses_fallback_is_priced_from_the_input_it_sent_not_the_reasoning_its_hop_stripped():
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    stripped_thread = [
+        {"role": "user", "content": "read the file"},
+        {"role": "assistant", "content": "The value is 42"},
+        {"role": "user", "content": "what was the value?"},
+    ]
+    caller_thread = [
+        stripped_thread[0],
+        {"type": "reasoning", "id": "rs_other_account", "encrypted_content": "gAAAA" * 4000, "summary": []},
+        *stripped_thread[1:],
+    ]
+
+    def row_and_earlier_attempt_prompt_tokens(caller_input):
+        logging_obj = _dispatched_failure_logging_obj(
+            FAILURE_USAGE_MODEL,
+            get_litellm_params(
+                metadata={
+                    "attempted_retries": 1,
+                    "model_info": {"id": "dep-fallback-final"},
+                    "previous_models": (
+                        {"deployment_id": "dep-fallback-first", "exception_type": "Timeout", "attempted_retries": 0},
+                    ),
+                }
+            ),
+        )
+        logging_obj.model_call_details["call_type"] = "aresponses"
+        logging_obj.model_call_details["messages"] = caller_input
+        logging_obj.model_call_details["additional_args"] = {
+            "complete_input_dict": {"model": FAILURE_USAGE_MODEL, "input": stripped_thread}
+        }
+        lifted = _failure_fields_to_lift(
+            {"litellm_logging_obj": logging_obj}, provider_billed=True, dispatched_call_type="aresponses"
+        )
+        (earlier_attempt,) = lifted["billed_failed_attempts"]
+        return lifted["combined_usage_object"].prompt_tokens, earlier_attempt.usage.prompt_tokens
+
+    assert row_and_earlier_attempt_prompt_tokens(caller_thread) == row_and_earlier_attempt_prompt_tokens(
+        stripped_thread
+    )
+
+
 @pytest.mark.parametrize(
     "current_attempt_api_call_start_time",
     [None, 1700000001.0],
