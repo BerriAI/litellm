@@ -83,6 +83,7 @@ class _Provider:
     stalled_stream: Callable[[str], tuple[bytes, ...]]
     answer: Callable[[str], Reply]
     bills_abandoned_attempt: bool
+    retry_holds_its_headers: bool
 
 
 OPENAI_BRIDGED: Final = _Provider(
@@ -92,6 +93,7 @@ OPENAI_BRIDGED: Final = _Provider(
     stalled_stream=_openai_stalled_stream,
     answer=_openai_answer,
     bills_abandoned_attempt=False,
+    retry_holds_its_headers=False,
 )
 ANTHROPIC: Final = _Provider(
     deployment=MappingProxyType({"model": f"anthropic/{ANTHROPIC_MODEL}", "api_key": "synthetic-anthropic-key"}),
@@ -100,6 +102,7 @@ ANTHROPIC: Final = _Provider(
     stalled_stream=_anthropic_stream,
     answer=lambda identity: Reply(body=_anthropic_message(identity)),
     bills_abandoned_attempt=True,
+    retry_holds_its_headers=True,
 )
 
 
@@ -153,12 +156,15 @@ def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandone
         if not json.loads(request.body).get("stream"):
             return provider.answer(identity)
         streamed_attempts.put(identity)
-        if streamed_attempts.qsize() == 2:
+        is_retry: Final = streamed_attempts.qsize() == 2
+        if is_retry:
             retry_sent.set()
+        holds_headers: Final = is_retry and provider.retry_holds_its_headers
         return Reply(
             content_type="text/event-stream",
             chunks=provider.stalled_stream(identity),
-            gate_after_first=upstream_may_answer,
+            gate_before_first=upstream_may_answer if holds_headers else None,
+            gate_after_first=None if holds_headers else upstream_may_answer,
         )
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
