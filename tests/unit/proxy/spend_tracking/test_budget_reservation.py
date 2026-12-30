@@ -7,11 +7,12 @@ import json
 import math
 import os
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
+from functools import partial
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import patch
 
 import jwt
@@ -20,6 +21,7 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -57,6 +59,7 @@ from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_c
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 TOKEN_COUNTING_ROUTES: Final = (
     "/responses/input_tokens",
@@ -1467,15 +1470,33 @@ class _SwapToGeminiHook(CustomLogger):
         return {**data, "model": "gemini-group"}
 
 
+class _GuardrailSwapToGemini(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        request_data["model"] = "gemini-group"  # rebind-ok: a guardrail moves the call by writing the model it is handed
+        return inputs
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("hook_types", "returned_choices"),
-    [pytest.param((), 1, id="no-custom-hook"), pytest.param((_SwapToGeminiHook,), 3, id="hook-swaps-to-gemini")],
+    [
+        pytest.param((), 1, id="no-custom-hook"),
+        pytest.param((_SwapToGeminiHook,), 3, id="hook-swaps-to-gemini"),
+        pytest.param(
+            (partial(_GuardrailSwapToGemini, guardrail_name="swap-to-gemini"),), 3, id="guardrail-swaps-to-gemini"
+        ),
+    ],
 )
 async def test_a_budget_hold_keeps_every_choice_when_a_custom_hook_can_change_the_model(
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
-    hook_types: tuple[type[CustomLogger], ...],
+    hook_types: tuple[Callable[[], CustomLogger], ...],
     returned_choices: int,
 ) -> None:
     prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}

@@ -28,7 +28,7 @@ from functools import partial, reduce
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import httpx
 import pytest
@@ -60,7 +60,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
 from litellm.types.router import GenericLiteLLMParams, PreRoutingHookResponse, RouterGeneralSettings
-from litellm.types.utils import CredentialItem, ModelResponse, Usage
+from litellm.types.utils import CredentialItem, GenericGuardrailAPIInputs, ModelResponse, Usage
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
 )
@@ -1217,6 +1217,13 @@ _DEEPLY_NESTED_FALLBACKS: Final = reduce(lambda nested, _: [nested], range(1000)
         pytest.param(
             (_MISTRAL,), {}, {"fallbacks": [{"mock_response": "hi"}]}, 3, id="request-fallback-params-without-a-model"
         ),
+        pytest.param(
+            (_MISTRAL,),
+            {},
+            {"fallbacks": [{"allowed_openai_params": ["n"]}, {"model": "chat-group"}]},
+            3,
+            id="request-fallback-targets-with-a-list-param-and-no-model",
+        ),
         pytest.param((_MISTRAL,), {}, {"deployment_id": "chat-deployment"}, 3, id="request-names-an-azure-deployment"),
         pytest.param((_MISTRAL,), {}, {"azure": True}, 3, id="request-asks-for-azure"),
         pytest.param(
@@ -1966,6 +1973,18 @@ class _GuardrailWithoutItsOwnHooks(CustomGuardrail):
     pass
 
 
+class _GuardrailModelSwap(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        request_data["model"] = "openai-group"  # rebind-ok: a guardrail moves the call by writing the model it is handed
+        return inputs
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("make_callback", "returned_choices"),
@@ -1974,6 +1993,8 @@ class _GuardrailWithoutItsOwnHooks(CustomGuardrail):
         pytest.param(_DeploymentModelSwap, 3, id="deployment-hook"),
         pytest.param(_PreRoutingModelSwap, 3, id="pre-routing-hook"),
         pytest.param(_V2ModelSwap, 3, id="v2-pre-call"),
+        pytest.param(partial(_GuardrailModelSwap, guardrail_name="model-swap"), 3, id="guardrail-apply"),
+        pytest.param(_V2Observer, 1, id="v2-read-only"),
         pytest.param(_SpendLogger, 1, id="logging-only"),
         pytest.param(partial(_GuardrailWithoutItsOwnHooks, guardrail_name="custom-check"), 1, id="shipped-hooks-only"),
     ],

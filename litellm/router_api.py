@@ -332,6 +332,14 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallbacks_are_client_side_targets(fallbacks: Sequence[object]) -> bool:
+    """Whether the router tries each entry of a fallback list in turn, rather than reading ``{group: [targets]}`` entries
+    (was ``check_non_standard_fallback_format``). Needs no router instance."""
+    from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
+
+    return check_non_standard_fallback_format(fallbacks=fallbacks)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],

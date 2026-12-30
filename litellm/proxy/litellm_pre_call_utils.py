@@ -4654,7 +4654,14 @@ def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str,
     if data.get("disable_fallbacks") is True:
         return False
     override: Final = as_str_mapping(data.get("router_settings_override"))
-    entries: Final = itertools.chain.from_iterable(_fallback_lists(data, llm_router, override, None))
+    return any(map(_fallback_list_carries_params, _fallback_lists(data, llm_router, override, None)))
+
+
+def _fallback_list_carries_params(entries: Sequence[object]) -> bool:
+    from litellm.router_api import fallbacks_are_client_side_targets
+
+    if fallbacks_are_client_side_targets(entries):
+        return any(map(_carries_its_own_params, entries))
     return any(map(_names_a_target_with_its_own_params, entries))
 
 

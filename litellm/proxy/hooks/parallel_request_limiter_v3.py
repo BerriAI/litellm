@@ -583,7 +583,10 @@ def group_returns_every_output(
 
 _MODEL_CHANGING_HOOKS: Final = (Hook.prompt_resolve, Hook.pre_route, Hook.pre_call, Hook.pre_deployment_call)
 _MODEL_CHANGING_METHODS: Final = frozenset(
-    itertools.chain.from_iterable(HOOK_SPECS[hook].legacy_methods for hook in _MODEL_CHANGING_HOOKS)
+    itertools.chain(
+        itertools.chain.from_iterable(HOOK_SPECS[hook].legacy_methods for hook in _MODEL_CHANGING_HOOKS),
+        ("apply_guardrail",),
+    )
 )
 
 
@@ -597,7 +600,9 @@ def _hook_type_can_change_the_model(callback_type: type) -> bool:
     defined: Final = frozenset(itertools.chain.from_iterable(map(vars, not_shipped)))
     if issubclass(callback_type, CustomLoggerV2):
         subscribed: Final = (
-            sub.handler for hook, sub in callback_type.subscriptions.items() if hook in _MODEL_CHANGING_HOOKS
+            sub.handler
+            for hook, sub in callback_type.subscriptions.items()
+            if hook in _MODEL_CHANGING_HOOKS and sub.writes
         )
         return not defined.isdisjoint(subscribed)
     return issubclass(callback_type, CustomLogger) and not defined.isdisjoint(_MODEL_CHANGING_METHODS)
