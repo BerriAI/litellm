@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
+    aws_identity_fields_a_caller_key_pair_clears,
     blank_request_credentials_over_configured,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -1358,9 +1359,11 @@ def _search_attempt(
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
     caller: Final = without_caller_pinned_fields_the_target_does_not_opt_in(kwargs, params)
+    request_params: Final = without(caller, *blank_request_credentials_over_configured(caller, params))
+    tool_params: Final = without(params, *aws_identity_fields_a_caller_key_pair_clears(caller))
     search_params: Final = {
         key: value
-        for source in (params, caller)
+        for source in (tool_params, request_params)
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
