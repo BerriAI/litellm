@@ -672,9 +672,10 @@ _CURRENT_KEY_LOOKUP_ATTEMPTS: Final = 3
 
 _CURRENT_KEY_TOKENS_SQL: Final = """
 WITH RECURSIVE rotated(queued_token, token, hops) AS (
-    SELECT token, active_token_id, 1
-    FROM "LiteLLM_DeprecatedVerificationToken"
-    WHERE token = ANY($1::text[])
+    SELECT replaced.token, replaced.active_token_id, 1
+    FROM "LiteLLM_DeprecatedVerificationToken" AS replaced
+    WHERE replaced.token = ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" AS live WHERE live.token = replaced.token)
     UNION ALL
     SELECT rotated.queued_token, next_rotation.active_token_id, rotated.hops + 1
     FROM rotated
@@ -707,10 +708,10 @@ async def _spend_by_current_token(
         unresolved = [token for token in key_list_transactions if token not in current]
         if not unresolved:
             break
-        found = await transaction.query_raw(_CURRENT_KEY_TOKENS_SQL, unresolved)
-        if not found:
-            break
-        current.update((str(row["queued_token"]), str(row["current_token"])) for row in found)
+        current.update(
+            (str(row["queued_token"]), str(row["current_token"]))
+            for row in await transaction.query_raw(_CURRENT_KEY_TOKENS_SQL, unresolved)
+        )
     spend: Final[dict[str, float]] = {}  # mutable-ok: sums the queued hashes that resolve to one key
     for token, response_cost in key_list_transactions.items():
         current_token = current.get(token, token)

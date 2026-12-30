@@ -2588,10 +2588,13 @@ async def test_spend_queued_under_a_regenerated_keys_old_hash_is_written_to_its_
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
     mock_transaction.query_raw = AsyncMock(
-        return_value=[
-            {"queued_token": "new-hash", "current_token": "new-hash"},
-            {"queued_token": "old-hash", "current_token": "new-hash"},
-            {"queued_token": "other-hash", "current_token": "other-hash"},
+        side_effect=[
+            [],
+            [
+                {"queued_token": "new-hash", "current_token": "new-hash"},
+                {"queued_token": "other-hash", "current_token": "other-hash"},
+            ],
+            [{"queued_token": "old-hash", "current_token": "new-hash"}],
         ]
     )
     mock_transaction.batch_ = MagicMock(
@@ -2617,7 +2620,9 @@ async def test_spend_queued_under_a_regenerated_keys_old_hash_is_written_to_its_
     )
 
     assert [call.args[1] for call in mock_transaction.query_raw.await_args_list] == [
-        ["old-hash", "new-hash", "other-hash"]
+        ["old-hash", "new-hash", "other-hash"],
+        ["old-hash", "new-hash", "other-hash"],
+        ["old-hash"],
     ]
     assert [
         (call.kwargs["where"], call.kwargs["data"]["spend"], call.kwargs["data"]["total_spend"])
