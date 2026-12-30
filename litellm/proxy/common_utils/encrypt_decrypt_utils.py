@@ -322,17 +322,18 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
 
 def _bearer_token_key(prefix: str) -> str | None:
     """The key a bearer token of this kind is sealed under. A login token's and a gateway authorization code's
-    comes from the master key, through HMAC-SHA256 or, with fips_mode on, the salt key's KBKDF with the master key
-    as context, and is None without a master key. Every other kind uses the salt key."""
+    comes from the salt key and the master key together, through HMAC-SHA256 or, with fips_mode on, the salt key's
+    KBKDF with the master key as context, and is None without a master key. Every other kind uses the salt key."""
+    salt_key: Final = get_salt_key()
     if prefix not in _MASTER_KEY_TOKEN_PREFIXES:
-        return get_salt_key()
+        return salt_key
     from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # proxy import cycle
 
-    if not master_key:
+    if not master_key or salt_key is None:
         return None
     if fips_mode_active():
         return derive_key_from_salt_key(_LOGIN_TOKEN_KEY_DOMAIN, master_key.encode())
-    return hmac.digest(_LOGIN_TOKEN_KEY_DOMAIN, master_key.encode(), "sha256").hex()
+    return hmac.digest(salt_key.encode(), _LOGIN_TOKEN_KEY_DOMAIN + master_key.encode(), "sha256").hex()
 
 
 def encrypt_bearer_token(value: str, prefix: str) -> str:

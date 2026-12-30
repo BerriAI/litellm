@@ -262,11 +262,16 @@ def test_bearer_token_opens_only_under_its_own_prefix():
     assert decrypt_bearer_token(relabeled, prefix="kind_b_") is None
 
 
-def test_a_login_token_opens_only_under_the_master_key_that_minted_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_login_token_opens_only_under_the_master_key_and_salt_key_that_minted_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    salt_key: Final = os.environ["LITELLM_SALT_KEY"]
     monkeypatch.setattr(proxy_server, "master_key", "sk-master-a")
     token: Final = encrypt_bearer_token("session", prefix=LITELLM_SESSION_TOKEN_PREFIX)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-another-salt")
     assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) == "session"
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-another-salt")
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
+    monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
     monkeypatch.setattr(proxy_server, "master_key", "sk-master-b")
     assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
 
