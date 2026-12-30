@@ -2121,7 +2121,7 @@ def _with_supported_output(
         drops_unsupported_params(litellm_params.get("drop_params")),
         custom_llm_provider,
         forwarded_as_sent=frozenset(allowed_openai_param_names(litellm_params.get("allowed_openai_params"))),
-        count_param="n",
+        count_param="n" if "candidate_count" in generation_config else None,
     )
     if supported is generation_config:
         return request_body

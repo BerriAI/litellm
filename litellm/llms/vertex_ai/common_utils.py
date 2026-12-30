@@ -208,12 +208,11 @@ def gemini_output_support(model: str, custom_llm_provider: str | None) -> Gemini
         with_row_configs(row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset())
         for _, row in _gemini_catalog_rows(model, provider)
     )
-    several: Final = (row.get("supports_multiple_candidates") for row in rows)
     output_modalities: Final = (row.get("supported_output_modalities") for row in rows)
     generates_images: Final = bool(rows) and rows[0].get("mode") == "image_generation"
     outputs_images: Final = next(("image" in value for value in output_modalities if isinstance(value, list)), None)
     return GeminiOutputSupport(
-        several_candidates=next((flag for flag in several if isinstance(flag, bool)), True),
+        several_candidates=_gemini_catalog_flag(model, "supports_multiple_candidates", provider) is not False,
         several_candidates_only_without_modalities=generates_images,
         rejects_image_modality=outputs_images is False and provider == "vertex_ai",
         needs_image_modality=generates_images and provider == "vertex_ai",

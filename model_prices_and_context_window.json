@@ -84058,6 +84058,15 @@
                 }
             },
             {
+                "name": "gemini-ai-studio-one-candidate",
+                "pattern": "^gemini/gemini-(?:(?:[3-9]|[1-9][0-9]+)(?:[.-]|$)|helium(?:-|$))",
+                "fill_missing_for_providers": ["gemini"],
+                "description": "Gemini 3 and later, and Gemini Helium, on Google AI Studio return one candidate per request and answer 400 'Multiple candidates is not enabled for this model' to candidateCount above 1, so a model the map does not list yet gets LiteLLM's 400 or a drop under drop_params instead. Source check 2026-12-30: every AI Studio Gemini 3, 4 and Helium model the QA key can call, listed or not, such as gemini-3.8-flash, gemini-helium, gemini-4-hydrogen-compaction-eap and gemini-4-flash-compaction-eap, returns that 400 at candidateCount 2 and 200 at 1. Vertex AI is left out, since its text models return several candidates. An exact entry that sets the flag wins over this rule.",
+                "model_info": {
+                    "supports_multiple_candidates": false
+                }
+            },
+            {
                 "name": "gemini-chat-baseline",
                 "pattern": "gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))(?:2[.-][5-9]|[3-9](?:[.-]\\d{1,2})?)-(?:pro|flash)(?:-lite)?(?![a-z])",
                 "description": "Any Gemini text-chat id at 2.5 or higher under any namespace, including bare ids, gemini/, vertex_ai/, openrouter/google/, deepinfra/google/, vercel_ai_gateway/google/, oci/google., and databricks-gemini-<major>-<minor>: gemini-<major>[.minor]-(pro|flash)[-lite] with any trailing preview, date or variant tag. The capability flags were verified against each of those providers' own catalogs and docs. The lookahead excludes the tts, image, live, audio, embedding, computer-use, robotics, transcribe and translate lines, which are different modes with different capabilities. Provider-specific deviations, such as Perplexity's Agent API serving these as mode responses, are carried by their exact map entries, which always win over this rule. Carries no token limits or pricing, so those stay on the standard unmapped behavior rather than a guessed number. Source check 2026-09-15: all 45 first-party 2.5+ text-chat entries in this map carry every field below, and the OpenRouter (openrouter.ai/api/v1/models), Vercel AI Gateway (ai-gateway.vercel.sh/v1/models), DeepInfra (api.deepinfra.com/models/list), OCI and Databricks model docs list reasoning, tools and image input for the same models.",
@@ -84181,7 +84190,8 @@
         "tpm": 800000,
         "rpm": 2000,
         "successor_model": "gemini/gemini-transcribe-1",
-        "supports_function_calling": false
+        "supports_function_calling": false,
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.5-transcribe-live": {
         "input_cost_per_audio_token": 3.5e-06,
@@ -84232,7 +84242,8 @@
         "supported_output_modalities": [
             "text"
         ],
-        "supports_audio_input": true
+        "supports_audio_input": true,
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-3.5-transcribe-live-preview": {
         "input_cost_per_audio_token": 3.5e-06,
@@ -92358,7 +92369,8 @@
         "mode": "audio_transcription",
         "output_cost_per_token": 1.2e-05,
         "output_cost_per_token_batches": 6e-06,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-3.5-transcribe-live": {
         "input_cost_per_audio_token": 3.5e-06,
@@ -154454,7 +154466,8 @@
         "supports_audio_input": true,
         "supports_function_calling": false,
         "supports_prompt_caching": false,
-        "tpm": 1000000
+        "tpm": 1000000,
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-transcribe-live-1": {
         "input_cost_per_audio_token": 2.5e-06,

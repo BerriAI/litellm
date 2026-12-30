@@ -521,7 +521,7 @@ async def test_unary_answer_cut_at_the_callers_cap_is_returned_with_its_token_in
     "choice_count_request",
     [
         {"max_tokens": 100_000, "n": 2, "allowed_openai_params": ["n"]},
-        {"extra_body": {"generationConfig": {"candidateCount": 2}}, "allowed_openai_params": ["n"]},
+        {"extra_body": {"generationConfig": {"candidateCount": 2}}, "allowed_openai_params": ["candidateCount"]},
     ],
 )
 @pytest.mark.parametrize("is_async", [True, False])

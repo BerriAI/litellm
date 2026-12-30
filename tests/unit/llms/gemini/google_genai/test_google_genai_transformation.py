@@ -477,12 +477,26 @@ def test_native_response_modalities_without_image_on_a_vertex_image_model_answer
 
 
 @pytest.mark.usefixtures("candidate_rows")
+def test_native_several_candidates_with_response_modalities_without_image_on_a_vertex_image_model_say_leave_it_out() -> (
+    None
+):
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config("vertex_ai").map_generate_content_optional_params(
+            {"candidateCount": 2, "responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL
+        )
+
+    assert "Leave responseModalities out" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
 def test_native_drop_params_leaves_response_modalities_without_image_out_on_a_vertex_image_model() -> None:
     mapped: Final = _native_config("vertex_ai").map_generate_content_optional_params(
-        {"candidateCount": 2, "responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL, drop_params=True
+        {"candidateCount": 2, "responseModalities": ["TEXT"], "temperature": 0.5},
+        _IMAGE_OUTPUT_MODEL,
+        drop_params=True,
     )
 
-    assert mapped == {"candidate_count": 2}
+    assert mapped == {"temperature": 0.5}
 
 
 def _one_candidate_route(respx_mock: MockRouter) -> Route:

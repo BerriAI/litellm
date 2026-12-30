@@ -886,8 +886,18 @@ class _UnsupportedModalities:
     message: str
 
 
+def _image_modality_remedy(modalities_param: str, support: GeminiOutputSupport, asks_several: bool) -> str:
+    if asks_several and support.several_candidates and support.several_candidates_only_without_modalities:
+        return f"Leave {modalities_param} out"
+    return f"Add image to {modalities_param} or leave it out"
+
+
 def _unsupported_modalities(
-    model: str, modalities_param: str, modalities: Sequence[object], support: GeminiOutputSupport
+    model: str,
+    modalities_param: str,
+    modalities: Sequence[object],
+    support: GeminiOutputSupport,
+    asks_several: bool,
 ) -> _UnsupportedModalities | None:
     asks_for_image: Final = any(_is_image_modality(item) for item in modalities)
     if asks_for_image and support.rejects_image_modality:
@@ -901,19 +911,25 @@ def _unsupported_modalities(
         return _UnsupportedModalities(
             "Vertex AI image models always return images",
             (),
-            f"{model} on Vertex AI always returns images, so {modalities_param} without image is not supported. Add "
-            f"image to {modalities_param} or leave it out",
+            f"{model} on Vertex AI always returns images, so {modalities_param} without image is not supported. "
+            f"{_image_modality_remedy(modalities_param, support, asks_several)}",
         )
     return None
 
 
 def gemini_supported_modalities(
-    model: str, modalities_param: str, modalities: Sequence[object] | None, drop_params: bool, llm_provider: str
+    model: str,
+    modalities_param: str,
+    modalities: Sequence[object] | None,
+    drop_params: bool,
+    llm_provider: str,
+    *,
+    asks_several: bool = False,
 ) -> Literal["forward"] | DropModalities | UnsupportedParamsError:
     if not modalities:
         return "forward"
     unsupported: Final = _unsupported_modalities(
-        model, modalities_param, modalities, gemini_output_support(model, llm_provider)
+        model, modalities_param, modalities, gemini_output_support(model, llm_provider), asks_several
     )
     if unsupported is None:
         return "forward"
@@ -980,14 +996,20 @@ def gemini_candidate_count(
     )
 
 
-def chat_candidate_request(n: object, modalities: Sequence[object] | None) -> CandidateRequest:
+def chat_candidate_request(
+    n: object, requested_modalities: Sequence[object] | None, sent_modalities: Sequence[object] | None
+) -> CandidateRequest:
     return CandidateRequest(
         param="n",
         modalities_param="modalities",
         count=_candidate_count(n),
-        sets_modalities=bool(modalities),
-        asks_for_image=modalities is not None and "image" in modalities,
+        sets_modalities=bool(requested_modalities),
+        asks_for_image=sent_modalities is not None and "image" in sent_modalities,
     )
+
+
+def asks_for_several_candidates(request: CandidateRequest, forwards_as_sent: bool) -> bool:
+    return request.count is not None and request.count > 1 and not forwards_as_sent
 
 
 def _is_image_modality(value: object) -> bool:
@@ -1040,9 +1062,16 @@ def gemini_with_supported_output(
     forwarded_as_sent: frozenset[str] = frozenset(),
     count_param: str | None = None,
 ) -> Mapping[str, object]:
+    requested: Final = native_candidate_request(generation_config)
+    forwards_count: Final = "n" in forwarded_as_sent if count_param == "n" else requested.param in forwarded_as_sent
     modalities: Final = None if "modalities" in forwarded_as_sent else native_response_modalities(generation_config)
     modality_check: Final = gemini_supported_modalities(
-        model, "responseModalities", modalities, drop_params, llm_provider
+        model,
+        "responseModalities",
+        modalities,
+        drop_params,
+        llm_provider,
+        asks_several=asks_for_several_candidates(requested, forwards_count),
     )
     if isinstance(modality_check, UnsupportedParamsError):
         raise modality_check
@@ -1052,8 +1081,8 @@ def gemini_with_supported_output(
         else _with_supported_modalities(generation_config, model, modality_check)
     )
     found: Final = native_candidate_request(config)
-    request: Final = found if count_param is None else replace(found, param=count_param)
-    candidate_count: Final = gemini_candidate_count(model, request, drop_params, "n" in forwarded_as_sent, llm_provider)
+    request: Final = replace(found, param=count_param or found.param, sets_modalities=requested.sets_modalities)
+    candidate_count: Final = gemini_candidate_count(model, request, drop_params, forwards_count, llm_provider)
     if isinstance(candidate_count, UnsupportedParamsError):
         raise candidate_count
     if candidate_count == "forward":
@@ -2734,12 +2763,16 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         modalities: Final = (
             _ITEMS.validate_python(requested_modalities) if isinstance(requested_modalities, list) else None
         )
+        forwards_n: Final = "n" in allowed_openai_params
         modality_check: Final = gemini_supported_modalities(
             model,
             "modalities",
             None if "modalities" in allowed_openai_params else modalities,
             drop_params,
             self._route,
+            asks_several=asks_for_several_candidates(
+                chat_candidate_request(candidate_params.get("n"), modalities, modalities), forwards_n
+            ),
         )
         if isinstance(modality_check, UnsupportedParamsError) and not forwards_unsupported_output:
             raise modality_check
@@ -2748,9 +2781,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         candidate_count: Final = gemini_candidate_count(
             model,
-            chat_candidate_request(candidate_params.get("n"), sent_modalities),
+            chat_candidate_request(candidate_params.get("n"), modalities, sent_modalities),
             drop_params,
-            "n" in allowed_openai_params,
+            forwards_n,
             self._route,
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not forwards_unsupported_output:
