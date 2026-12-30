@@ -106,7 +106,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
@@ -3777,7 +3777,7 @@ class LiteLLMProxyRequestSetup:
 
 _USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
     non_sensitive_overrides=frozenset(
-        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode"}
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode", "bos", "eos"}
     ),
     extra_sensitive_patterns=frozenset({"apikey"}),
     split_camel_case=True,
@@ -3791,6 +3791,19 @@ def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _logged_user_config(user_config: object) -> object:
+    if isinstance(user_config, str):
+        return _logged_user_config_text(user_config)
+    return _masked_user_config_value(user_config)
+
+
+def _logged_user_config_text(text: str) -> str:
+    parsed: Final = safe_json_loads_value(text)
+    if as_str_mapping(parsed) is None and as_object_list(parsed) is None:
+        return _USER_CONFIG_LOG_MASKER.mask_value(text)
+    return json.dumps(_masked_user_config_value(parsed), default=str)
+
+
+def _masked_user_config_value(user_config: object) -> object:
     return _with_masked_url_credentials(
         mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
     )

@@ -1295,6 +1295,22 @@ def test_logged_user_config_masks_a_credential_inside_any_url_and_keeps_the_rest
     assert logged_url.endswith(after_secret)
 
 
+def test_logged_user_config_sent_as_text_masks_the_key_inside_it() -> None:
+    secret: Final = uuid.uuid4().hex
+    user_config: Final = {
+        "model_list": [
+            {"model_name": "my-own-openai", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": secret}}
+        ]
+    }
+
+    logged_json: Final = with_masked_user_config({"user_config": json.dumps(user_config)})["user_config"]
+    logged_text: Final = with_masked_user_config({"user_config": f"not json {secret}"})["user_config"]
+
+    assert secret not in logged_json
+    assert json.loads(logged_json)["model_list"][0]["litellm_params"]["model"] == "openai/gpt-6-luna"
+    assert secret not in logged_text
+
+
 def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_keeps_nested_schemas() -> None:
     secrets: Final = {name: uuid.uuid4().hex for name in ("apikey", "apiKey", "accessToken")}
     schema: Final = {
@@ -1308,6 +1324,7 @@ def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_kee
         "watsonx_credentials": {"accessToken": secrets["accessToken"]},
         "promptCacheKey": "session-7",
         "accessMode": "read-only",
+        "bos_token": "<s>",
         "extra_body": {"response_format": {"type": "json_schema", "json_schema": {"name": "address", "schema": schema}}},
     }
     logged: Final = with_masked_user_config(
@@ -1317,6 +1334,7 @@ def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_kee
     assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
     assert logged_params["promptCacheKey"] == "session-7"
     assert logged_params["accessMode"] == "read-only"
+    assert logged_params["bos_token"] == "<s>"
     assert logged_params["extra_body"]["response_format"]["json_schema"]["schema"] == schema
 
 
