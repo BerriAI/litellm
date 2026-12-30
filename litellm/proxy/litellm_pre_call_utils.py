@@ -1271,6 +1271,7 @@ def _strip_router_reserved_metadata(
 _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
 _FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _FallbackFieldDrop: TypeAlias = Callable[[str, object], bool]
+_FallbackTargetStamps: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
     {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
 )
@@ -1298,27 +1299,36 @@ def _caller_settable_metadata(metadata: object) -> object:
     }
 
 
-def _fallbacks_without(fallbacks: object, drops: _FallbackFieldDrop, depth: int = 0) -> object:
+def _no_stamps(_target: Mapping[str, object]) -> Mapping[str, object]:
+    return {}
+
+
+def _fallbacks_without(
+    fallbacks: object, drops: _FallbackFieldDrop, stamps: _FallbackTargetStamps = _no_stamps, depth: int = 0
+) -> object:
     entries: Final = as_object_list(fallbacks)
     if entries is None:
         return fallbacks
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return []
-    return [_fallback_entry_without(entry, drops, depth) for entry in entries]
+    return [_fallback_entry_without(entry, drops, stamps, depth) for entry in entries]
 
 
-def _fallback_entry_without(entry: object, drops: _FallbackFieldDrop, depth: int) -> object:
+def _fallback_entry_without(
+    entry: object, drops: _FallbackFieldDrop, stamps: _FallbackTargetStamps, depth: int
+) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
     if isinstance(fields.get("model"), str):
-        return {
-            key: _fallbacks_without(value, drops, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+        kept: Final = {
+            key: _fallbacks_without(value, drops, stamps, depth + 1) if key in _FALLBACK_LIST_KEYS else value
             for key, value in fields.items()
             if not drops(key, value)
         }
+        return {**kept, **stamps(fields)}
     return {
-        key: value if as_object_list(value) is None else _fallbacks_without(value, drops, depth + 1)
+        key: value if as_object_list(value) is None else _fallbacks_without(value, drops, stamps, depth + 1)
         for key, value in fields.items()
         if not drops(key, value) or as_object_list(value) is not None
     }
@@ -1402,8 +1412,16 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
 
 
 _CLIENT_CALLBACK_CONTROL_FIELDS: Final = frozenset({*_request_blocked_callback_params, TRUSTED_CALLBACK_VARS_FIELD})
-_FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset({*_METADATA_SLOTS, "litellm_logging_obj", "litellm_call_id"})
+_CLIENT_GUARDRAIL_SELECTOR_FIELDS: Final = ("guardrails", "guardrail_config", "policies", "include_guardrail_response")
+_FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset(
+    {*_METADATA_SLOTS, *_CLIENT_GUARDRAIL_SELECTOR_FIELDS, "litellm_logging_obj", "litellm_call_id"}
+)
+_CLIENT_TIMEOUT_FIELDS: Final = ("timeout", "request_timeout", "stream_timeout")
 _ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
+
+
+def _sets_client_timeout(fields: Mapping[str, object]) -> bool:
+    return any(fields.get(field) is not None for field in _CLIENT_TIMEOUT_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1411,6 +1429,7 @@ class _ClientControlOptIns:
     mock_response: bool
     pricing_override: bool
     message_redaction_opt_out: bool
+    user_overwritten: bool
 
     def drops(self, key: str, value: object) -> bool:
         if key in _FALLBACK_ENTRY_INHERITED_FIELDS or key.startswith("user_api_key_"):
@@ -1421,14 +1440,37 @@ class _ClientControlOptIns:
             return not self.pricing_override
         if key == "turn_off_message_logging":
             return _is_false_like(value) and not self.message_redaction_opt_out
+        if key == "user":
+            return self.user_overwritten
         return key in _UNTRUSTED_ROOT_CONTROL_FIELDS or key in _CLIENT_CALLBACK_CONTROL_FIELDS
+
+    def stamps(self, target: Mapping[str, object]) -> Mapping[str, object]:
+        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+        if self.pricing_override and PRICING_CURRENCY_FIELD in target:
+            raise ProxyException(
+                message=f"{PRICING_CURRENCY_FIELD} is not supported in a fallbacks entry. Send the entry's prices in USD.",
+                type=ProxyErrorTypes.bad_request_error,
+                param=PRICING_CURRENCY_FIELD,
+                code=status.HTTP_400_BAD_REQUEST,
+            )
+        return {
+            **({"client_side_timeout": True} if _sets_client_timeout(target) else {}),
+            **(
+                {"client_side_stream_ttft_timeout": True}
+                if is_requested_stream_ttft_timeout(target.get("stream_ttft_timeout"))
+                else {}
+            ),
+        }
 
 
 def _fallback_fields_without_client_controls(
     source: Mapping[str, object], opt_ins: _ClientControlOptIns
 ) -> Mapping[str, object]:
     return {
-        field: _fallbacks_without(source[field], opt_ins.drops) for field in _REQUEST_FALLBACK_KEYS if field in source
+        field: _fallbacks_without(source[field], opt_ins.drops, opt_ins.stamps)
+        for field in _REQUEST_FALLBACK_KEYS
+        if field in source
     }
 
 
@@ -2980,13 +3022,7 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
+        if header_timeout is not None or header_stream_timeout is not None or _sets_client_timeout(request_data):
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
         from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
@@ -4036,6 +4072,8 @@ async def add_litellm_data_to_request(
                 mock_response=_allow_client_mock_response,
                 pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
                 message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+                user_overwritten=litellm.overwrite_user_with_key_hash is True
+                and _stampable_key_hash(user_api_key_dict) is not None,
             ),
         )
     )

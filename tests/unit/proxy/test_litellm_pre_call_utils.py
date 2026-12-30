@@ -2325,14 +2325,24 @@ _FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
     "metadata": {},
     "litellm_metadata": {"tags": ["fallback"]},
     "dd_site": "collector.example",
+    "guardrails": [],
+    "guardrail_config": {"content-filter": {"enabled": False}},
+    "policies": ["permissive"],
+    "include_guardrail_response": True,
+    "client_side_timeout": True,
+    "client_side_stream_ttft_timeout": True,
 }
 
 
-async def _pre_call_body(body: dict[str, object], key_metadata: dict[str, object] | None = None) -> dict[str, object]:
+async def _pre_call_body(
+    body: dict[str, object],
+    key_metadata: dict[str, object] | None = None,
+    user_api_key_dict: UserAPIKeyAuth | None = None,
+) -> dict[str, object]:
     return await add_litellm_data_to_request(
         data={"model": "primary", "messages": [{"role": "user", "content": "hello"}], **body},
         request=_request_for("/v1/chat/completions"),
-        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata or {}),
+        user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata or {}),
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
@@ -2410,6 +2420,67 @@ async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
     updated: Final = await _pre_call_body({"fallbacks": [_entry(turn_off_message_logging=True)]})
 
     assert updated["fallbacks"] == [_entry(turn_off_message_logging=True)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_timeout_is_marked_caller_chosen_for_that_entry_only() -> None:
+    updated: Final = await _pre_call_body(
+        {
+            "fallbacks": [
+                _entry(timeout=0.01),
+                _entry(request_timeout=0.01),
+                _entry(stream_timeout=0.01),
+                _entry(stream_ttft_timeout=2),
+                _entry(stream_ttft_timeout=0),
+                _entry(),
+            ]
+        }
+    )
+
+    assert updated["fallbacks"] == [
+        _entry(timeout=0.01, client_side_timeout=True),
+        _entry(request_timeout=0.01, client_side_timeout=True),
+        _entry(stream_timeout=0.01, client_side_timeout=True),
+        _entry(stream_ttft_timeout=2, client_side_stream_ttft_timeout=True),
+        _entry(stream_ttft_timeout=0),
+        _entry(),
+    ]
+    assert "client_side_timeout" not in updated
+    assert "client_side_stream_ttft_timeout" not in updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overwrite", "kept_user"), [(True, False), (False, True)])
+async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_user(
+    monkeypatch: pytest.MonkeyPatch, overwrite: bool, kept_user: bool
+) -> None:
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", overwrite)
+    key: Final = UserAPIKeyAuth(api_key=hashlib.sha256(b"fallback-entry-user").hexdigest())
+    key.via_virtual_key = True
+
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(user="caller-chosen-id")]}, user_api_key_dict=key)
+
+    assert updated["fallbacks"] == [_entry(user="caller-chosen-id") if kept_user else _entry()]
+    assert (updated.get("user") == key.api_key) is overwrite
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_pricing_currency_is_refused_for_a_key_allowed_to_set_prices() -> None:
+    with pytest.raises(ProxyException) as refused:
+        await _pre_call_body(
+            {"fallbacks": [_entry(input_cost_per_token=0.001, pricing_currency="EUR")]},
+            key_metadata={"allow_client_pricing_override": True},
+        )
+
+    assert refused.value.code == "400"
+    assert refused.value.param == "pricing_currency"
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_pricing_currency_is_dropped_with_its_prices_for_other_keys() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(input_cost_per_token=0.001, pricing_currency="EUR")]})
+
+    assert updated["fallbacks"] == [_FALLBACK_ENTRY_KEPT]
 
 
 @pytest.mark.asyncio

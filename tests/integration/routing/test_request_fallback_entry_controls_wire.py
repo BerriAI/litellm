@@ -16,6 +16,7 @@ from tests.integration._support.wire import Reply, Request, Wire, wire_server
 SPEND_ROW_SECONDS: Final = 70
 FALLBACK_TEXT_PREFIX: Final = "served by fallback "
 CALLER_MOCK_TEXT: Final = "caller wrote this answer"
+BLOCKED_WORD: Final = "zebrastripe"
 _PRIMARY_REFUSAL: Final = json.dumps(
     {"error": {"message": "invalid api key", "type": "invalid_request_error", "code": "invalid_api_key"}}
 ).encode()
@@ -44,11 +45,13 @@ def _upstream(request: Request) -> Reply:
     return chat_reply(f"chatcmpl-{marker}", "gpt-4o-mini", f"{FALLBACK_TEXT_PREFIX}{marker}", stream=False)
 
 
-def _deployment(name: str, upstream: str) -> dict[str, JsonValue]:
-    return {
-        "model_name": name,
-        "litellm_params": {"model": "openai/gpt-4o-mini", "api_base": f"{upstream}/{name}", "api_key": "<API_KEY>"},
+def _deployment(name: str, upstream: str, guardrails: list[JsonValue] | None = None) -> dict[str, JsonValue]:
+    params: Final[dict[str, JsonValue]] = {
+        "model": "openai/gpt-4o-mini",
+        "api_base": f"{upstream}/{name}",
+        "api_key": "<API_KEY>",
     }
+    return {"model_name": name, "litellm_params": params if guardrails is None else {**params, "guardrails": guardrails}}
 
 
 @pytest.fixture(scope="module")
@@ -59,7 +62,21 @@ def fallback_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
         config.write_text(
             yaml.safe_dump(
                 {
-                    "model_list": [_deployment("primary", wire.url), _deployment("fallback-model", wire.url)],
+                    "model_list": [
+                        _deployment("primary", wire.url),
+                        _deployment("fallback-model", wire.url),
+                        _deployment("guarded-fallback", wire.url, guardrails=["fallback-word-block"]),
+                    ],
+                    "guardrails": [
+                        {
+                            "guardrail_name": "fallback-word-block",
+                            "litellm_params": {
+                                "guardrail": "litellm_content_filter",
+                                "mode": "pre_call",
+                                "blocked_words": [{"keyword": BLOCKED_WORD, "action": "BLOCK"}],
+                            },
+                        }
+                    ],
                     "general_settings": {
                         "store_prompts_in_spend_logs": True,
                         "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
@@ -157,3 +174,26 @@ def test_fallback_entry_mock_response_answers_only_for_a_key_that_allows_it(
     assert response.status_code == 200, response.text
     assert _content(JSON_OBJECT.validate_json(response.content)) == CALLER_MOCK_TEXT
     assert _fallback_bodies(wire) == ()
+
+
+def test_fallback_entry_cannot_turn_off_the_fallback_deployments_guardrail(
+    fallback_proxy: tuple[Gateway, Wire],
+) -> None:
+    proxy, wire = fallback_proxy
+    wire.drain()
+    response: Final = proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": "primary",
+            "messages": [{"role": "user", "content": f"{uuid.uuid4().hex} {BLOCKED_WORD}"}],
+            "fallbacks": [{"model": "guarded-fallback", "guardrails": []}],
+        },
+        key=_key(proxy, {}),
+    )
+
+    guarded_calls: Final = tuple(
+        request for request in wire.drain() if request.target.startswith("/guarded-fallback/")
+    )
+    assert guarded_calls == (), response.text
+    assert response.status_code != 200, response.text
