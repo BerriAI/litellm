@@ -322,14 +322,14 @@ class TestEnterpriseRouteChecksQueuedInference:
 class TestEnterpriseRouteChecksSwitchOffWithoutLicense:
     @pytest.mark.parametrize("value", ["false", "False", " FALSE "])
     @pytest.mark.parametrize("route", ["/queue/chat/completions", "/chat/completions"])
-    def test_llm_routes_served_when_switch_set_off_without_license(self, value, route):
+    def test_llm_routes_served_when_switch_set_off_without_license(self, value: str, route: str) -> None:
         with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": value}, clear=False):
             os.environ.pop("DISABLE_ADMIN_ENDPOINTS", None)
             assert EnterpriseRouteChecks.is_llm_api_route_disabled() is False
             EnterpriseRouteChecks.should_call_route(route)
 
     @pytest.mark.parametrize("value", ["true", "1", "yes", ""])
-    def test_queue_route_refused_when_switch_not_off_without_license(self, value):
+    def test_queue_route_refused_when_switch_not_off_without_license(self, value: str) -> None:
         with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": value}, clear=False):
             os.environ.pop("DISABLE_ADMIN_ENDPOINTS", None)
             with pytest.raises(HTTPException) as exc_info:
