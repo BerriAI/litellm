@@ -23,6 +23,9 @@ _GREETING_FORMAT: Final[Mapping[str, JsonValue]] = {
     },
 }
 
+_MCP_SERVER: Final[JsonValue] = {"type": "url", "url": "https://mcp.example.com/sse", "name": "synthetic-mcp"}
+_MCP_TOOLSET: Final[JsonValue] = {"type": "mcp_toolset", "mcp_server_name": "synthetic-mcp"}
+
 MESSAGES_PARAMS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "max_tokens": {"max_tokens": 64},
     "metadata": {"metadata": {"user_id": "synthetic-end-user"}},
@@ -38,7 +41,8 @@ MESSAGES_PARAMS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "tools": {"tools": [_WEATHER_TOOL]},
     "tool_choice": {"tools": [_WEATHER_TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}},
     "mcp_servers": {
-        "mcp_servers": [{"type": "url", "url": "https://mcp.example.com/sse", "name": "synthetic-mcp"}]
+        "tools": [_MCP_TOOLSET],
+        "mcp_servers": [_MCP_SERVER],
     },
     "container": {
         "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],

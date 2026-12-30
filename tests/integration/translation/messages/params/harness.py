@@ -21,6 +21,7 @@ class Forwarded:
 @dataclass(frozen=True, slots=True)
 class Rejected:
     error_message: str
+    error_details: Mapping[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -66,6 +67,7 @@ def assert_param_contract(
                 "type": "invalid_request_error",
                 "message": f"{outcome.error_message}\n\nLiteLLM: model group '{base.litellm_request['model']}' "
                 "failed with the error above. No fallback was attempted.",
+                **({} if outcome.error_details is None else {"details": outcome.error_details}),
             },
         },
     )

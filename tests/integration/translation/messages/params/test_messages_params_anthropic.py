@@ -99,8 +99,11 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         drop_params_on=Forwarded({"tools": [_WEATHER_TOOL], "tool_choice": {"type": "auto"}}),
     ),
     "mcp_servers": _forwarded(
-        {"mcp_servers": [{"type": "url", "url": "https://mcp.example.com/sse", "name": "synthetic-mcp"}]},
-        beta="mcp-client-2025-11-20",
+        {
+            "tools": [{"type": "mcp_toolset", "mcp_server_name": "synthetic-mcp"}],
+            "mcp_servers": [{"type": "url", "url": "https://mcp.example.com/sse", "name": "synthetic-mcp"}],
+        },
+        beta="mcp-client-2026-09-15",
     ),
     "container": _forwarded(
         {
@@ -126,7 +129,7 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
 
 KNOWN_BUGS: Final[Mapping[str, str]] = {
     "tool_choice": "a forced tool_choice reaches Anthropic unchanged with or without drop_params, and Claude Opus 5.5 "
-    "answers 400 `tool_choice: type \"tool\" and \"any\" are not supported for this model`. Chat Completions "
+    'answers 400 `tool_choice: type "tool" and "any" are not supported for this model`. Chat Completions '
     "rejects it before the provider call and downgrades it to auto under drop_params",
     "mcp_servers": "`mcp_servers` reaches Anthropic without an `mcp-client` beta header, and Anthropic answers 400 "
     "`mcp_servers: this parameter requires anthropic-beta: mcp-client-2026-09-15 (or mcp-client-2025-11-20)`",
