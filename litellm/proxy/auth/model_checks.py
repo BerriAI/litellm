@@ -137,12 +137,7 @@ _MODEL_INFO_LOOKUP_POOL: Final = ThreadPoolExecutor(
 )
 
 _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
-    {
-        LlmProviders.OPENROUTER.value,
-        LlmProviders.HOSTED_VLLM.value,
-        LlmProviders.LITELLM_PROXY.value,
-        LlmProviders.GITHUB_COPILOT.value,
-    }
+    {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
 )
 
 _Listed = TypeVar("_Listed")

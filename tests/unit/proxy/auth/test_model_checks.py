@@ -4644,6 +4644,30 @@ def test_github_copilot_wildcard_expansion_preserves_byok_ids_and_filters_utilit
     assert routed["litellm_params"]["model"] == "github_copilot/gpt-4o-mini-utility"
 
 
+def test_key_limited_to_the_github_copilot_wildcard_without_a_copilot_deployment_lists_the_bundled_copilot_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    router: Final = Router(
+        model_list=[{"model_name": "gpt-x", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-key"}}]
+    )
+
+    listed: Final = get_complete_model_list(
+        key_models=["github_copilot/*"],
+        team_models=[],
+        proxy_model_list=["gpt-x"],
+        user_model=None,
+        infer_model_from_keys=False,
+        llm_router=router,
+    )
+
+    copilot_ids: Final = [name for name in listed if name.startswith("github_copilot/")]
+    assert copilot_ids
+    assert all(litellm.model_cost[name]["litellm_provider"] == "github_copilot" for name in copilot_ids)
+
+
 def test_github_copilot_wildcard_follows_check_provider_endpoint_opt_in_and_opt_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
