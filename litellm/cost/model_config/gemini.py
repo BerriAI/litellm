@@ -1,9 +1,14 @@
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
+
+GeminiImageAspectRatio: TypeAlias = Literal[
+    "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"
+]
+GeminiImageSize: TypeAlias = Literal["512", "1K", "2K", "4K", "8K"]
 
 
 class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
@@ -13,9 +18,12 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    max_image_size: Literal["512", "1K", "2K", "4K", "8K"] | None = None
+    image_aspect_ratios: tuple[GeminiImageAspectRatio, ...] | None = None
+    image_sizes: tuple[GeminiImageSize, ...] | None = None
+    max_image_size: GeminiImageSize | None = None
     requires_thought_signature: StrictBool | None = None
     supports_continuation: StrictBool | None = None
+    supports_custom_image_size: StrictBool | None = None
     supports_function_call_id: StrictBool | None = None
     supports_image_size: StrictBool | None = None
     supports_integer_enums: StrictBool | None = None
