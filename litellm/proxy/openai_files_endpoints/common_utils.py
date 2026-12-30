@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import fnmatch
 import functools
@@ -5,7 +6,8 @@ import itertools
 import logging
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -747,6 +749,55 @@ def _names_the_caller_may_reach(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _SharedScan:
+    task: "asyncio.Task[Mapping[str, object] | None]"
+    started_at: float
+
+
+_SHARED_SCAN_SECONDS: Final = 10.0
+_SHARED_SCAN_LIMIT: Final = 10_000
+_shared_scans: Final[dict[str, _SharedScan]] = {}  # mutable-ok: a per-worker cache of in-flight and recent scans
+
+
+def _shared_scan_key(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth", custom_llm_provider: str) -> str:
+    return repr(
+        (
+            id(llm_router),
+            llm_router.registry().version,
+            custom_llm_provider,
+            user_api_key_dict.token or user_api_key_dict.api_key,
+            user_api_key_dict.team_id,
+            user_api_key_dict.user_id,
+            user_api_key_dict.project_id,
+            user_api_key_dict.agent_id,
+            tuple(user_api_key_dict.team_models or ()),
+            tuple(user_api_key_dict.access_group_ids or ()),
+        )
+    )
+
+
+async def _scan_once_per_caller(
+    key: str, scan: Callable[[], Awaitable[Mapping[str, object] | None]]
+) -> Mapping[str, object] | None:
+    now: Final = time.monotonic()
+    cached: Final = _shared_scans.get(key)
+    shared: Final = (
+        cached
+        if cached is not None and now - cached.started_at < _SHARED_SCAN_SECONDS
+        else _SharedScan(asyncio.ensure_future(scan()), now)
+    )
+    if shared is not cached:
+        if len(_shared_scans) >= _SHARED_SCAN_LIMIT:
+            _shared_scans.clear()
+        _shared_scans[key] = shared
+    try:
+        return await asyncio.shield(shared.task)
+    except Exception:
+        _shared_scans.pop(key, None)
+        raise
+
+
 async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
@@ -774,35 +825,46 @@ async def provider_credentials_the_caller_may_use(
 
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
-    candidate_names: Final = _names_the_caller_may_reach(
-        tuple(dict.fromkeys(registry.names(team_id=team_id))),
-        await _list_the_caller_is_held_to(llm_router, user_api_key_dict),
-        aliases,
+
+    async def first_usable(allowlist: Sequence[str] | None) -> Mapping[str, object] | None:
+        candidate_names: Final = _names_the_caller_may_reach(
+            tuple(dict.fromkeys(registry.names(team_id=team_id))), allowlist, aliases
+        )
+        provider_deployments: Final = tuple(
+            (model_name, deployment_credentials)
+            for model_name in candidate_names
+            if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
+            is not None
+        )
+        team_deployments: Final = tuple(
+            (deployment.public_model_name, deployment.credentials)
+            for deployment in _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
+        )
+        on_the_providers_own_endpoint: Final = tuple(
+            (model_name, deployment_credentials)
+            for model_name, deployment_credentials in provider_deployments
+            if not deployment_credentials.get("api_base")
+        )
+        on_another_endpoint: Final = tuple(
+            (model_name, deployment_credentials)
+            for model_name, deployment_credentials in provider_deployments
+            if deployment_credentials.get("api_base")
+        )
+        for model_name, deployment_credentials in (
+            *team_deployments,
+            *on_the_providers_own_endpoint,
+            *on_another_endpoint,
+        ):
+            if await caller_may_use(model_name):
+                return deployment_credentials
+        return None
+
+    allowlist: Final = await _list_the_caller_is_held_to(llm_router, user_api_key_dict)
+    if allowlist is not None:
+        return await first_usable(allowlist)
+    return await _scan_once_per_caller(
+        _shared_scan_key(llm_router, user_api_key_dict, custom_llm_provider), lambda: first_usable(None)
     )
-    provider_deployments: Final = tuple(
-        (model_name, deployment_credentials)
-        for model_name in candidate_names
-        if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
-        is not None
-    )
-    team_deployments: Final = tuple(
-        (deployment.public_model_name, deployment.credentials)
-        for deployment in _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
-    )
-    on_the_providers_own_endpoint: Final = tuple(
-        (model_name, deployment_credentials)
-        for model_name, deployment_credentials in provider_deployments
-        if not deployment_credentials.get("api_base")
-    )
-    on_another_endpoint: Final = tuple(
-        (model_name, deployment_credentials)
-        for model_name, deployment_credentials in provider_deployments
-        if deployment_credentials.get("api_base")
-    )
-    for model_name, deployment_credentials in (*team_deployments, *on_the_providers_own_endpoint, *on_another_endpoint):
-        if await caller_may_use(model_name):
-            return deployment_credentials
-    return None
 
 
 async def team_deployment_as_the_caller_reaches_it(
