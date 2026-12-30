@@ -2703,6 +2703,50 @@ async def test_a_decisions_classifier_reviews_an_end_users_tool_uses_and_logs_th
     assert await asyncio.wait_for(logger.end_users.get(), timeout=30.0) == "end-user-7"
 
 
+@pytest.mark.asyncio
+async def test_a_decisions_classifier_runs_only_on_the_deployment_the_callers_tags_allow(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    team_a: Final = respx_mock.post(url__startswith="http://team-a-classifier.test").mock(side_effect=_decision_answers)
+    team_b: Final = respx_mock.post(url__startswith="http://team-b-classifier.test").mock(side_effect=_decision_answers)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {
+                    "model": "openai/jev-latest",
+                    "api_key": "unused",
+                    "api_base": f"http://{team}-classifier.test",
+                    "tags": [team],
+                    "order": order,
+                },
+                "model_info": {"mode": "decisions"},
+            }
+            for team, order in (("team-a", 2), ("team-b", 1))
+        ],
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "set up the repo"}],
+            litellm_metadata={"user_api_key_hash": "caller-hash", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    allowed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
+
+    results: Final = [_outcomes(await allowed.evaluate((CURL_SH,))) for _ in range(3)]
+
+    assert results == [{"call_curl": {"type": "evaluated", "outcome": "flagged"}}] * 3
+    assert team_a.call_count == 3
+    assert not team_b.called
+
+
 CLAUDE_CODE_END_USER: Final = json.dumps(
     {
         "device_id": "6aaa2cb9e19b4996e58894304a5f6ea8843721d60020ff2e2359472c4c01d642",
