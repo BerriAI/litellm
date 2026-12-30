@@ -150,7 +150,7 @@ def tickets_server(
             "url": "https://tickets.example.com/mcp",
             "auth_type": MCPAuth.bearer_token,
             "authentication_token": DEFAULT_CREDENTIAL,
-            "additional_auth": parsed or None,
+            "auth_profiles": parsed or None,
             "allow_all_keys": True,
             "mcp_info": {"tools_list_cache_ttl_seconds": 60},
             **overrides,

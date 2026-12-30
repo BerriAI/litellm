@@ -2,7 +2,7 @@
 #    On success, logs events to Helicone
 import os
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
@@ -30,6 +30,10 @@ def _tool_use_block(
                 "name": tool_call.function.name,
                 "input": tool_call.function.arguments,
             }
+
+
+def _without_parent_otel_span(metadata: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: sent as is
+    return {key: value for key, value in metadata.items() if key != "litellm_parent_otel_span"}
 
 
 class HeliconeLogger:
@@ -99,7 +103,7 @@ class HeliconeLogger:
         return claude_response_obj
 
     @staticmethod
-    def add_metadata_from_header(litellm_params: dict, metadata: dict) -> dict:
+    def add_metadata_from_header(litellm_params: dict, metadata: dict) -> Mapping[str, object]:
         """
         Adds metadata from proxy request headers to Helicone logging if keys start with "helicone_"
         and overwrites litellm_params.metadata if already included.
@@ -146,7 +150,7 @@ class HeliconeLogger:
             custom_llm_provider: Final = litellm_params.get("custom_llm_provider", "")
             kwargs.get("litellm_call_id", None)
             metadata = litellm_params.get("metadata", {}) or {}
-            metadata = self.add_metadata_from_header(litellm_params, metadata)
+            metadata = _without_parent_otel_span(self.add_metadata_from_header(litellm_params, metadata))
 
             # Check if model is a vertex_ai model
             is_vertex_ai: Final = custom_llm_provider == "vertex_ai" or model.startswith("vertex_ai/")
@@ -190,8 +194,7 @@ class HeliconeLogger:
             start_time_milliseconds: Final = int((start_time.timestamp() - start_time_seconds) * 1000)
             end_time_seconds: Final = int(end_time.timestamp())
             end_time_milliseconds: Final = int((end_time.timestamp() - end_time_seconds) * 1000)
-            meta: Final = {"Helicone-Auth": f"Bearer {self.key}"}
-            meta.update(metadata)
+            meta: Final = {"Helicone-Auth": f"Bearer {self.key}", **metadata}
             data: Final[dict[str, object]] = {  # mutable-ok: built here, sent as is
                 "providerRequest": {
                     "url": provider_url,
