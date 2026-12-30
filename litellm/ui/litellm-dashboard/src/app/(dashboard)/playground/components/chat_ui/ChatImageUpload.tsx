@@ -12,9 +12,15 @@ interface ChatImageUploadProps {
   onImageUpload: (file: File) => void;
   onRemoveImage: () => void;
   disabled?: boolean;
+  size?: "icon-xs" | "icon-sm";
 }
 
-const ChatImageUpload: React.FC<ChatImageUploadProps> = ({ chatUploadedImage, onImageUpload, disabled = false }) => {
+const ChatImageUpload: React.FC<ChatImageUploadProps> = ({
+  chatUploadedImage,
+  onImageUpload,
+  disabled = false,
+  size = "icon-sm",
+}) => {
   const { t } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
   const inputId = useId();
@@ -55,7 +61,7 @@ const ChatImageUpload: React.FC<ChatImageUploadProps> = ({ chatUploadedImage, on
             <Button
               type="button"
               variant="ghost"
-              size="icon-sm"
+              size={size}
               disabled={disabled}
               aria-label={t("playground.chatUi.chatImageUpload.attach")}
               className="text-muted-foreground hover:text-foreground"

@@ -3,6 +3,7 @@ import { ADMIN_STORAGE_PATH } from "../../constants";
 import { CHAT_MODEL_A, CHAT_MODEL_B, MOCK_RESPONSE_TEXT, createVirtualKey } from "../../helpers/traffic";
 import {
   keySourceSelect,
+  onlyVisible,
   openPlayground,
   openRequestSettings,
   selectModel,
@@ -34,6 +35,24 @@ test.describe("Playground", () => {
       await expect(page.getByText(MOCK_RESPONSE_TEXT, { exact: false }).first()).toBeVisible({ timeout: 60_000 });
     });
   }
+
+  test("keeps the Compare message box on screen before and after a long exchange", async ({ page }) => {
+    await openPlayground(page);
+    await page.getByRole("tab", { name: "Compare" }).click();
+    const messageBox = onlyVisible(page.getByRole("textbox", { name: "Message" }));
+
+    for (const height of [720, 1080, 1440]) {
+      await page.setViewportSize({ width: 1440, height });
+      await expect(messageBox, `message box at ${height}px`).toBeInViewport({ ratio: 1 });
+    }
+
+    await page.setViewportSize({ width: 1440, height: 720 });
+    await messageBox.fill(Array.from({ length: 60 }, (_, line) => `compare line ${line}`).join("\n"));
+    await messageBox.press("Enter");
+
+    await expect(page.getByText(MOCK_RESPONSE_TEXT, { exact: false })).toHaveCount(2, { timeout: 60_000 });
+    await expect(messageBox).toBeInViewport({ ratio: 1 });
+  });
 
   test("chats using a pasted virtual key instead of the UI session", async ({ page, request }) => {
     const { key } = await createVirtualKey(request, {

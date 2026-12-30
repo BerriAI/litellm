@@ -92,4 +92,15 @@ describe("MessageInput", () => {
     await user.keyboard("{Enter}");
     expect(onSend).toHaveBeenCalledTimes(1);
   });
+
+  it("focuses the message box when empty toolbar space is clicked", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <MessageInput value="" onChange={vi.fn()} onSend={vi.fn()} uploadComponent={<input type="file" />} />,
+    );
+
+    await user.click(container.querySelector<HTMLElement>('[data-align="block-end"]')!);
+
+    expect(screen.getByLabelText("Message")).toHaveFocus();
+  });
 });

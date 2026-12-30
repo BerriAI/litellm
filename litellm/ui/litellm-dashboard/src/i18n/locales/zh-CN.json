@@ -11445,10 +11445,7 @@
         "addAnother": "添加对比项"
       },
       "attachment": {
-        "ready": "附件已就绪，可以发送",
-        "preview": "上传预览",
-        "image": "图像",
-        "remove": "移除附件"
+        "ready": "附件已就绪，可以发送"
       }
     },
     "chatUi": {
