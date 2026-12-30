@@ -4109,12 +4109,18 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
             {"contextWindowCompression": {"slidingWindow": {"targetTokens": 1.5}}},
             "session.contextWindowCompression.slidingWindow.targetTokens",
         ),
-        ({"context_window_compression": {"trigger_tokens": 2**63}}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"context_window_compression": {"trigger_tokens": 2**63}},
+            "session.context_window_compression.trigger_tokens",
+        ),
         ({"context_window_compression": {"trigger_tokens": -5.0}}, "session.context_window_compression.trigger_tokens"),
         # Live API triggerTokens runs from 5,000 to 128,000, per
         # https://firebase.google.com/docs/ai-logic/live-api/sessions (read 2026-12-30)
         ({"context_window_compression": {"trigger_tokens": 4999}}, "session.context_window_compression.trigger_tokens"),
-        ({"context_window_compression": {"trigger_tokens": 128001}}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"context_window_compression": {"trigger_tokens": 128001}},
+            "session.context_window_compression.trigger_tokens",
+        ),
         (
             {"context_window_compression": {"sliding_window": {"target_tokens": 3000}}},
             "session.context_window_compression.sliding_window.target_tokens",
@@ -4202,7 +4208,10 @@ def test_a_token_count_with_thousands_of_digits_is_rejected_without_crashing() -
             {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 0}},
             {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 0}},
         ),
-        ({"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}}, {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 5000}}),
+        (
+            {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}},
+            {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 5000}},
+        ),
     ],
 )
 def test_session_update_forwards_the_token_counts_google_accepts(
@@ -4219,7 +4228,10 @@ def test_session_update_forwards_the_token_counts_google_accepts(
         ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600, "slidingWindow": {}}),
         ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
         ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600, "slidingWindow": {}}),
-        ({"trigger_tokens": 5000, "sliding_window": {"target_tokens": 9000}}, {"triggerTokens": 5000, "slidingWindow": {}}),
+        (
+            {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 9000}},
+            {"triggerTokens": 5000, "slidingWindow": {}},
+        ),
     ],
 )
 def test_drop_params_forwards_only_the_well_formed_compression_keys(

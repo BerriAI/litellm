@@ -3625,7 +3625,9 @@ def _session_update(session: Mapping[str, object], event_id: str = "evt_update")
 
 
 @pytest.mark.asyncio
-async def test_default_mode_takes_the_compression_spelling_sent_last_across_session_updates(monkeypatch):
+async def test_default_mode_takes_the_compression_spelling_sent_last_across_session_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
         [
@@ -3645,7 +3647,9 @@ async def test_default_mode_takes_the_compression_spelling_sent_last_across_sess
 
 
 @pytest.mark.asyncio
-async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an_earlier_session_update(monkeypatch):
+async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an_earlier_session_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
         [
@@ -3668,10 +3672,15 @@ async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an
 
 
 @pytest.mark.asyncio
-async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_content_with_invalid_value(monkeypatch):
+async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_content_with_invalid_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_TEXT_ITEM_CREATE, _session_update({"litellm_events": ["litellm.session.go_away", "litellm.go_away"]}, "evt_late")],
+        [
+            _TEXT_ITEM_CREATE,
+            _session_update({"litellm_events": ["litellm.session.go_away", "litellm.go_away"]}, "evt_late"),
+        ],
     )
 
     await streaming.client_ack_messages()
@@ -3685,8 +3694,8 @@ async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_c
 
 @pytest.mark.asyncio
 async def test_default_mode_acknowledges_a_late_session_update_whose_bad_reasoning_leaves_the_setup_unchanged(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch, [_TEXT_ITEM_CREATE, _session_update({"reasoning": {"effort": "bogus"}}, "evt_late")]
     )
@@ -9515,7 +9524,8 @@ async def test_avatar_session_acknowledges_a_later_update_that_resends_only_its_
 
     await streaming.client_ack_messages()
 
-    events: Final = [event for event in _events_sent_to_client(streaming) if event["type"] in ("error", "session.updated")]
+    sent: Final = _events_sent_to_client(streaming)
+    events: Final = [event for event in sent if event["type"] in ("error", "session.updated")]
     assert [event["type"] for event in events] == ["session.updated", "session.updated"]
 
 
