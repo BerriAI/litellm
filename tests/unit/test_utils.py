@@ -3868,6 +3868,22 @@ def test_provider_specific_params_withhold_vector_store_routing_keys(provider: s
     assert result == (forwarded if provider == "anthropic" else {"extra_body": forwarded})
 
 
+@pytest.mark.parametrize("provider", ("openai", "hosted_vllm", "azure", "azure_ai", "litellm_proxy"))
+def test_provider_specific_params_send_a_callers_azure_ad_token_only_toward_azure(provider: str) -> None:
+    from litellm.utils import add_provider_specific_params_to_optional_params
+
+    result: Final[Mapping[str, object]] = add_provider_specific_params_to_optional_params(
+        optional_params={},
+        passed_params={"azure_ad_token": "caller-token", "provider_option": True},
+        custom_llm_provider=provider,
+        openai_params=[],
+    )
+
+    forwarded: Final = provider in ("azure", "azure_ai", "litellm_proxy")
+    without_token: Final = {"provider_option": True}
+    assert result == {"extra_body": {"azure_ad_token": "caller-token", **without_token} if forwarded else without_token}
+
+
 @pytest.mark.parametrize("provider", ("openai", "hosted_vllm"))
 def test_explicit_extra_body_vector_store_keys_reach_the_provider_as_sent(provider: str) -> None:
     from litellm.utils import add_provider_specific_params_to_optional_params

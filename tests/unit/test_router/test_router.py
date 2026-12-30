@@ -16831,16 +16831,23 @@ def _shared_azure_responses(router: Router, azure_ad_token: str) -> Awaitable[ob
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
-    ("call", "caller_token", "cooled"),
+    ("call", "caller_token", "azure_status", "cooled"),
     [
-        pytest.param(_shared_azure_chat, "caller-t\u00f6ken", False, id="chat_token_with_a_non_ascii_character"),
-        pytest.param(_shared_azure_responses, "caller-token ", False, id="responses_token_ending_in_a_space"),
-        pytest.param(_shared_azure_chat, "caller-token", True, id="chat_token_azure_answered_with_a_500"),
-        pytest.param(_shared_azure_responses, "caller-token", True, id="responses_token_azure_answered_with_a_500"),
+        pytest.param(_shared_azure_chat, "caller-t\u00f6ken", 500, False, id="chat_token_with_a_non_ascii_character"),
+        pytest.param(_shared_azure_responses, "caller-token ", 500, False, id="responses_token_ending_in_a_space"),
+        pytest.param(
+            _shared_azure_responses, "caller-token ", 429, True, id="responses_token_ending_in_a_space_azure_answered_429"
+        ),
+        pytest.param(_shared_azure_chat, "caller-token", 500, True, id="chat_token_azure_answered_with_a_500"),
+        pytest.param(_shared_azure_responses, "caller-token", 500, True, id="responses_token_azure_answered_with_a_500"),
     ],
 )
-async def test_router_azure_500_cools_down_the_shared_deployment_only_when_the_caller_token_could_be_sent(
-    call: Callable[[Router, str], Awaitable[object]], caller_token: str, cooled: bool, monkeypatch: pytest.MonkeyPatch
+async def test_router_azure_failure_cools_down_the_shared_deployment_unless_the_caller_token_could_not_be_sent(
+    call: Callable[[Router, str], Awaitable[object]],
+    caller_token: str,
+    azure_status: int,
+    cooled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = Router(
@@ -16862,9 +16869,9 @@ async def test_router_azure_500_cools_down_the_shared_deployment_only_when_the_c
 
     with respx.mock:
         respx.post(url__startswith="https://litellm-qa.openai.azure.com").mock(
-            return_value=httpx.Response(500, json={"error": {"message": "The server had an error."}})
+            return_value=httpx.Response(azure_status, json={"error": {"message": "The server had an error."}})
         )
-        with pytest.raises(litellm.APIError):
+        with pytest.raises(openai.APIError):
             await call(router, caller_token)
 
     assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled

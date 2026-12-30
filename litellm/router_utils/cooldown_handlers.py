@@ -97,6 +97,7 @@ _NOT_FOUND: Final = _OnlyStatuses(frozenset({404}))
 _AUTH_REJECTED: Final = _OnlyStatuses(frozenset({401, 403}))
 _AUTH_REJECTED_OR_NOT_FOUND: Final = _OnlyStatuses(frozenset({401, 403, 404}))
 _AUTH_REJECTED_OR_UNSENDABLE: Final = _OnlyStatusesOrUnsendable(frozenset({401, 403}))
+_LOCAL_SEND_FAILURE_STATUS: Final = 500
 _AWS_FIELDS: Final = (
     *(_CallerField(name, _ANY_FAILURE) for name in sorted(AWS_CREDENTIAL_KWARGS_KEYS - {"aws_region_name"})),
     _CallerField("aws_region_name", _NOT_FOUND),
@@ -1033,7 +1034,7 @@ def _blamed(blamed_for: _AnyFailure | _OnlyStatuses | _OnlyStatusesOrUnsendable,
         case _OnlyStatuses(statuses=statuses):
             return status in statuses
         case _OnlyStatusesOrUnsendable(statuses=statuses):
-            return status in statuses or not _is_sendable_header_value(sent)
+            return status in statuses or (status == _LOCAL_SEND_FAILURE_STATUS and not _is_sendable_header_value(sent))
 
 
 def _is_sendable_header_value(value: object) -> bool:

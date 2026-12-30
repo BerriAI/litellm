@@ -663,7 +663,7 @@ def get_azure_ad_token(
     # Use `or` instead of default parameter to handle cases where key exists but value is None
     azure_ad_token_provider = litellm_params.get("azure_ad_token_provider")
     if call_azure_ad_token and not call_azure_ad_token.startswith("oidc/") and azure_ad_token_provider is None:
-        return call_azure_ad_token
+        return call_azure_ad_token.strip()
     azure_ad_token = call_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
     tenant_id: Final = str_param(litellm_params, "tenant_id") or os.getenv("AZURE_TENANT_ID")
     client_id: Final = str_param(litellm_params, "client_id") or os.getenv("AZURE_CLIENT_ID")

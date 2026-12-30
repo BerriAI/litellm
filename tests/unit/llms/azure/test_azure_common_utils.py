@@ -3914,3 +3914,8 @@ def test_azure_call_api_key_wins_over_the_deployments_username_and_password(
     sent: Final = route.calls.last.request.headers
     assert sent["api-key"] == "caller-key"
     assert sent.get("authorization") != "Bearer token-for-deployment-user"
+
+
+@pytest.mark.parametrize("azure_ad_token", ("caller-token ", " caller-token", "caller-token\n"))
+def test_get_azure_ad_token_drops_whitespace_at_either_end_of_a_static_token(azure_ad_token: str) -> None:
+    assert get_azure_ad_token(GenericLiteLLMParams(azure_ad_token=azure_ad_token)) == "caller-token"
