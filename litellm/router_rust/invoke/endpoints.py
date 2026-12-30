@@ -25,15 +25,19 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
+from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, X_LITELLM_DISABLE_CALLBACKS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
-from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    UPSTREAM_BOUND_PARAMS,
+    blank_request_credentials_over_configured,
+)
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
+    only,
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
@@ -54,6 +58,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_failed_deployment_id,
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
+    without_caller_aws_fields_the_target_does_not_opt_in,
 )
 from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
@@ -391,25 +396,25 @@ def invoked_handler_name(core: EndpointCore, plan: Plan) -> str | None:
     return name if isinstance(name, str) else None
 
 
-# The endpoints whose attempt helper runs inside `make_call`'s `endpoint_selection`, under the
-# name of its `original_function`.
+# The endpoints whose pick runs under the name of their attempt helper.
 _SELECTION_CALLS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "acompletion": "_acompletion",
         "completion": "_completion",
         "atext_completion": "_atext_completion",
         "text_completion": "text_completion",
+        "aadapter_completion": "_aadapter_completion",
     }
 )
 
 
 def selection_endpoint(core: EndpointCore, plan: Plan) -> str | None:
-    """The endpoint ``endpoint_selection`` names around the plan's pick. A sync generic call never
-    reaches ``make_call``, and a generic attempt reads the handler's name and module."""
+    """The endpoint ``endpoint_selection`` names around the plan's pick. A generic attempt, sync or
+    async, reads the handler's name and module."""
     call: Final = _SELECTION_CALLS.get(plan.endpoint)
     if call is not None:
         return endpoint_for_call(call)
-    if plan.kind != "generic":
+    if plan.kind not in ("generic", "generic_sync"):
         return None
     function: Final[object] = core.host.invoke(plan.host_op)  # pyright: ignore[reportUnknownMemberType]  # the core's host
     return endpoint_for_call(getattr(function, "__name__", None), getattr(function, "__module__", None))
@@ -829,6 +834,33 @@ def plan_for(endpoint: str) -> Plan:
     if plan is None:
         raise KeyError(endpoint)
     return plan
+
+
+_RESPONSE_LOOKUP_ENDPOINTS: Final = frozenset(
+    {"aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"}
+)
+
+
+def response_not_found(plan: Plan, request: Mapping[str, object], refusal: BaseException) -> BaseException:
+    """``refusal``, or the 404 a response id that names no deployment gets when the router refused ``model=None``."""
+    from litellm.exceptions import BadRequestError, NotFoundError
+    from litellm.types.router import RouterErrors
+
+    response_id: Final = request.get("response_id")
+    if plan.endpoint not in _RESPONSE_LOOKUP_ENDPOINTS or response_id is None or request.get("model") is not None:
+        return refusal
+    if not isinstance(refusal, BadRequestError) or refusal.llm_provider:
+        return refusal
+    if not refusal.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}"):
+        return refusal
+    return NotFoundError(
+        message=(
+            f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+            "so it was not sent to a provider"
+        ),
+        model=None,
+        llm_provider="",
+    )
 
 
 def generic_plan(endpoint: str) -> Plan | None:
@@ -1303,7 +1335,9 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset(
+    {"search_provider", "api_key", "api_base", "search_tool_name", "litellm_credential_name"}
+)
 
 
 def _search_attempt(
@@ -1323,17 +1357,22 @@ def _search_attempt(
     search_provider: Final = params.get("search_provider")
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
+    caller: Final = without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)
     search_params: Final = {
         key: value
-        for source in (params, kwargs)
+        for source in (params, caller)
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
+    tool_credential: Final = {
+        key: value for key, value in params.items() if key == "litellm_credential_name" and value is not None
+    }
     final: Final = {
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
         "search_tool_name": params.get("search_tool_name"),
+        **tool_credential,
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -1639,20 +1678,61 @@ def _opts_out_of_storage(
     return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
+def _mirror_safe_headers(headers: object) -> dict[str, str]:  # mutable-ok: a fresh dict of request headers
+    return {
+        name.lower(): value
+        for name, value in as_dict(headers).items()
+        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
+    }
+
+
+def _mirror_provider_specific_header(scoped: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_dict(scoped)
+    try:
+        entries: Final[tuple[object, ...]] = (single,) if single else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped)
+    except ValidationError:
+        return ()
+    return tuple(
+        {**as_dict(entry), "extra_headers": safe_headers}
+        for entry in entries
+        if (safe_headers := _mirror_safe_headers(as_dict(entry).get("extra_headers")))
+    )
+
+
+def _mirror_logged_request(proxy_server_request: object) -> Mapping[str, object]:
+    """The parts of the caller's request that spend logs and request tags read, without its credentials."""
+    import litellm
+
+    logged_headers: Final = _GENERIC_MIRROR_SAFE_HEADERS.union(
+        ("user-agent",), (name.lower() for name in litellm.extra_spend_tag_headers or ())
+    )
+    request: Final = as_dict(proxy_server_request)
+    headers: Final = {
+        name: value for name, value in as_dict(request.get("headers")).items() if name.lower() in logged_headers
+    }
+    return {**only(request, "url", "method", "body"), "headers": headers} if request else {}
+
+
 def _generic_silent_snapshot(
     kwargs: Mapping[str, object], extra_body: Mapping[str, JsonValue] | None
 ) -> Mapping[str, object]:
     # Custom header names can carry credentials for the primary provider.
-    supplied_headers: Final = {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
-    safe_headers: Final = {
-        name.lower(): value
-        for name, value in supplied_headers.items()
-        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
-    }
+    safe_headers: Final = _mirror_safe_headers(
+        {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
+    )
     request: Final = without(kwargs, *_GENERIC_MIRROR_PRIMARY_ONLY, *_GENERIC_MIRROR_UPSTREAM_OVERRIDES, "extra_body")
     body: Final = without(extra_body, "stream") if extra_body else {}
+    provider_specific_header: Final = _mirror_provider_specific_header(kwargs.get("provider_specific_header"))
+    logged_request: Final = _mirror_logged_request(kwargs.get("proxy_server_request"))
     copied: Final = as_dict(
-        independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+        independent_snapshot(  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+            {
+                **request,
+                **({"extra_body": body} if body else {}),
+                **({"provider_specific_header": provider_specific_header} if provider_specific_header else {}),
+                **({"proxy_server_request": logged_request} if logged_request else {}),
+            }
+        )
     )
     metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
@@ -1669,8 +1749,54 @@ def _generic_silent_snapshot(
             "silent_model",
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
+        **_redacted_no_log_marker(kwargs),
         "litellm_metadata": metadata,
         "stream": False,
+    }
+
+
+_OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _object_mapping(value: object) -> Mapping[str, object]:
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+_CALLBACK_NAMES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _callback_names(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(name for name in _CALLBACK_NAMES.validate_python(value) if isinstance(name, str))
+    except ValidationError:
+        return ()
+
+
+def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The client's ``no-log``, and the callbacks its ``x-litellm-disable-callbacks`` header turns off as
+    ``litellm_disabled_callbacks``, for the shadow of a request that ``no_log_mode: redact`` logs. The shadow's
+    ``proxy_server_request`` keeps the caller's url, method, and the headers spend logs and request tags read, with a
+    body that holds only ``no-log``."""
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
+
+    if not is_redacted_no_log_call(kwargs):
+        return {}
+    header: Final = _object_mapping(_object_mapping(kwargs.get("proxy_server_request")).get("headers")).get(
+        X_LITELLM_DISABLE_CALLBACKS
+    )
+    disabled: Final = (
+        tuple(name.strip().lower() for name in header.split(",") if name.strip()) if isinstance(header, str) else ()
+    )
+    names: Final = list(dict.fromkeys((*_callback_names(kwargs.get("litellm_disabled_callbacks")), *disabled)))
+    return {
+        "proxy_server_request": {
+            **_mirror_logged_request(kwargs.get("proxy_server_request")),
+            "body": {"no-log": True},
+        },
+        **({"litellm_disabled_callbacks": names} if disabled else {}),
     }
 
 
@@ -1802,9 +1928,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     """`_get_silent_experiment_kwargs`."""
     from litellm.litellm_core_utils.core_helpers import (
         safe_deep_copy,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+        with_parent_otel_span_hidden,
     )
 
-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     original_metadata: Final = kwargs.get("metadata")
     if original_metadata is not None and silent.get("metadata") is original_metadata:  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
         silent["metadata"] = dict(original_metadata)  # pyright: ignore[reportArgumentType, reportCallIssue]  # the request's metadata dict
@@ -2179,7 +2306,7 @@ class RustEndpoints:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "client"
                 ] = client
-            return await self._ageneric(plan, kwargs, passthrough=True)
+            return await self._ageneric(plan, kwargs, passthrough=True, keep_filter_refusal=True)
         return await self._ageneric(plan, kwargs)
 
     async def generic(self, plan: Plan, request: Mapping[str, object]) -> object:
@@ -2194,6 +2321,7 @@ class RustEndpoints:
         kwargs: Mapping[str, object],
         *,
         passthrough: bool = False,
+        keep_filter_refusal: bool = False,
     ) -> object:
         """`_ageneric_api_call_with_fallbacks`."""
         if "model" not in kwargs:
@@ -2203,7 +2331,12 @@ class RustEndpoints:
             sent: Final = without(prepared, *ROUTING_KEYS)
             return await self._direct(plan.host_op, {"model": name, **sent})
 
-        return await self._core.drive(plan, kwargs, passthrough=passthrough_call if passthrough else None)
+        return await self._core.drive(
+            plan,
+            kwargs,
+            {"keep_callback_filter_refusal": True} if keep_filter_refusal else None,
+            passthrough=passthrough_call if passthrough else None,
+        )
 
     def _sync_factory(self, name: str, plan: Plan) -> Callable[..., object]:
         is_vector_store: Final = name.startswith("vector_store_")
@@ -2773,8 +2906,12 @@ class RustEndpoints:
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
+            params: Final = as_dict(deployment.get("litellm_params"))
+            blank: Final = blank_request_credentials_over_configured(
+                kwargs, params, self._core.shaping.default_litellm_params
+            )
             try:
-                return await self._direct("alist_batches", {**as_dict(deployment.get("litellm_params")), **kwargs})
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 

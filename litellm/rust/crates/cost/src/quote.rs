@@ -1,5 +1,5 @@
 use crate::call::CallContext;
-use crate::money::UnitPrice;
+use crate::money::{Multiplier, UnitPrice};
 use crate::price::{
     Band, BandEdge, CacheReadFallback, CacheReadMode, CacheTtl, Channel, InputUnit, Meter,
     OffPeakRates, OutputUnit, Price, Prices, ServiceTier, TokenKind, When,
@@ -71,7 +71,14 @@ impl Quote<'_> {
                 .or_else(|| self.fallback_rate(&Meter::TEXT_INPUT)),
             Meter::CacheWrite {
                 kind: TokenKind::Text,
-                ttl: CacheTtl::OneHour | CacheTtl::TwelveHours,
+                ttl: CacheTtl::OneHour,
+            } => self
+                .long_lived_write(meter)
+                .map(Rate::own)
+                .or_else(|| self.one_hour_write_at_the_published_premium()),
+            Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::TwelveHours,
             } => self
                 .long_lived_write(meter)
                 .map(Rate::own)
@@ -184,6 +191,40 @@ impl Quote<'_> {
             .or_else(|| self.fallback_rate(&Meter::CACHE_READ))
     }
 
+    /// A row with no one-hour write price bills one at twice its input rate, or at 1.6 times its five-minute write
+    /// rate when that is higher, the premiums Anthropic and Bedrock publish (2x input and 1.25x input,
+    /// https://platform.claude.com/docs/en/about-claude/pricing), so it never bills at the five-minute rate. The two
+    /// agree on a row whose write is 1.25x its input, where float rounding must not flip the choice to the write. A
+    /// row that lists writes as free keeps them free
+    fn one_hour_write_at_the_published_premium(&self) -> Option<Rate> {
+        let write = self.fallback_rate(&Meter::CACHE_WRITE);
+        let lists_writes_as_free = self
+            .rate(&Meter::CACHE_WRITE)
+            .is_some_and(|own| own.fallback_from.is_none() && own.unit_price.get() == 0.0);
+        let twice_input = self
+            .rate(&Meter::TEXT_INPUT)
+            .filter(|_| !lists_writes_as_free)
+            .map(|input| Rate {
+                unit_price: input.unit_price.doubled(),
+                fallback_from: Some(Meter::TEXT_INPUT),
+            });
+        let scaled_write = write
+            .zip(Multiplier::new(2.0 / 1.25))
+            .map(|(write, ratio)| Rate {
+                unit_price: write.unit_price * ratio,
+                fallback_from: write.fallback_from,
+            });
+        match (twice_input, scaled_write) {
+            (Some(twice_input), Some(scaled_write))
+                if scaled_write.unit_price.get() > twice_input.unit_price.get() * (1.0 + 1e-9) =>
+            {
+                Some(scaled_write)
+            }
+            (Some(twice_input), _) => Some(twice_input),
+            (None, scaled_write) => scaled_write,
+        }
+    }
+
     /// A long-lived write reads a band only when its own tier prices it there. Python falls back to
     /// the standard tier at the base band but not inside a band
     fn long_lived_write(&self, meter: &Meter) -> Option<UnitPrice> {
@@ -280,6 +321,10 @@ mod tests {
     const CACHE_READ: Meter = Meter::CACHE_READ;
     const EXPLICIT: Meter = Meter::EXPLICIT_CACHE_READ;
     const CACHE_WRITE: Meter = Meter::CACHE_WRITE;
+    const CACHE_WRITE_TWELVE_HOURS: Meter = Meter::CacheWrite {
+        kind: TokenKind::Text,
+        ttl: CacheTtl::TwelveHours,
+    };
 
     fn inclusive() -> Billing {
         Billing {
@@ -385,7 +430,6 @@ mod tests {
     #[case::image_output(IMAGE_OUTPUT, OUTPUT, 3.0)]
     #[case::cache_read(CACHE_READ, INPUT, 1.0)]
     #[case::cache_write(CACHE_WRITE, INPUT, 1.0)]
-    #[case::one_hour_write_through_write_to_input(CACHE_WRITE_HOUR, INPUT, 1.0)]
     #[case::cached_audio_through_cache_read_to_input(
         Meter::CacheRead { kind: TokenKind::Audio, mode: CacheReadMode::Implicit },
         INPUT,
@@ -413,12 +457,79 @@ mod tests {
             (CACHE_READ, Standard, BASE, 0.1),
         ]);
         assert_eq!(
-            quote_rate(&prices, &call(), 10, &CACHE_WRITE_HOUR),
+            quote_rate(&prices, &call(), 10, &CACHE_WRITE_TWELVE_HOURS),
             Some((1.25, Some(CACHE_WRITE)))
         );
         assert_eq!(
             quote_rate(&prices, &call(), 10, &EXPLICIT),
             Some((0.1, Some(CACHE_READ)))
+        );
+    }
+
+    #[rstest]
+    #[case::twice_the_input(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(INPUT))
+    )]
+    #[case::twice_the_input_of_the_band_the_prompt_reaches(
+        &[(INPUT, Standard, BASE, 1.0), (INPUT, Standard, over(200_000), 3.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        200_001,
+        (6.0, Some(INPUT))
+    )]
+    #[case::twice_the_input_of_the_call_tier(
+        &[(INPUT, Standard, BASE, 1.0), (INPUT, Priority, BASE, 1.5), (CACHE_WRITE, Standard, BASE, 1.25)],
+        tier_call(Priority),
+        10,
+        (3.0, Some(INPUT))
+    )]
+    #[case::its_own_price_stands(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 1.25), (CACHE_WRITE_HOUR, Standard, BASE, 1.7)],
+        call(),
+        10,
+        (1.7, None)
+    )]
+    #[case::scaled_write_rate_without_an_input_rate(
+        &[(CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(CACHE_WRITE))
+    )]
+    #[case::free_when_the_row_lists_writes_as_free(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 0.0)],
+        call(),
+        10,
+        (0.0, Some(CACHE_WRITE))
+    )]
+    #[case::scaled_write_rate_when_the_input_is_free(
+        &[(INPUT, Standard, BASE, 0.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(CACHE_WRITE))
+    )]
+    #[case::scaled_write_rate_when_it_beats_twice_the_input(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 2.5)],
+        call(),
+        10,
+        (4.0, Some(CACHE_WRITE))
+    )]
+    #[case::twice_the_input_when_a_rounded_write_ties_it(
+        &[(INPUT, Standard, BASE, 1e-6), (CACHE_WRITE, Standard, BASE, 1.25e-6)],
+        call(),
+        10,
+        (2e-6, Some(INPUT))
+    )]
+    fn a_one_hour_write_without_its_own_price_bills_the_published_premium(
+        #[case] rates: &[(Meter, ServiceTier, Band, f64)],
+        #[case] call: CallContext,
+        #[case] prompt_tokens: u64,
+        #[case] expected: (f64, Option<Meter>),
+    ) {
+        assert_eq!(
+            quote_rate(&prices(rates), &call, prompt_tokens, &CACHE_WRITE_HOUR),
+            Some(expected)
         );
     }
 
@@ -555,7 +666,7 @@ mod tests {
     #[case::output(OUTPUT, (1.5, None))]
     #[case::cache_read_has_its_own_off_peak_price(CACHE_READ, (0.05, None))]
     #[case::cache_write_borrows_the_off_peak_input(CACHE_WRITE, (0.5, Some(INPUT)))]
-    #[case::one_hour_write_follows_the_off_peak_write(CACHE_WRITE_HOUR, (0.5, Some(INPUT)))]
+    #[case::one_hour_write_doubles_the_off_peak_input(CACHE_WRITE_HOUR, (1.0, Some(INPUT)))]
     #[case::reasoning_keeps_its_standard_price(REASONING, (5.0, None))]
     #[case::audio_input_keeps_its_standard_price(AUDIO_INPUT, (7.0, None))]
     fn an_open_window_swaps_in_the_off_peak_rates(

@@ -1,5 +1,6 @@
 import asyncio, importlib
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
@@ -13,9 +14,10 @@ import respx
 from fastapi.testclient import TestClient
 
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
@@ -227,6 +229,181 @@ def test_get_credentials_falls_back_to_ambient_aws_profile_name_env():
         base.get_credentials(aws_profile_name=None)
 
     assert mock_profile.call_args.args[0] == "ambient-profile"
+
+
+ENV_ACCESS_KEY: Final = "ASIAENVIDENTITY"
+ENV_SECRET_KEY: Final = "env-identity-secret"
+ENV_SESSION_TOKEN: Final = "env-identity-session-token"
+
+
+ENV_TEMPORARY_CREDENTIALS: Final = MappingProxyType(
+    {
+        "AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY,
+        "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY,
+        "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN,
+    }
+)
+DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
+    {"aws_access_key_id": "AKIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"}
+)
+
+
+@pytest.mark.parametrize(
+    "env_credentials,credential_params,expected_access_key,expected_session_token",
+    [
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="deployment-key-pair-without-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {
+                "aws_access_key_id": "ASIADEPLOYMENT",
+                "aws_secret_access_key": "deployment-secret",
+                "aws_session_token": "deployment-session-token",
+            },
+            "ASIADEPLOYMENT",
+            "deployment-session-token",
+            id="deployment-key-pair-with-its-own-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": ENV_SECRET_KEY},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="config-references-the-env-key-pair",
+        ),
+        pytest.param(ENV_TEMPORARY_CREDENTIALS, {}, ENV_ACCESS_KEY, ENV_SESSION_TOKEN, id="ambient-env-key-pair"),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-only-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "", "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-a-blank-key-id-and-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="long-term-deployment-key-pair-beside-an-env-token-alone",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY", "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY, "AWS_SESSION_TOKEN": "stray"},
+            {},
+            "AKIAENVIDENTITY",
+            None,
+            id="long-term-env-key-pair-beside-a-stray-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "another-secret"},
+            ENV_ACCESS_KEY,
+            None,
+            id="config-pairs-the-env-key-id-with-another-secret",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "secret-kept-under-another-name"},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="env-holds-the-key-id-and-token-of-a-pair-whose-secret-lives-elsewhere",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            None,
+            id="env-holds-another-key-id-and-its-token-with-no-secret",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": "", "aws_secret_access_key": ""},
+            "",
+            None,
+            id="blank-deployment-key-pair",
+        ),
+    ],
+)
+def test_bedrock_request_carries_only_the_session_token_of_the_key_pair_that_signs_it(
+    env_credentials: Mapping[str, str],
+    credential_params: Mapping[str, str],
+    expected_access_key: str,
+    expected_session_token: str | None,
+):
+    env: Final = {**_os_environ_without_aws_keys(), **env_credentials}
+    with patch.dict(os.environ, env, clear=True):
+        headers, _ = BaseAWSLLM()._sign_request(
+            service_name="bedrock",
+            headers={},
+            optional_params={**credential_params, "aws_region_name": "us-west-2"},
+            request_data={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+            api_base="https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-sonnet-4-6/converse",
+        )
+
+    lowered: Final = {name.lower(): value for name, value in headers.items()}
+    assert lowered["authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={expected_access_key}/")
+    assert lowered.get("x-amz-security-token") == expected_session_token
+
+
+def _sts_client_answering_for_its_source_credentials(service_name: str, **client_kwargs: object) -> MagicMock:
+    sts: Final = MagicMock()
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::111111111111:assumed-role/SomeOtherRole/probe"}
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMEDROLE",
+            "SecretAccessKey": "assumed-secret",
+            "SessionToken": f"assumed-by:{client_kwargs.get('aws_access_key_id')}:{client_kwargs.get('aws_session_token')}",
+            "Expiration": datetime(2100, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+    return sts
+
+
+@pytest.mark.parametrize(
+    "credential_params,expected_assumed_token",
+    [
+        pytest.param({}, f"assumed-by:{ENV_ACCESS_KEY}:{ENV_SESSION_TOKEN}", id="env-key-pair"),
+        pytest.param(DEPLOYMENT_KEY_PAIR, "assumed-by:AKIADEPLOYMENT:None", id="deployment-key-pair-without-token"),
+    ],
+)
+def test_assume_role_source_session_carries_only_the_session_token_of_its_key_pair(
+    credential_params: Mapping[str, str],
+    expected_assumed_token: str,
+):
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True),
+        patch("boto3.client", side_effect=_sts_client_answering_for_its_source_credentials),
+    ):
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::222222222222:role/LitellmTargetRole",
+            aws_session_name="source-session",
+            aws_region_name="us-east-1",
+            **credential_params,
+        )
+
+    assert (credentials.access_key, credentials.token) == ("ASIAASSUMEDROLE", expected_assumed_token)
+
+
+def test_explicit_key_pair_without_a_region_signs_instead_of_the_env_temporary_identity():
+    with patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True):
+        credentials: Final = BaseAWSLLM().get_credentials(**DEPLOYMENT_KEY_PAIR)
+
+    assert (credentials.access_key, credentials.secret_key, credentials.token) == (
+        "AKIADEPLOYMENT",
+        "deployment-secret",
+        None,
+    )
 
 
 def test_get_credentials_ambient_fallback_resolves_aws_external_id():
@@ -2230,7 +2407,6 @@ def test_auth_with_aws_role_same_role_irsa():
                 aws_access_key_id=None,
                 aws_secret_access_key=None,
                 aws_role_name="arn:aws:iam::111111111111:role/LitellmRole",  # Same as AWS_ROLE_ARN
-                aws_session_name="test-session",
                 aws_region_name="us-east-1",
             )
 
@@ -3510,6 +3686,43 @@ def test_attributed_same_role_never_uses_ambient_credentials(
             assert credentials.access_key == "ASIAASSUMED"
     assert sts.assume_role.call_count == 1
     assert sts.get_caller_identity.call_count == 0
+
+
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_explicit_session_name_on_own_role_signs_as_that_session_or_falls_back_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, denied: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/litellm-target/gateway"}
+    if denied:
+        sts.assume_role.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": f"not authorized to perform: sts:AssumeRole on {role}"}},
+            "AssumeRole",
+        )
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        credentials: Final = BaseAWSLLM().resolve_credentials(
+            AwsAuthParams(aws_role_name=role, aws_session_name="litellm-qa-named"), "us-east-1"
+        )
+
+    sts.assume_role.assert_called_once_with(RoleArn=role, RoleSessionName="litellm-qa-named")
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert credentials.access_key == ("ASIAAMBIENT" if denied else "ASIAASSUMED")
+    assert len(fallback_warnings) == (1 if denied else 0)
 
 
 def test_resolve_credentials_forwards_static_keys_role_session_and_external_id():

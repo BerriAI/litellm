@@ -26,8 +26,9 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from functools import cache
 from importlib.resources import files
 from typing import Final, Literal, TypeAlias, TypeVar
@@ -44,6 +45,9 @@ _BETA_HEADERS_CONFIG: dict[str, object] | None = None
 _BETA_HEADERS_CONFIG_LOCK: Final = threading.Lock()
 _BETA_HEADERS_CONFIG_LOADER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-beta-headers-config")
 _BACKGROUND_LOAD_IN_FLIGHT: Final = threading.Lock()
+_UNLOADED_CONFIG_READ: Final[ContextVar[threading.Event | None]] = ContextVar(
+    "litellm_beta_headers_unloaded_config_read", default=None
+)
 
 BetaHeadersConfig: TypeAlias = Mapping[str, str | Mapping[str, str | None]]
 _BETA_HEADERS_CONFIG_ADAPTER: Final = TypeAdapter(BetaHeadersConfig)
@@ -52,6 +56,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 BetaPlacement: TypeAlias = Literal["header", "body"]
 _HEADER_ONLY_COLUMN_SUFFIX: Final = "_header_only"
 _HeadersT = TypeVar("_HeadersT", bound=MutableMapping[str, str])
+_BuiltT = TypeVar("_BuiltT")
 
 
 class GetAnthropicBetaHeadersConfig:
@@ -195,6 +200,12 @@ def _load_beta_headers_config() -> dict:
     if _BETA_HEADERS_CONFIG is not None:
         return _BETA_HEADERS_CONFIG
 
+    unloaded_config_read: Final = _UNLOADED_CONFIG_READ.get()
+    if unloaded_config_read is not None:
+        # The caller is on the event loop: report the read instead of fetching, and hand back a config it discards
+        unloaded_config_read.set()
+        return GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+
     with _BETA_HEADERS_CONFIG_LOCK:
         if _BETA_HEADERS_CONFIG is not None:
             return _BETA_HEADERS_CONFIG
@@ -210,6 +221,21 @@ def _load_beta_headers_config() -> dict:
 async def aload_beta_headers_config() -> None:
     if _BETA_HEADERS_CONFIG is None:
         await asyncio.get_running_loop().run_in_executor(_BETA_HEADERS_CONFIG_LOADER, _load_beta_headers_config)
+
+
+async def abuild_with_beta_headers_config(build: Callable[[], _BuiltT]) -> _BuiltT:
+    """Run `build` on the event loop. When it reads a config that is not loaded yet, load the config on the loader
+    thread and run `build` again, so the fetch never blocks the loop and a `build` that reads nothing never waits"""
+    unloaded_config_read: Final = threading.Event()
+    token: Final = _UNLOADED_CONFIG_READ.set(unloaded_config_read)
+    try:
+        built: Final = build()
+    finally:
+        _UNLOADED_CONFIG_READ.reset(token)
+    if not unloaded_config_read.is_set():
+        return built
+    await aload_beta_headers_config()
+    return build()
 
 
 def loaded_beta_headers_config() -> Mapping[str, object] | None:
@@ -261,9 +287,6 @@ def get_provider_name(provider: str) -> str:
 
 
 def _beta_provider_name(provider: str, aliases: str | Mapping[str, str | None] | None) -> str:
-    # Subscription deployments always use Anthropic, including with older remote beta tables.
-    if provider == "claude_subscription":
-        return "anthropic"
     alias: Final = aliases.get(provider) if isinstance(aliases, Mapping) else None
     return alias if isinstance(alias, str) else provider
 
@@ -351,63 +374,11 @@ def filter_and_transform_beta_headers(
     return sorted(list(filtered_headers))
 
 
-def is_beta_header_supported(
-    beta_header: str,
-    provider: str,
-) -> bool:
-    """
-    Check if a specific beta header is supported by a provider.
-
-    Args:
-        beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        True if the header is in the mapping with a non-null value, False otherwise
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-    provider_mapping: Final = config.get(provider, {})
-
-    # Header is supported if it's in the mapping and has a non-null value
-    return beta_header in provider_mapping and provider_mapping[beta_header] is not None
-
-
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
     canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     provider_mapping: Final = config.get(canonical_provider, {})
     return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
-
-
-def get_provider_beta_header(
-    anthropic_beta_header: str,
-    provider: str,
-) -> str | None:
-    """
-    Get the provider-specific beta header name for a given Anthropic beta header.
-
-    This function handles header transformations/mappings (e.g., advanced-tool-use -> tool-search-tool).
-
-    Args:
-        anthropic_beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        The provider-specific header name if supported, or None if unsupported/unknown
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-
-    # Get the header mapping for this provider
-    provider_mapping: Final = config.get(provider, {})
-
-    # Check if header is in the mapping
-    if anthropic_beta_header not in provider_mapping:
-        return None
-
-    # Return the mapped value (could be None if unsupported)
-    return provider_mapping[anthropic_beta_header]
 
 
 FOUNDRY_API_BASE_HOST_SUFFIXES: Final[tuple[str, ...]] = (

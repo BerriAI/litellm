@@ -9,7 +9,10 @@ from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    handle_messages_with_text_only_content_lists_as_str,
+    without_text_offsets,
+)
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_non_python_regex_patterns,
     schema_has_node_matching,
@@ -27,6 +30,7 @@ from ..common_utils import (
     GetAccessTokenError,
     get_copilot_default_headers,
     pin_session_authorization,
+    with_caller_headers,
 )
 from ..per_user_auth import require_github_copilot_user_session
 from ..usage import chat_usage_with_copilot_cache
@@ -149,7 +153,7 @@ class GithubCopilotConfig(OpenAIConfig):
         import litellm
 
         role: Final = "system" if litellm.disable_copilot_system_to_assistant else "assistant"
-        return [_message_for_copilot(message, role) for message in messages]
+        return [_message_for_copilot(without_text_offsets(message), role) for message in messages]
 
     def _transform_chat_request_params(
         self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
@@ -191,7 +195,7 @@ class GithubCopilotConfig(OpenAIConfig):
             cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
         )
         session_token: Final = user_session.token if user_session is not None else None
-        validated_headers: Final = {**self._copilot_headers(session_token), **parent_headers}
+        validated_headers: Final = with_caller_headers(self._copilot_headers(session_token), parent_headers)
         if user_session is not None:
             # the caller's stored session token wins unconditionally, even over a
             # caller-supplied api_key or the parent's placeholder Authorization

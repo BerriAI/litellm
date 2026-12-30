@@ -6,10 +6,65 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
+_REQUEST_SET_PRICES: Final = "_request_set_prices"
+# Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
+_NOT_A_RATE: Final = frozenset(
+    {
+        "output_vector_size",
+        "regional_processing_uplift_multiplier_eu",
+        "regional_processing_uplift_multiplier_us",
+        "fedramp_uplift_multiplier",
+        "background_completion_window_discount_multiplier_2h",
+        "background_completion_window_discount_multiplier_8h",
+        "regional_endpoint_uplift_multiplier",
+    }
+)
+_RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_fields if field not in _NOT_A_RATE)
+
+
+def model_info_with_request_prices(
+    model_info: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs. Only the
+    request decides the mark, so one stored in the deployment's own ``model_info`` never counts."""
+    sets_prices: Final = any(request.get(field) is not None for field in _RATE_FIELDS)
+    deployment_model_info: Final = _without_mark(model_info)
+    return {**deployment_model_info, _REQUEST_SET_PRICES: True} if sets_prices else deployment_model_info
+
+
+def request_set_prices(kwargs: Mapping[str, object]) -> bool:
+    """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
+    deployment's price. The Router marks only the call's own ``model_info`` kwarg, never the request metadata the proxy
+    also stores as the request body, and only on a call it stamped with the deployment that served it."""
+    model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    return (
+        model_info is not None
+        and model_info.get(_REQUEST_SET_PRICES) is True
+        and _router_deployment_model_info(kwargs) is not None
+    )
+
+
+def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """The call's params as its loggers receive them. Only the call's own kwargs keep the mark, where the routes that
+    apply request prices read it."""
+    return {key: unmarked_model_info(value) if key == "model_info" else value for key, value in litellm_params.items()}
+
+
+def unmarked_model_info(model_info: object) -> object:
+    fields: Final = as_str_mapping(model_info)
+    return model_info if fields is None else _without_mark(fields)
+
+
+def _without_mark(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if _REQUEST_SET_PRICES not in fields:
+        return fields
+    return {key: value for key, value in fields.items() if key != _REQUEST_SET_PRICES}
 
 
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -34,7 +89,9 @@ def per_call_model_info(
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+    registered: Final = (
+        as_str_mapping(litellm.model_cost.get(str(deployment["id"]))) if deployment is not None else None
+    )
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
@@ -55,7 +112,12 @@ def per_call_model_info(
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
     catalog: Final = (
-        {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
+        {
+            **without_cache_thresholds_the_entry_replaces(row, registered),
+            **{key: value for key, value in registered.items() if value is not None},
+        }
+        if registered
+        else row
     )
     return _MODEL_INFO.validate_python(
         {

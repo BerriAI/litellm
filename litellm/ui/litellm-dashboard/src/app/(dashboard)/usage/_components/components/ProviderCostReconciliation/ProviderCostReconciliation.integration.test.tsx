@@ -26,9 +26,9 @@ const REPORT = {
   ],
 };
 
-const AZURE_REPORT = {
+const BEDROCK_REPORT = {
   ...REPORT,
-  provider: "azure",
+  provider: "bedrock",
   days: [
     { date: "2026-03-01", captured_spend: 30, provider_spend: 30, capture_rate: 1 },
     { date: "2026-03-02", captured_spend: 25, provider_spend: 20, capture_rate: 1.25 },
@@ -47,10 +47,9 @@ const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02") =>
 const requestedUrls = (fetchSpy: { mock: { calls: unknown[][] } }) =>
   fetchSpy.mock.calls.map(([request]) => new URL((request as Request).url));
 
-const mockProviders = () =>
+const mockProviders = ({ bedrockConnected = false } = {}) =>
   vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
     const provider = new URL((request as Request).url).searchParams.get("provider");
-    if (provider === "vertex_ai") return Promise.resolve(jsonResponse({ detail: "set gcp_billing_export_table" }, 502));
     if (provider === "anthropic")
       return Promise.resolve(
         jsonResponse(
@@ -59,8 +58,12 @@ const mockProviders = () =>
         ),
       );
     if (provider === "bedrock")
-      return Promise.resolve(jsonResponse({ detail: "not authorized to perform ce:GetCostAndUsage" }, 503));
-    return Promise.resolve(jsonResponse(provider === "azure" ? AZURE_REPORT : REPORT));
+      return Promise.resolve(
+        bedrockConnected
+          ? jsonResponse(BEDROCK_REPORT)
+          : jsonResponse({ detail: "not authorized to perform ce:GetCostAndUsage" }, 503),
+      );
+    return Promise.resolve(jsonResponse(REPORT));
   });
 
 describe("ProviderCostReconciliation", () => {
@@ -76,27 +79,21 @@ describe("ProviderCostReconciliation", () => {
 
     await screen.findByLabelText("Billed");
     const urls = requestedUrls(fetchSpy);
-    expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual([
-      "anthropic",
-      "azure",
-      "bedrock",
-      "openai",
-      "vertex_ai",
-    ]);
+    expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual(["anthropic", "bedrock", "openai"]);
     expect(urls.find((url) => url.searchParams.get("provider") === "openai")?.search).toBe(
       "?start_date=2026-03-01&end_date=2026-03-02&threshold=0.9&upper_threshold=1.1&provider=openai",
     );
   });
 
   it("totals the connected providers in each card and marks the rest not connected", async () => {
-    mockProviders();
+    mockProviders({ bedrockConnected: true });
     renderPage();
 
     const billed = await screen.findByLabelText("Billed");
     expect(await within(billed).findByText("$150.00")).toBeVisible();
     expect(within(billed).getByText("$100.00")).toBeVisible();
     expect(within(billed).getByText("$50.00")).toBeVisible();
-    expect(within(billed).getAllByText("not connected")).toHaveLength(3);
+    expect(within(billed).getAllByText("not connected")).toHaveLength(1);
     expect(within(screen.getByLabelText("LiteLLM tracked")).getByText("$125.00")).toBeVisible();
     const difference = screen.getByLabelText("Difference");
     expect(within(difference).getByText("+$25.00")).toBeVisible();
@@ -104,9 +101,8 @@ describe("ProviderCostReconciliation", () => {
     expect(within(difference).getByText("+$30.00")).toBeVisible();
     expect(within(difference).getByText("-$5.00")).toBeVisible();
     expect(await screen.findByText("LiteLLM tracked · OpenAI")).toBeVisible();
-    expect(screen.getByText("LiteLLM tracked · Azure")).toBeVisible();
-    expect(screen.queryByText("LiteLLM tracked · Amazon Bedrock")).not.toBeInTheDocument();
-    expect(screen.queryByText("LiteLLM tracked · Google Vertex AI")).not.toBeInTheDocument();
+    expect(screen.getByText("LiteLLM tracked · Amazon Bedrock")).toBeVisible();
+    expect(screen.queryByText("LiteLLM tracked · Anthropic")).not.toBeInTheDocument();
   });
 
   it("shows each provider as its own bill arrives and marks the rest as loading", async () => {
@@ -125,12 +121,12 @@ describe("ProviderCostReconciliation", () => {
     const bedrock = screen.getByRole("row", { name: /Amazon Bedrock/ });
     expect(within(bedrock).getByText("loading")).toBeVisible();
     expect(within(bedrock).queryByText("not connected")).not.toBeInTheDocument();
-    expect(within(screen.getByRole("row", { name: /Azure/ })).getByText("not connected")).toBeVisible();
+    expect(within(screen.getByRole("row", { name: /Anthropic/ })).getByText("not connected")).toBeVisible();
     const billed = screen.getByLabelText("Billed");
     expect(within(billed).getAllByText("$100.00")).toHaveLength(2);
     expect(within(billed).getAllByText("loading")).toHaveLength(1);
 
-    finishBedrock(jsonResponse({ ...AZURE_REPORT, provider: "bedrock" }));
+    finishBedrock(jsonResponse(BEDROCK_REPORT));
 
     expect(await within(billed).findByText("$150.00")).toBeVisible();
     expect(screen.queryByText(/still waiting on/)).not.toBeInTheDocument();
@@ -169,7 +165,7 @@ describe("ProviderCostReconciliation", () => {
 
   it("leaves days that have not settled out of the totals and says so", async () => {
     vi.useFakeTimers({ now: new Date("2026-03-03T12:00:00Z"), toFake: ["Date"] });
-    mockProviders();
+    mockProviders({ bedrockConnected: true });
     renderPage("?start=2026-03-01&end=2026-03-02&settle=2");
 
     expect(await screen.findByRole("status")).toHaveTextContent(

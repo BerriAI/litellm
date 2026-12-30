@@ -31,6 +31,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
 } from "@/components/mcp_tools/types";
 import {
@@ -39,6 +40,7 @@ import {
   buildCreateServerPayload,
   reduceStaticHeaders,
 } from "./createServerPayload";
+import { ApiError } from "@/lib/http/client";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { readCreateUiSnapshot, writeCreateUiSnapshot } from "./createOAuthUiState";
 import AwsSigV4Fields from "./AwsSigV4Fields";
@@ -58,6 +60,8 @@ import OpenAPIFormSection, { OpenAPIKeyTool } from "./OpenAPIFormSection";
 import MCPLogoSelector from "./MCPLogoSelector";
 import EnvVarsSection from "./EnvVarsSection";
 import { isAdminRole } from "@/utils/roles";
+import { EditableGroupsProvider, LockableSection } from "./LockableSection";
+import { canChooseAuthType, EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -81,6 +85,8 @@ export const mcpLogoImg = mcpLogo.src;
 
 interface CreateMCPServerProps {
   userRole: string;
+  addsDirectly?: boolean;
+  editable?: ReadonlySet<EditGroup>;
   userID?: string | null;
   accessToken: string | null;
   onCreateSuccess: (newMcpServer: MCPServer) => void;
@@ -104,9 +110,35 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
   }
 };
 
-const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
+/** What the catalog entry says the vendor needs stored, the same as adding the server by name stores. */
+const storedForVendor = ({ oauth_client: client, upstream_resource }: DiscoverableMCPServer) => {
+  const settings = {
+    token_endpoint_auth_method: client?.token_endpoint_auth_method,
+    upstream_resource,
+    scopes: client?.scopes,
+  };
+  return Object.values(settings).some((value) => value?.length) ? settings : undefined;
+};
+
+const withNextStep = (failed: string, next: string, error: unknown, proxyAdmin: boolean) =>
+  !proxyAdmin && error instanceof ApiError && error.status === 403
+    ? { description: [failed, <br key="br" />, next] }
+    : undefined;
+
+const forPickedAuth = (
+  values: Record<string, unknown> & { auth_type?: string; credentials?: { auth_value?: string } },
+) => {
+  if (values.auth_type === AUTH_TYPE.OAUTH2) return values;
+  const { token_url, authorization_url, registration_url, credentials, ...rest } = values;
+  const auth_value = AUTH_TYPES_REQUIRING_AUTH_VALUE.includes(values.auth_type ?? "") && credentials?.auth_value;
+  return auth_value ? { ...rest, credentials: { auth_value } } : rest;
+};
+
+const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
   userID,
   userRole,
+  addsDirectly,
+  editable = EVERY_GROUP,
   accessToken,
   onCreateSuccess,
   isModalVisible,
@@ -162,12 +194,13 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     toolsErrorStatus,
     toolsErrorStackTrace,
     canFetchTools,
+    requiresOAuthToken,
     fetchTools,
     clearTools,
   } = useTestMCPConnection({
     accessToken,
     oauthAccessToken,
-    formValues,
+    formValues: editable.has("proxy_admin") ? formValues : forPickedAuth(formValues),
     enabled: !controlPlane,
   });
 
@@ -271,7 +304,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -306,7 +339,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     // Capture the admin-typed app before resetFields destroys it, then re-apply it: the app is
     // upstream-scoped config, not minted material, so it survives every invalidation (the token is
     // what gets discarded). Token-shaped keys are excluded by the helper's key filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION]);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });
@@ -409,6 +442,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } else {
       if (prefillData.url) prefillValues.url = prefillData.url;
       prefillValues.auth_type = prefillData.auth_type || null;
+      const vendorSettings = storedForVendor(prefillData);
+      if (vendorSettings) prefillValues.credentials = vendorSettings;
     }
 
     setFieldsValue(form, prefillValues);
@@ -515,11 +550,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       }
     } catch (error) {
       const reason = mcpSubmitErrorReason(error);
-      toast.fromError(
-        isAdmin
-          ? t("mcpServers.createMcpServer.toasts.createFailed", { reason })
-          : t("mcpServers.createMcpServer.toasts.submitFailed", { reason }),
-      );
+      const failed = isAdmin
+        ? t("mcpServers.createMcpServer.toasts.createFailed", { reason })
+        : t("mcpServers.createMcpServer.toasts.submitFailed", { reason });
+      const next = t("mcpServers.createMcpServer.toasts.askProxyAdmin");
+      toast.fromError(failed, withNextStep(failed, next, error, offersSignIn));
     } finally {
       setIsLoading(false);
     }
@@ -599,7 +634,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     }
   }, [isModalVisible, form, clearTools, resetOAuthFlow]);
 
-  const isAdmin = isAdminRole(userRole);
+  const isAdmin = addsDirectly ?? isAdminRole(userRole);
+  const offersSignIn = editable.has("proxy_admin");
+  const signInAfterSave = !offersSignIn && requiresOAuthToken;
 
   const handleFormValuesChange = (changedValues: Record<string, unknown>, allValues: Record<string, unknown>) => {
     // Any change to a mint-relevant field (url, auth_type, oauth_flow_type, client creds/scopes, or the
@@ -675,6 +712,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
           <McpFormProvider form={form} registerValidation={registerValidation}>
             <MountedFormProvider value={{ control: form.control, registry }}>
               <form onSubmit={handleSubmit} className="space-y-6">
+                {!offersSignIn && (
+                  <p className="text-sm text-muted-foreground">{t("mcpServers.serverEdit.roleNotice")}</p>
+                )}
                 {!isAdmin && (
                   <div className="rounded-md bg-info/10 border border-info/20 px-4 py-3 text-sm text-info">
                     {t("mcpServers.createMcpServer.reviewNotice")}
@@ -904,7 +944,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                               </SelectTrigger>
                               <SelectContent>
                                 {authTypeItems.map((item) => (
-                                  <SelectItem key={item.value} value={item.value}>
+                                  <SelectItem
+                                    key={item.value}
+                                    value={item.value}
+                                    disabled={!canChooseAuthType(item.value, editable)}
+                                  >
                                     {item.label}
                                   </SelectItem>
                                 ))}
@@ -918,12 +962,16 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                         <PassthroughAuthorizeSection
                           authType={authType}
                           dcrBridgeInitialChecked
-                          oauthFlow={{
-                            startOAuthFlow,
-                            status: oauthStatus,
-                            error: oauthError,
-                            tokenResponse: oauthTokenResponse,
-                          }}
+                          oauthFlow={
+                            offersSignIn
+                              ? {
+                                  startOAuthFlow,
+                                  status: oauthStatus,
+                                  error: oauthError,
+                                  tokenResponse: oauthTokenResponse,
+                                }
+                              : undefined
+                          }
                           appMayNotMatchUpstream={appMayNotMatchUpstream}
                         />
 
@@ -959,12 +1007,16 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                             isM2M={isM2MFlow}
                             initialFlowType={OAUTH_FLOW.INTERACTIVE}
                             docsUrl={oauthDocsUrl}
-                            oauthFlow={{
-                              startOAuthFlow,
-                              status: oauthStatus,
-                              error: oauthError,
-                              tokenResponse: oauthTokenResponse,
-                            }}
+                            oauthFlow={
+                              offersSignIn
+                                ? {
+                                    startOAuthFlow,
+                                    status: oauthStatus,
+                                    error: oauthError,
+                                    tokenResponse: oauthTokenResponse,
+                                  }
+                                : undefined
+                            }
                           />
                         )}
 
@@ -1008,6 +1060,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                       toolsErrorStackTrace={toolsErrorStackTrace}
                       canFetchTools={canFetchTools}
                       fetchTools={fetchTools}
+                      signInAfterSave={signInAfterSave}
                     />
                   </div>
                 )}
@@ -1033,19 +1086,22 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                       externalError={toolsError}
                       externalErrorStatus={toolsErrorStatus}
                       externalCanFetch={canFetchTools}
+                      signInAfterSave={signInAfterSave}
                     />
                   </div>
                 )}
 
-                {/* Cost Configuration Section */}
-                <div className="mt-6">
-                  <MCPServerCostConfig
-                    value={costConfig}
-                    onChange={setCostConfig}
-                    tools={tools.filter((tool) => allowedTools.includes(tool.name))}
-                    disabled={false}
-                  />
-                </div>
+                <LockableSection group="proxy_admin">
+                  {/* Cost Configuration Section */}
+                  <div className="mt-6">
+                    <MCPServerCostConfig
+                      value={costConfig}
+                      onChange={setCostConfig}
+                      tools={tools.filter((tool) => allowedTools.includes(tool.name))}
+                      disabled={false}
+                    />
+                  </div>
+                </LockableSection>
 
                 <div className="flex items-center justify-end space-x-3 pt-6 border-t border-border">
                   <Button variant="secondary" onClick={handleCancel}>
@@ -1066,5 +1122,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     </Dialog>
   );
 };
+
+const CreateMCPServer: React.FC<CreateMCPServerProps> = (props) => (
+  <EditableGroupsProvider value={props.editable ?? EVERY_GROUP}>
+    <CreateMCPServerForm {...props} />
+  </EditableGroupsProvider>
+);
 
 export default CreateMCPServer;

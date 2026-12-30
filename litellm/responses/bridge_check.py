@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
@@ -152,6 +153,11 @@ def bridge_reasoning_effort(
     reaches_openai: Final = _reaches_openai(custom_llm_provider, api_base)
     nested: Final = _extra_body_reasoning_effort(nested_body, reaches_openai=reaches_openai)
     return nested if nested is not None and (reasoning_effort is None or reaches_openai) else reasoning_effort
+
+
+def resolved_openai_api_host(api_base: str | None) -> str | None:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return urlsplit(resolved_api_base if "://" in resolved_api_base else f"https://{resolved_api_base}").hostname
 
 
 def _targets_openai_api(api_base: str | None) -> bool:
@@ -626,6 +632,13 @@ def responses_api_bridge_check(
         and not isinstance(supported_endpoints, str)
         and "/v1/responses" in supported_endpoints
     )
+    chat_rejects_persistent_reasoning: Final = requests_persistent_reasoning(reasoning_effort) and (
+        (deployment_model_info or {}).get("supports_persistent_reasoning") is True
+        or (
+            (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+            and series_row.get("supports_persistent_reasoning") is True
+        )
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -639,6 +652,7 @@ def responses_api_bridge_check(
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
             or chat_rejects_max_effort
+            or chat_rejects_persistent_reasoning
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )
@@ -657,6 +671,7 @@ def chat_completion_ends_in_responses_api(
     tools: Sequence[Mapping[str, object]] | None = None,
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
+    web_search_options: OpenAIWebSearchOptions | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
 ) -> bool:
@@ -678,6 +693,7 @@ def chat_completion_ends_in_responses_api(
     model_info, _resolved = responses_api_bridge_check(
         model=resolved_model,
         custom_llm_provider=provider,
+        web_search_options=web_search_options,
         tools=tools,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
@@ -742,6 +758,7 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
             resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
         ),
         reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        web_search_options=None if chat_kwargs.get("web_search_options") is None else OpenAIWebSearchOptions(),
         api_base=api_base,
         base_model=base_model,
     )

@@ -6,6 +6,7 @@ from httpx import Headers
 from pydantic import TypeAdapter
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 
@@ -93,13 +94,26 @@ FIREROUTER: Final = "firerouter"
 ROUTER_SHORT_NAMES: Final = frozenset({FIREROUTER, "auto", "auto-instant"})
 
 
+def _priced_as_router(short_name: str) -> bool:
+    return f"fireworks_ai/accounts/fireworks/routers/{short_name}" in GetModelCostMap.loaded_model_cost_map()
+
+
+def _is_router_short_name(short_name: str) -> bool:
+    return (
+        short_name.endswith("-fast")
+        or short_name in ROUTER_SHORT_NAMES
+        or short_name.startswith(f"{FIREROUTER}/")
+        or _priced_as_router(short_name)
+    )
+
+
 def resolve_fireworks_resource_name(model: str) -> str:
     stripped: Final = model.removeprefix("fireworks_ai/")
     if stripped.startswith(("accounts/", AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX)) or "#" in stripped:
         return stripped
     if stripped.startswith(("routers/", "models/")):
         return f"accounts/fireworks/{stripped}"
-    if stripped.endswith("-fast") or stripped in ROUTER_SHORT_NAMES or stripped.startswith(f"{FIREROUTER}/"):
+    if _is_router_short_name(stripped):
         return f"accounts/fireworks/routers/{stripped}"
     return f"accounts/fireworks/models/{stripped}"
 
