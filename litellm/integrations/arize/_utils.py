@@ -635,7 +635,7 @@ def _set_request_attributes(
     safe_set_attribute(
         span,
         span_attrs.LLM_PROVIDER,
-        _getter_of(litellm_params).get("custom_llm_provider", "Unknown"),
+        _getter_of(litellm_params).get("custom_llm_provider") or "Unknown",
     )
 
     if optional_params.get("max_tokens"):
