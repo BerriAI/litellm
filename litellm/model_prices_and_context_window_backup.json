@@ -32570,6 +32570,7 @@
         "litellm_provider": "gnani",
         "mode": "audio_transcription",
         "provider_specific_entry": {
+            "gnani_supports_batch_transcription": 1,
             "gnani_v25_request_fields": 1
         },
         "source": "https://docs.gnani.ai/api/STT/models/prisma-v2-5",
@@ -32581,6 +32582,9 @@
     "gnani/prisma-v3.0": {
         "litellm_provider": "gnani",
         "mode": "audio_transcription",
+        "provider_specific_entry": {
+            "gnani_supports_batch_transcription": 1
+        },
         "source": "https://docs.gnani.ai/api/STT/models/prisma-v3",
         "supported_endpoints": [
             "/v1/audio/transcriptions",

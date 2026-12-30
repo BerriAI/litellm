@@ -230,7 +230,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
-    {"cookie", "proxy-authorization", "x-amz-security-token"}
+    {"cookie", "proxy-authorization", "x-amz-security-token", "x-api-key-id"}
 )
 _TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({"provider_specific_header", "headers", "api_key"})
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])

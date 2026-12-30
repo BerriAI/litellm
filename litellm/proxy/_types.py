@@ -507,6 +507,12 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
+        "/gnani/stt/v3/batch/jobs",
+        "/gnani/stt/v3/batch/v2/jobs",
+        "/gnani/stt/v3/batch/jobs/{job_id}",
+        "/gnani/stt/v3/batch/jobs/{job_id}/start",
+        "/gnani/stt/v3/batch/jobs/{job_id}/cancel",
+        "/gnani/stt/v3/batch/jobs/{job_id}/files",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",
