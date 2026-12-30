@@ -1,8 +1,11 @@
 #![cfg(feature = "schema")]
 
-use litellm_model_catalog::{BUNDLED_REGISTRY, model_entry_json_schema, registry_json_schema};
+use litellm_model_catalog::{
+    BUNDLED_REGISTRY, Catalog, model_entry_json_schema, registry_json_schema,
+};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 fn schema() -> Value {
     serde_json::to_value(model_entry_json_schema()).expect("generated schema serializes")
@@ -101,6 +104,71 @@ fn generated_schema_covers_catalog_fields() {
     assert!(
         missing.is_empty(),
         "fields missing from schema: {missing:?}"
+    );
+}
+
+#[test]
+fn the_schema_and_the_guard_take_the_same_scheduled_keys() {
+    let catalog = checked_in_catalog();
+    let schema = schema();
+    let registry = serde_json::to_value(registry_json_schema()).unwrap();
+    let sections = registry["properties"]
+        .as_object()
+        .expect("registry has sections");
+    let named_by_schema = [
+        &schema["properties"],
+        &schema["$defs"]["ScheduledPriceChange"]["properties"],
+    ]
+    .into_iter()
+    .flat_map(|properties| {
+        properties
+            .as_object()
+            .expect("properties are an object")
+            .keys()
+    });
+    let written_in_catalog = catalog
+        .as_object()
+        .expect("catalog is an object")
+        .iter()
+        .filter(|(name, _)| !sections.contains_key(*name))
+        .flat_map(|(_, entry)| entry.as_object().expect("model entry is an object").keys());
+    let keys: BTreeSet<&str> = named_by_schema
+        .chain(written_in_catalog)
+        .map(String::as_str)
+        .chain(["input_cost_per_tokne"])
+        .collect();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let removing = |key: &str| {
+        let entry: Map<String, Value> = [
+            (key.to_owned(), Value::Null),
+            ("effective_at".to_owned(), json!("2027-01-01T00:00:00Z")),
+        ]
+        .into_iter()
+        .collect();
+        let Value::Object(row) =
+            json!({"litellm_provider": "openai", "scheduled_pricing": [entry]})
+        else {
+            unreachable!("a row is an object")
+        };
+        row
+    };
+    let taken_by_guard: BTreeSet<&str> = keys
+        .iter()
+        .copied()
+        .filter(|key| Catalog::row_errors("m", &removing(key)).is_empty())
+        .collect();
+    let taken_by_schema: BTreeSet<&str> = keys
+        .iter()
+        .copied()
+        .filter(|key| validator.is_valid(&Value::Object(removing(key))))
+        .collect();
+
+    assert_eq!(taken_by_guard, taken_by_schema);
+    assert!(
+        ["input_cost_per_token", "tiered_pricing", "off_peak_pricing"]
+            .iter()
+            .all(|key| taken_by_guard.contains(key)),
+        "{taken_by_guard:?}"
     );
 }
 

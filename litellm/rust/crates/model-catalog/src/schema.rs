@@ -5,7 +5,10 @@ use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
 use crate::fallback::FallbackGeneralizations;
-use crate::wire::{Attributes, OffPeakWindow, SearchContextCostPerQuery, UtcHours};
+use crate::wire::{
+    Attributes, DATING_KEYS, EFFECTIVE_AT_PATTERN, OffPeakWindow, SearchContextCostPerQuery,
+    UtcHours,
+};
 
 #[derive(JsonSchema)]
 #[schemars(rename = "ModelEntry")]
@@ -14,6 +17,8 @@ struct ModelEntry {
     _attributes: Attributes,
     #[serde(flatten)]
     _blocks: PriceBlocks,
+    #[serde(flatten)]
+    _schedule: Schedule,
 }
 
 #[derive(JsonSchema)]
@@ -40,11 +45,16 @@ struct PriceBlocks {
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     tiered_pricing: Option<Vec<TieredRate>>,
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct Schedule {
     /// Price changes the provider announced for a date. Once an hour, every entry whose time has passed replaces the prices it names on the row, oldest first.
     scheduled_pricing: Option<Vec<ScheduledPriceChange>>,
 }
 
-/// The prices that replace the row's same-named prices from `effective_at` on. A null price removes the row's.
+/// The prices and price blocks that replace the row's same-named ones from `effective_at` on. A null removes the row's.
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ScheduledPriceChange {
@@ -52,9 +62,9 @@ struct ScheduledPriceChange {
     effective_at: String,
     /// Where the provider announced the change.
     source: Option<String>,
-    search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    #[serde(flatten)]
+    _blocks: PriceBlocks,
     web_search_tool_cost_per_query: Option<SearchContextCostPerQuery>,
-    tiered_pricing: Option<Vec<TieredRate>>,
 }
 
 /// Rates that replace the same-named base fields inside the stated UTC windows.
@@ -92,12 +102,6 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
-);
-
-/// A leap day in a year that has none passes the pattern, and that entry is never applied.
-const EFFECTIVE_AT_PATTERN: &str = concat!(
-    r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
-    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2})$",
 );
 
 /// JSON Schema for one model entry, including registry validation constraints.
@@ -187,6 +191,7 @@ fn remove_nullable_optional_fields(value: &mut Value) {
 fn decorate_model_entry(schema: &mut Value) {
     let rates = json!({FLAT_KEY_PATTERN: {"type": "number", "minimum": 0}});
     let object = schema.as_object_mut().unwrap();
+    let chat_model_configs = chat_model_config_definitions(object);
     object.insert("required".into(), json!(["litellm_provider"]));
     object.insert("not".into(), json!({"required": ["alias_of"]}));
     object.insert("additionalProperties".into(), Value::Bool(true));
@@ -204,14 +209,13 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
-    for block in [
-        "tiered_pricing",
-        "search_context_cost_per_query",
-        "web_search_tool_cost_per_query",
-    ] {
-        let written = definitions["ScheduledPriceChange"]["properties"][block].take();
-        definitions["ScheduledPriceChange"]["properties"][block] =
-            json!({"anyOf": [written, {"type": "null"}]});
+    let scheduled_blocks = definitions["ScheduledPriceChange"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|(key, _)| !DATING_KEYS.contains(&key.as_str()));
+    for (_, block) in scheduled_blocks {
+        *block = json!({"anyOf": [block.take(), {"type": "null"}]});
     }
     definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
     definitions["ScheduledPriceChange"]["not"] =
@@ -225,6 +229,29 @@ fn decorate_model_entry(schema: &mut Value) {
     definitions["OffPeakPricing"]["properties"]["windows"]["minItems"] = json!(1);
     definitions["OffPeakWindow"]["properties"]["weekdays"]["minItems"] = json!(1);
     definitions["UtcHours"]["anyOf"][1]["minItems"] = json!(1);
+    for name in chat_model_configs {
+        let properties = definitions[&name]["properties"].as_object_mut().unwrap();
+        for property in properties.values_mut() {
+            *property = json!({"anyOf": [property.take(), {"type": "null"}]});
+        }
+    }
+}
+
+/// The `<provider>_chat_model_config` definitions, where a key written as null makes Python read null, ahead of the
+/// row's flat field and the provider's default, while a key left out falls back to them.
+fn chat_model_config_definitions(entry: &Map<String, Value>) -> Vec<String> {
+    entry["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.ends_with("_chat_model_config"))
+        .filter_map(|(_, property)| {
+            property["$ref"]
+                .as_str()?
+                .strip_prefix("#/$defs/")
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -245,6 +272,11 @@ mod tests {
     #[case::day_thirty_one_of_april("2026-04-31T00:00:00Z", false)]
     #[case::hour_twenty_five("2026-12-01T25:00:00Z", false)]
     #[case::no_seconds("2026-12-01T00:00Z", false)]
+    #[case::latest_offset("2026-12-01T00:00:00+23:59", true)]
+    #[case::offset_of_a_whole_day("2026-12-01T00:00:00+24:00", false)]
+    #[case::offset_minute_sixty("2026-12-01T00:00:00+05:60", false)]
+    #[case::year_one("0001-12-01T00:00:00Z", true)]
+    #[case::year_zero("0000-12-01T00:00:00Z", false)]
     #[case::words("next tuesday", false)]
     #[case::us_order("12/01/2026", false)]
     fn the_schema_checks_how_effective_at_is_written(#[case] written: &str, #[case] valid: bool) {
@@ -285,6 +317,33 @@ mod tests {
         }),
         false
     )]
+    #[case::other_price_blocks(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "off_peak_pricing": {"hours_utc": "16:30-00:30", "input_cost_per_token": 1e-6},
+            "guardrail_cost_per_unit": {"contentPolicyUnits": 0.01},
+            "output_cost_per_video_clip": {"5s": {"720p": 0.15}},
+            "regional_processing_uplift_multiplier_eu": 1.1,
+            "background_completion_window_discount_multiplier_8h": 0.5
+        }),
+        true
+    )]
+    #[case::a_removed_off_peak_block(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": null}),
+        true
+    )]
+    #[case::off_peak_rates_without_hours(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": {"input_cost_per_token": 1e-6}}),
+        false
+    )]
+    #[case::a_price_only_the_dashboard_shows(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "input_dbu_cost_per_token": 1e-6}),
+        false
+    )]
+    #[case::a_null_source(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "source": null, "input_cost_per_token": 1e-6}),
+        false
+    )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
     #[case::a_source_and_no_price(
         serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com"}),
@@ -296,6 +355,24 @@ mod tests {
     fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
         let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
+
+        assert_eq!(validator.is_valid(&row), valid);
+    }
+
+    #[rstest]
+    #[case::an_unset_flag("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": null}), true)]
+    #[case::an_unset_price("gemini_chat_model_config", serde_json::json!({"output_cost_per_reasoning_token": null}), true)]
+    #[case::a_flag("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": false}), true)]
+    #[case::a_flag_that_is_text("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": "no"}), false)]
+    #[case::a_negative_price("anthropic_chat_model_config", serde_json::json!({"input_cost_per_second": -1}), false)]
+    #[case::an_unknown_key("anthropic_chat_model_config", serde_json::json!({"thinking_by_default": null}), false)]
+    fn the_schema_lets_a_chat_model_config_unset_a_key(
+        #[case] block: &str,
+        #[case] config: serde_json::Value,
+        #[case] valid: bool,
+    ) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({"litellm_provider": "anthropic", block: config});
 
         assert_eq!(validator.is_valid(&row), valid);
     }
