@@ -520,6 +520,29 @@ def _truncate_within_budget(
     )
 
 
+def _text_tokens(normalized_messages: Sequence[Mapping[str, object]], model: str, index: int) -> int:
+    return token_counter(model=model, text=str(normalized_messages[index].get("content", "") or ""))
+
+
+def _stub_tokens(original_messages: Sequence[Mapping[str, object]], model: str, index: int) -> int:
+    return token_counter(model=model, messages=[stub_message(dict(original_messages[index]), f"message_{index}")])
+
+
+@dataclass(frozen=True, slots=True)
+class _MessageCosts:
+    text: Callable[[int], int]
+    stub: Callable[[int], int]
+
+
+def _message_costs(
+    original_messages: Sequence[Mapping[str, object]], normalized_messages: Sequence[Mapping[str, object]], model: str
+) -> _MessageCosts:
+    return _MessageCosts(
+        text=cache(partial(_text_tokens, normalized_messages, model)),
+        stub=cache(partial(_stub_tokens, original_messages, model)),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _HeldRoom:
     kept_whole: frozenset[int]
@@ -530,30 +553,27 @@ class _HeldRoom:
 
 def _room_held_for_left_out_messages(
     original_messages: Sequence[Mapping[str, object]],
-    normalized_messages: Sequence[Mapping[str, object]],
     index: int,
     left_out_indices: Sequence[int],
+    costs: _MessageCosts,
     model: str,
 ) -> _HeldRoom:
     """
     Once a cut fills the room, every other message left out is sent as a stub
     and the cut's marker becomes a read-back hint. A message no bigger than its
-    stub is kept whole instead, and the rest are held back from the cut as
+    stub is kept whole instead, unless it holds an image or document, whose
+    size its text does not show, and the rest are held back from the cut as
     stubs, so the request ends at the target.
     """
-    costs: Final = tuple(
-        (
-            i,
-            token_counter(model=model, text=str(normalized_messages[i].get("content", "") or "")),
-            token_counter(model=model, messages=[stub_message(dict(original_messages[i]), f"message_{i}")]),
-        )
+    small: Final = frozenset(
+        i
         for i in left_out_indices
+        if not _has_attachment(original_messages[i].get("content")) and costs.text(i) <= costs.stub(i)
     )
-    small: Final = tuple((i, whole) for i, whole, stub in costs if whole <= stub)
     return _HeldRoom(
-        kept_whole=frozenset(i for i, _whole in small),
-        whole_tokens=sum(whole for _i, whole in small),
-        stub_tokens=sum(stub for _i, whole, stub in costs if whole > stub),
+        kept_whole=small,
+        whole_tokens=sum(costs.text(i) for i in small),
+        stub_tokens=sum(costs.stub(i) for i in left_out_indices if i not in small),
         hint_tokens=token_counter(model=model, text=with_retrieval_hint(TRUNCATION_MARKER, f"message_{index}"))
         - token_counter(model=model, text=TRUNCATION_MARKER),
     )
@@ -563,9 +583,9 @@ def _truncate_leaving_room_for_stubs(
     original_messages: Sequence[Mapping[str, object]],
     normalized_messages: Sequence[Mapping[str, object]],
     index: int,
-    text_tokens: int,
     remaining: int,
     left_out_indices: Sequence[int],
+    costs: _MessageCosts,
     model: str,
     notes_removed_parts: bool,
 ) -> tuple[_Truncation, frozenset[int]] | None:
@@ -574,9 +594,9 @@ def _truncate_leaving_room_for_stubs(
     cut takes the room they would have had, as before this hold, since a cut
     message reads better than a stub of it.
     """
-    held: Final = _room_held_for_left_out_messages(
-        original_messages, normalized_messages, index, left_out_indices, model
-    )
+    if remaining < _MIN_TRUNCATION_TOKENS:
+        return None
+    held: Final = _room_held_for_left_out_messages(original_messages, index, left_out_indices, costs, model)
     with_stubs: Final = remaining - held.whole_tokens - held.stub_tokens - held.hint_tokens
     budget: Final = (
         with_stubs if with_stubs >= _MIN_TRUNCATION_TOKENS else remaining - held.whole_tokens - held.hint_tokens
@@ -586,7 +606,7 @@ def _truncate_leaving_room_for_stubs(
     truncation: Final = _truncate_within_budget(
         original_messages[index],
         max_chars=_chars_for_budget(
-            budget, chars=len(str(normalized_messages[index].get("content", "") or "")), tokens=text_tokens
+            budget, chars=len(str(normalized_messages[index].get("content", "") or "")), tokens=costs.text(index)
         ),
         budget=budget,
         model=model,
@@ -654,18 +674,12 @@ def _select_kept_indices_for_budget(
 
     # Sort by descending relevance score.
     candidate_units.sort(key=lambda item: item[0], reverse=True)
+    costs: Final = _message_costs(original_messages, normalized_messages, model)
 
     for _score, indices, can_truncate, extra_tokens in candidate_units:
         if any(idx in kept_indices for idx in indices):
             continue
-        msg_tokens = (
-            extra_tokens
-            if extra_tokens is not None
-            else sum(
-                token_counter(model=model, text=cast(str, normalized_messages[idx].get("content", "") or ""))
-                for idx in indices
-            )
-        )
+        msg_tokens = extra_tokens if extra_tokens is not None else sum(costs.text(idx) for idx in indices)
         remaining = compression_target - current_tokens
 
         if remaining <= 0:
@@ -683,13 +697,13 @@ def _select_kept_indices_for_budget(
                     original_messages,
                     normalized_messages,
                     index=indices[0],
-                    text_tokens=msg_tokens,
                     remaining=remaining,
                     left_out_indices=tuple(
                         unit[1][0]
                         for unit in candidate_units
                         if unit[2] and unit[1][0] != indices[0] and unit[1][0] not in kept_indices
                     ),
+                    costs=costs,
                     model=model,
                     notes_removed_parts=notes_removed_parts,
                 )
@@ -700,6 +714,7 @@ def _select_kept_indices_for_budget(
             truncated_overrides[indices[0]] = cut[0].message
             kept_indices.update((indices[0], *cut[1]))
             current_tokens += cut[0].tokens
+            break
 
     return kept_indices, truncated_overrides
 

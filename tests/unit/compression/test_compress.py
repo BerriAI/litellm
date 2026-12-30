@@ -614,6 +614,39 @@ def test_a_multi_line_message_is_cut_at_line_breaks() -> None:
 
 
 @pytest.mark.parametrize(
+    "attachment",
+    [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 4000}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x" * 4000}},
+    ],
+    ids=["image", "document"],
+)
+def test_past_the_attachment_threshold_a_cut_still_stubs_a_short_attachment_message(
+    attachment: dict[str, object],
+) -> None:
+    scan: Final = {"role": "user", "content": [{"type": "text", "text": "Here is the scan."}, attachment]}
+    messages: Final = [
+        scan,
+        {"role": "assistant", "content": "I see the scan."},
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1_000,
+        compression_target=2_000,
+        stub_attachments_past_tokens=1_000,
+    )
+
+    assert _CUT_MARKER.search(str(result["messages"][2]["content"]))
+    assert json.dumps(attachment["source"]) not in json.dumps(result["messages"])
+
+
+@pytest.mark.parametrize(
     "server_call",
     [
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rain"}},
