@@ -4921,7 +4921,7 @@ def _with_config_defaults(
             {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
         ),
         raw_config_defaults=MappingProxyType(
-            {name: value for name, value in config.items() if name not in requested_args or name in sent_raw}
+            {name: value for name, value in config.items() if name not in _TOKEN_LIMIT_ARGS or name in sent_raw}
         ),
     )
 

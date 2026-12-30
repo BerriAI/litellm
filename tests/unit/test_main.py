@@ -4875,6 +4875,15 @@ def test_an_openai_compatible_provider_gets_an_openai_config_default_its_params_
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_default_fills_in_for_a_call_value_drop_params_removed(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(frequency_penalty=0.1)
+
+    _openai_chat("gpt-5.4-mini", frequency_penalty=0.3, drop_params=True)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["frequency_penalty"] == 0.1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
 def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_params(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
