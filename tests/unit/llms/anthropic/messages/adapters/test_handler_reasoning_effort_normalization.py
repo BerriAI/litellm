@@ -1172,7 +1172,12 @@ class TestThinkingOffOnXai:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "model, model_info",
-        [("xai/grok-4.3", {}), ("xai/grok-4-latest", {"supports_reasoning": True}), ("xai/grok-4.20-0309-reasoning", {})],
+        [
+            ("xai/grok-4.3", {}),
+            ("xai/grok-4-latest", {"supports_reasoning": True}),
+            ("xai/grok-4.20-0309-reasoning", {}),
+            ("xai/grok-4.3", {"base_model": "xai/grok-latest"}),
+        ],
     )
     async def test_disabled_sends_none_to_a_grok_older_than_4_5(
         self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, model_info: dict[str, object]
