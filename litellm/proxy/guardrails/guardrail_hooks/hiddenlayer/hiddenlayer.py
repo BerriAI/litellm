@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -11,7 +13,12 @@ import requests
 from fastapi import HTTPException
 from httpx import HTTPStatusError
 from requests.auth import HTTPBasicAuth
-from typing_extensions import ReadOnly, TypedDict, Unpack
+from typing_extensions import (
+    ReadOnly,
+    TypedDict,
+    TypeIs,  # noqa: TID251  # TypeIs reaches typing only on 3.13
+    Unpack,
+)
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import (
@@ -156,28 +163,86 @@ def _header_value(headers: Mapping[str, str], key: str, default: str) -> str:
     return headers.get(key, default)
 
 
-def _is_image_part(item: object) -> bool:
-    """Whether a structured-message content part carries an image rather than text."""
+def _is_mapping(
+    value: object,
+) -> TypeIs[Mapping[object, object]]:  # guard-ok: isinstance decides it, keys and values stay object
+    return isinstance(value, Mapping)
 
-    if not isinstance(item, Mapping):
-        return False
 
-    part: Final[Mapping[object, object]] = item
-    return part.get("type") == "image_url"
+def _scannable_part(item: object) -> object | None:
+    if not _is_mapping(item):
+        return item
+    if item.get("type") == "image_url":
+        return None
+
+    file: Final = item.get("file")
+    if item.get("type") != "file" or not _is_mapping(file):
+        return item
+    file_data: Final = file.get("file_data")
+    rest: Final = {key: value for key, value in file.items() if key != "file_data"}
+    if not isinstance(file_data, str):
+        return item
+    text: Final = _scannable_file_data(file_data)
+    return {**item, "file": rest if text is None else {**rest, "file_data": text}}
+
+
+def _scannable_file_data(file_data: str) -> str | None:
+    """The text a file part's `file_data` gives the scanner, or None for encoded bytes it cannot read."""
+
+    header, separator, payload = file_data.partition(",")
+    media_type, *parameters = header.lower().removeprefix("data:").split(";")
+    if not separator or not header.lower().startswith("data:") or "base64" not in parameters:
+        return _with_bare_base64_text(file_data)
+    if not media_type.strip().startswith("text/"):
+        return None
+    try:
+        decoded: Final = base64.b64decode(payload)
+    except ValueError:
+        return file_data
+    return _decoded_text(decoded, _charset(parameters))
+
+
+def _with_bare_base64_text(file_data: str) -> str:
+    """A value with no data URL header carries no media type, so it is scanned as sent, followed by its
+    text when it is also base64 of UTF-8 text, which a provider may decode and read."""
+    try:
+        text: Final = base64.b64decode("".join(file_data.split()), validate=True).decode("utf-8")
+    except ValueError:
+        return file_data
+    return f"{file_data}\n{text}" if text else file_data
+
+
+def _charset(parameters: Sequence[str]) -> str:
+    declared: Final = (
+        value.strip().strip("\"'")
+        for name, _, value in (item.partition("=") for item in parameters)
+        if name.strip() == "charset"
+    )
+    return next(declared, "utf-8")
+
+
+def _decoded_text(decoded: bytes, charset: str) -> str:
+    try:
+        return decoded.decode(charset, errors="replace")
+    except (LookupError, ValueError):
+        return decoded.decode("utf-8", errors="replace")
 
 
 def _scannable_text(content: object) -> str:
     """Flatten a structured message's content into the single string the v1 detection endpoint takes.
 
-    Image parts are dropped: the endpoint accepts one string, so an image would only reach it as
-    its stringified source (a base64 blob or a URL), which is not text the scanner can evaluate.
+    Image parts and a file's encoded bytes are dropped: the endpoint accepts one string, so they would only
+    reach it as a stringified base64 blob or URL, which is not text the scanner can evaluate. A file part keeps
+    its filename and file id, which are text the client chose, and its `file_data` when that is text: a
+    base64 `text/*` data URL is decoded, and a value that is not a base64 data URL is scanned as sent.
     """
 
     if not isinstance(content, list):
         return str(content or "")
 
     parts: Final[Sequence[object]] = content
-    text_parts: Final = [item for item in parts if not _is_image_part(item)]  # mutable-ok: sent as a list repr
+    scanned: Final = (_scannable_part(item) for item in parts)
+    text_parts: Final = [part for part in scanned if part is not None]
     return str(text_parts or "")
 
 
@@ -192,7 +257,7 @@ def is_saas(host: str) -> bool:
     return False
 
 
-def _get_jwt(auth_url, api_id, api_key, timeout: float = _AUTH_TIMEOUT_SECONDS) -> str:
+def _get_jwt(auth_url: str, api_id: str | None, api_key: str | None, timeout: float = _AUTH_TIMEOUT_SECONDS) -> str:
     token_url: Final = f"{auth_url}/oauth2/token?grant_type=client_credentials"
 
     resp: Final = requests.post(token_url, auth=HTTPBasicAuth(api_id, api_key), timeout=timeout)
@@ -243,25 +308,35 @@ class HiddenlayerGuardrail(CustomGuardrail):
             if not self.hiddenlayer_client_secret:
                 raise RuntimeError("`api_key` cannot be None when using the SaaS version of HiddenLayer.")
 
+            ctor_timeout: Final = kwargs.get("timeout")
+            auth_timeout: Final = ctor_timeout if isinstance(ctor_timeout, (int, float)) else _AUTH_TIMEOUT_SECONDS
             self.jwt_token = _get_jwt(
                 auth_url=auth_url,
                 api_id=self.hiddenlayer_client_id,
                 api_key=self.hiddenlayer_client_secret,
+                timeout=auth_timeout,
             )
             self.refresh_jwt_func = lambda: _get_jwt(
                 auth_url=auth_url,
                 api_id=self.hiddenlayer_client_id,
                 api_key=self.hiddenlayer_client_secret,
+                timeout=auth_timeout,
             )
 
         self._http_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
         super().__init__(**kwargs)
 
+    def supports_structured_messages(self) -> bool:
+        return False
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -382,6 +457,7 @@ class HiddenlayerGuardrail(CustomGuardrail):
                 f"{self.api_base}/detection/v1/interactions",
                 json=data,
                 headers=headers,
+                timeout=self.timeout,
             )
             response.raise_for_status()
             result: _HiddenlayerResponse = _interaction_body(response)
@@ -397,12 +473,13 @@ class HiddenlayerGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(
                     "Unable to authenticate to Hiddenlayer, JWT token is invalid or expired, trying to refresh the token."
                 )
-                self.jwt_token = self.refresh_jwt_func()
+                self.jwt_token = await asyncio.to_thread(self.refresh_jwt_func)
                 headers["Authorization"] = f"Bearer {self.jwt_token}"
                 response = await self._http_client.post(
                     f"{self.api_base}/detection/v1/interactions",
                     json=data,
                     headers=headers,
+                    timeout=self.timeout,
                 )
             else:
                 raise e
@@ -447,25 +524,35 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
             if not self.hiddenlayer_client_secret:
                 raise RuntimeError("`api_key` cannot be None when using the SaaS version of HiddenLayer.")
 
+            ctor_timeout: Final = kwargs.get("timeout")
+            auth_timeout: Final = ctor_timeout if isinstance(ctor_timeout, (int, float)) else _AUTH_TIMEOUT_SECONDS
             self.jwt_token = _get_jwt(
                 auth_url=auth_url,
                 api_id=self.hiddenlayer_client_id,
                 api_key=self.hiddenlayer_client_secret,
+                timeout=auth_timeout,
             )
             self.refresh_jwt_func = lambda: _get_jwt(
                 auth_url=auth_url,
                 api_id=self.hiddenlayer_client_id,
                 api_key=self.hiddenlayer_client_secret,
+                timeout=auth_timeout,
             )
 
         self._http_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
         super().__init__(**kwargs)
 
+    def supports_structured_messages(self) -> bool:
+        return False
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -584,6 +671,7 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
                 f"{self.api_base}/{path}",
                 json=payload,
                 headers=headers,
+                timeout=self.timeout,
             )
             response.raise_for_status()
 
@@ -598,12 +686,13 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
                 verbose_proxy_logger.debug(
                     "Unable to authenticate to Hiddenlayer, JWT token is invalid or expired, trying to refresh the token."
                 )
-                self.jwt_token = self.refresh_jwt_func()
+                self.jwt_token = await asyncio.to_thread(self.refresh_jwt_func)
                 headers["Authorization"] = f"Bearer {self.jwt_token}"
                 response = await self._http_client.post(
                     f"{self.api_base}/{path}",
                     json=payload,
                     headers=headers,
+                    timeout=self.timeout,
                 )
             else:
                 raise e

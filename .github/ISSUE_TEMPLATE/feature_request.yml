@@ -74,18 +74,27 @@ body:
     validations:
       required: true
   - type: dropdown
-    id: component
+    id: domain
     attributes:
-      label: What part of LiteLLM is this about?
+      label: Which part of LiteLLM is this about?
+      description: Best guess is fine, we will relabel if needed.
       options:
-        - ''
-        - "SDK (litellm Python package)"
-        - "Proxy"
-        - "UI Dashboard"
-        - "Docs"
-        - "Other"
+        - "LLM translation: a specific provider's request or response"
+        - "Non-chat APIs: images, audio, video, realtime, embeddings, rerank, files, batches, vector stores"
+        - "Platform: startup, config, health checks, performance, caching, database, Docker, Helm"
+        - "Spend and budgets: model prices, spend logs, usage reports, budgets, tpm/rpm, 429s"
+        - "Routing: load balancing, fallbacks, retries, cooldowns, auto router"
+        - "Auth: virtual keys, JWT, SSO, SCIM, roles, managing keys, teams, users, orgs, models"
+        - "Agent gateway: A2A, agent endpoints, harnesses, skills"
+        - "MCP gateway: servers, tools, OAuth"
+        - "Rust gateway"
+        - "Guardrails: moderation, PII masking, policies"
+        - "Observability: callbacks, Langfuse, Datadog, OTel, Prometheus, alerting"
+        - "Admin UI"
+        - "Python SDK: the litellm package itself"
+        - "Not sure"
     validations:
-      required: true
+      required: false
   - type: dropdown
     id: hiring-interest
     attributes:

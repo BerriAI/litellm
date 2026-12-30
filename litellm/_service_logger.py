@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import litellm
+from litellm._internal_context import current_service_target
 from litellm._logging import verbose_logger
 
 from .integrations.custom_logger import CustomLogger
@@ -15,9 +16,9 @@ from .types.services import ServiceLoggerPayload, ServiceTypes
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
-    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
-    Span = _Span | Any
+    Span = _Span
     OTELClass = OpenTelemetry
 else:
     Span = Any
@@ -151,6 +152,11 @@ class ServiceLogging(CustomLogger):
         except Exception as e:
             verbose_logger.exception("Error dispatching service event - %s", e)
 
+    def redis_breaker_hook(self, transitions_to: str | None, failure_class: str | None) -> None:
+        prometheus_logger: Final[PrometheusServicesLogger | None] = getattr(self, "prometheusServicesLogger", None)
+        if prometheus_logger is not None:
+            prometheus_logger.redis_breaker_hook(transitions_to=transitions_to, failure_class=failure_class)
+
     def service_success_hook(
         self,
         service: ServiceTypes,
@@ -159,6 +165,7 @@ class ServiceLogging(CustomLogger):
         parent_otel_span: Span | None = None,
         start_time: datetime | float | None = None,
         end_time: float | datetime | None = None,
+        caller: str | None = None,
     ):
         """
         Handles both sync and async monitoring by checking for existing event loop.
@@ -172,6 +179,7 @@ class ServiceLogging(CustomLogger):
                 service=service,
                 duration=duration,
                 call_type=call_type,
+                caller=caller,
                 parent_otel_span=parent_otel_span,
                 start_time=start_time,
                 end_time=end_time,
@@ -187,6 +195,7 @@ class ServiceLogging(CustomLogger):
         parent_otel_span: Span | None = None,
         start_time: datetime | float | None = None,
         end_time: float | datetime | None = None,
+        caller: str | None = None,
     ):
         """
         Handles both sync and async monitoring by checking for existing event loop.
@@ -200,6 +209,7 @@ class ServiceLogging(CustomLogger):
                 duration=duration,
                 error=error,
                 call_type=call_type,
+                caller=caller,
                 parent_otel_span=parent_otel_span,
                 start_time=start_time,
                 end_time=end_time,
@@ -215,9 +225,13 @@ class ServiceLogging(CustomLogger):
         start_time: datetime | float | None = None,
         end_time: datetime | float | None = None,
         event_metadata: dict | None = None,
+        caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ):
         """
         - For counting if the redis, postgres call is successful
+        - traces_only: another request's share of a call that is already counted
         """
         if self.mock_testing:
             self.mock_testing_async_success_hook += 1
@@ -228,6 +242,8 @@ class ServiceLogging(CustomLogger):
             service=service,
             duration=duration,
             call_type=call_type,
+            caller=caller,
+            target=current_service_target() if service == ServiceTypes.REDIS else None,
             event_metadata=event_metadata,
         )
 
@@ -237,8 +253,10 @@ class ServiceLogging(CustomLogger):
         # (the V2 logger self-registers its instance even when the string is
         # present, unlike V1). Without this guard each such reference emits its own
         # span, so a single DB call shows up as duplicate ``postgres ...`` spans.
-        emitted_otel_logger_ids: Final[set] = set()
+        emitted_otel_logger_ids: Final[set[int]] = set()
         for callback in litellm.service_callback:
+            if traces_only and self._resolve_otel_service_logger(callback) is None:
+                continue
             if callback == "prometheus_system":
                 await self.init_prometheus_services_logger_if_none()
                 await self.prometheusServicesLogger.async_service_success_hook(payload=payload)
@@ -288,21 +306,6 @@ class ServiceLogging(CustomLogger):
         if not hasattr(self, "dd_logger"):
             self.dd_logger: DataDogLogger = DataDogLogger()
 
-    async def init_otel_logger_if_none(self):
-        """
-        initializes otel_logger if it is None or no attribute exists on ServiceLogging Object
-
-        """
-        from litellm.proxy.proxy_server import open_telemetry_logger
-
-        if not hasattr(self, "otel_logger"):
-            if open_telemetry_logger is not None and isinstance(open_telemetry_logger, OpenTelemetry):
-                self.otel_logger: OpenTelemetry = open_telemetry_logger
-            else:
-                verbose_logger.warning(
-                    "ServiceLogger: open_telemetry_logger is None or not an instance of OpenTelemetry"
-                )
-
     async def async_service_failure_hook(
         self,
         service: ServiceTypes,
@@ -313,9 +316,13 @@ class ServiceLogging(CustomLogger):
         start_time: datetime | float | None = None,
         end_time: float | datetime | None = None,
         event_metadata: dict | None = None,
+        caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ):
         """
         - For counting if the redis, postgres call is unsuccessful
+        - traces_only: another request's share of a call that is already counted
         """
         if self.mock_testing:
             self.mock_testing_async_failure_hook += 1
@@ -332,13 +339,17 @@ class ServiceLogging(CustomLogger):
             service=service,
             duration=duration,
             call_type=call_type,
+            caller=caller,
+            target=current_service_target() if service == ServiceTypes.REDIS else None,
             event_metadata=event_metadata,
         )
 
         # Dedupe OTel loggers per event — see ``async_service_success_hook`` for why
         # the same logger can be referenced twice in ``service_callback``.
-        emitted_otel_logger_ids: Final[set] = set()
+        emitted_otel_logger_ids: Final[set[int]] = set()
         for callback in litellm.service_callback:
+            if traces_only and self._resolve_otel_service_logger(callback) is None:
+                continue
             if callback == "prometheus_system":
                 await self.init_prometheus_services_logger_if_none()
                 await self.prometheusServicesLogger.async_service_failure_hook(
@@ -376,7 +387,7 @@ class ServiceLogging(CustomLogger):
 
     async def async_post_call_failure_hook(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         original_exception: Exception,
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
@@ -390,7 +401,7 @@ class ServiceLogging(CustomLogger):
             user_api_key_dict,
         )
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(self, kwargs, response_obj: object, start_time, end_time):
         """
         Hook to track latency for litellm proxy llm api calls
         """

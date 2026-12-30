@@ -2,21 +2,22 @@ name: risk-gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     branches:
-      - litellm_internal_staging
+      - main
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ (github.event.action == 'edited' && !github.event.changes.base) && github.run_id || 'score' }}
   cancel-in-progress: true
 
 jobs:
   floor:
     name: risk-gate floor (shadow)
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -27,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Fetch the pull request head and its merge base
@@ -40,31 +42,52 @@ jobs:
           git fetch --no-tags --depth=1 origin "$merge_base" "$HEAD_SHA"
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
+      - name: Take the scorer from the base branch, or from the pull request that adds it
+        id: scorer
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          scorer_dir="${RUNNER_TEMP}/risk-scorer"
+          mkdir -p "$scorer_dir"
+          if [ -f .github/scripts/ci/risk_tier.py ]; then
+            cp .github/scripts/ci/risk_tier.py .github/risk-tiers.yml "$scorer_dir/"
+          else
+            git show "${HEAD_SHA}:.github/scripts/ci/risk_tier.py" > "$scorer_dir/risk_tier.py"
+            git show "${HEAD_SHA}:.github/risk-tiers.yml" > "$scorer_dir/risk-tiers.yml"
+          fi
+          echo "dir=$scorer_dir" >> "$GITHUB_OUTPUT"
+
       - name: Set up uv
         uses: ./.github/actions/setup-uv-with-retries
         with:
           version: "0.10.9"
+          rust-toolchain: "false"
 
       - name: Compute the floor tier
         id: floor
         shell: bash
         env:
+          SCORER_DIR: ${{ steps.scorer.outputs.dir }}
           MERGE_BASE: ${{ steps.revisions.outputs.merge_base }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          uv run --frozen python .github/scripts/risk_tier.py \
-            --config .github/risk-tiers.yml \
+          uv run --no-project --python 3.12 \
+            --with pyyaml==6.0.3 --with pydantic==2.14.1 --with typing-extensions==4.16.0 \
+            python "${SCORER_DIR}/risk_tier.py" \
+            --config "${SCORER_DIR}/risk-tiers.yml" \
             --base "$MERGE_BASE" \
             --head "$HEAD_SHA" \
             --author "$PR_AUTHOR" \
             --json-out "${RUNNER_TEMP}/risk.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+          delimiter="RISK_SUMMARY_$(openssl rand -hex 16)"
           {
-            echo "tier=$(jq -r '.tier' "${RUNNER_TEMP}/risk.json")"
-            echo "summary<<RISK_SUMMARY"
+            echo "summary<<${delimiter}"
             jq -r '.summary' "${RUNNER_TEMP}/risk.json"
-            echo "RISK_SUMMARY"
+            echo "${delimiter}"
+            echo "tier=$(jq -r '.tier' "${RUNNER_TEMP}/risk.json")"
           } >> "$GITHUB_OUTPUT"
 
   report:

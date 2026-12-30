@@ -4,9 +4,11 @@ Calls Google Programmable Search Engine (PSE) API to search the web.
 Google PSE API Reference: https://developers.google.com/custom-search/v1/reference/rest/v1/cse/list
 """
 
+from collections.abc import Iterable, Mapping
 from typing import Final, Literal, TypedDict
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.search.transformation import (
@@ -15,6 +17,9 @@ from litellm.llms.base_llm.search.transformation import (
     SearchResult,
 )
 from litellm.secret_managers.main import get_secret_str
+
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 
 
 class _GooglePSESearchRequestRequired(TypedDict):
@@ -62,6 +67,13 @@ class GooglePSESearchConfig(BaseSearchConfig):
     def ui_friendly_name() -> str:
         return "Google PSE"
 
+    def domain_filter_params(self) -> frozenset[str]:
+        return frozenset(("search_domain_filter", "siteSearch", "siteSearchFilter"))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        # `siteSearch` takes a single domain
+        return 1
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         Google PSE uses GET requests with query parameters.
@@ -70,11 +82,11 @@ class GooglePSESearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
 
@@ -104,9 +116,9 @@ class GooglePSESearchConfig(BaseSearchConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         data: dict | list[dict] | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> str:
         """
         Get complete URL for Search endpoint with query parameters.
@@ -133,8 +145,8 @@ class GooglePSESearchConfig(BaseSearchConfig):
         api_key: str | None = None,
         api_base: str | None = None,
         search_engine_id: str | None = None,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, dict[str, object]]:
         """
         Transform Search request to Google PSE API format.
 
@@ -221,7 +233,7 @@ class GooglePSESearchConfig(BaseSearchConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        **kwargs,
+        **kwargs: object,
     ) -> SearchResponse:
         """
         Transform Google PSE API response to LiteLLM unified SearchResponse format.
@@ -239,17 +251,20 @@ class GooglePSESearchConfig(BaseSearchConfig):
         Returns:
             SearchResponse with standardized format
         """
-        response_json: Final = raw_response.json()
+        response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
 
         # Transform results to SearchResult objects
-        results: Final = []
-        for item in response_json.get("items", []):
-            search_result = SearchResult(
-                title=item.get("title", ""),
-                url=item.get("link", ""),
-                snippet=item.get("snippet", ""),
-                date=None,  # Google PSE doesn't provide date in standard response
-                last_updated=None,  # Google PSE doesn't provide last_updated in response
+        results: Final[list[SearchResult]] = []
+        for raw_item in _JSON_VALUES.validate_python(response_json.get("items", [])):
+            item = _JSON_OBJECT.validate_python(raw_item)
+            search_result = SearchResult.model_validate(
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("link", ""),
+                    "snippet": item.get("snippet", ""),
+                    "date": None,  # Google PSE doesn't provide date in standard response
+                    "last_updated": None,  # Google PSE doesn't provide last_updated in response
+                }
             )
             results.append(search_result)
 

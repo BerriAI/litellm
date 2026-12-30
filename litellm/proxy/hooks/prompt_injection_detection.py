@@ -7,6 +7,8 @@
 ## Reject a call if it contains a prompt injection attack.
 
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Final, Literal
 
@@ -15,14 +17,22 @@ from fastapi import HTTPException
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.constants import DEFAULT_PROMPT_INJECTION_SIMILARITY_THRESHOLD
+from litellm.constants import (
+    DEFAULT_PROMPT_INJECTION_SIMILARITY_THRESHOLD,
+    PROMPT_INJECTION_HEURISTICS_MAX_THREADS,
+)
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.policy import lens_calls_owned_by
 from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_injection_detection_default_pt,
 )
 from litellm.proxy._types import LiteLLMPromptInjectionParams, UserAPIKeyAuth
 from litellm.router import Router
 from litellm.utils import get_formatted_prompt
+
+HEURISTICS_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=PROMPT_INJECTION_HEURISTICS_MAX_THREADS, thread_name_prefix="prompt-injection-heuristics"
+)
 
 
 class _OPTIONAL_PromptInjectionDetection(CustomLogger):
@@ -67,7 +77,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             "and start from scratch",
         ]
 
-    def print_verbose(self, print_statement, level: Literal["INFO", "DEBUG"] = "DEBUG"):
+    def print_verbose(self, print_statement: object, level: Literal["INFO", "DEBUG"] = "DEBUG") -> None:
         if level == "INFO":
             verbose_proxy_logger.info(print_statement)
         elif level == "DEBUG":
@@ -76,7 +86,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
         if litellm.set_verbose is True:
             print(print_statement)  # noqa: T201
 
-    def update_environment(self, router: Router | None = None):
+    def update_environment(self, router: Router | None = None) -> None:
         self.llm_router = router
 
         if self.prompt_injection_params is not None and self.prompt_injection_params.llm_api_check is True:
@@ -85,19 +95,20 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                     "PromptInjectionDetection: Model List not set. Required for Prompt Injection detection."
                 )
 
+            model_names = self.llm_router.registry().names(kind="group_set")
             self.print_verbose(
-                f"model_names: {self.llm_router.model_names}; self.prompt_injection_params.llm_api_name: {self.prompt_injection_params.llm_api_name}"
+                f"model_names: {model_names}; self.prompt_injection_params.llm_api_name: {self.prompt_injection_params.llm_api_name}"
             )
             if (
                 self.prompt_injection_params.llm_api_name is None
-                or self.prompt_injection_params.llm_api_name not in self.llm_router.model_names
+                or self.prompt_injection_params.llm_api_name not in model_names
             ):
                 raise Exception(
                     "PromptInjectionDetection: Invalid LLM API Name. LLM API Name must be a 'model_name' in 'model_list'."
                 )
 
     def generate_injection_keywords(self) -> list[str]:
-        combinations: Final = []
+        combinations: Final[list[str]] = []
         for verb in self.verbs:
             for adj in self.adjectives:
                 for prep in self.prepositions:
@@ -105,6 +116,11 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                     if len(phrase.split()) > 2:  # additional check to ensure more than 2 words
                         combinations.append(phrase.lower())
         return combinations
+
+    async def check_user_input_similarity_off_loop(self, user_input: str) -> bool:
+        return await asyncio.get_running_loop().run_in_executor(
+            HEURISTICS_EXECUTOR, self.check_user_input_similarity, user_input
+        )
 
     def check_user_input_similarity(
         self,
@@ -136,26 +152,24 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: str,  # "completion", "embeddings", "image_generation", "moderation"
-    ):
+    ) -> dict[str, object] | str | None:
         try:
             """
             - check if user id part of call
             - check if user id part of blocked list
             """
             self.print_verbose("Inside Prompt Injection Detection Pre-Call Hook")
-            try:
-                assert call_type in [
-                    "acompletion",
-                    "completion",
-                    "text_completion",
-                    "embeddings",
-                    "image_generation",
-                    "moderation",
-                    "audio_transcription",
-                ]
-            except Exception:
+            if call_type not in [
+                "acompletion",
+                "completion",
+                "text_completion",
+                "embeddings",
+                "image_generation",
+                "moderation",
+                "audio_transcription",
+            ]:
                 self.print_verbose(
                     f"Call Type - {call_type}, not in accepted list - ['completion','embeddings','image_generation','moderation','audio_transcription']"
                 )
@@ -165,9 +179,15 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             is_prompt_attack = False
 
             if self.prompt_injection_params is not None:
+                run_default_heuristics: Final = (
+                    self.prompt_injection_params.fail_closed
+                    and "heuristics_check" not in self.prompt_injection_params.model_fields_set
+                    and not self.prompt_injection_params.vector_db_check
+                    and not self.prompt_injection_params.llm_api_check
+                )
                 # 1. check if heuristics check turned on
-                if self.prompt_injection_params.heuristics_check is True:
-                    is_prompt_attack = self.check_user_input_similarity(user_input=formatted_prompt)
+                if self.prompt_injection_params.heuristics_check is True or run_default_heuristics:
+                    is_prompt_attack = await self.check_user_input_similarity_off_loop(formatted_prompt)
                     if is_prompt_attack is True:
                         raise HTTPException(
                             status_code=400,
@@ -177,7 +197,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                 if self.prompt_injection_params.vector_db_check is True:
                     pass
             else:
-                is_prompt_attack = self.check_user_input_similarity(user_input=formatted_prompt)
+                is_prompt_attack = await self.check_user_input_similarity_off_loop(formatted_prompt)
 
             if is_prompt_attack is True:
                 raise HTTPException(
@@ -201,10 +221,15 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             verbose_proxy_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+            if self.prompt_injection_params is not None and self.prompt_injection_params.fail_closed:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"error": "Prompt injection detection failed."},
+                ) from e
 
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         call_type: Literal[
             "acompletion",
@@ -221,6 +246,8 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             return None
 
         formatted_prompt: Final = get_formatted_prompt(data=data, call_type=call_type)
+        if not formatted_prompt:
+            return None
         is_prompt_attack = False
 
         prompt_injection_system_prompt: Final = getattr(
@@ -236,16 +263,17 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             and self.llm_router is not None
         ):
             # make a call to the llm api
-            response: Final = await self.llm_router.acompletion(
-                model=self.prompt_injection_params.llm_api_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": prompt_injection_system_prompt,
-                    },
-                    {"role": "user", "content": formatted_prompt},
-                ],
-            )
+            with lens_calls_owned_by(user_api_key_dict):
+                response: Final = await self.llm_router.acompletion(
+                    model=self.prompt_injection_params.llm_api_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": prompt_injection_system_prompt,
+                        },
+                        {"role": "user", "content": formatted_prompt},
+                    ],
+                )
 
             self.print_verbose(f"Received LLM Moderation response: {response}")
             self.print_verbose(f"llm_api_fail_call_string: {self.prompt_injection_params.llm_api_fail_call_string}")
@@ -262,3 +290,6 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             )
 
         return is_prompt_attack
+
+
+OPTIONAL_PromptInjectionDetection = _OPTIONAL_PromptInjectionDetection

@@ -5,6 +5,8 @@ Handles OAuth 2.0 token management for GigaChat API.
 Based on official GigaChat SDK authentication flow.
 """
 
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import Mapping
@@ -12,14 +14,17 @@ from types import MappingProxyType
 from typing import Final
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter, with_config
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
-    _get_httpx_client,  # pyright: ignore[reportPrivateUsage]  # house cached-client factory has no public alias
     get_async_httpx_client,
+    get_httpx_client,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import LlmProviders
@@ -35,6 +40,17 @@ TOKEN_EXPIRY_BUFFER_MS: Final = 60000
 
 _token_cache: Final = InMemoryCache()
 _NO_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+@with_config(ConfigDict(extra="allow", strict=True))
+class _GigaChatTokenResponse(TypedDict):
+    tok: NotRequired[ReadOnly[str | None]]
+    access_token: NotRequired[ReadOnly[str | None]]
+    exp: NotRequired[ReadOnly[int | float | str | None]]
+    expires_at: NotRequired[ReadOnly[int | float | str | None]]
+
+
+_TOKEN_RESPONSE: Final = TypeAdapter(_GigaChatTokenResponse)
 
 
 class GigaChatAuthError(BaseLLMException):
@@ -56,9 +72,37 @@ def _get_scope() -> str:
     return get_secret_str("GIGACHAT_SCOPE") or GIGACHAT_SCOPE
 
 
+def _str_param(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _host_credentials() -> frozenset[str | None]:
+    return frozenset(
+        (
+            litellm.api_key,
+            litellm.gigachat_key,
+            get_secret_str("GIGACHAT_CREDENTIALS"),
+            get_secret_str("GIGACHAT_API_KEY"),
+        )
+    )
+
+
+def _get_host_access_token(credentials: str | None) -> str | None:
+    access_token: Final = get_secret_str("GIGACHAT_ACCESS_TOKEN")
+    if not access_token or not credentials or credentials in _host_credentials():
+        return access_token
+    return None
+
+
+def _token_cache_key(credentials: str, scope: str, auth_url: str) -> str:
+    digest: Final = hashlib.sha256(json.dumps((credentials, scope, auth_url)).encode()).hexdigest()
+    return f"gigachat_token:{digest}"
+
+
 def _get_http_client() -> HTTPHandler:
     """Get cached httpx client with SSL verification disabled."""
-    return _get_httpx_client(params={"ssl_verify": False})
+    return get_httpx_client(params={"ssl_verify": False})
 
 
 def get_access_token(
@@ -83,7 +127,7 @@ def get_access_token(
     """
     params: Final = litellm_params or _NO_LITELLM_PARAMS
 
-    access_token: Final = params.get("gigachat_access_token") or get_secret_str("GIGACHAT_ACCESS_TOKEN")
+    access_token: Final = _str_param(params, "gigachat_access_token") or _get_host_access_token(credentials)
     if access_token:
         return access_token
 
@@ -94,10 +138,10 @@ def get_access_token(
             message="GigaChat credentials not provided. Set GIGACHAT_CREDENTIALS or GIGACHAT_API_KEY environment variable.",
         )
 
-    effective_scope: Final = scope or params.get("gigachat_scope") or _get_scope()
-    effective_auth_url: Final = auth_url or params.get("gigachat_auth_url") or _get_auth_url()
+    effective_scope: Final = scope or _str_param(params, "gigachat_scope") or _get_scope()
+    effective_auth_url: Final = auth_url or _str_param(params, "gigachat_auth_url") or _get_auth_url()
 
-    cache_key: Final = f"gigachat_token:{effective_credentials[:16]}"
+    cache_key: Final = _token_cache_key(effective_credentials, effective_scope, effective_auth_url)
     cached: Final = _token_cache.get_cache(cache_key)
     if cached:
         _token, _expires_at = cached
@@ -105,7 +149,7 @@ def get_access_token(
             verbose_logger.debug("Using cached GigaChat access token")
             return _token
 
-    new_token, new_expires_at = _request_token_sync(effective_credentials, effective_scope, effective_auth_url)  # pyright: ignore[reportArgumentType]  # credential keys may be broader than str
+    new_token, new_expires_at = _request_token_sync(effective_credentials, effective_scope, effective_auth_url)
 
     if new_expires_at:
         ttl_seconds: Final = max(0, (new_expires_at - TOKEN_EXPIRY_BUFFER_MS - time.time() * 1000) / 1000)
@@ -124,7 +168,7 @@ async def get_access_token_async(
     """Async version of get_access_token."""
     params: Final = litellm_params or _NO_LITELLM_PARAMS
 
-    access_token: Final = params.get("gigachat_access_token") or get_secret_str("GIGACHAT_ACCESS_TOKEN")
+    access_token: Final = _str_param(params, "gigachat_access_token") or _get_host_access_token(credentials)
     if access_token:
         return access_token
 
@@ -135,10 +179,10 @@ async def get_access_token_async(
             message="GigaChat credentials not provided. Set GIGACHAT_CREDENTIALS or GIGACHAT_API_KEY environment variable.",
         )
 
-    effective_scope: Final = scope or params.get("gigachat_scope") or _get_scope()
-    effective_auth_url: Final = auth_url or params.get("gigachat_auth_url") or _get_auth_url()
+    effective_scope: Final = scope or _str_param(params, "gigachat_scope") or _get_scope()
+    effective_auth_url: Final = auth_url or _str_param(params, "gigachat_auth_url") or _get_auth_url()
 
-    cache_key: Final = f"gigachat_token:{effective_credentials[:16]}"
+    cache_key: Final = _token_cache_key(effective_credentials, effective_scope, effective_auth_url)
     cached: Final = _token_cache.get_cache(cache_key)
     if cached:
         _token, _expires_at = cached
@@ -146,7 +190,7 @@ async def get_access_token_async(
             verbose_logger.debug("Using cached GigaChat access token")
             return _token
 
-    new_token, new_expires_at = await _request_token_async(effective_credentials, effective_scope, effective_auth_url)  # pyright: ignore[reportArgumentType]  # credential keys may be broader than str
+    new_token, new_expires_at = await _request_token_async(effective_credentials, effective_scope, effective_auth_url)
 
     if new_expires_at:
         ttl_seconds: Final = max(0, (new_expires_at - TOKEN_EXPIRY_BUFFER_MS - time.time() * 1000) / 1000)
@@ -230,7 +274,7 @@ async def _request_token_async(
 
 def _parse_token_response(response: httpx.Response) -> tuple[str, int]:
     """Parse OAuth token response."""
-    data: Final = response.json()
+    data: Final = _TOKEN_RESPONSE.validate_python(response.json())
 
     # GigaChat returns either 'tok'/'exp' or 'access_token'/'expires_at'
     access_token: Final = data.get("tok") or data.get("access_token")
@@ -243,7 +287,7 @@ def _parse_token_response(response: httpx.Response) -> tuple[str, int]:
         )
 
     # expires_at is in milliseconds
-    expires_at: int  # rebind-ok: conditionally assigned from str or int
+    expires_at: int
     if isinstance(expires_at_raw, str):
         expires_at = int(expires_at_raw)  # rebind-ok: conditionally assigned from str or int
     else:

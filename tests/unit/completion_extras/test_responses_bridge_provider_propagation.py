@@ -1,0 +1,282 @@
+import itertools
+import json
+from datetime import datetime
+from typing import Final
+from unittest.mock import patch
+
+import httpx
+import pytest
+import respx
+
+import litellm
+from litellm.caching.caching import Cache
+from litellm.completion_extras.litellm_responses_transformation.handler import (
+    ResponsesToCompletionBridgeHandler,
+)
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.types.utils import ModelResponse
+
+MODEL = "openai.gpt-5.5"
+REGION = "us-east-2"
+
+
+def _bedrock_mantle_kwargs() -> dict:
+    messages = [{"role": "user", "content": "hi"}]
+    logging_obj = LiteLLMLogging(
+        litellm_call_id="test-call",
+        call_type="acompletion",
+        model=MODEL,
+        messages=messages,
+        function_id="fn-id",
+        stream=False,
+        start_time=datetime.now(),
+    )
+    return {
+        "model": MODEL,
+        "custom_llm_provider": "bedrock_mantle",
+        "messages": messages,
+        "optional_params": {},
+        "litellm_params": {
+            "aws_region_name": REGION,
+            "api_base": "https://bedrock-mantle.us-east-1.api.aws/v1",
+            "custom_llm_provider": "bedrock_mantle",
+        },
+        "headers": {},
+        "model_response": ModelResponse(),
+        "logging_obj": logging_obj,
+    }
+
+
+def _openai_kwargs() -> dict:
+    messages = [{"role": "user", "content": "hi"}]
+    logging_obj = LiteLLMLogging(
+        litellm_call_id="test-call",
+        call_type="completion",
+        model="gpt-5.5",
+        messages=messages,
+        function_id="fn-id",
+        stream=False,
+        start_time=datetime.now(),
+    )
+    return {
+        "model": "gpt-5.5",
+        "custom_llm_provider": "openai",
+        "messages": messages,
+        "optional_params": {},
+        "litellm_params": {},
+        "headers": {},
+        "model_response": ModelResponse(),
+        "logging_obj": logging_obj,
+    }
+
+
+def test_completion_forwards_custom_llm_provider_to_responses():
+    bridge = ResponsesToCompletionBridgeHandler()
+    cached = ModelResponse(id="chatcmpl-cached", model="gpt-5.5")
+
+    with patch("litellm.responses", return_value=cached) as fake_responses:
+        result = bridge.completion(**_openai_kwargs())
+
+    assert result is cached
+    assert fake_responses.call_args.kwargs["custom_llm_provider"] == "openai"
+
+
+@pytest.mark.asyncio
+async def test_acompletion_forwards_custom_llm_provider_to_aresponses():
+    bridge = ResponsesToCompletionBridgeHandler()
+    cached = ModelResponse(id="chatcmpl-cached", model="gpt-5.5")
+
+    async def _fake_aresponses(**kwargs):
+        _fake_aresponses.kwargs = kwargs
+        return cached
+
+    _fake_aresponses.kwargs = {}
+
+    with patch("litellm.aresponses", _fake_aresponses):
+        result = await bridge.acompletion(**_openai_kwargs())
+
+    assert result is cached
+    assert _fake_aresponses.kwargs["custom_llm_provider"] == "openai"
+
+
+@pytest.mark.asyncio
+async def test_acompletion_forwards_aws_region_name_to_aresponses():
+    bridge = ResponsesToCompletionBridgeHandler()
+    cached = ModelResponse(id="chatcmpl-cached", model=MODEL)
+
+    async def _fake_aresponses(**kwargs):
+        _fake_aresponses.kwargs = kwargs
+        return cached
+
+    _fake_aresponses.kwargs = {}
+
+    with patch("litellm.aresponses", _fake_aresponses):
+        result = await bridge.acompletion(**_bedrock_mantle_kwargs())
+
+    assert result is cached
+    assert _fake_aresponses.kwargs["aws_region_name"] == REGION
+    assert _fake_aresponses.kwargs["custom_llm_provider"] == "bedrock_mantle"
+
+
+def _responses_api_body(n: int) -> dict:
+    return {
+        "id": f"resp_{n}",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-6-sol",
+        "output": [
+            {
+                "type": "message",
+                "id": f"msg_{n}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": f"hi {n}", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+
+
+_GPT_6_TOOLS: Final = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+]
+
+_GPT_6_REQUEST: Final = {
+    "model": "azure/gpt-6-sol",
+    "api_base": "https://example.invalid",
+    "api_key": "x",
+    "api_version": "2025-04-01-preview",
+    "messages": [{"role": "user", "content": "weather?"}],
+    "tools": _GPT_6_TOOLS,
+}
+
+
+@pytest.fixture
+def _bridged_cache_edge(monkeypatch):
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    ids = itertools.count(1)
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post(url__regex=r"https://example\.invalid/openai/responses.*").mock(
+            side_effect=lambda request: httpx.Response(200, json=_responses_api_body(next(ids)))
+        )
+        yield route
+
+
+def test_completion_no_cache_reaches_provider_each_time(_bridged_cache_edge):
+    first = litellm.completion(**_GPT_6_REQUEST, cache={"no-cache": True})
+    second = litellm.completion(**_GPT_6_REQUEST, cache={"no-cache": True})
+
+    assert len(_bridged_cache_edge.calls) == 2
+    assert [first.id, second.id] == ["resp_1", "resp_2"]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_no_cache_reaches_provider_each_time(_bridged_cache_edge):
+    first = await litellm.acompletion(**_GPT_6_REQUEST, cache={"no-cache": True})
+    second = await litellm.acompletion(**_GPT_6_REQUEST, cache={"no-cache": True})
+
+    assert len(_bridged_cache_edge.calls) == 2
+    assert [first.id, second.id] == ["resp_1", "resp_2"]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_without_cache_field_is_served_from_cache(_bridged_cache_edge):
+    first = await litellm.acompletion(**_GPT_6_REQUEST)
+    second = await litellm.acompletion(**_GPT_6_REQUEST)
+
+    assert len(_bridged_cache_edge.calls) == 1
+    assert [first.id, second.id] == ["resp_1", "resp_1"]
+
+
+@pytest.mark.parametrize(
+    "bridged_request",
+    [
+        {"model": "openai/gpt-5.5-pro"},
+        {"model": "azure/gpt-5-pro", "api_version": "2025-04-01-preview"},
+        {**_GPT_6_REQUEST, "reasoning_effort": "low"},
+    ],
+    ids=["openai_responses_mode", "azure_responses_mode", "azure_tools_with_reasoning"],
+)
+async def test_async_bridged_call_is_sent_through_the_callers_client(bridged_request):
+    sent: Final[list[httpx.Request]] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_responses_api_body(1))
+
+    response = await litellm.acompletion(
+        **{
+            "messages": [{"role": "user", "content": "hi"}],
+            "api_key": "x",
+            **bridged_request,
+            "api_base": "http://127.0.0.1:9",
+        },
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(handle)),
+    )
+
+    assert [(request.url.host, request.url.path.endswith("/responses")) for request in sent] == [("127.0.0.1", True)]
+    assert response.choices[0].message.content == "hi 1"
+
+
+_AZURE_RESPONSES_REPLY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1700000000,
+    "status": "completed",
+    "model": "gpt-5.4-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        pytest.param({"azure_ad_token": "entra-token"}, id="azure_ad_token"),
+        pytest.param({"azure_ad_token_provider": lambda: "entra-token"}, id="azure_ad_token_provider"),
+        pytest.param(
+            {"azure_ad_token": "entra-token", "extra_body": {"azure_ad_token": "entra-token", "custom_key": "kept"}},
+            id="azure_ad_token_beside_a_custom_extra_body_key",
+        ),
+    ],
+)
+@respx.mock
+def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(credentials: dict[str, object]) -> None:
+    route: Final = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+    )
+
+    litellm.completion(
+        model="azure/responses/gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://example.openai.azure.com",
+        api_version="2025-04-01-preview",
+        **credentials,
+    )
+
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    expected_extra: Final = {"custom_key": "kept"} if "extra_body" in credentials else {}
+    assert request.headers["authorization"] == "Bearer entra-token", dict(request.headers)
+    assert body == {
+        "model": "gpt-5.4-mini",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        **expected_extra,
+    }, body

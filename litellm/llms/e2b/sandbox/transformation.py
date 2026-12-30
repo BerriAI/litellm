@@ -8,11 +8,17 @@ Talks to e2b's REST API directly over httpx (no e2b SDK dependency):
 """
 
 import json
-from typing import Final
+import time
+from collections.abc import Mapping
+from typing import Final, cast
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.sandbox.transformation import (
+    SANDBOX_EXPIRES_AT_KEY,
     SANDBOX_MAX_OUTPUT_BYTES,
     BaseSandboxConfig,
     CodeExecutionResult,
@@ -32,6 +38,12 @@ JUPYTER_PORT: Final = 49999
 DEFAULT_SANDBOX_TIMEOUT: Final = 300
 MAX_OUTPUT_BYTES: Final = SANDBOX_MAX_OUTPUT_BYTES
 
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_MESSAGE: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
+    Mapping[str, object] | None, config=ConfigDict(hide_input_in_errors=True)
+)
+_TEXT: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+
 
 class E2BSandboxConfig(BaseSandboxConfig):
     def _http(self, client: AsyncHTTPHandler | None) -> AsyncHTTPHandler:
@@ -39,7 +51,7 @@ class E2BSandboxConfig(BaseSandboxConfig):
             return client
         return get_async_httpx_client(llm_provider=httpxSpecialProvider.Sandbox)
 
-    def validate_environment(self, api_key: str | None = None, **kwargs) -> str:
+    def validate_environment(self, api_key: str | None = None, **kwargs: object) -> str:
         key: Final = api_key or get_secret_str("E2B_API_KEY")
         if not key:
             raise ValueError("E2B API key not set. Set E2B_API_KEY or pass api_key=...")
@@ -53,38 +65,43 @@ class E2BSandboxConfig(BaseSandboxConfig):
         allow_internet_access: bool | None = None,
         api_key: str | None = None,
         api_base: str | None = None,
-        metadata: dict | None = None,
+        metadata: Mapping[str, object] | None = None,
         client: AsyncHTTPHandler | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> ContainerHandle:
         key: Final = self.validate_environment(api_key=api_key)
         base: Final = api_base or E2B_API_BASE
+        lifetime_seconds: Final = timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT
         body: Final = {
             "templateID": template or E2B_DEFAULT_TEMPLATE,
-            "timeout": timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT,
+            "timeout": lifetime_seconds,
             "secure": True,
             "allow_internet_access": (True if allow_internet_access is None else allow_internet_access),
         }
         if metadata:
             body["metadata"] = metadata
 
+        expires_at: Final = time.time() + lifetime_seconds
         response: Final = await self._http(client).post(
-            url=f"{base}/sandboxes",
+            url=join_api_base(base, "sandboxes"),
             headers={"X-API-Key": key, "Content-Type": "application/json"},
             json=body,
         )
-        data: Final = response.json()
+        data: Final = _JSON_OBJECT.validate_python(response.json())
 
-        handle: Final = ContainerHandle(
-            id=data["sandboxID"],
-            provider="e2b",
-            domain=data.get("domain") or E2B_DEFAULT_DOMAIN,
+        handle: Final = ContainerHandle.model_validate(
+            {
+                "id": data["sandboxID"],
+                "provider": "e2b",
+                "domain": data.get("domain") or E2B_DEFAULT_DOMAIN,
+            }
         )
-        handle._hidden_params = {
+        handle.hidden_params = {
             "envd_access_token": data.get("envdAccessToken"),
             "traffic_access_token": data.get("trafficAccessToken"),
             "api_key": key,
             "api_base": base,
+            SANDBOX_EXPIRES_AT_KEY: expires_at,
         }
         return handle
 
@@ -94,13 +111,16 @@ class E2BSandboxConfig(BaseSandboxConfig):
         container: ContainerHandle | str,
         code: str,
         api_key: str | None = None,
-        env_vars: dict | None = None,
+        env_vars: Mapping[str, object] | None = None,
         client: AsyncHTTPHandler | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> CodeExecutionResult:
         handle: Final = self._as_handle(container)
+        hidden_params: Final = cast(  # cast-ok: preserve mapping operations on the validated handle
+            dict[str, object], getattr(handle, HIDDEN_PARAMS_ATTR)
+        )
 
-        token: Final = handle._hidden_params.get("envd_access_token")
+        token: Final = hidden_params.get("envd_access_token")
         if not token:
             raise ValueError(
                 "Cannot run code from a sandbox id alone. e2b secure sandboxes "
@@ -109,7 +129,7 @@ class E2BSandboxConfig(BaseSandboxConfig):
             )
 
         headers: Final = {"Content-Type": "application/json", "X-Access-Token": token}
-        traffic_token: Final = handle._hidden_params.get("traffic_access_token")
+        traffic_token: Final = hidden_params.get("traffic_access_token")
         if traffic_token:
             headers["E2B-Traffic-Access-Token"] = traffic_token
 
@@ -130,14 +150,17 @@ class E2BSandboxConfig(BaseSandboxConfig):
         api_key: str | None = None,
         api_base: str | None = None,
         client: AsyncHTTPHandler | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> bool:
         handle: Final = self._as_handle(container)
-        key: Final = api_key or handle._hidden_params.get("api_key") or self.validate_environment()
-        base: Final = api_base or handle._hidden_params.get("api_base") or E2B_API_BASE
+        hidden_params: Final = cast(  # cast-ok: preserve mapping operations on the validated handle
+            dict[str, object], getattr(handle, HIDDEN_PARAMS_ATTR)
+        )
+        key: Final = api_key or hidden_params.get("api_key") or self.validate_environment()
+        base: Final = str(api_base or hidden_params.get("api_base") or E2B_API_BASE)
         try:
             response: Final = await self._http(client).delete(
-                url=f"{base}/sandboxes/{handle.id}",
+                url=join_api_base(base, f"sandboxes/{handle.id}"),
                 headers={"X-API-Key": key},
             )
         except httpx.HTTPStatusError as e:
@@ -151,14 +174,14 @@ class E2BSandboxConfig(BaseSandboxConfig):
         if isinstance(container, ContainerHandle):
             return container
         handle: Final = ContainerHandle(id=str(container), provider="e2b", domain=E2B_DEFAULT_DOMAIN)
-        handle._hidden_params = {}
+        handle.hidden_params = {}
         return handle
 
     @staticmethod
     def _parse_lines(lines: list[str]) -> CodeExecutionResult:
         def _try_parse(stripped: str):
             try:
-                return json.loads(stripped)
+                return _MESSAGE.validate_python(json.loads(stripped))
             except json.JSONDecodeError:
                 return None
 
@@ -178,10 +201,12 @@ class E2BSandboxConfig(BaseSandboxConfig):
             None,
         )
 
-        return CodeExecutionResult(
-            stdout="".join(m.get("text", "") for m in of_type("stdout")),
-            stderr="".join(m.get("text", "") for m in of_type("stderr")),
-            results=[{k: v for k, v in m.items() if k != "type"} for m in of_type("result")],
-            error=error,
-            execution_count=execution_count,
+        return CodeExecutionResult.model_validate(
+            {
+                "stdout": "".join(_TEXT.validate_python(m.get("text", "")) for m in of_type("stdout")),
+                "stderr": "".join(_TEXT.validate_python(m.get("text", "")) for m in of_type("stderr")),
+                "results": [{k: v for k, v in m.items() if k != "type"} for m in of_type("result")],
+                "error": error,
+                "execution_count": execution_count,
+            }
         )

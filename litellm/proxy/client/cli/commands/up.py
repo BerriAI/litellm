@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
@@ -19,15 +20,28 @@ from litellm.litellm_core_utils.cli_token_utils import is_cli_token_fresh
 from litellm.litellm_core_utils.private_json import ensure_private_dir
 
 from .agents import AgentRunError, resolve_api_key, verify_proxy_key
-from .auth import CliContextObj, context_secret_vault, get_stored_api_key, load_token, login
+from .auth import (
+    CliContextObj,
+    cli_context_obj,
+    context_secret_vault,
+    get_stored_api_key,
+    is_pkce_login,
+    load_token,
+    login,
+    login_pkce_from_env,
+    login_team_from_env,
+)
 from .claude_settings import (
     BACKUP_PATH,
     CLAUDE_SETTINGS_PATH,
     ClaudeSettingsError,
+    StaticToken,
+    install_statusline_script,
     load_json_or_empty,
     merge_claude_settings,
-    resolve_api_key_helper,
+    write_claude_settings,
 )
+from .config import pkce_default
 
 
 class UpError(ClaudeSettingsError):
@@ -97,8 +111,7 @@ def restore_claude_settings(settings_path: Path | None = None, backup_path: Path
         return None
     if record.existed and record.content is not None:
         resolved_settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(resolved_settings_path, "w") as f:
-            json.dump(record.content, f, indent=2)
+        write_claude_settings(resolved_settings_path, record.content)
     elif resolved_settings_path.exists():
         resolved_settings_path.unlink()
     resolved_backup_path.unlink()
@@ -118,30 +131,22 @@ def _key_resolved_on_the_way_in(ctx_obj: CliContextObj, base_url: str, vault: Se
     return get_stored_api_key(expected_base_url=base_url, vault=vault)
 
 
-def _stored_login_is_pkce(vault: SecretVault) -> bool:
-    token_data: Final = load_token(vault=vault)
-    return token_data is not None and token_data.get("refresh_token") is not None
-
-
-def _ensure_fresh_login(ctx: click.Context) -> None:
-    ctx_obj: Final[CliContextObj] = ctx.obj
+def ensure_fresh_login(ctx: click.Context) -> None:
+    ctx_obj: Final = cli_context_obj(ctx)
     base_url: Final = ctx_obj["base_url"].rstrip("/")
     vault: Final = context_secret_vault(ctx)
     if _usable_login(_key_resolved_on_the_way_in(ctx_obj, base_url, vault), vault):
         return
 
-    pkce: Final = _stored_login_is_pkce(vault)
+    pkce: Final = login_pkce_from_env(default=is_pkce_login(load_token(vault=vault), base_url) or pkce_default())
     login_command: Final = "lite login --pkce" if pkce else "lite login"
     if not sys.stdin.isatty():
-        raise UpError(
-            f"No fresh LiteLLM login found for this proxy. Run `{login_command}` first (apiKeyHelper "
-            "reads this token on every Claude Code request)."
-        )
+        raise UpError(f"No fresh LiteLLM login found for this proxy. Run `{login_command}` first.")
 
     click.echo("No fresh LiteLLM login found for this proxy; starting login...")
-    ctx.invoke(login, pkce=pkce)
+    ctx.invoke(login, config_claude=False, pkce=pkce, team=login_team_from_env())
     if not _usable_login(get_stored_api_key(expected_base_url=base_url, vault=vault), vault):
-        raise UpError("Login did not produce a usable token; cannot start `lite up`.")
+        raise UpError("Login did not produce a usable token.")
 
 
 def _restore_and_report() -> None:
@@ -155,31 +160,83 @@ def _restore_and_report() -> None:
         click.echo(f"Removed {CLAUDE_SETTINGS_PATH} (it did not exist before `lite up`).")
 
 
+def _pick_up_local_model(base_url: str, api_key: str) -> str | None:
+    from .local_proxy import pick_local_model
+
+    return pick_local_model(base_url, api_key=api_key, binary="claude")
+
+
+def _resolve_up_target(
+    ctx: click.Context,
+    *,
+    local: bool,
+    local_port: int,
+) -> tuple[str, str, subprocess.Popen[bytes] | None]:
+    if local:
+        from .local_proxy import LocalProxyError, ensure_local_proxy, explicit_cli_api_key
+
+        explicit_key: Final = explicit_cli_api_key(ctx)
+        try:
+            resolved_url, resolved_key, local_proc = ensure_local_proxy(
+                port=local_port,
+                explicit_api_key=explicit_key,
+            )
+        except LocalProxyError as e:
+            raise click.ClickException(str(e)) from None
+        return resolved_url, resolved_key, local_proc
+
+    ctx_obj: Final = cli_context_obj(ctx)
+    remote_url: Final = ctx_obj["base_url"]
+    try:
+        ensure_fresh_login(ctx)
+        remote_key: Final = resolve_api_key(ctx)
+        verify_proxy_key(remote_url, remote_key)
+    except (AgentRunError, ClaudeSettingsError) as e:
+        raise click.ClickException(str(e))
+    return remote_url, remote_key, None
+
+
 @click.command(name="up")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Connect to a zero-config local LiteLLM proxy on 127.0.0.1 (auto-starts one if `litellm[proxy]` is installed).",
+)
+@click.option("--local-port", default=4000, type=int, help="Port for the --local LiteLLM proxy (default: 4000).")
+@click.option(
+    "--model",
+    "model",
+    default=None,
+    help="Model to pin in Claude Code settings while `lite up --local` is active.",
+)
 @click.pass_context
-def up(ctx: click.Context) -> None:
+def up(ctx: click.Context, local: bool, local_port: int, model: str | None) -> None:
     """Route every Claude Code session through your LiteLLM proxy until stopped.
 
     Patches ~/.claude/settings.json so Claude Code picks up the proxy on its own
-    next startup, from any terminal -- no need to launch it through `lite`.
+    next startup, from any terminal -- no need to launch it through `lite`. The
+    key written is the one this command resolved (your fresh `lite login`, or an
+    explicit --api-key), copied in as a static token for as long as `up` runs.
     Press Ctrl-C to stop and restore your original settings. Assumes the proxy
-    is already running (this does not start one for you). Cursor is not
-    supported: it has no equivalent file-based config to patch.
+    is already running unless --local is passed. Cursor is not supported: it has
+    no equivalent file-based config to patch.
     """
-    base_url: Final = ctx.obj["base_url"]
+    base_url, api_key, spawned_proxy = _resolve_up_target(ctx, local=local, local_port=local_port)
+    chosen_model: Final[str | None] = (
+        (model.strip() if model and model.strip() else _pick_up_local_model(base_url, api_key))
+        if local
+        else (model.strip() if model and model.strip() else None)
+    )
 
     try:
-        _ensure_fresh_login(ctx)
-        api_key: Final = resolve_api_key(ctx)
-        verify_proxy_key(base_url, api_key)
-
         if BACKUP_PATH.exists():
             raise UpError(
                 f"{BACKUP_PATH} already exists -- `lite up` looks like it's already "
                 "running (or crashed without cleanup). Run `lite down` first."
             )
 
-        api_key_helper: Final = resolve_api_key_helper(base_url)
+        status_line: Final = install_statusline_script()
         original_existed: Final = CLAUDE_SETTINGS_PATH.exists()
         original_settings: Final = load_json_or_empty(CLAUDE_SETTINGS_PATH)
         write_backup(
@@ -190,10 +247,20 @@ def up(ctx: click.Context) -> None:
         )
 
         CLAUDE_SETTINGS_PATH.parent.mkdir(exist_ok=True)
-        merged: Final = merge_claude_settings(original_settings, base_url, api_key_helper)
-        with open(CLAUDE_SETTINGS_PATH, "w") as f:
-            json.dump(merged, f, indent=2)
+        merged: Final = merge_claude_settings(
+            original_settings,
+            base_url,
+            StaticToken(api_key),
+            default_model=chosen_model,
+            tier_model=chosen_model,
+            status_line=status_line,
+        )
+        write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
     except (AgentRunError, ClaudeSettingsError) as e:
+        if spawned_proxy is not None:
+            from .local_proxy import stop_local_proxy as _stop_proxy
+
+            _stop_proxy(spawned_proxy)
         raise click.ClickException(str(e))
 
     click.echo(f"litellm: routing Claude Code through proxy at {base_url.rstrip('/')}")
@@ -215,9 +282,17 @@ def up(ctx: click.Context) -> None:
             # handling -- raising here would only produce an unhandled-exception
             # warning on stderr, not a clean message.
             click.echo(str(e), err=True)
+        finally:
+            if spawned_proxy is not None:
+                from .local_proxy import stop_local_proxy as _stop_local
+
+                _stop_local(spawned_proxy)
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+    sighup: Final = getattr(signal, "SIGHUP", None)
+    if isinstance(sighup, signal.Signals) and signal.getsignal(sighup) != signal.SIG_IGN:
+        signal.signal(sighup, _handle_signal)
     atexit.register(_restore_once)
 
     stop_event.wait()
@@ -247,7 +322,6 @@ __all__ = [
     "load_json_or_empty",
     "merge_claude_settings",
     "read_backup",
-    "resolve_api_key_helper",
     "restore_claude_settings",
     "up",
     "write_backup",

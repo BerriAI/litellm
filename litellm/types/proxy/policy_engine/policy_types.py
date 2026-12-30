@@ -29,16 +29,26 @@ Key concepts:
 - `condition`: Optional model condition for when guardrails apply
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Final
 
+from pydantic import ConfigDict, Field
+
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline
+
+DEFAULT_ATTACHMENT_DESCRIPTION: Final = (
+    "Apply this attachment only when no matching non-default attachment runs on the same hook. "
+    "A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode "
+    "runs only on that mode. Any other policy counts as running on every hook, so defaults on every hook are "
+    "skipped when it matches."
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Policy Condition
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class PolicyCondition(BaseModel):
+class PolicyCondition(LiteLLMBaseModel):
     """
     Condition for when a policy's guardrails apply.
 
@@ -66,7 +76,7 @@ class PolicyCondition(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class PolicyScope(BaseModel):
+class PolicyScope(LiteLLMBaseModel):
     """
     Defines the scope for matching requests.
 
@@ -130,7 +140,7 @@ class PolicyScope(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class PolicyGuardrails(BaseModel):
+class PolicyGuardrails(LiteLLMBaseModel):
     """
     Defines guardrails to add or remove in a policy.
 
@@ -167,7 +177,7 @@ class PolicyGuardrails(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class Policy(BaseModel):
+class Policy(LiteLLMBaseModel):
     """
     A policy that defines WHAT guardrails to apply.
 
@@ -244,7 +254,7 @@ class Policy(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class PolicyAttachment(BaseModel):
+class PolicyAttachment(LiteLLMBaseModel):
     """
     Attaches a policy to a scope - defines WHERE a policy applies.
 
@@ -288,6 +298,16 @@ class PolicyAttachment(BaseModel):
         default=None,
         description="Tag patterns this attachment applies to. Supports wildcards (e.g., health-*).",
     )
+    priority: int | None = Field(
+        default=None,
+        ge=-2147483648,
+        le=2147483647,
+        description="Explicit execution order, lower runs first. Prioritised attachments run before those without one.",
+    )
+    default: bool = Field(
+        default=False,
+        description=DEFAULT_ATTACHMENT_DESCRIPTION,
+    )
 
     model_config = ConfigDict(extra="forbid")
 
@@ -307,7 +327,7 @@ class PolicyAttachment(BaseModel):
         )
 
 
-class PolicyConfig(BaseModel):
+class PolicyConfig(LiteLLMBaseModel):
     """
     Root configuration for all policies.
 

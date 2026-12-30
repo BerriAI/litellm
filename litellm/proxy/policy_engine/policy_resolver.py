@@ -8,6 +8,7 @@ Handles:
 - Combining guardrails from multiple matching policies
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
@@ -31,7 +32,7 @@ class PolicyResolver:
     @staticmethod
     def resolve_inheritance_chain(
         policy_name: str,
-        policies: dict[str, Policy],
+        policies: Mapping[str, Policy],
         visited: set[str] | None = None,
     ) -> list[str]:
         """
@@ -69,7 +70,7 @@ class PolicyResolver:
     @staticmethod
     def resolve_policy_guardrails(
         policy_name: str,
-        policies: dict[str, Policy],
+        policies: Mapping[str, Policy],
         context: PolicyMatchContext | None = None,
     ) -> ResolvedPolicy:
         """
@@ -210,6 +211,7 @@ class PolicyResolver:
         Returns:
             List of (policy_name, GuardrailPipeline) tuples
         """
+        from litellm.proxy.policy_engine.condition_evaluator import ConditionEvaluator
         from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
@@ -229,6 +231,11 @@ class PolicyResolver:
         for policy_name in matching_policy_names:
             policy = policies.get(policy_name)
             if policy is None:
+                continue
+            if policy.condition is not None and not ConditionEvaluator.evaluate(
+                condition=policy.condition, context=context
+            ):
+                verbose_proxy_logger.debug("Policy '%s' condition did not match, skipping pipeline", policy_name)
                 continue
             if policy.pipeline is not None:
                 pipelines.append((policy_name, policy.pipeline))

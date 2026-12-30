@@ -2,12 +2,12 @@
 Type definitions for RAG (Retrieval Augmented Generation) Ingest API.
 """
 
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
-from typing_extensions import TypedDict
+from pydantic import ConfigDict
+from typing_extensions import ReadOnly, TypedDict
 
-from litellm.types.utils import ModelResponse
+from litellm.types.llms.base import LiteLLMBaseModel
 
 
 class RAGChunkingStrategy(TypedDict, total=False):
@@ -217,52 +217,19 @@ class RAGIngestOptions(TypedDict, total=False):
 class RAGIngestResponse(TypedDict, total=False):
     """Response from RAG ingest API."""
 
-    id: str  # Unique ingest job ID
-    status: Literal["completed", "in_progress", "failed"]
-    vector_store_id: str  # The vector store ID (created or existing)
-    file_id: str | None  # The file ID in the vector store
-    error: str | None  # Error message if status is "failed"
+    id: ReadOnly[str]  # Unique ingest job ID
+    status: ReadOnly[Literal["completed", "in_progress", "failed"]]
+    vector_store_id: ReadOnly[str]  # The vector store ID (created or existing)
+    file_id: ReadOnly[str | None]  # The file ID in the vector store
+    error: ReadOnly[str | None]  # Error message if status is "failed"
+    error_status_code: ReadOnly[int | None]
 
 
-class RAGIngestRequest(BaseModel):
+class RAGIngestRequest(LiteLLMBaseModel):
     """Request body for RAG ingest API (for validation)."""
 
     file_url: str | None = None  # URL to fetch file from
     file_id: str | None = None  # Existing file ID
-    ingest_options: dict[str, Any]  # RAGIngestOptions as dict for flexibility
+    ingest_options: dict[str, object]  # RAGIngestOptions as dict for flexibility
 
     model_config = ConfigDict(extra="allow")  # Allow additional fields
-
-
-class RAGRetrievalConfig(TypedDict, total=False):
-    """Configuration for vector store retrieval."""
-
-    vector_store_id: str
-    custom_llm_provider: str
-    top_k: int  # max results from vector store
-    filters: dict[str, Any] | None  # optional - vector store filters
-
-
-class RAGRerankConfig(TypedDict, total=False):
-    """Configuration for reranking results."""
-
-    enabled: bool
-    model: str
-    top_n: int  # final number of chunks after reranking
-    return_documents: bool | None
-
-
-class RAGQueryRequest(BaseModel):
-    """Request body for RAG query API."""
-
-    model: str
-    messages: list[Any]
-    retrieval_config: RAGRetrievalConfig
-    rerank: RAGRerankConfig | None = None
-    stream: bool | None = False
-
-    model_config = ConfigDict(extra="allow")
-
-
-class RAGQueryResponse(ModelResponse):
-    """Response from RAG query API."""
