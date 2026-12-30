@@ -1982,6 +1982,11 @@ class AssembledResponsesAPIStreamingIterator(PricedAtStreamEnd, MockResponsesAPI
         stamp_litellm_bill_on_usage(assembled, usage, float(bill), custom_llm_provider)
         self._rounds_bill = float(bill)
         self._completed_response_cache_hit = True if bill == 0 and served_from_cache(assembled) else None
+        chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        logging_obj.record_billed_rounds_for_failure(
+            BilledRoundsSpend(chat_usage, self._rounds_bill, logging_obj.cost_breakdown),
+            served_service_tier(assembled, chat_usage),
+        )
         self._set_events_from_response(transformed=assembled, logging_obj=None)
 
     def _deferred_price(self, response: ResponsesAPIResponse) -> UncachedPrice:

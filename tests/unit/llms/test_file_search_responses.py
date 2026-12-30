@@ -1543,8 +1543,9 @@ async def test_streamed_emulated_file_search_reports_the_search_progress_like_na
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("events_read", [None, 3], ids=["refused_after_the_end", "refused_mid_stream"])
 async def test_a_streamed_emulated_file_search_a_post_call_guardrail_blocks_bills_only_its_rounds(
-    anthropic_rounds: _ServeRounds,
+    anthropic_rounds: _ServeRounds, events_read: int | None
 ) -> None:
     from litellm.exceptions import GuardrailRaisedException
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -1577,7 +1578,10 @@ async def test_a_streamed_emulated_file_search_a_post_call_guardrail_blocks_bill
     ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
         response=stream, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
     )
-    assert _streamed_text([event async for event in stream]) == _FS_ANSWER
+    if events_read is None:
+        assert _streamed_text([event async for event in stream]) == _FS_ANSWER
+    else:
+        assert len([await anext(stream) for _ in range(events_read)]) == events_read
     ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked)
     ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
     await logging_obj.async_failure_handler(blocked, "blocked by output-policy")
