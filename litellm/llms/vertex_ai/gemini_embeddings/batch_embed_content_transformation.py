@@ -632,11 +632,26 @@ def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str,
 
 
 def _extra_body_beside_config(extra_body: Mapping[str, object], sends_config: bool) -> Mapping[str, object]:
-    """The `extra_body` fields to send, without the config spellings a request that `sends_config` already merged,
+    """The `extra_body` fields to send, without the config objects a request that `sends_config` already merged,
     since Google rejects a request that sets `embedContentConfig` in both spellings."""
     if not sends_config:
         return extra_body
-    return {k: v for k, v in extra_body.items() if k not in _EMBED_CONTENT_CONFIG_SPELLINGS}
+    return {
+        k: v for k, v in extra_body.items() if not (k in _EMBED_CONTENT_CONFIG_SPELLINGS and isinstance(v, Mapping))
+    }
+
+
+def _sets_both_config_spellings(fields: Mapping[str, object]) -> bool:
+    return all(fields.get(spelling) is not None for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS)
+
+
+def _embed_content_config_error(optional_params: Mapping[str, object], drop_params: bool) -> str | None:
+    if any(map(_sets_both_config_spellings, (optional_params, extra_body_fields(optional_params)))):
+        return "Set embedContentConfig or embed_content_config, not both"
+    top_level_configs: Final = (optional_params.get(spelling) for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS)
+    if drop_params or all(config is None or isinstance(config, Mapping) for config in top_level_configs):
+        return None
+    return "embedContentConfig must be a JSON object"
 
 
 def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:
@@ -665,6 +680,9 @@ def _embed_content_request(
     drop_params: bool,
     custom_llm_provider: _EmbeddingProvider,
 ) -> Mapping[str, object]:
+    config_error: Final = _embed_content_config_error(input_params, drop_params)
+    if config_error is not None:
+        raise _invalid_input(config_error)
     audio_track_extraction: Final = audio_track_extraction_enabled(input_params)
     if isinstance(element, list) and not element:
         raise ValueError("Nested input list must not be empty")
@@ -769,6 +787,9 @@ def transform_openai_input_gemini_embed_content(
     Returns:
         dict: Gemini embedContent request body with content.parts
     """
+    config_error: Final = _embed_content_config_error(optional_params, drop_params)
+    if config_error is not None:
+        raise _invalid_input(config_error)
     resolved_files = resolved_files or {}
 
     gemini_params: Final = _filter_embed_params(optional_params)

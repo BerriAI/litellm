@@ -141,6 +141,13 @@ _EMBEDDING_VECTOR_PARAMS: Final = frozenset(
         "useFixedLengthSec",
         "minClipSec",
         "instances",
+        "text",
+        "image",
+        "video",
+        "audio",
+        "return_multivector",
+        "embed_dtype",
+        "truncate_prompt_tokens",
     }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
