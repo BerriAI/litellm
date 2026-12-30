@@ -356,8 +356,8 @@ _FIELDS_ONLY_INVOKE_MODEL_SERVES: Final = frozenset({"resumption", "server_timeo
 
 def _invoke_model_only_fields_message(fields: Sequence[str], model: str) -> str:
     return (
-        f"Bedrock serves {', '.join(fields)} only through InvokeModel, not Converse, so send resumption requests "
-        f"to bedrock/invoke/{without_bedrock_route_prefix(model)}."
+        f"Bedrock serves {', '.join(fields)} only for Claude models through InvokeModel, not Converse. For a Claude "
+        f"model, send resumption requests to bedrock/invoke/{without_bedrock_route_prefix(model)}."
     )
 
 

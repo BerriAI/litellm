@@ -10,7 +10,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -72,6 +72,12 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _beta_values(betas: object) -> tuple[str, ...]:
+    if isinstance(betas, str):
+        return (betas,)
+    return tuple(beta for beta in as_object_list(betas) or () if isinstance(beta, str))
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -283,7 +289,12 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             ),
         )
         if beta_list:
-            _anthropic_request["anthropic_beta"] = beta_list
+            _anthropic_request["anthropic_beta"] = sorted(
+                {
+                    *_beta_values(OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta")),
+                    *beta_list,
+                }
+            )
 
         return dict(
             strip_beta_gated_request_body(
@@ -306,7 +317,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         unguarded: Final = AnthropicConfig.transform_extra_body(
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
         )
-        sent: Final = {**request, **unguarded}
+        betas_asked: Final = sorted(
+            {*_beta_values(request.get("anthropic_beta")), *_beta_values(unguarded.get("anthropic_beta"))}
+        )
+        sent: Final = {**request, **unguarded, **({"anthropic_beta": betas_asked} if betas_asked else {})}
         serves_resumption: Final = requests_resumption(sent) and self._serves_resumption(model, litellm_params)
         stripped: Final = strip_beta_gated_request_body(
             self._without_unserved_resumption(sent, serves_resumption, litellm_params),
@@ -317,15 +331,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        sent_betas: Final = request.get("anthropic_beta")
+        served: Final = (resumption,) if serves_resumption and requests_resumption(unguarded) else ()
         betas: Final = (
-            {
-                "anthropic_beta": sorted(
-                    {*(beta for beta in iter_items(sent_betas or ()) if isinstance(beta, str)), resumption}
-                )
-            }
-            if serves_resumption and requests_resumption(unguarded)
-            else {}
+            {"anthropic_beta": sorted({*betas_asked, *served})} if served or "anthropic_beta" in unguarded else {}
         )
         return {**{key: stripped[key] for key in unguarded if key in stripped}, **betas}
 

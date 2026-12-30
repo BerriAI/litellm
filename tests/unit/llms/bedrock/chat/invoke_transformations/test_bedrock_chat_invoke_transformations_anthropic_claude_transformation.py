@@ -2789,3 +2789,37 @@ def test_bedrock_chat_invoke_resume_under_modify_params_keeps_the_paused_tool_ca
     assert (last_turn["role"], last_turn["content"][-1]["type"]) == (
         ("assistant", "tool_use") if keeps_the_tool_call_unanswered else ("user", "tool_result")
     )
+
+
+@pytest.mark.parametrize(
+    "placement",
+    (
+        {"anthropic_beta": ["context-1m-2025-08-07"], "resumption": {"type": "enabled"}},
+        {"extra_body": {"anthropic_beta": ["context-1m-2025-08-07"], "resumption": {"type": "enabled"}}},
+        {"extra_body": {"anthropic_beta": ["context-1m-2025-08-07"]}, "resumption": {"type": "enabled"}},
+        {"anthropic_beta": ["context-1m-2025-08-07"], "extra_body": {"resumption": {"type": "enabled"}}},
+    ),
+    ids=("both_top_level", "both_in_extra_body", "betas_in_extra_body", "resumption_in_extra_body"),
+)
+def test_bedrock_chat_invoke_keeps_the_client_betas_beside_the_resumption_beta(
+    local_model_cost_map, local_beta_headers_config, placement: dict[str, object]
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            **placement,
+        )
+    finally:
+        client.close()
+
+    sent: Final = json.loads(respond.call_args.args[0].content)
+    assert set(sent["anthropic_beta"]) == {"context-1m-2025-08-07", "resumption-2026-10-08"}
+    assert sent["resumption"] == {"type": "enabled"}
