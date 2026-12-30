@@ -754,7 +754,7 @@ def test_fresh_api_key_reports_a_lock_failure_without_reading_or_spending_the_re
 ) -> None:
     Path(cli_token_lock().lock_file).mkdir()
     http: Final = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(200, TOKEN_JSON)})
-    lock_failure: Final = Mock()
+    renewal_failure: Final = Mock()
     key: Final = _fresh(
         STORED,
         lambda _: pytest.fail("Unexpected credential save"),
@@ -762,9 +762,9 @@ def test_fresh_api_key_reports_a_lock_failure_without_reading_or_spending_the_re
         reload=lambda: pytest.fail("Credential read without the lock"),
         now=lambda: now,
         warn=lambda message: print(message, file=sys.stderr),
-        lock_failure=lock_failure,
+        renewal_failure=renewal_failure,
     )
-    assert tuple(lock_failure.call_args_list) == (
+    assert tuple(renewal_failure.call_args_list) == (
         (call("Could not lock the CLI credential store for renewal. Retry this command. No refresh was attempted."),)
         if expected is None
         else ()

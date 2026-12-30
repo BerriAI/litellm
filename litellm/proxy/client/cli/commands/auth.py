@@ -377,7 +377,7 @@ def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> s
         reload=_renewal_reader(vault),
         probe_store=probe_cli_token_store,
         warn=_warn,
-        lock_failure=_raise_credential_error,
+        renewal_failure=_raise_credential_error,
     )
 
 
@@ -1324,7 +1324,7 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             reload=_renewal_reader(vault),
             probe_store=probe_cli_token_store,
             warn=_warn,
-            lock_failure=_raise_credential_error,
+            renewal_failure=_raise_credential_error,
         )
     )
     if not api_key:

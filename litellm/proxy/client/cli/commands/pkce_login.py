@@ -518,7 +518,7 @@ def fresh_api_key(
     probe_store: Callable[[], CredentialNotSaved | None],
     now: Callable[[], float] = time.time,
     warn: Callable[[str], None] = _ignore_warning,
-    lock_failure: Callable[[str], None] = _ignore_warning,
+    renewal_failure: Callable[[str], None] = _ignore_warning,
 ) -> str | None:
     """Refresh under the shared credential lock, reloading before spending a single-use token.
 
@@ -534,7 +534,14 @@ def fresh_api_key(
         or _refresh_inputs(token_data) is None
     ):
         return _fresh_api_key(
-            token_data, save, http, reload=reload, probe_store=probe_store, now=lambda: checked_at, warn=warn
+            token_data,
+            save,
+            http,
+            reload=reload,
+            probe_store=probe_store,
+            now=lambda: checked_at,
+            warn=warn,
+            renewal_failure=renewal_failure,
         )
     key: Final = token_data.get("key")
     try:
@@ -543,7 +550,7 @@ def fresh_api_key(
     except (OSError, Timeout):
         fallback: Final = key if isinstance(key, str) and now() < expires_at else None
         if fallback is None:
-            lock_failure(
+            renewal_failure(
                 "Could not lock the CLI credential store for renewal. Retry this command. No refresh was attempted."
             )
         warn("Could not renew the key: the CLI credential store could not be locked; no refresh was attempted")
@@ -556,7 +563,16 @@ def fresh_api_key(
         if not isinstance(current.get("expires_at"), (int, float)):
             return still_valid
         return (
-            _fresh_api_key(current, save, http, reload=reload, probe_store=probe_store, now=now, warn=warn)
+            _fresh_api_key(
+                current,
+                save,
+                http,
+                reload=reload,
+                probe_store=probe_store,
+                now=now,
+                warn=warn,
+                renewal_failure=renewal_failure,
+            )
             or still_valid
         )
     finally:
@@ -572,6 +588,7 @@ def _fresh_api_key(
     probe_store: Callable[[], CredentialNotSaved | None],
     now: Callable[[], float],
     warn: Callable[[str], None],
+    renewal_failure: Callable[[str], None],
 ) -> str | None:
     key: Final = token_data.get("key")
     if not isinstance(key, str) or not key:
@@ -587,6 +604,12 @@ def _fresh_api_key(
         return still_valid
     refusal: Final = probe_store()
     if refusal is not None:
+        if still_valid is None:
+            renewal_failure(
+                f"Could not renew the key: the CLI credential store refused a write ({refusal.detail}). "
+                "Make that folder writable and run this command again. "
+                "No refresh was attempted, so the login still works."
+            )
         warn(
             f"Could not renew the key: the CLI credential store refused a write ({refusal.detail}); "
             "no refresh was attempted"

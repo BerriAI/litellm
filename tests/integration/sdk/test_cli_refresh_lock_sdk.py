@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import resource
 import subprocess
 import sys
 import textwrap
 import threading
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -195,7 +196,9 @@ def _worker(script: str, home: Path, args: tuple[str, ...] = ()) -> Generator[su
         process.communicate(timeout=20)
 
 
-def _print_token(home: Path, origin: str, script: str = _CLI) -> subprocess.CompletedProcess[str]:
+def _print_token(
+    home: Path, origin: str, script: str = _CLI, preexec_fn: Callable[[], None] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         (sys.executable, "-P", "-c", script, "--base-url", origin, "auth", "print-token"),
         env=_environment(home),
@@ -203,7 +206,12 @@ def _print_token(home: Path, origin: str, script: str = _CLI) -> subprocess.Comp
         text=True,
         timeout=30,
         check=False,
+        preexec_fn=preexec_fn,
     )
+
+
+def _no_file_growth() -> None:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
 
 @pytest.mark.timeout(60)
@@ -328,6 +336,24 @@ def test_print_token_leaves_the_refresh_token_unspent_while_the_token_directory_
         directory.chmod(0o700)
     assert refused.returncode == 1
     assert refused.stdout == ""
+    assert "Make that folder writable and run this command again" in refused.stderr
+    assert "Key expired" not in refused.stderr
+    assert token_endpoint.requests == []
+    renewed: Final = _print_token(tmp_path, token_endpoint.origin)
+    assert renewed.returncode == 0, renewed.stderr
+    assert renewed.stdout == f"{FRESH_KEY}\n"
+    assert [form["refresh_token"] for form in token_endpoint.requests] == [[REFRESH_TOKEN]]
+
+
+
+@pytest.mark.timeout(60)
+def test_print_token_leaves_the_refresh_token_unspent_when_no_file_may_grow(
+    tmp_path: Path,
+    token_endpoint: _TokenEndpoint,
+) -> None:
+    _seed(tmp_path, token_endpoint.origin)
+    refused: Final = _print_token(tmp_path, token_endpoint.origin, preexec_fn=_no_file_growth)
+    assert refused.returncode == 1
     assert "the CLI credential store refused a write" in refused.stderr
     assert token_endpoint.requests == []
     renewed: Final = _print_token(tmp_path, token_endpoint.origin)

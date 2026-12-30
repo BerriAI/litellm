@@ -18,7 +18,7 @@ import pytest
 import requests
 import responses
 import time_machine
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from responses import matchers
 
 from litellm.litellm_core_utils.cli_keyring import (
@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretStored,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
+    CLI_TOKEN_FRESHNESS_BUFFER_SECONDS,
     CliTokenRecord,
     CredentialNotRecorded,
     CredentialNotSaved,
@@ -2092,9 +2093,9 @@ class _FakeSession:
 
     instances = []
 
-    def __init__(self):
+    def __init__(self, response: _FakeHttpResponse | None = None):
         self.posts = []
-        self.response = _FakeHttpResponse(200, {})
+        self.response = response or _FakeHttpResponse(200, {})
         _FakeSession.instances.append(self)
 
     def post(self, url, *, data=None, json=None, timeout, allow_redirects):
@@ -2958,39 +2959,59 @@ class TestPkcePrintToken:
         assert saved["key"] == "sk-cli-rotated"
         assert saved["refresh_token"] == "llm_srefresh_rotated"
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-    def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
-        self, isolated_home, secret_vault_factory
-    ):
-        vault: Final = secret_vault_factory()
-        save_cli_token(CliTokenRecord(**_pkce_record()), vault=vault)
-        token_dir: Final = isolated_home / ".litellm"
-
-        class _RefreshingSession(_FakeSession):
-            def __init__(self):
-                super().__init__()
-                self.response = _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE)
-
-        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", _RefreshingSession):
+    def _renew_read_only_then_writable(self, token_dir: Path, vault: FakeSecretVault) -> tuple[Result, Result]:
+        renewing_session: Final = functools.partial(_FakeSession, _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE))
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", renewing_session):
             token_dir.chmod(0o500)
             try:
                 while_read_only: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
             finally:
                 token_dir.chmod(0o700)
             once_writable: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+        return while_read_only, once_writable
 
-        assert while_read_only.exit_code == 0, while_read_only.output
-        assert while_read_only.stdout == "sk-cli-old\n"
-        assert "the CLI credential store refused a write" in while_read_only.stderr
+    def _assert_renewed_with_the_unspent_refresh_token(
+        self, once_writable: Result, token_dir: Path, vault: FakeSecretVault
+    ) -> None:
         assert once_writable.exit_code == 0, once_writable.output
         assert once_writable.stdout == "sk-cli-rotated\n"
-        assert [post["refresh_token"] for session in _FakeSession.instances for _, post in session.posts] == [
-            "llm_srefresh_old"
-        ]
+        posts: Final = itertools.chain.from_iterable(session.posts for session in _FakeSession.instances)
+        assert [post["refresh_token"] for _, post in posts] == ["llm_srefresh_old"]
         stored: Final = load_cli_token(vault=vault)
         assert stored is not None
         assert stored.refresh_token == "llm_srefresh_rotated"
         assert sorted(path.name for path in token_dir.iterdir()) == ["token.json"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=time.time() + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(isolated_home / ".litellm", vault)
+
+        assert while_read_only.exit_code == 0, while_read_only.output
+        assert while_read_only.stdout == "sk-cli-old\n"
+        assert "the CLI credential store refused a write" in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, isolated_home / ".litellm", vault)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_print_token_after_expiry_in_a_read_only_token_directory_asks_for_a_writable_folder_not_a_new_sign_in(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=time.time() - 1)), vault=vault)
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(isolated_home / ".litellm", vault)
+
+        assert while_read_only.exit_code == 1
+        assert while_read_only.stdout == ""
+        assert "Make that folder writable and run this command again" in while_read_only.stderr
+        assert "Key expired" not in while_read_only.stderr
+        assert "Run 'lite" not in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, isolated_home / ".litellm", vault)
 
     def test_print_token_prints_a_fresh_pkce_key_without_a_request(self):
         with (
