@@ -38,6 +38,15 @@ IMAGE_CALL_TYPES: Final = frozenset(
 )
 
 
+MODE_CALL_TYPES: Final[Mapping[object, str]] = MappingProxyType(
+    {
+        "image_generation": CallTypes.image_generation.value,
+        "image_edit": CallTypes.image_edit.value,
+        "video_generation": CallTypes.create_video.value,
+    }
+)
+
+
 SPEECH_CALL_TYPES: Final = frozenset(
     {
         CallTypes.speech.value,

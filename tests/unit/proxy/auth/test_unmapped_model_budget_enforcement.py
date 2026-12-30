@@ -19,7 +19,7 @@ from litellm.router import Router
 UNPRICED_ZERO_COST_MODEL = "ollama/unpriced-zero-cost-target"
 
 
-def _explicitly_free(name: str, model: str = "gpt-3.5-turbo", **model_info: float) -> dict:
+def _explicitly_free(name: str, model: str = "gpt-3.5-turbo", **model_info: float | str) -> dict:
     return {
         "model_name": name,
         "litellm_params": {
@@ -746,6 +746,22 @@ class TestUnmappedModelBudgetEnforcement:
         assert is_model_cost_zero(model="ollama/llama3", llm_router=router) is False, (
             "asked by its own name, ollama/llama3 routes to the unpriced group"
         )
+
+    def test_zero_priced_proxy_deployment_is_free_when_its_own_price_beats_the_stated_cost(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(  # test-quality-ok: a package-level setting the proxy sets from litellm_settings, no seam
+            litellm, "custom_pricing_overrides_provider_returned_cost", True
+        )
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/gpt-real")])
+
+        assert is_model_cost_zero(model="proxied", llm_router=router) is True
+
+    @pytest.mark.parametrize("mode", ["image_generation", "video_generation"])
+    def test_zero_priced_proxy_image_or_video_deployment_keeps_its_own_price_and_stays_free(self, mode: str):
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/media-real", mode=mode)])
+
+        assert is_model_cost_zero(model="proxied", llm_router=router) is True
 
     def test_handles_router_without_zero_cost_cache_attribute(self):
         """Tolerate router-like objects (e.g. ``MagicMock`` stand-ins) that

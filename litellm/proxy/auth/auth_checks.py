@@ -46,9 +46,11 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
+from litellm.cost.shared.response_costs import deployment_price_yields_to_provider_stated_cost
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
@@ -661,6 +663,16 @@ def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryRe
                     zero_cost_cache[model_name] = False
                 return False
 
+            if _bills_a_provider_stated_cost(served_deployments):
+                verbose_proxy_logger.debug(
+                    "Model %s routes to a deployment whose provider states the cost it bills, "
+                    "so its zero per-token rate is not a free model (enforce budget)",
+                    safe_name,
+                )
+                if zero_cost_cache is not None:
+                    zero_cost_cache[model_name] = False
+                return False
+
             verbose_proxy_logger.debug(
                 "Model %s has zero cost explicitly configured (input: %s, output: %s)",
                 safe_name,
@@ -683,6 +695,7 @@ _is_model_cost_zero: Final = is_model_cost_zero
 
 
 _NO_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
+_MODEL_INFO: Final = TypeAdapter(Mapping[str, object])
 
 
 def _deployments_served_for(model: str, llm_router: RegistryReader) -> Sequence[DeploymentTypedDict]:
@@ -720,6 +733,24 @@ def _has_ptu_flat_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
         if model_info.get("ptu_count") is not None and model_info.get("cost_per_ptu_per_hour") is not None:
             return True
     return False
+
+
+def _bills_a_provider_stated_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
+    """Whether any of the deployments sets its own price yet bills the cost its provider states on each response."""
+    return any(_deployment_bills_provider_stated_cost(deployment) for deployment in deployments)
+
+
+def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict) -> bool:
+    model_info: Final = _MODEL_INFO.validate_python(deployment.get("model_info") or _NO_MODEL_INFO)
+    litellm_params: Final = deployment["litellm_params"]
+    model_id: Final = model_info.get("id")
+    return use_custom_pricing_for_model(
+        {**litellm_params, "metadata": {"model_info": model_info}}
+    ) and deployment_price_yields_to_provider_stated_cost(
+        custom_llm_provider=_deployment_provider(litellm_params),
+        router_model_id=model_id if isinstance(model_id, str) else None,
+        mode=model_info.get("mode"),
+    )
 
 
 def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -> bool:
@@ -772,9 +803,14 @@ def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> b
     return False
 
 
+def _deployment_provider(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
+
+
 def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Mapping[str, object]) -> float | None:
-    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
-    return decisions_request_price({**cost_entry, "litellm_provider": provider}, decisions_pricing_fields(cost_entry))
+    return decisions_request_price(
+        {**cost_entry, "litellm_provider": _deployment_provider(litellm_params)}, decisions_pricing_fields(cost_entry)
+    )
 
 
 _EMPTY_COST_ENTRY: Final[Mapping[str, object]] = MappingProxyType({})

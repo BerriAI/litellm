@@ -3,10 +3,11 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-from litellm.cost.shared.constants import IMAGE_CALL_TYPES, VIDEO_CALL_TYPES
+from litellm.cost.shared.constants import IMAGE_CALL_TYPES, MODE_CALL_TYPES, VIDEO_CALL_TYPES
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
+from litellm.litellm_core_utils.core_helpers import PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage
@@ -47,6 +48,26 @@ def provider_stated_cost_is_overridden(
                 or call_type in VIDEO_CALL_TYPES
             )
         )
+    )
+
+
+PROVIDERS_STATING_THE_CALL_COST: Final = PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS | {"litellm_proxy", "openrouter"}
+
+
+def deployment_price_yields_to_provider_stated_cost(
+    *, custom_llm_provider: object, router_model_id: str | None, mode: object
+) -> bool:
+    """Whether a Router deployment that sets its own price bills the cost its provider states on every response
+    instead: an upstream LiteLLM proxy's ``x-litellm-response-cost``, OpenRouter's ``usage.cost``, or the usage
+    fields of a provider billed from them."""
+    return custom_llm_provider in PROVIDERS_STATING_THE_CALL_COST and not provider_stated_cost_is_overridden(
+        custom_pricing=True,
+        custom_cost_per_token=None,
+        custom_cost_per_second=None,
+        requested_model_info_override=None,
+        request_set_prices=False,
+        router_model_id=router_model_id,
+        call_type=MODE_CALL_TYPES.get(mode),
     )
 
 

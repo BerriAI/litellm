@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
+from litellm.cost.shared.constants import MODE_CALL_TYPES
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -115,13 +116,6 @@ def _runtime_ptu(model_info: Mapping[str, object]) -> RuntimePtu | None:
     )
 
 
-_MODE_CALL_TYPES: Final[Mapping[object, str]] = {
-    "image_generation": CallTypes.image_generation.value,
-    "image_edit": CallTypes.image_edit.value,
-    "video_generation": CallTypes.create_video.value,
-}
-
-
 def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> str | None:
     own_mode: Final = model_info.get("mode")
     if isinstance(own_mode, str):
@@ -214,7 +208,7 @@ def runtime_pricing(
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    serving_call_type: Final = _MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
+    serving_call_type: Final = MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
     from_deployment: Final = (
         is_deployment_row
         and resolved is not None

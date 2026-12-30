@@ -2593,6 +2593,59 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
     assert {name: is_model_cost_zero(model=name, llm_router=router) for name in order} == expected
 
 
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/decisions"])
+@pytest.mark.parametrize(
+    "model,billed",
+    [
+        ("litellm_proxy/gpt-real", True),
+        ("openrouter/openai/gpt-6.2-sol", True),
+        ("opencode/qwen3.8-flash", True),
+        ("xai/grok-4.20-0309-non-reasoning", True),
+        ("ollama/qwen3:0.6b", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_over_budget_team_is_refused_a_zero_priced_deployment_billed_at_its_providers_stated_cost(
+    route: str, model: str, billed: bool
+) -> None:
+    """These providers state each call's cost, which bills over the deployment's zero price, so the zero price does
+    not waive the team's budget. A zero-priced Ollama deployment bills nothing and stays waived."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "zero-priced",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": "http://127.0.0.1:4000",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            }
+        ]
+    )
+
+    async def run_checks() -> bool:
+        return await common_checks(
+            request_body={"model": "zero-priced"},
+            team_object=LiteLLM_TeamTable(team_id="test-team", spend=150.0, max_budget=100.0),
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=router,
+            proxy_logging_obj=AsyncMock(),
+            valid_token=UserAPIKeyAuth(token="test-token", team_id="test-team"),
+            request=MagicMock(),
+        )
+
+    if not billed:
+        assert await run_checks() is True
+        return
+    with pytest.raises(litellm.BudgetExceededError):
+        await run_checks()
+
+
 MCP_DISCOVERY_REST_ROUTES = [
     "/mcp-rest/tools/list",
     "/v1/mcp/tools",
