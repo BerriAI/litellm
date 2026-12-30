@@ -13,9 +13,9 @@ only add or update models, so a sync can never lower a pinned capability or edit
 Bot) get the human checks and may not touch the pins file either.
 
 A pull request that adds an Anthropic, OpenAI or Gemini chat model must also list it in
-tests/e2e/model_launch/launch_models.json, or already find it listed on the base branch. Changing that file is what
-makes the e2e gate run the launch conversations on the pull request, so a new model cannot reach users before an agent
-has held a conversation on it.
+tests/e2e/model_launch/launch_models.json in that same pull request. Changing that file is what makes the e2e gate run
+the launch conversations with the pull request's cost map, and launch_tests_gate.py holds the merge until they pass, so
+a new model cannot reach users before an agent has held a conversation on it.
 """
 
 from __future__ import annotations
@@ -241,11 +241,14 @@ def _merged_pin_failures(base: Snapshot, merged: Snapshot | None) -> tuple[str, 
     return pin_failures(merged.pins, merged_map)
 
 
-def _launch_model_names(launch_models: str) -> frozenset[str] | str:
-    parsed: Final = _parse_object(launch_models, LAUNCH_MODELS_PATH)
-    if isinstance(parsed, str):
-        return parsed
-    return frozenset(_filled(parsed.get("models"))) | frozenset(_filled(parsed.get("not_launched_here")))
+def _covered_names(base: str, head: str, merged: str) -> frozenset[str] | str:
+    parsed: Final = tuple(_parse_object(text or "{}", LAUNCH_MODELS_PATH) for text in (base, head, merged))
+    failure: Final = next((lists for lists in parsed if isinstance(lists, str)), None)
+    if failure is not None:
+        return failure
+    base_list, head_list, merged_list = (lists for lists in parsed if not isinstance(lists, str))
+    added: Final = frozenset(_filled(head_list.get("models"))) - frozenset(_filled(base_list.get("models")))
+    return added | frozenset(_filled(merged_list.get("not_launched_here")))
 
 
 def _filled(section: object) -> tuple[str, ...]:
@@ -256,7 +259,7 @@ def _needs_launch(entry: Mapping[str, object]) -> bool:
     return entry.get("litellm_provider") in LAUNCH_PROVIDERS and entry.get("mode") in LAUNCH_MODES
 
 
-def launch_failures(base: Snapshot, head_map: CostMap, merged: Snapshot | None) -> tuple[str, ...]:
+def launch_failures(base: Snapshot, head: Snapshot, head_map: CostMap, merged: Snapshot | None) -> tuple[str, ...]:
     if merged is None or not (merged.launch_models or base.launch_models):
         return ()
     if not merged.launch_models:
@@ -264,17 +267,17 @@ def launch_failures(base: Snapshot, head_map: CostMap, merged: Snapshot | None) 
     base_map: Final = _parse_object(base.cost_map, COST_MAP_PATH)
     if isinstance(base_map, str):
         return (f"merge base: {base_map}",)
-    listed: Final = _launch_model_names(merged.launch_models)
-    if isinstance(listed, str):
-        return (listed,)
+    covered: Final = _covered_names(base.launch_models, head.launch_models, merged.launch_models)
+    if isinstance(covered, str):
+        return (covered,)
     return tuple(
-        f"{key} is a new model that no launch test covers; add {name} to models in {LAUNCH_MODELS_PATH} with every "
-        "provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave neither "
-        "empty"
+        f"{key} is a new model that this pull request does not launch test; add {name} to models in "
+        f"{LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason it "
+        "cannot run there, and leave neither empty"
         for key, entry in _entries(head_map).items()
         if key not in base_map
         and _needs_launch(entry)
-        and (name := key.removeprefix(f"{entry['litellm_provider']}/")) not in listed
+        and (name := key.removeprefix(f"{entry['litellm_provider']}/")) not in covered
     )
 
 
@@ -299,7 +302,7 @@ def guard_failures(
             decisions_output_price_sources=decisions_output_price_sources,
         ),
         *_merged_pin_failures(base, merged),
-        *launch_failures(base, head_map, merged),
+        *launch_failures(base, head, head_map, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),
     )
 

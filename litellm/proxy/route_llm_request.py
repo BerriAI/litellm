@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
@@ -44,7 +45,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     team_deployment_the_caller_may_use,
 )
 from litellm.router import router_arguments
-from litellm.router_api import router_init_args
+from litellm.router_api import ChangeSet, router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
 from litellm.utils import extra_body_request_fields, extra_body_request_fields_error, get_deployment_order
@@ -151,11 +152,25 @@ async def _route_user_config_request(
         else router_config
     )
     logging_obj: Final = _request_logging_obj(request, route_type)
-    cached_router: Final = user_config_routers.get(
-        filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
-    )
+    cached_router: Final = user_config_routers.get(filtered_config, lambda: _request_router(filtered_config))
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
+    """Built with ``cache_responses`` a router installs a process-wide response cache when the proxy has none,
+    so a request's router gets the flag after it is built, where it only opts into the proxy's own cache."""
+    router: Final = litellm.Router.from_config(
+        build_router_config(router_arguments(**_without_keys(router_config, ("cache_responses",))))
+    )
+    if not router_config.get("cache_responses"):
+        return router
+    if litellm.cache is None:
+        verbose_proxy_logger.warning(
+            "user_config cache_responses has no effect: this proxy has no response cache configured"
+        )
+    _ = router.apply(ChangeSet(assign={"cache_responses": True}))
+    return router
 
 
 _CHAT_PARAM_ROUTE_TYPES: Final = frozenset(
@@ -553,7 +568,12 @@ def _unmatched_local_mode_model(
 
     if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
         return None
-    if any(re.match(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
+    provider: Final = inferred_provider(requested_model)
+    prefixed_model: Final = f"{provider}/{requested_model}" if provider else requested_model
+    if any(
+        re.match(pattern, requested_model) or re.match(pattern, prefixed_model)
+        for pattern in _extract_str_keys(patterns)
+    ):
         return None
     return requested_model
 

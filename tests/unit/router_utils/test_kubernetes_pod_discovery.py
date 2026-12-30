@@ -2802,6 +2802,76 @@ async def test_router_async_retry_uses_next_discovered_pod(monkeypatch: pytest.M
     assert hosts == ("10.0.0.1", "10.0.0.2")
 
 
+async def _session_calls_while_its_pod_fails(
+    monkeypatch: pytest.MonkeyPatch, session_id: str, calls: int, **request: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The answers ``calls`` overlapping calls of one session get while its pod answers 500, and the pods called."""
+    loop: Final = asyncio.get_running_loop()
+    pods: Final = ("10.0.0.1", "10.0.0.2")
+
+    async def getaddrinfo(
+        host: str | None,
+        port: str | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[_AddrInfo]:
+        return _records(*pods, port=int(port or 0))
+
+    monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock() as respx_mock:
+        route: Final = respx_mock.post(url__regex=re.compile(r"http://10\.0\.0\.[12]:8000/v1/chat/completions"))
+        _clear_proxy_environment(monkeypatch)
+        router: Final = Router(model_list=[_deployment()], num_retries=1, retry_after=0)
+
+        async def call() -> str:
+            response: Final = await router.acompletion(
+                model="gpu-model",
+                messages=[{"role": "user", "content": "hello"}],
+                metadata={"session_id": session_id},
+                **request,
+            )
+            return str(response.choices[0].message.content)
+
+        route.mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        _ = await call()
+        session_pod: Final = route.calls.last.request.url.host
+
+        def response_for(sent: httpx.Request) -> httpx.Response:
+            if sent.url.host == session_pod:
+                return httpx.Response(500, json={"error": {"message": "retryable", "type": "server_error"}})
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+
+        route.mock(side_effect=response_for)
+        earlier_calls: Final = route.call_count
+        answers: Final = await asyncio.gather(*(call() for _ in range(calls)), return_exceptions=True)
+        return (
+            tuple(str(answer) for answer in answers),
+            tuple(
+                "session pod" if sent.request.url.host == session_pod else "healthy pod"
+                for sent in tuple(route.calls)[earlier_calls:]
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_session_sending_its_own_api_key_retries_on_the_healthy_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers, called = await _session_calls_while_its_pod_fails(monkeypatch, "chat-session", 1, api_key="caller-key")
+
+    assert answers == ("ok",)
+    assert called == ("session pod", "healthy pod")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_session_calls_all_retry_on_the_healthy_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers, called = await _session_calls_while_its_pod_fails(monkeypatch, "chat-session", 3)
+
+    assert answers == ("ok", "ok", "ok")
+    assert sorted(called) == ["healthy pod"] * 3 + ["session pod"] * 3
+
+
 def test_router_sync_retry_uses_next_discovered_pod(monkeypatch: pytest.MonkeyPatch) -> None:
     attempts: Final = count()
 
@@ -4306,6 +4376,81 @@ async def test_a_pod_cooldown_counts_under_the_pod_cooldown_metric_and_leaves_th
         _deployment_samples("litellm_deployment_cooled_down_total", "pods"),
         any(value == 2.0 for _, value in _deployment_samples("litellm_deployment_state", "pods")),
     ) == ((("429", 1.0),), (), False)
+
+
+async def _logged() -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+
+def _deployment_state_lines(model_id: str) -> dict[tuple[str, str], float]:
+    return {
+        (sample.labels["litellm_model_name"], sample.labels["api_base"]): sample.value
+        for sample in _registry_samples()
+        if sample.name == "litellm_deployment_state" and sample.labels.get("model_id") == model_id
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_prometheus_logger_in_callbacks", "proxy_server_imported")
+async def test_a_pod_cooldown_writes_the_deployment_state_only_on_the_request_lines_of_the_pods_called(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.3")
+        )
+        router: Final = _pods_and_plain_router()
+
+        await _send_chats(router, "gpu-model", 4)
+        await _logged()
+
+    assert _hosts(pod_route) == ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.1")
+    assert _deployment_state_lines("pods") == {
+        ("my-model", "http://10.0.0.1:8000/v1"): 0.0,
+        ("my-model", "http://10.0.0.2:8000/v1"): 0.0,
+        ("my-model", "http://10.0.0.3:8000/v1"): 1.0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_prometheus_registry", "proxy_server_imported")
+async def test_a_deployment_cooled_once_every_pod_failed_holds_its_group_line_until_a_success_after_the_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.prometheus_helpers import deployment_state_series
+
+    clock: Final = _ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        router: Final = _pods_and_plain_router()
+
+        await _send_chats(router, "gpu-model", 5)
+        await _logged()
+        cooled_deployments: Final = await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)
+        during_the_cooldown: Final = _deployment_state_lines("pods")
+        clock.advance(_POD_COOLDOWN_SECONDS)
+        RoutingContext(router).health().cooldowns.cooldown_store.evict_local("pods")
+        pod_route.side_effect = _failing_pods(429)
+        await _send_chats(router, "gpu-model", 1)
+        await _logged()
+
+    group_line: Final = ("gpu-model", "http://vllm-headless.ns.svc.cluster.local:8000/v1")
+    assert cooled_deployments == ["pods"]
+    assert during_the_cooldown[group_line] == 2.0
+    assert _deployment_state_lines("pods")[group_line] == 0.0
 
 
 class _BrokenCooldownMetrics:
