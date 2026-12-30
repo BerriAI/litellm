@@ -524,7 +524,7 @@ class BedrockRealtimeConfig(BaseRealtimeConfig):
         )
 
     def session_update_rejection(self, json_message: Mapping[str, JsonValue]) -> RealtimeSessionUpdateRejection | None:
-        """The error for a session.update this session cannot apply, or None when it applies."""
+        """The error for a session.update whose settings Bedrock Nova Sonic cannot take, or None when it can."""
         session_config: Final = json_message.get("session")
         if not isinstance(session_config, Mapping):
             return None
@@ -549,15 +549,20 @@ class BedrockRealtimeConfig(BaseRealtimeConfig):
                 ),
                 param="session.voice",
             )
-        if not self.prompt_started:
-            return None
-        if self._apply_locked_settings(session_config, self._started_settings) != self._started_settings:
-            return RealtimeSessionUpdateRejection(
-                code="session_update_not_applied",
-                message="Bedrock Nova Sonic cannot change tools, instructions, voice, output audio format, temperature or max output tokens after the session has started, so this session.update was not applied",
-                param="session",
-            )
         return None
+
+    def locked_settings_rejection(self, json_message: Mapping[str, JsonValue]) -> RealtimeSessionUpdateRejection | None:
+        """The error for a session.update that changes settings the started prompt locked, or None when it applies."""
+        session_config: Final = json_message.get("session")
+        if not self.prompt_started or not isinstance(session_config, Mapping):
+            return None
+        if self._apply_locked_settings(session_config, self._started_settings) == self._started_settings:
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="session_update_not_applied",
+            message="Bedrock Nova Sonic cannot change tools, instructions, voice, output audio format, temperature or max output tokens after the session has started, so this session.update was not applied",
+            param="session",
+        )
 
     def transform_input_audio_buffer_append_event(self, json_message: Mapping[str, object]) -> list[str]:
         """
@@ -721,6 +726,9 @@ class BedrockRealtimeConfig(BaseRealtimeConfig):
                     messages.append(json.dumps(text_content_end))
 
         return messages
+
+    def forwards_response_instructions(self) -> bool:
+        return False
 
     def transform_response_create_event(self, json_message: Mapping[str, object]) -> list[str]:
         """
