@@ -639,3 +639,50 @@ def test_every_round_replayed_as_one_chunk_drops_only_the_logged_call_the_client
         "tool_calls",
     )
     assert SECRET_ARGUMENTS not in repr(choice)
+
+
+def _unmarked_proxy_run_tool_round(index: int = 0) -> tuple[ModelResponseStream, ...]:
+    return (
+        *_tool_call_chunks('{"key": "alpha"}', index=index, call_id=f"call_proxy_run_{index}")[:-1],
+        ModelResponseStream(choices=[StreamingChoices(index=index, delta=Delta(), finish_reason="tool_calls")]),
+    )
+
+
+@pytest.mark.parametrize(
+    "served_arguments", (SECRET_ARGUMENTS, MASKED_ARGUMENTS), ids=("served-as-sent", "masked")
+)
+def test_tool_rounds_whose_chunks_lost_the_proxy_marker_log_only_the_last_rounds_call(served_arguments: str) -> None:
+    served: Final = served_stream_output_texts(
+        (*_unmarked_proxy_run_tool_round(), *_tool_call_chunks(served_arguments, call_id="call_client_run"))
+    )
+
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")], served
+    )
+
+    assert choice["message"]["tool_calls"] == [_logged_shell_call(served_arguments)]
+
+
+def test_each_choice_of_a_two_choice_tool_run_stream_logs_only_its_last_rounds_call():
+    served: Final = served_stream_output_texts(
+        (
+            *_proxy_run_tool_round(),
+            *_unmarked_proxy_run_tool_round(index=1),
+            *_tool_call_chunks(MASKED_ARGUMENTS, call_id="call_client_run"),
+            *_tool_call_chunks(MASKED_ARGUMENTS, index=1, call_id="call_client_run_1"),
+        )
+    )
+    second_logged: Final = {**_logged_shell_call(SECRET_ARGUMENTS), "id": "call_client_run_1"}
+
+    first, second = _overlaid_choices(
+        [
+            _logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls"),
+            {**_logged_choice([second_logged], None, "tool_calls"), "index": 1},
+        ],
+        served,
+    )
+
+    assert (first["message"]["tool_calls"], second["message"]["tool_calls"]) == (
+        [_logged_shell_call(MASKED_ARGUMENTS)],
+        [{**second_logged, "function": {"name": "run_shell", "arguments": MASKED_ARGUMENTS}}],
+    )

@@ -24,7 +24,6 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
-_PROXY_TOOL_RUN_FIELDS: Final = frozenset(("mcp_tool_calls", "mcp_call_results"))
 
 
 class ServedChoiceText(NamedTuple):
@@ -32,7 +31,6 @@ class ServedChoiceText(NamedTuple):
     refusal: str | None = None
     tool_calls: tuple[Mapping[str, object], ...] | None = None
     finish_reason: str | None = None
-    replayed: bool = False
 
 
 ServedTexts = tuple[ServedChoiceText, ...]
@@ -201,33 +199,12 @@ def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[Streamin
         combined_stream_tool_calls,
     )
 
-    last_round, replayed = _last_model_round(choices)
     return served._replace(
-        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(last_round)),
-        replayed=replayed,
+        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(choices)),
         finish_reason=next(
             (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
     )
-
-
-def _ran_proxy_tools(choice: StreamingChoices) -> bool:
-    fields: Final = attribute_or_none(choice.delta, "provider_specific_fields")
-    return isinstance(fields, Mapping) and any(field in fields for field in _PROXY_TOOL_RUN_FIELDS)
-
-
-def _last_model_round(choices: Sequence[StreamingChoices]) -> tuple[Sequence[StreamingChoices], bool]:
-    """When the proxy runs MCP tools itself inside a streamed chat call, each model call streams in turn and the chunk
-    that ends a round marks the tools it ran, while the logged reply holds only the last model call. A marked chunk
-    that carries tool calls and ends the stream is every round replayed as one chunk, which also holds the calls the
-    proxy ran, so only its calls the logged reply names count."""
-    marked: Final = tuple(position for position, choice in enumerate(choices) if _ran_proxy_tools(choice))
-    if not marked:
-        return choices, False
-    last: Final = marked[-1]
-    if last == len(choices) - 1 and choices[last].delta.tool_calls:
-        return choices[last:], True
-    return choices[last + 1 :], False
 
 
 def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
@@ -328,6 +305,8 @@ def _visible_call(call: object) -> tuple[object, ...]:
 
 
 def _served_tool_calls(message: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, object]:
+    """The logged reply is the last model call, so only its call ids count: a streamed MCP auto-run also serves the
+    calls of the rounds the proxy ran, and a call the client never received drops."""
     if served.tool_calls is None:
         return {}
     try:
@@ -335,11 +314,7 @@ def _served_tool_calls(message: Mapping[str, object], served: ServedChoiceText) 
     except ValidationError:
         return {}
     logged_by_id: Final = {_visible_call(call)[0]: _as_json_object(call) or {} for call in logged_calls}
-    served_calls: Final = (
-        tuple(call for call in served.tool_calls if call.get("id") in logged_by_id)
-        if served.replayed
-        else served.tool_calls
-    )
+    served_calls: Final = tuple(call for call in served.tool_calls if call.get("id") in logged_by_id)
     if tuple(map(_visible_call, logged_calls)) == tuple(map(_visible_call, served_calls)):
         return {}
     return {"tool_calls": [{**logged_by_id.get(call.get("id"), {}), **call} for call in served_calls] or None}
