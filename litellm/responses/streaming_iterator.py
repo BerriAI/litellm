@@ -1883,8 +1883,8 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
 
     def _deployment_price_bills(self, response_obj: ResponsesAPIResponse, usage: ResponseAPIUsage) -> bool:
-        """A bill from the deployment's own price stays in the cache, so a replay keeps showing what the first
-        request cost after the price changes or on another deployment of the group."""
+        """A bill from the deployment's own price stays in the cache, so a replay's saved_cache_cost keeps what the
+        first request cost after the price changes or on another deployment of the group."""
         unserved: Final = response_obj.model_copy(
             update={
                 "usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(

@@ -14126,6 +14126,54 @@ async def test_streamed_cache_hit_reports_the_cost_it_bills(monkeypatch: pytest.
     assert (hit_cost, recorder.billed["stream-hit"]) == (0.0, 0.0)
 
 
+class _SavedCacheCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[dict[str, tuple[object, object]]] = {}
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        saved: Final = payload.get("saved_cache_cost") if isinstance(payload, dict) else None
+        self.logged[str(kwargs["litellm_call_id"])] = (kwargs.get("response_cost"), saved)
+
+
+@pytest.mark.asyncio
+async def test_streamed_cache_hit_on_a_provider_priced_from_its_usage_saves_what_the_first_call_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    recorder: Final = _SavedCacheCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    messages: Final = [{"role": "user", "content": f"xai streamed cache savings {uuid.uuid4()}"}]
+    cache_backend: Final = cache.cache
+    assert isinstance(cache_backend, InMemoryCache)
+
+    async def stream(call_id: str) -> None:
+        response: Final = await litellm.acompletion(
+            model="xai/grok-4.7",
+            messages=messages,
+            mock_response="hi there " * 50,
+            caching=True,
+            stream=True,
+            stream_options={"include_usage": True},
+            api_key="test-key",
+            litellm_call_id=call_id,
+        )
+        _ = [chunk async for chunk in response]
+
+    await stream("xai-miss")
+    await _settle(lambda: bool(cache_backend.cache_dict) and "xai-miss" in recorder.logged)
+    await stream("xai-hit")
+    await _settle(lambda: "xai-hit" in recorder.logged)
+
+    miss_cost: Final = recorder.logged["xai-miss"][0]
+    assert isinstance(miss_cost, float) and miss_cost > 0
+    assert recorder.logged["xai-hit"] == (0.0, pytest.approx(miss_cost))
+
+
 _LATER_STREAM_FIRST_TOKEN_ARRIVED_AT: Final = _STREAM_ENDED_AT + datetime.timedelta(seconds=4)
 
 
