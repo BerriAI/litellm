@@ -23,7 +23,11 @@ from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConf
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup
-from litellm.passthrough.utils import CommonUtils, with_pinned_pass_through_profile_id
+from litellm.passthrough.utils import (
+    CommonUtils,
+    with_pinned_bedrock_runtime_profile_id,
+    with_pinned_pass_through_profile_id,
+)
 from litellm.utils import client, get_base_model_from_metadata
 
 base_llm_http_handler = BaseLLMHTTPHandler()
@@ -589,10 +593,25 @@ def llm_passthrough_route(
     _request_data: dict[str, object] | None = (
         data if isinstance(data, dict) else (json if isinstance(json, dict) else None)
     )
+    signed_request_data: Final = (
+        dict(
+            with_pinned_bedrock_runtime_profile_id(
+                _request_data,
+                endpoint,
+                model,
+                deployment_base_model(kwargs, kwargs.get("model_info")),
+                anthropic_user_profile_id_pin,
+            )
+        )
+        if custom_llm_provider == LlmProviders.BEDROCK.value
+        and anthropic_user_profile_id_pin is not None
+        and _request_data is not None
+        else _request_data
+    )
     headers, signed_json_body = provider_config.sign_request(
         headers={name: _utf8_bytes_as_text(value) for name, value in headers.items()},
         litellm_params={**litellm_params_dict, "guardrailConfig": guardrailConfig},
-        request_data=_request_data,
+        request_data=signed_request_data,
         api_base=str(updated_url),
         model=model,
     )

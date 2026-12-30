@@ -1647,6 +1647,36 @@ class TestBedrockLLMProxyRoute:
         assert fields.get("user_profile_id") == sent_profile
         assert "user_profile_id" not in other_place
 
+    @pytest.mark.parametrize(
+        ("group_models", "sent_profile"),
+        [
+            pytest.param(
+                (BEDROCK_PROXY_MODEL, "anthropic.claude-opus-4-1-20250805-v1:0"), "uprof_pin", id="routed_to_a_taker"
+            ),
+            pytest.param(
+                ("anthropic.claude-opus-4-1-20250805-v1:0", BEDROCK_PROXY_MODEL), None, id="routed_to_a_rejecter"
+            ),
+        ],
+    )
+    def test_a_pinned_bedrock_router_group_sends_the_pin_only_to_the_deployment_it_routes_to(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_transport: None,
+        group_models: tuple[str, str],
+        sent_profile: str | None,
+    ) -> None:
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch,
+            "bedrock-sonnet",
+            True,
+            {},
+            key=UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER, metadata={"anthropic_user_profile_id": "uprof_pin"}),
+            model=group_models[0],
+            group_models=group_models,
+        )
+
+        assert json.loads(sent.content).get("user_profile_id") == sent_profile
+
     @BEDROCK_PROXY_ROUTES
     def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
         self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
@@ -2124,6 +2154,7 @@ def _bedrock_invoke_through_proxy(
     model: str = BEDROCK_PROXY_MODEL,
     action: str = "invoke",
     body: Mapping[str, object] | None = None,
+    group_models: tuple[str, ...] = (),
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -2137,8 +2168,9 @@ def _bedrock_invoke_through_proxy(
             model_list=[
                 {
                     "model_name": "bedrock-sonnet",
-                    "litellm_params": {"model": f"bedrock/{model}", "aws_region_name": "us-east-1"},
+                    "litellm_params": {"model": f"bedrock/{grouped}", "aws_region_name": "us-east-1", "order": order},
                 }
+                for order, grouped in enumerate(group_models or (model,), start=1)
             ]
         )
         if uses_router
