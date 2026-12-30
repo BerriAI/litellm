@@ -73,11 +73,21 @@ jobs:
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-$extra/bin/python" "${checker[@]}")
           done
 
-      - name: Stand in for the Admin UI export the release adds
+      - name: Set up Node.js
+        if: matrix.python-version == '3.12'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: litellm/ui/litellm-dashboard/.nvmrc
+          cache: "npm"
+          cache-dependency-path: litellm/ui/litellm-dashboard/package-lock.json
+
+      - name: Build the Admin UI
+        if: matrix.python-version == '3.12'
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
         run: |
-          mkdir -p litellm/proxy/_experimental/out/_next
-          echo '<!doctype html>' > litellm/proxy/_experimental/out/index.html
-          echo '/* stand-in */' > litellm/proxy/_experimental/out/_next/app.css
+          (cd litellm/ui/litellm-dashboard && npm ci && npm run build)
+          cp -r litellm/ui/litellm-dashboard/out litellm/proxy/_experimental/out
 
       - name: Build the public wheel
         run: uv build --all-packages --wheel --out-dir dist/mcp-check
