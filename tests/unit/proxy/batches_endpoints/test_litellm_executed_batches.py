@@ -931,6 +931,9 @@ async def test_rows_past_the_batch_tags_rpm_limit_fail_with_the_429_a_direct_cal
     refused: Final = [line["response"] for line in harness.uploads.calls[1].lines().values()]
     assert [response["status_code"] for response in refused] == [429, 429, 429]
     assert all("Rate limit exceeded for tag: tag-a" in json.dumps(response["body"]) for response in refused)
+    assert {(response["body"]["error"]["type"], response["body"]["error"]["code"]) for response in refused} == {
+        ("throttling_error", "429")
+    }
 
 
 @pytest.mark.parametrize(

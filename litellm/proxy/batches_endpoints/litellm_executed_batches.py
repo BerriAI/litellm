@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 import httpx
+from fastapi import HTTPException
 from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
@@ -37,6 +38,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -457,9 +459,14 @@ def _status_code_of(error: Exception) -> int:
 
 
 def _error_body(error: Exception) -> _ErrorBody:
-    if isinstance(error, ProxyException):
+    shaped: Final = (
+        openai_shaped_proxy_exception(error, str(error.detail), error.status_code)
+        if isinstance(error, HTTPException)
+        else error
+    )
+    if isinstance(shaped, ProxyException):
         proxy_body: Final[_ErrorBody] = {
-            "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
+            "error": {"message": shaped.message, "type": shaped.type, "param": shaped.param, "code": shaped.code}
         }
         return proxy_body
     body: Final[_ErrorBody] = {
