@@ -2601,10 +2601,17 @@ class OpenAIResponsesHandler(BaseTranslation):
             setattr(event, field, value)
 
     @staticmethod
+    def _write_text(holder: object, field: str, text: str) -> None:
+        rewritten: Final = stream_item_field(holder, field) != text
+        OpenAIResponsesHandler._write_event_field(holder, field, text)
+        if rewritten and stream_item_items(holder, "logprobs"):
+            OpenAIResponsesHandler._write_event_field(holder, "logprobs", [])
+
+    @staticmethod
     def _write_content_part_text(part: object, text: str) -> None:
         field: Final = _content_part_text_field(part)
         if _has_writable_field(part, field):
-            OpenAIResponsesHandler._write_event_field(part, field, text)
+            OpenAIResponsesHandler._write_text(part, field, text)
 
     @staticmethod
     def _write_compaction_summary(item: object, summary: str) -> None:
@@ -2709,9 +2716,9 @@ class OpenAIResponsesHandler(BaseTranslation):
                 continue
             position = _MessageContentPosition(output_index, content_index)
             if event_type in _TEXT_DELTA_EVENT_TYPES and position in delta_replacements:
-                self._write_event_field(event, "delta", next(delta_replacements[position]))
+                self._write_text(event, "delta", next(delta_replacements[position]))
             elif event_type == "response.output_text.done" and position in rewrites_by_position:
-                self._write_event_field(event, "text", rewrites_by_position[position])
+                self._write_text(event, "text", rewrites_by_position[position])
             elif event_type == "response.refusal.done" and position in rewrites_by_position:
                 self._write_event_field(event, "refusal", rewrites_by_position[position])
             elif event_type == "response.content_part.done" and position in rewrites_by_position:

@@ -8724,3 +8724,147 @@ def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:
     done_event: Final = {"type": "response.refusal.done", "output_index": 0, "content_index": 0, "refusal": refusal}
 
     assert OpenAIResponsesHandler().get_streaming_string_so_far([done_event]) == refusal
+
+
+_MASKED_TOKENS: Final = ("the fruit", " is a ", "persimmon")
+_CLEAN_TOKENS: Final = ("a ", "fig")
+_MASKED_ANSWER: Final = "the fruit is a [KEYWORD_REDACTED]"
+
+
+def _scored_logprob(token: str) -> dict[str, object]:
+    return {
+        "token": token,
+        "bytes": list(token.encode()),
+        "logprob": -0.1,
+        "top_logprobs": [{"token": token, "bytes": list(token.encode()), "logprob": -0.1}],
+    }
+
+
+def _scored_part(tokens: tuple[str, ...]) -> dict[str, object]:
+    return {
+        "type": "output_text",
+        "text": "".join(tokens),
+        "annotations": [],
+        "logprobs": [_scored_logprob(token) for token in tokens],
+    }
+
+
+def _masked_part() -> dict[str, object]:
+    return {**_scored_part(_MASKED_TOKENS), "text": _MASKED_ANSWER, "logprobs": []}
+
+
+def _scored_message(output_index: int, tokens: tuple[str, ...]) -> dict[str, object]:
+    return {
+        "id": f"msg_{output_index}",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [_scored_part(tokens)],
+    }
+
+
+def _scored_answer_events(output_index: int, tokens: tuple[str, ...]) -> list[dict[str, object]]:
+    position: Final = {"item_id": f"msg_{output_index}", "output_index": output_index, "content_index": 0}
+    return [
+        *(
+            {"type": "response.output_text.delta", **position, "delta": token, "logprobs": [_scored_logprob(token)]}
+            for token in tokens
+        ),
+        {
+            "type": "response.output_text.done",
+            **position,
+            "text": "".join(tokens),
+            "logprobs": [_scored_logprob(token) for token in tokens],
+        },
+        {"type": "response.content_part.done", **position, "part": {**_scored_part(tokens), "logprobs": []}},
+        {"type": "response.output_item.done", "output_index": output_index, "item": _scored_message(output_index, tokens)},
+    ]
+
+
+def _scored_stream() -> list[dict[str, object]]:
+    return [
+        *_scored_answer_events(0, _MASKED_TOKENS),
+        *_scored_answer_events(1, _CLEAN_TOKENS),
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "gpt-4.1",
+                "status": "completed",
+                "output": [_scored_message(0, _MASKED_TOKENS), _scored_message(1, _CLEAN_TOKENS)],
+            },
+        },
+    ]
+
+
+def _parsed_events(chunks: list[dict[str, object]]) -> list[BaseLiteLLMOpenAIResponseObject]:
+    return [
+        OpenAIResponsesAPIConfig.get_event_model_class(event_type=str(chunk["type"]))(**chunk) for chunk in chunks
+    ]
+
+
+def _mask_persimmon() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="mask-persimmon",
+        blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+    )
+
+
+class TestLogprobsOfMaskedAnswerText:
+    @pytest.mark.asyncio
+    async def test_a_masked_replayed_answer_part_drops_its_logprobs_and_a_clean_one_keeps_them(self) -> None:
+        data: Final = {
+            "model": "gpt-4.1",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "name two fruits"}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [_scored_part(_MASKED_TOKENS), _scored_part(_CLEAN_TOKENS)],
+                },
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, _mask_persimmon())
+
+        assert result["input"][1]["content"] == [_masked_part(), _scored_part(_CLEAN_TOKENS)]
+
+    @pytest.mark.asyncio
+    async def test_a_masked_answer_part_drops_its_logprobs_and_a_clean_one_keeps_them(self) -> None:
+        response: Final = _response(_scored_message(0, _MASKED_TOKENS), _scored_message(1, _CLEAN_TOKENS))
+
+        await OpenAIResponsesHandler().process_output_response(response, _mask_persimmon())
+
+        assert [item["content"] for item in response.model_dump(mode="json")["output"]] == [
+            [_masked_part()],
+            [_scored_part(_CLEAN_TOKENS)],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_masked_streamed_answer_drops_logprobs_from_every_event_and_a_clean_one_keeps_them(self) -> None:
+        events: Final = _parsed_events(_scored_stream())
+
+        await OpenAIResponsesHandler().process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=_mask_persimmon(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        sent: Final = [json.loads(event.model_dump_json()) for event in events]
+        expected: Final = [json.loads(event.model_dump_json()) for event in _parsed_events(_scored_stream())]
+        masked_part: Final = _masked_part()
+        assert [(event.get("delta", event.get("text")), event["logprobs"]) for event in sent[:4]] == [
+            (_MASKED_ANSWER, []),
+            ("", []),
+            ("", []),
+            (_MASKED_ANSWER, []),
+        ]
+        assert sent[4]["part"] == masked_part
+        assert sent[5]["item"]["content"] == [masked_part]
+        assert sent[6:11] == expected[6:11]
+        assert [item["content"] for item in sent[11]["response"]["output"]] == [
+            [masked_part],
+            [_scored_part(_CLEAN_TOKENS)],
+        ]

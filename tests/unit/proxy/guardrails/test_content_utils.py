@@ -282,6 +282,55 @@ def test_walk_user_text_redacts_responses_input_text_and_output_text_parts():
     }
 
 
+def _scored_answer_part(*tokens: str) -> dict[str, object]:
+    return {
+        "type": "output_text",
+        "text": "".join(tokens),
+        "annotations": [
+            {"type": "url_citation", "url": "https://example.com/fruit", "title": "Fruit", "start_index": 0, "end_index": 3}
+        ],
+        "logprobs": [
+            {
+                "token": token,
+                "bytes": list(token.encode()),
+                "logprob": -0.1,
+                "top_logprobs": [{"token": token, "bytes": list(token.encode()), "logprob": -0.1}],
+            }
+            for token in tokens
+        ],
+    }
+
+
+def _in_assistant_message(*parts: dict[str, object]) -> list[dict[str, object]]:
+    return [{"type": "message", "role": "assistant", "content": list(parts)}]
+
+
+def _assistant_message_parts(input_items: list[dict[str, object]]) -> list[dict[str, object]]:
+    return input_items[0]["content"]
+
+
+def _bare_parts(*parts: dict[str, object]) -> list[dict[str, object]]:
+    return list(parts)
+
+
+@pytest.mark.parametrize(
+    ("wrap", "unwrap"),
+    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, lambda input_items: input_items)],
+    ids=["assistant-message", "bare-part"],
+)
+def test_walk_user_text_drops_the_logprobs_of_a_masked_answer_part_and_keeps_those_of_a_clean_one(wrap, unwrap):
+    masked_tokens: Final = ("the fruit", " is a ", "persimmon")
+    clean_tokens: Final = ("a ", "fig")
+    data: Final = {"input": wrap(_scored_answer_part(*masked_tokens), _scored_answer_part(*clean_tokens))}
+
+    walk_user_text(data, lambda text: text.replace("persimmon", "[MASKED]"))
+
+    assert unwrap(data["input"]) == [
+        {**_scored_answer_part(*masked_tokens), "text": "the fruit is a [MASKED]", "logprobs": []},
+        _scored_answer_part(*clean_tokens),
+    ]
+
+
 def test_walk_user_text_redacts_function_call_output_text():
     """LIT-4294: tool-call round-trips carry secrets in
     ``function_call_output.output``; the redact walker must descend into it

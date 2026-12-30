@@ -293,6 +293,11 @@ def _part_text(part: Mapping[str, object]) -> str | None:
     return None
 
 
+def _text_rewrite(part: Mapping[str, object], text: str) -> Mapping[str, object]:
+    describes_old_text: Final = text != part.get("text") and isinstance(part.get("logprobs"), list)
+    return {"text": text, "logprobs": []} if describes_old_text else {"text": text}
+
+
 def _is_json_part(part: Mapping[str, object]) -> bool:
     return part.get("type") == "input_json" and "data" in part
 
@@ -451,7 +456,7 @@ def walk_user_text(
             return part
         text: Final = _part_text(part)
         style: Final = speech_style(part)
-        with_text: Final = {**part, **({"text": visit(text)} if text is not None else {})}
+        with_text: Final = {**part, **(_text_rewrite(part, visit(text)) if text is not None else {})}
         rewritten: Final = with_text if style is None else part_with_speech_style(with_text, visit(style))
         if text is not None:
             visited += 1  # rebind-ok: tally each existing text field alongside the native payload
@@ -530,7 +535,7 @@ def walk_user_text(
             elif is_str_keyed_dict(item):
                 if (item_text := _part_text(item)) is not None:
                     visited += 1
-                    input_value[idx] = {**item, "text": visit(item_text)}
+                    input_value[idx] = {**item, **_text_rewrite(item, visit(item_text))}
                 elif item.get("type") == "reasoning":
                     if "content" in item:
                         item["content"] = _rewrite_content(item["content"])
