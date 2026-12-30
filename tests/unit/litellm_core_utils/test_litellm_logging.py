@@ -22087,6 +22087,34 @@ def test_pre_call_hooks_still_edit_the_request_the_provider_gets_while_the_store
     assert logged["complete_input_dict"]["metadata"] == {"reviewed": True}
 
 
+class _AddsACredentialHeader(CustomLogger):
+    def __init__(self, key: str) -> None:
+        super().__init__()
+        self.key: Final = key
+
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        kwargs["additional_args"]["complete_input_dict"]["extra_headers"]["x-api-key"] = self.key
+
+
+def test_raw_request_body_masks_a_credential_header_a_pre_call_hook_adds(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = secrets.token_hex(16)
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", [_AddsACredentialHeader(key)])
+    body: Final = _provider_body({"x-team-tag": "blue"})
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert body["extra_headers"] == {"x-team-tag": "blue", "x-api-key": key}
+    details: Final = logging_obj.model_call_details
+    assert details["raw_request_typed_dict"]["raw_request_body"]["extra_headers"] == {
+        "x-team-tag": "blue",
+        "x-api-key": REDACTED_HEADER_VALUE,
+    }
+    assert details["additional_args"]["complete_input_dict"]["extra_headers"]["x-api-key"] == REDACTED_HEADER_VALUE
+
+
 def test_sentry_breadcrumb_masks_forwarded_credential_headers(
     logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

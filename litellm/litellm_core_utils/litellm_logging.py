@@ -2847,6 +2847,13 @@ class Logging(LiteLLMLoggingBaseClass):
         request_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
         if request_args is not None:
             self.model_call_details["additional_args"] = logged_request_args(request_args)
+        raw_request: Final = as_str_mapping(self.model_call_details.get("raw_request_typed_dict"))
+        raw_body: Final = None if raw_request is None else as_str_mapping(raw_request.get("raw_request_body"))
+        if raw_request is None or raw_body is None:
+            return
+        logged_body: Final = logged_provider_request(raw_body)
+        if logged_body is not raw_body:
+            self.model_call_details["raw_request_typed_dict"] = {**raw_request, "raw_request_body": logged_body}
 
     def _input_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
         return (
