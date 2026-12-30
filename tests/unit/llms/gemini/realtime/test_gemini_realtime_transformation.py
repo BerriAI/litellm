@@ -4032,17 +4032,23 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
             {"triggerTokens": 5000, "slidingWindow": {}},
         ),
         (
-            {"context_window_compression": {"sliding_window": {"target_tokens": 512, "targetTokens": 256}}},
-            {"slidingWindow": {"targetTokens": 256}},
+            {
+                "context_window_compression": {
+                    "trigger_tokens": 5000,
+                    "sliding_window": {"target_tokens": 512, "targetTokens": 256},
+                }
+            },
+            {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 256}},
         ),
         (
             {
                 "context_window_compression": {
+                    "trigger_tokens": 5000,
                     "sliding_window": {"target_tokens": 512},
                     "slidingWindow": {"targetTokens": 256},
                 }
             },
-            {"slidingWindow": {"targetTokens": 256}},
+            {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 256}},
         ),
     ],
 )
@@ -4052,7 +4058,14 @@ def test_session_update_forwards_context_window_compression_into_the_setup(
     assert _setup_for(session)["contextWindowCompression"] == expected
 
 
-@pytest.mark.parametrize("session", [{}, {"context_window_compression": None}])
+@pytest.mark.parametrize(
+    "session",
+    [
+        {},
+        {"context_window_compression": None},
+        {"contextWindowCompression": {"triggerTokens": 6000}, "context_window_compression": None},
+    ],
+)
 def test_session_update_without_context_window_compression_leaves_it_out_of_the_setup(
     session: Mapping[str, object],
 ) -> None:
@@ -4103,6 +4116,10 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
         ({"context_window_compression": {"trigger_tokens": 4999}}, "session.context_window_compression.trigger_tokens"),
         ({"context_window_compression": {"trigger_tokens": 128001}}, "session.context_window_compression.trigger_tokens"),
         (
+            {"context_window_compression": {"sliding_window": {"target_tokens": 3000}}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+        (
             {"context_window_compression": {"trigger_tokens": "9" * 20}},
             "session.context_window_compression.trigger_tokens",
         ),
@@ -4137,7 +4154,7 @@ def test_session_update_with_a_malformed_context_window_compression_is_rejected(
         {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}},
         {"trigger_tokens": 128000},
         {"trigger_tokens": 5000.0},
-        {"sliding_window": {"target_tokens": 0}},
+        {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 0}},
     ],
 )
 def test_session_update_with_a_well_formed_context_window_compression_is_not_rejected(
@@ -4146,6 +4163,16 @@ def test_session_update_with_a_well_formed_context_window_compression_is_not_rej
     session: Final = {"context_window_compression": compression}
 
     assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+
+
+def test_a_null_compression_spelling_written_last_turns_off_the_other_without_a_rejection() -> None:
+    session: Final = {
+        "contextWindowCompression": {"slidingWindow": {"targetTokens": 3000}},
+        "context_window_compression": None,
+    }
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert "contextWindowCompression" not in _setup_for(session)
 
 
 def test_session_update_with_a_null_context_window_compression_is_not_rejected() -> None:
@@ -4171,7 +4198,10 @@ def test_a_token_count_with_thousands_of_digits_is_rejected_without_crashing() -
     ("compression", "expected"),
     [
         ({"trigger_tokens": 5000.0}, {"triggerTokens": 5000, "slidingWindow": {}}),
-        ({"sliding_window": {"target_tokens": 0}}, {"slidingWindow": {"targetTokens": 0}}),
+        (
+            {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 0}},
+            {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 0}},
+        ),
         ({"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}}, {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 5000}}),
     ],
 )
@@ -4184,7 +4214,8 @@ def test_session_update_forwards_the_token_counts_google_accepts(
 @pytest.mark.parametrize(
     ("compression", "expected"),
     [
-        ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
+        ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {}}),
+        ({"sliding_window": {"target_tokens": 512}}, {"slidingWindow": {}}),
         ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600, "slidingWindow": {}}),
         ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
         ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600, "slidingWindow": {}}),

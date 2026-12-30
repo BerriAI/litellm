@@ -260,7 +260,7 @@ class _ContextWindowCompressionSetup(TypedDict, total=False):
 
 
 def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
-    return next((key for key in reversed(tuple(settings)) if key in keys and settings[key] is not None), None)
+    return next((key for key in reversed(tuple(settings)) if key in keys), None)
 
 
 def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> object:
@@ -290,7 +290,7 @@ def _malformed_token_count(
     path: str, settings: Mapping[str, object], keys: tuple[str, str], minimum: int
 ) -> tuple[str, str] | None:
     key: Final = _present_key(settings, keys)
-    if key is None or _token_count(settings[key], minimum) is not None:
+    if key is None or settings[key] is None or _token_count(settings[key], minimum) is not None:
         return None
     return f"{path}.{key}", f"a whole token count from {minimum} to {_MAX_TOKEN_COUNT}"
 
@@ -314,15 +314,21 @@ def _target_above_trigger(target: int | str | None, trigger: int | str | None) -
     return target is not None and trigger is not None and _token_number(target) > _token_number(trigger)
 
 
-def _malformed_target_order(path: str, settings: Mapping[str, object]) -> tuple[str, str] | None:
+def _kept_target(target: int | str | None, trigger: int | str | None) -> bool:
+    return target is not None and trigger is not None and not _target_above_trigger(target, trigger)
+
+
+def _malformed_target(path: str, settings: Mapping[str, object]) -> tuple[str, str] | None:
+    target: Final = _requested_target(settings)
     trigger: Final = _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), _MIN_TRIGGER_TOKENS)
-    if not _target_above_trigger(_requested_target(settings), trigger):
+    if target is None or _kept_target(target, trigger):
         return None
     window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
     target_key: Final = _present_key(
         as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}, _TARGET_TOKENS_KEYS
     )
-    return f"{path}.{window_key}.{target_key}", "a count no larger than trigger_tokens"
+    expected: Final = "a count no larger than trigger_tokens" if trigger is not None else "trigger_tokens beside it"
+    return f"{path}.{window_key}.{target_key}", expected
 
 
 def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | None:
@@ -333,10 +339,11 @@ def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | 
     if unknown_key is not None:
         return path, f"only trigger_tokens and sliding_window, not '{unknown_key}'"
     window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
+    window_value: Final = None if window_key is None else settings[window_key]
     return (
         _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS, _MIN_TRIGGER_TOKENS)
-        or (None if window_key is None else _malformed_sliding_window(f"{path}.{window_key}", settings[window_key]))
-        or _malformed_target_order(path, settings)
+        or (None if window_value is None else _malformed_sliding_window(f"{path}.{window_key}", window_value))
+        or _malformed_target(path, settings)
     )
 
 
@@ -349,7 +356,7 @@ def _context_window_compression_setup(session: Mapping[str, object]) -> _Context
     target: Final = _requested_target(settings)
     trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
     window: Final[_SlidingWindow] = (
-        {"targetTokens": target} if target is not None and not _target_above_trigger(target, trigger) else {}
+        {"targetTokens": target} if target is not None and _kept_target(target, trigger) else {}
     )
     setup: Final[_ContextWindowCompressionSetup] = {
         "contextWindowCompression": {**trigger_part, "slidingWindow": window}
@@ -1056,7 +1063,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     @staticmethod
     def _compression_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
         key: Final = _present_key(session, _COMPRESSION_SESSION_KEYS)
-        malformed: Final = None if key is None else _malformed_compression_param(f"session.{key}", session[key])
+        value: Final = None if key is None else session[key]
+        malformed: Final = None if value is None else _malformed_compression_param(f"session.{key}", value)
         if malformed is None:
             return None
         param, expected = malformed
@@ -1065,6 +1073,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
             param=param,
         )
+
+    def session_update_rejection_after_setup(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        return None if self.drop_params else self._litellm_events_rejection(session)
 
     @staticmethod
     def _litellm_events_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:

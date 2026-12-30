@@ -3683,6 +3683,20 @@ async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_c
     assert backend_ws.send.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_default_mode_acknowledges_a_late_session_update_whose_bad_reasoning_leaves_the_setup_unchanged(
+    monkeypatch,
+):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [_TEXT_ITEM_CREATE, _session_update({"reasoning": {"effort": "bogus"}}, "evt_late")]
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming)] == ["session.updated"]
+    assert backend_ws.send.await_count == 2
+
+
 def test_merge_session_fields_replaces_nested_mappings_wholesale_past_the_depth_cap():
     def nested(levels: int, key: str) -> dict:
         return {key: levels, **({"child": nested(levels - 1, key)} if levels else {})}
@@ -9487,6 +9501,22 @@ def _backend_frame_kinds(backend_ws: MagicMock) -> list[str]:
 
 def _audio_append(audio: str) -> str:
     return json.dumps({"type": "input_audio_buffer.append", "audio": audio})
+
+
+@pytest.mark.asyncio
+async def test_avatar_session_acknowledges_a_later_update_that_resends_only_its_video_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    resend: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_resend", "session": {"output_modalities": ["video"]}}
+    )
+    streaming, _ = _avatar_streaming([_AVATAR_UPDATE, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, resend])
+
+    await streaming.client_ack_messages()
+
+    events: Final = [event for event in _events_sent_to_client(streaming) if event["type"] in ("error", "session.updated")]
+    assert [event["type"] for event in events] == ["session.updated", "session.updated"]
 
 
 @pytest.mark.asyncio
