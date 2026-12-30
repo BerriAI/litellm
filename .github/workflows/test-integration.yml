@@ -185,6 +185,7 @@ jobs:
         timeout-minutes: 45
         env:
           SUITE: ${{ matrix.suite }}
+          INTEGRATION_BUDGET_SECONDS: "2400"
           INTEGRATION_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           INTEGRATION_REDIS_CONTAINER: ${{ job.services.redis.id }}
           LITELLM_LICENSE: ${{ secrets.LITELLM_LICENSE }}

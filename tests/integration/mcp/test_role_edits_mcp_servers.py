@@ -13,12 +13,12 @@ from integration._support.client import Gateway, Scenario, eventually, object_va
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
@@ -41,10 +41,18 @@ INFO: Final = {
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
@@ -469,22 +477,22 @@ def test_a_role_cannot_change_accounts(
     scenario: Scenario, two_proxies: tuple[Gateway, ...], accounts: list[object] | None
 ) -> None:
     first, second = two_proxies
-    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    server_id: Final = _server(first, scenario, auth_profiles=[bearer_profile("build", ACCOUNT_SECRET)])
     key: Final = _holder(scenario, LIMITS, METADATA, CONNECTION, READ, CONFIG)
     before: Final = (_row(server_id), stored_profiles(server_id))
 
     response: Final = second.request(
-        "PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7, "additional_auth": accounts}, key=key
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7, "auth_profiles": accounts}, key=key
     )
 
-    refusal: Final = "Only a proxy admin can change additional_auth. No role includes it."
+    refusal: Final = "Only a proxy admin can change auth_profiles. No role includes it."
     assert (response.status_code, response.json()) == (403, {"detail": {"error": refusal}}), response.text
     assert (_row(server_id), stored_profiles(server_id)) == before
 
 
 def test_a_role_is_never_shown_accounts(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
     first, second = two_proxies
-    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    server_id: Final = _server(first, scenario, auth_profiles=[bearer_profile("build", ACCOUNT_SECRET)])
     key: Final = _holder(scenario, LIMITS, READ, CONFIG)
 
     edited: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7}, key=key)
@@ -493,7 +501,7 @@ def test_a_role_is_never_shown_accounts(scenario: Scenario, two_proxies: tuple[G
 
     assert (edited.status_code, one.status_code, every.status_code) == (202, 200, 200), edited.text + one.text
     (listed,) = [entry for entry in every.json() if entry["server_id"] == server_id]
-    assert [view.get("additional_auth") for view in (edited.json(), one.json(), listed)] == [None, None, None]
+    assert [view.get("auth_profiles") for view in (edited.json(), one.json(), listed)] == [None, None, None]
     assert ACCOUNT_SECRET not in edited.text + one.text + every.text
 
 
@@ -507,7 +515,7 @@ def test_a_saved_account_keeps_a_servers_tools_for_an_admin(
 
     before: Final = second.request("PUT", "/v1/mcp/server", {**sent, "allowed_tools": []}, key=key)
     saved: Final = first.request(
-        "PUT", "/v1/mcp/server", {"server_id": server_id, "additional_auth": [bearer_profile("build", ACCOUNT_SECRET)]}
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "auth_profiles": [bearer_profile("build", ACCOUNT_SECRET)]}
     )
     after: Final = second.request("PUT", "/v1/mcp/server", sent, key=key)
 

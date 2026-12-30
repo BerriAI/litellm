@@ -761,6 +761,7 @@ async def create_file(
             llm_router=llm_router,
             team_metadata=user_api_key_dict.team_metadata,
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
         file_params: Final = await extract_file_creation_params(
             request=request,
