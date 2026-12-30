@@ -5205,16 +5205,17 @@ class ProxyLogging:
 
         fold: Final = folded_client_system_prompt(data, call_type)
         scanned: Final = {**data, **fold} if fold else data
+        scanned_at_start: Final = MappingProxyType(dict(scanned))
         try:
             _ = kwargs_after(
                 raise_v2_abort(await run_subscribers(subscribers, KwargsFields(scanned, PROXY_REQUEST_KEYS), start))
             )
         finally:
             if scanned is not data:
-                changes: Final = changes_made_to_view(scanned, data, fold)
+                changes: Final = changes_made_to_view(scanned, scanned_at_start, fold)
                 data.update(changes.updates)
                 for key in changes.removed:
-                    del data[key]  # rebind-ok: a key removed from the view leaves the live request
+                    _ = data.pop(key, None)
         return data
 
     def _start_during_call(

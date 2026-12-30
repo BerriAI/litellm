@@ -58,13 +58,13 @@ class ViewChanges:
 
 
 def changes_made_to_view(
-    view: Mapping[str, object], request: Mapping[str, object], fold: Mapping[str, object]
+    view: Mapping[str, object], view_at_start: Mapping[str, object], fold: Mapping[str, object]
 ) -> ViewChanges:
     return ViewChanges(
         updates=MappingProxyType(
-            {key: value for key, value in view.items() if key not in fold and not _holds(request, key, value)}
+            {key: value for key, value in view.items() if key not in fold and not _holds(view_at_start, key, value)}
         ),
-        removed=frozenset(key for key in request if key not in view and key not in fold),
+        removed=frozenset(key for key in view_at_start if key not in view and key not in fold),
     )
 
 

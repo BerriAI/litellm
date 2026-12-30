@@ -143,6 +143,18 @@ class _TagWritingModerator(CustomGuardrail):
         del data["temperature"]
 
 
+class _ConcurrentRouterStandIn(CustomGuardrail):
+    def __init__(self, live_request: dict[str, object]) -> None:
+        super().__init__(guardrail_name="router-stand-in", default_on=True, event_hook=GuardrailEventHooks.during_call)
+        self.live_request = live_request
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        self.live_request["routed_deployment"] = "deployment-1"
+        self.live_request["temperature"] = 0.9
+
+
 async def _during_call_with(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
@@ -250,5 +262,26 @@ async def test_keys_a_moderator_writes_or_removes_reach_the_request_when_it_carr
 
     assert data["moderation_tag"] == "reviewed"
     assert "temperature" not in data
+    assert data["messages"] == [USER_MESSAGE]
+    assert data["litellm_system_prompt"] == "Answer in French."
+
+
+@pytest.mark.asyncio
+async def test_keys_the_live_request_gains_or_changes_while_during_call_guardrails_run_are_kept(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    data: Final[dict[str, object]] = {
+        "model": "m",
+        "messages": [USER_MESSAGE],
+        "litellm_system_prompt": "Answer in French.",
+        "temperature": 0.2,
+    }
+
+    await _during_call_with(
+        proxy_logging, make_user_api_key_auth, monkeypatch, _ConcurrentRouterStandIn(live_request=data), data
+    )
+
+    assert data["routed_deployment"] == "deployment-1"
+    assert data["temperature"] == 0.9
     assert data["messages"] == [USER_MESSAGE]
     assert data["litellm_system_prompt"] == "Answer in French."
