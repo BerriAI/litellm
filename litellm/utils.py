@@ -3205,7 +3205,7 @@ def client(original_function):
                     )
             elif call_type in (CallTypes.arealtime.value, CallTypes.aresponses_websocket.value):
                 return result
-            mark_attempt_answered()
+            mark_attempt_answered(logging_obj.litellm_call_id)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # function_setup returns the logger untyped
             ### POST-CALL RULES ###
             post_call_processing(
                 original_response=result,

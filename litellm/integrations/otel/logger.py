@@ -174,7 +174,7 @@ def _provider_answered(kwargs: Mapping[str, object]) -> bool:
     provider's reply, and one on the request runs once the answer is priced."""
     reply: Final = kwargs.get("httpx_response")
     replied: Final = isinstance(reply, httpx.Response) and reply.is_success and kwargs.get("stream") is not True
-    return replied or current_attempt_answered() or "_accounting_usage_observed" in kwargs
+    return replied or current_attempt_answered(kwargs.get("litellm_call_id")) or "_accounting_usage_observed" in kwargs
 
 
 def _mark_failed_provider_call(kwargs: Mapping[str, object]) -> None:

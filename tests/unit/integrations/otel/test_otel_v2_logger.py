@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1896,6 +1896,20 @@ def test_server_span_of_a_guardrails_own_failed_model_call_does_not_blame_the_re
     assert span.attributes["error.message"] == answered.message
 
 
+def _provider(status: int) -> openai.AsyncOpenAI:
+    message: Final = {"role": "assistant", "content": "hi"}
+    reply: Final = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "m",
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(status, json=reply))
+    return openai.AsyncOpenAI(api_key="x", http_client=httpx.AsyncClient(transport=transport), max_retries=0)
+
+
 class _RejectsTheAnswer(CustomGuardrail):
     async def async_post_call_success_deployment_hook(
         self, request_data: dict[str, object], response: object, call_type: object
@@ -1903,21 +1917,24 @@ class _RejectsTheAnswer(CustomGuardrail):
         raise _judge_not_found()
 
 
+class _AsksAJudgeFirst(CustomGuardrail):
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        if kwargs["litellm_call_id"] == "the-request":
+            await litellm.acompletion(
+                model="openai/judge",
+                messages=[{"role": "user", "content": "ok?"}],
+                client=_provider(200),
+                litellm_call_id="the-judge",
+            )
+
+
 def _rejects_every_answer(_: str) -> bool:
     return False
 
 
-@pytest.mark.parametrize(
-    ("callbacks", "rules"),
-    (
-        pytest.param((_RejectsTheAnswer(guardrail_name="judge"),), (), id="guardrail-on-the-deployment"),
-        pytest.param((), (_rejects_every_answer,), id="post-call-rule"),
-    ),
-)
-def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
-    callbacks: tuple[CustomGuardrail, ...], rules: tuple[Callable[[str], bool], ...]
-) -> None:
-    """The provider answered, so what fails next inside the same routed attempt is not its error."""
+def _server_span_after_a_routed_call_fails(
+    provider_status: int, callbacks: Sequence[CustomGuardrail], rules: Sequence[Callable[[str], bool]] = ()
+) -> tuple[ReadableSpan, ProxyException]:
     logger, exporter = _logger()
     server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     set_request_root_span(server)
@@ -1927,30 +1944,12 @@ def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
         num_retries=0,
     )
 
-    def answer(_: httpx.Request) -> httpx.Response:
-        message: Final = {"role": "assistant", "content": "hi"}
-        return httpx.Response(
-            200,
-            json={
-                "id": "c",
-                "object": "chat.completion",
-                "created": 1,
-                "model": "m",
-                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        )
-
-    provider: Final = openai.AsyncOpenAI(
-        api_key="x", http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)), max_retries=0
-    )
-
     async def fail() -> ProxyException:
         try:
             await router.acompletion(
                 model="m",
                 messages=[{"role": "user", "content": "hi"}],
-                client=provider,
+                client=_provider(provider_status),
                 litellm_call_id="the-request",
             )
         except Exception as error:
@@ -1960,7 +1959,7 @@ def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
                 )
             logger.record_error_attributes_on_span(server, raised.value, int(raised.value.code))
             return raised.value
-        raise AssertionError("the answer was not rejected")
+        raise AssertionError("the call did not fail")
 
     with (
         patch.object(litellm, "callbacks", [logger, *callbacks]),
@@ -1971,8 +1970,30 @@ def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
         answered: Final = asyncio.run(fail())
     server.end()
     (span,) = (s for s in exporter.get_finished_spans() if s.name == LITELLM_PROXY_REQUEST_SPAN_NAME)
+    return span, answered
+
+
+@pytest.mark.parametrize(
+    ("callbacks", "rules"),
+    (
+        pytest.param((_RejectsTheAnswer(guardrail_name="judge"),), (), id="guardrail-on-the-deployment"),
+        pytest.param((), (_rejects_every_answer,), id="post-call-rule"),
+        pytest.param(
+            (_AsksAJudgeFirst(guardrail_name="first"), _RejectsTheAnswer(guardrail_name="judge")), (), id="both-ends"
+        ),
+    ),
+)
+def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
+    callbacks: Sequence[CustomGuardrail], rules: Sequence[Callable[[str], bool]]
+) -> None:
+    span, answered = _server_span_after_a_routed_call_fails(200, callbacks, rules)
     assert span.attributes["error.type"] == type(answered).__name__
     assert span.attributes["error.message"] == answered.message
+
+
+def test_server_span_names_the_provider_error_after_a_guardrails_own_model_call_was_answered() -> None:
+    span, _ = _server_span_after_a_routed_call_fails(429, (_AsksAJudgeFirst(guardrail_name="first"),))
+    assert span.attributes["error.type"] == "RateLimitError"
 
 
 @pytest.mark.parametrize(
