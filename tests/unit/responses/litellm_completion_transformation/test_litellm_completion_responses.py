@@ -9902,7 +9902,7 @@ async def test_bridged_stream_cache_hit_reports_the_zero_cost_it_bills(monkeypat
 
     async def completed_cost(call_id: str) -> object:
         chat_stream: Final = await litellm.acompletion(
-            model="anthropic/claude-sonnet-5-5",
+            model="anthropic/claude-sonnet-5-6",
             messages=messages,
             mock_response="Thursday looks driest, so plan the walking tour then.",
             stream=True,
@@ -9911,7 +9911,7 @@ async def test_bridged_stream_cache_hit_reports_the_zero_cost_it_bills(monkeypat
             litellm_call_id=call_id,
         )
         iterator: Final = LiteLLMCompletionStreamingIterator(
-            model="anthropic/claude-sonnet-5-5",
+            model="anthropic/claude-sonnet-5-6",
             litellm_custom_stream_wrapper=chat_stream,
             request_input=messages[0]["content"],
             responses_api_request={},
