@@ -49,6 +49,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
     RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS,
+    RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS,
     RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
@@ -1499,10 +1500,14 @@ class BaseResponsesAPIStreamingIterator:
     def _warn_about_events_after_the_terminal_event(self, dropped: int) -> None:
         if dropped == 0:
             return
+        response: Final = self._get_completed_response_object()
         verbose_logger.warning(
-            "%s sent %d events after the terminal event of a Responses stream, so they were not relayed",
+            "%s sent %d events after response %s for %s ended as %s, so they were not relayed",
             self.custom_llm_provider or "The provider",
             dropped,
+            "unknown" if response is None else response.id,
+            self.model or "an unknown model",
+            "unknown" if response is None else response.status,
         )
 
     def _raise_if_ended_without_terminal_event(self) -> None:
@@ -1730,10 +1735,13 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     async def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = sum([1 async for sse in self._upstream_events_left() if sse.data])
+        dropped = 0  # rebind-ok: counts the tail without holding it in memory
+        with anyio.move_on_after(RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS) as drain:
+            async for sse in self._upstream_events_left():
+                dropped += bool(sse.data)
         self.finished = True
         self._warn_about_events_after_the_terminal_event(dropped)
-        if self._past_max_streaming_duration():
+        if drain.cancelled_caught or self._past_max_streaming_duration():
             await self._close_upstream()
 
     async def _upstream_events_left(self) -> AsyncIterator[ServerSentEvent]:
@@ -1850,14 +1858,19 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = sum(1 for sse in self._upstream_events_left() if sse.data)
+        deadline: Final = time.monotonic() + RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS
+        dropped: Final = sum(1 for sse in self._upstream_events_left(deadline) if sse.data)
         self.finished = True
         self._warn_about_events_after_the_terminal_event(dropped)
-        if self._past_max_streaming_duration():
+        if time.monotonic() >= deadline or self._past_max_streaming_duration():
             self.close()
 
-    def _upstream_events_left(self) -> Iterator[ServerSentEvent]:
-        while not self._past_max_streaming_duration() and (sse := next(self.stream_iterator, None)) is not None:
+    def _upstream_events_left(self, deadline: float) -> Iterator[ServerSentEvent]:
+        while (
+            time.monotonic() < deadline
+            and not self._past_max_streaming_duration()
+            and (sse := next(self.stream_iterator, None)) is not None
+        ):
             if sse.data == STREAM_SSE_DONE_STRING:
                 return
             yield sse

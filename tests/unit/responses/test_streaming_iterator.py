@@ -2680,6 +2680,105 @@ async def test_stream_ends_at_a_done_marker_after_the_terminal_event_while_the_u
     assert await read() is None
 
 
+class _TerminalLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_output_tokens: tuple[object, ...] = ()
+        self.failures = 0
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        self.logged_output_tokens = (
+            *self.logged_output_tokens,
+            logged.get("completion_tokens") if isinstance(logged, Mapping) else None,
+        )
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failures += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends_more(is_async: bool) -> None:
+    frames: Final = (
+        _terminal_frame("in_progress", 16),
+        _TEXT_DELTA_FRAME,
+        _terminal_frame("incomplete", 16),
+        _terminal_frame("completed", 15),
+        _terminal_frame("error", 0),
+    )
+
+    async def async_frames() -> AsyncIterator[bytes]:
+        for chunk in frames:
+            yield chunk
+
+    recorder: Final = _TerminalLoggingRecorder()
+    response: Final = httpx.Response(200, content=async_frames() if is_async else iter(frames))
+    iterator_type: Final = ResponsesAPIStreamingIterator if is_async else SyncResponsesAPIStreamingIterator
+    stream: Final = iterator_type(
+        response=response,
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(callbacks=(recorder,)),
+        custom_llm_provider="openai",
+    )
+
+    events: Final = (
+        [event async for event in stream] if isinstance(stream, ResponsesAPIStreamingIterator) else list(stream)
+    )
+    await _wait_until(lambda: recorder.logged_output_tokens != ())
+
+    assert [event.type for event in events] == [
+        "response.created",
+        "response.output_text.delta",
+        "response.incomplete",
+    ]
+    assert recorder.logged_output_tokens == (16,)
+    assert recorder.failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_stream_ends_soon_after_the_terminal_event_while_the_upstream_holds_the_body_open(
+    is_async: bool,
+) -> None:
+    def trickling_frames() -> Iterator[bytes]:
+        yield _terminal_frame("in_progress", 16)
+        yield _terminal_frame("completed", 16)
+        for _ in range(200):
+            time.sleep(0.05)
+            yield _TEXT_DELTA_FRAME
+
+    async def held_frames() -> AsyncIterator[bytes]:
+        yield _terminal_frame("in_progress", 16)
+        yield _terminal_frame("completed", 16)
+        await asyncio.Event().wait()
+
+    response: Final = httpx.Response(200, content=held_frames() if is_async else trickling_frames())
+    iterator_type: Final = ResponsesAPIStreamingIterator if is_async else SyncResponsesAPIStreamingIterator
+    stream: Final = iterator_type(
+        response=response,
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+    )
+
+    async def read() -> ResponsesAPIStreamingResponse | None:
+        return await anext(stream, None) if isinstance(stream, ResponsesAPIStreamingIterator) else next(stream, None)
+
+    assert isinstance(await read(), ResponseCreatedEvent)
+    assert isinstance(await read(), ResponseCompletedEvent)
+    started: Final = time.monotonic()
+    assert await asyncio.wait_for(read(), timeout=10) is None
+    assert time.monotonic() - started < streaming_module.RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS + 2
+    assert response.is_closed
+
+
 class _KeepAliveSseUpstream:
     def __init__(self, body: bytes) -> None:
         self._body: Final = body
