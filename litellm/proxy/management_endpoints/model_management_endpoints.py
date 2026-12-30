@@ -3078,12 +3078,7 @@ _GRANTING_MODEL_NAMES: Final = frozenset(
     (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
 )
 _GROUPED_MODEL_INFOS_SQL: Final = """
-SELECT stored.model_info
-FROM (
-    SELECT CASE jsonb_typeof(model_info) WHEN 'string' THEN (model_info #>> '{}')::jsonb ELSE model_info END AS model_info
-    FROM "LiteLLM_ProxyModelTable"
-) AS stored
-WHERE stored.model_info -> 'access_groups' IS NOT NULL
+SELECT model_info FROM "LiteLLM_ProxyModelTable" WHERE model_info::text LIKE '%access_groups%'
 """
 
 
@@ -3107,6 +3102,23 @@ def _proxy_alias_names(llm_router: Router | None) -> frozenset[str]:
         frozenset(llm_router.registry().aliases()) if llm_router is not None else frozenset()
     )
     return router_aliases | frozenset(litellm.model_alias_map or ())
+
+
+def _granting_name_reason(
+    public_name: str,
+    team_id: str,
+    llm_router: Router | None,
+    stored_model_infos: Sequence[object],
+    written_model_id: str | None,
+    saved_alias_names: frozenset[str],
+) -> str | None:
+    if public_name in _GRANTING_MODEL_NAMES:
+        return "a reserved model name"
+    if public_name in _proxy_alias_names(llm_router) | saved_alias_names:
+        return "a proxy model alias"
+    if public_name in _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id):
+        return "an access group that models outside the team are in"
+    return None
 
 
 def _saved_alias_keys(param: ConfigParam | None, key: str) -> frozenset[str]:
@@ -3309,16 +3321,15 @@ class ModelManagementAuthChecks:
         group name grants models outside the team."""
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not public_name or not team_id:
             return True
-        granting_names: Final = _GRANTING_MODEL_NAMES | _proxy_alias_names(llm_router) | saved_alias_names
-        if public_name not in granting_names and public_name not in (
-            _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id)
-        ):
+        reason: Final = _granting_name_reason(
+            public_name, team_id, llm_router, stored_model_infos, written_model_id, saved_alias_names
+        )
+        if reason is None:
             return True
         raise ProxyException(
             message=(
-                f"Only a proxy admin can name a team model {public_name!r}, because it is a reserved model name, a "
-                "proxy model alias, or an access group that models outside the team are in. Pick another name. "
-                f"Your role={user_api_key_dict.user_role}."
+                f"Only a proxy admin can name a team model {public_name!r}, because it is {reason}. "
+                f"Pick another name. Your role={user_api_key_dict.user_role}."
             ),
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,

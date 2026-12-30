@@ -1284,7 +1284,7 @@ class TestModelManagementAuthChecks:
     def test_team_admin_cannot_name_a_team_model_after_a_group_a_model_outside_the_team_is_in(
         self, holder_team: str | None
     ):
-        with pytest.raises(ProxyException) as exc_info:
+        with pytest.raises(ProxyException, match="because it is an access group that models outside the team are in") as exc_info:
             ModelManagementAuthChecks.can_user_name_team_model(
                 public_name="my-tag",
                 team_id="test_team",
@@ -1296,7 +1296,7 @@ class TestModelManagementAuthChecks:
 
     @pytest.mark.parametrize("public_name", ["all-proxy-models", "all-team-models"])
     def test_team_admin_cannot_name_a_team_model_a_reserved_model_name(self, public_name: str):
-        with pytest.raises(ProxyException) as exc_info:
+        with pytest.raises(ProxyException, match="because it is a reserved model name") as exc_info:
             ModelManagementAuthChecks.can_user_name_team_model(
                 public_name=public_name,
                 team_id="test_team",
@@ -1306,7 +1306,7 @@ class TestModelManagementAuthChecks:
         assert exc_info.value.param == "model_name"
 
     def test_team_admin_cannot_name_a_team_model_after_a_proxy_router_alias(self):
-        router = Router(
+        router: Final = Router(
             model_list=[
                 {
                     "model_name": "holder",
@@ -1316,7 +1316,7 @@ class TestModelManagementAuthChecks:
             ],
             model_group_alias={"proxy-alias": "holder"},
         )
-        with pytest.raises(ProxyException) as exc_info:
+        with pytest.raises(ProxyException, match="because it is a proxy model alias") as exc_info:
             ModelManagementAuthChecks.can_user_name_team_model(
                 public_name="proxy-alias",
                 team_id="test_team",
@@ -12121,6 +12121,32 @@ class TestTeamMemberAutoRouterWrites:
         assert json.loads(written["model_info"])["member_auto_router"] is True
         assert appended.await_args.kwargs["data"].models == ["new-personal-router"]
         assert appended.await_args.kwargs["data"].team_id == "member-team"
+
+    @pytest.mark.asyncio
+    async def test_member_cannot_name_their_auto_router_after_a_name_that_grants_proxy_models(self) -> None:
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._row()
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(
+            user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER, models=["allowed"], config={"timeout": 60}
+        )
+        deployment: Final = Deployment(
+            model_name="all-proxy-models",
+            litellm_params=LiteLLM_Params(model="auto_router/complexity_router", complexity_router_config={"tiers": {"SIMPLE": "allowed"}}),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        with (
+            self._environment(database, row),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()) as appended,  # test-quality-ok: [TQ008] persistence boundary; asserts nothing is appended on refusal
+        ):
+            with pytest.raises(ProxyException) as denied:
+                await add_new_model(deployment, actor)
+        assert denied.value.code == "403"
+        assert denied.value.param == "model_name"
+        database.transaction.litellm_proxymodeltable.create.assert_not_awaited()
+        appended.assert_not_awaited()
 
 
 class TestModelManagementActorEdges:
