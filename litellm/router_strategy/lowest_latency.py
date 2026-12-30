@@ -82,7 +82,7 @@ def _ttft_without_failed_attempts(kwargs: Mapping[str, object], from_request_sta
     match (
         kwargs.get("start_time"),
         kwargs.get("first_api_call_start_time"),
-        kwargs.get("api_call_start_time"),
+        kwargs.get("first_token_api_call_start_time") or kwargs.get("api_call_start_time"),
         kwargs.get("completion_start_time"),
     ):
         case (

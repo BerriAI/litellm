@@ -320,27 +320,28 @@ async def test_streaming_ttft_ranking_ignores_completion_length(sync_mode: bool)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("first_token_dropped", "call_start_seconds", "first_token_seconds", "expected_ttft"),
+    ("attempts", "later_round_call_start_seconds", "expected_ttft"),
     [
-        (True, 5.0, 5.5, 0.8),
-        (False, 0.3, 0.8, 0.8),
-        (False, 2.0, 2.5, 2.5),
-        (False, 3.0, 1.0, 1.0),
-        (True, 3.0, 1.0, 1.0),
+        (((0.3, 0.8),), None, 0.8),
+        (((2.0, 2.5),), None, 2.5),
+        (((0.3, 0.4), (5.0, 5.5)), None, 0.8),
+        (((0.3, 1.0),), 3.0, 1.0),
+        (((0.3, 0.4), (5.0, 5.5)), 8.0, 0.8),
+        (((0.3, 0.4), (2.0, 2.1), (5.0, None)), None, 5.3),
     ],
     ids=[
-        "fallback_after_a_failed_attempt",
         "single_attempt_keeps_request_start",
         "second_call_without_a_reset_keeps_request_start",
+        "fallback_after_a_failed_attempt",
         "tool_round_after_the_first_token",
         "tool_round_after_a_fallback",
+        "fallback_that_never_sends_a_token_after_two_failed_attempts",
     ],
 )
 async def test_streaming_ttft_leaves_out_only_the_failed_attempts(
     sync_mode: bool,
-    first_token_dropped: bool,
-    call_start_seconds: float,
-    first_token_seconds: float,
+    attempts: tuple[tuple[float, float | None], ...],
+    later_round_call_start_seconds: float | None,
     expected_ttft: float,
 ) -> None:
     cache: Final = DualCache()
@@ -356,14 +357,22 @@ async def test_streaming_ttft_leaves_out_only_the_failed_attempts(
         litellm_call_id="ttft-routing",
         function_id="f",
     )
-    if first_token_dropped:
-        logging_obj.clear_completion_start_time()
+    for index, (call_start_seconds, first_token_seconds) in enumerate(attempts):
+        if index:
+            logging_obj.clear_completion_start_time()
+        logging_obj.model_call_details["api_call_start_time"] = start_time + timedelta(seconds=call_start_seconds)
+        if first_token_seconds is not None:
+            logging_obj.record_first_streamed_token(start_time + timedelta(seconds=first_token_seconds))
+    if later_round_call_start_seconds is not None:
+        logging_obj.model_call_details["api_call_start_time"] = start_time + timedelta(
+            seconds=later_round_call_start_seconds
+        )
     kwargs: Final = {
         **logging_obj.model_call_details,
-        **_streaming_kwargs(FAST_TTFT_ID, start_time, first_token_seconds),
+        **_streaming_kwargs(FAST_TTFT_ID, start_time, 0),
+        "completion_start_time": logging_obj.completion_start_time or end_time,
         "start_time": start_time,
         "first_api_call_start_time": start_time + timedelta(seconds=0.3),
-        "api_call_start_time": start_time + timedelta(seconds=call_start_seconds),
     }
     response_obj: Final = _chat_response(completion_tokens=1)
     if sync_mode:
@@ -374,6 +383,7 @@ async def test_streaming_ttft_leaves_out_only_the_failed_attempts(
         )
 
     assert _recorded_ttft(cache, FAST_TTFT_ID) == [pytest.approx(expected_ttft)]
+    assert ("first_token_api_call_start_time" in kwargs) is (len(attempts) > 1)
 
 
 @pytest.mark.asyncio

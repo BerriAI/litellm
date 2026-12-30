@@ -4757,6 +4757,10 @@ class Logging(LiteLLMLoggingBaseClass):
     def update_completion_start_time(self, completion_start_time: datetime.datetime) -> None:
         self.completion_start_time = completion_start_time
         self.model_call_details["completion_start_time"] = self.completion_start_time
+        if self.model_call_details.get("completion_start_time_reset") is True:
+            self.model_call_details["first_token_api_call_start_time"] = self.model_call_details.get(
+                "api_call_start_time"
+            )
 
     _update_completion_start_time = update_completion_start_time
 
@@ -4772,6 +4776,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
         self.model_call_details["completion_start_time_reset"] = True
+        self.model_call_details["first_token_api_call_start_time"] = None
         self._first_streamed_token_recorded = False
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
