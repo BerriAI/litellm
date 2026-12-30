@@ -2896,7 +2896,6 @@ async def update_team(
 
         if data.team_id is None:
             raise HTTPException(status_code=400, detail={"error": "No team id passed in"})
-        verbose_proxy_logger.debug("/team/update - %s", data)
 
         # Validate budget values are not negative
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):

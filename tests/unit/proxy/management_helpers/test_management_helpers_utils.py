@@ -1884,24 +1884,17 @@ async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
     assert written["max_budget"] == 5.0
 
 
-@pytest.mark.asyncio
-async def test_management_otel_span_masks_team_secret_manager_settings_in_the_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def _otel_span_request_data(monkeypatch: pytest.MonkeyPatch, body: Mapping[str, object]) -> object:
     from starlette.requests import Request
 
     from litellm.proxy import proxy_server
-    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+    from litellm.proxy._types import ManagementEndpointLoggingPayload
     from litellm.proxy.management_helpers import utils as mgmt_utils
 
-    secret_access_key: Final = f"aws-secret-{uuid.uuid4().hex}"
-    sent_settings: Final = {"aws_secret_access_key": secret_access_key, "aws_region_name": "us-west-2"}
-    body: Final = json.dumps(
-        {"team_alias": "qa-team", "metadata": {"secret_manager_settings": sent_settings}, "secret_manager_settings": sent_settings}
-    ).encode()
+    encoded: Final = json.dumps(body).encode()
 
     async def receive() -> dict[str, object]:
-        return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.request", "body": encoded, "more_body": False}
 
     http_request: Final = Request(
         {
@@ -1916,7 +1909,9 @@ async def test_management_otel_span_masks_team_secret_manager_settings_in_the_re
     captured: Final[dict[str, object]] = {}
 
     class _FakeOtelLogger:
-        async def async_management_endpoint_success_hook(self, logging_payload, parent_otel_span):
+        async def async_management_endpoint_success_hook(
+            self, logging_payload: ManagementEndpointLoggingPayload, parent_otel_span: object
+        ) -> None:
             captured["request"] = logging_payload.request_data
 
     monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
@@ -1930,10 +1925,37 @@ async def test_management_otel_span_masks_team_secret_manager_settings_in_the_re
         end_time=datetime.now(timezone.utc),
         result={"team_id": "team-1"},
     )
+    return captured["request"]
 
+
+@pytest.mark.asyncio
+async def test_management_otel_span_masks_team_secret_manager_settings_in_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+
+    sent_settings: Final = {"aws_secret_access_key": f"aws-secret-{uuid.uuid4().hex}", "aws_region_name": "us-west-2"}
     shown_settings: Final = {"aws_secret_access_key": CALLBACK_VARS_REDACTED, "aws_region_name": "us-west-2"}
-    assert captured["request"] == {
+
+    request_data: Final = await _otel_span_request_data(
+        monkeypatch,
+        {"team_alias": "qa-team", "metadata": {"secret_manager_settings": sent_settings}, "secret_manager_settings": sent_settings},
+    )
+
+    assert request_data == {
         "team_alias": "qa-team",
         "metadata": {"secret_manager_settings": shown_settings},
         "secret_manager_settings": shown_settings,
     }
+
+
+@pytest.mark.asyncio
+async def test_management_otel_span_keeps_deep_request_bodies_without_secret_manager_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def nested(levels: int) -> object:
+        return {"leaf": "kept"} if levels == 0 else {f"level_{levels}": nested(levels - 1)}
+
+    body: Final = {"key_alias": "qa-key", "metadata": nested(14)}
+
+    assert await _otel_span_request_data(monkeypatch, body) == body

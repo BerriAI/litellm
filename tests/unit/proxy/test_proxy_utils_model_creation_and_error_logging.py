@@ -6749,9 +6749,9 @@ async def test_refused_speech_call_logs_only_the_session_the_caller_sent(
 def test_mcp_guardrail_metadata_leaves_out_callback_and_secret_manager_config():
     from litellm._uuid import uuid
 
-    callback_secret = f"callback-secret-{uuid.uuid4().hex}"
-    aws_secret = f"aws-secret-{uuid.uuid4().hex}"
-    auth = UserAPIKeyAuth(
+    callback_secret: Final = f"callback-secret-{uuid.uuid4().hex}"
+    aws_secret: Final = f"aws-secret-{uuid.uuid4().hex}"
+    auth: Final = UserAPIKeyAuth(
         metadata={
             "logging": [{"callback_name": "langfuse", "callback_vars": {"langfuse_secret_key": callback_secret}}],
             "cost_center": "key-cost-center",
@@ -6762,10 +6762,10 @@ def test_mcp_guardrail_metadata_leaves_out_callback_and_secret_manager_config():
             "cost_center": "team-cost-center",
         },
     )
-    proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
-    kwargs = {"name": "execute", "arguments": {}, "user_api_key_auth": auth}
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    kwargs: Final = {"name": "execute", "arguments": {}, "user_api_key_auth": auth}
 
-    synthetic = proxy_logging._convert_mcp_to_llm_format(
+    synthetic: Final = proxy_logging._convert_mcp_to_llm_format(
         proxy_logging._create_mcp_request_object_from_kwargs(kwargs), kwargs
     )
 

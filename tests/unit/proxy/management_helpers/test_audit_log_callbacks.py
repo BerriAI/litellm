@@ -522,8 +522,10 @@ async def test_team_update_audit_row_reaches_callbacks_without_secret_manager_cr
     from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
     from litellm.proxy.management_endpoints.team_endpoints import _create_team_update_audit_log
 
-    secrets = {name: f"{name}-{uuid.uuid4().hex}" for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")}
-    captured: list[StandardAuditLogPayload] = []
+    secrets: Final = {
+        name: f"{name}-{uuid.uuid4().hex}" for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
+    }
+    captured: Final[list[StandardAuditLogPayload]] = []
 
     class _CapturingLogger(CustomLogger):
         async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
@@ -554,6 +556,7 @@ async def test_team_update_audit_row_reaches_callbacks_without_secret_manager_cr
 
     [row] = captured
     before: Final = json.loads(row["before_value"])["metadata"]["secret_manager_settings"]
-    after: Final = json.loads(json.loads(row["updated_values"])["metadata"])["secret_manager_settings"]
     assert before == {**dict.fromkeys(secrets, CALLBACK_VARS_REDACTED), "aws_region_name": "us-west-2"}
-    assert after == {**dict.fromkeys(secrets, CALLBACK_VARS_REDACTED), "aws_region_name": "eu-west-1"}
+    assert json.loads(row["updated_values"])["metadata"] == json.dumps(
+        {"secret_manager_settings": {**dict.fromkeys(secrets, CALLBACK_VARS_REDACTED), "aws_region_name": "eu-west-1"}}
+    )

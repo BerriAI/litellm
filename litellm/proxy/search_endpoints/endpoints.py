@@ -10,6 +10,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
@@ -188,7 +189,7 @@ async def search(
     if "metadata" not in data or not isinstance(data.get("metadata"), dict):
         data["metadata"] = {}
     if getattr(user_api_key_dict, "team_metadata", None) is not None:
-        data["metadata"]["user_api_key_team_metadata"] = user_api_key_dict.team_metadata
+        data["metadata"]["user_api_key_team_metadata"] = strip_callback_config(user_api_key_dict.team_metadata)
     if getattr(user_api_key_dict, "team_id", None) is not None:
         data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
 

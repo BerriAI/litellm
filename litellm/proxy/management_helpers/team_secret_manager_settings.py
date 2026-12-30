@@ -6,6 +6,7 @@ dashboard send the masked settings back on save, so each masked value a request 
 value at the same spot, and one with nothing stored there is refused.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeVar
 
@@ -78,7 +79,7 @@ def _json_text_without_secrets(text: str, depth: int) -> str:
     except ValidationError:
         return text
     masked: Final = without_secret_manager_secrets(decoded, depth + 1)
-    return text if masked == decoded else _JSON_VALUE.dump_json(_JSON_VALUE.validate_python(masked)).decode()
+    return text if masked == decoded else json.dumps(masked)
 
 
 def without_secret_manager_secrets(value: object, depth: int = 0) -> object:
@@ -89,7 +90,7 @@ def without_secret_manager_secrets(value: object, depth: int = 0) -> object:
     if fields is None and items is None:
         return value
     if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
-        return CALLBACK_VARS_REDACTED
+        return CALLBACK_VARS_REDACTED if SECRET_MANAGER_SETTINGS in str(value) else value
     if fields is None:
         return [without_secret_manager_secrets(item, depth + 1) for item in items or ()]
     return {
@@ -98,6 +99,28 @@ def without_secret_manager_secrets(value: object, depth: int = 0) -> object:
         else without_secret_manager_secrets(nested, depth + 1)
         for key, nested in fields.items()
     }
+
+
+def with_secret_manager_settings_from(source: object, masked: object, depth: int = 0) -> object:
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        return masked
+    source_fields: Final = as_str_mapping(source)
+    masked_fields: Final = as_str_mapping(masked)
+    if source_fields is not None and masked_fields is not None:
+        return {
+            key: source_fields[key]
+            if key == SECRET_MANAGER_SETTINGS and key in source_fields
+            else with_secret_manager_settings_from(source_fields.get(key), nested, depth + 1)
+            for key, nested in masked_fields.items()
+        }
+    source_items: Final = object_sequence(source)
+    masked_items: Final = object_sequence(masked)
+    if source_items is None or masked_items is None or len(source_items) != len(masked_items):
+        return masked
+    return [
+        with_secret_manager_settings_from(source_item, masked_item, depth + 1)
+        for source_item, masked_item in zip(source_items, masked_items, strict=True)
+    ]
 
 
 def organization_without_team_secrets(organization: _RowT) -> _RowT:
