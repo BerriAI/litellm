@@ -19,8 +19,14 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.constants import (
+    CLIENT_OUTPUT_CEILING_METADATA_KEY,
+    KUBERNETES_POD_ROUTING_KEY,
+    ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+)
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -1433,13 +1439,25 @@ async def test_chat_row_spend_log_names_and_prices_the_deployment_that_served_it
     claimed: Final = {
         "model_info": {"id": "row-free-deployment"},
         "model_group": "free-group",
+        "model_group_alias": "claimed-alias",
         "deployment": "hosted_vllm/other-model",
+        KUBERNETES_POD_ROUTING_KEY: "claimed-pod",
+        "attempted_fallbacks": "claimed-attempted-fallbacks",
+        "client_seen_attempt": "claimed-client-seen-attempt",
+        "deployment_model_name": "claimed-deployment-model-name",
+        "failed_fallback_attempts": "claimed-failed-fallback-attempts",
         "original_model_group": "free-group",
+        "previous_models": "claimed-previous-models",
+        "rate_limit_fallback": "claimed-rate-limit-fallback",
+        "request_retry_count": "claimed-request-retry-count",
+        CLIENT_OUTPUT_CEILING_METADATA_KEY: "claimed-output-ceiling",
+        ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: "claimed-router-counted-tokens",
+        USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: "claimed-usage-routing-counted-tokens",
         "generation_name": "gen-1",
     }
     harness: Final = make_runner(
         content=jsonl(chat_row("row-1", "hi", litellm_metadata=json.dumps(claimed) if as_json_string else claimed)),
-        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata)),
+        user=UserAPIKeyAuth(api_key="<API_KEY>", metadata=dict(key_metadata)),
     )
     harness.router.acompletion.side_effect = router.acompletion
     with respx.mock() as upstream:
@@ -1453,8 +1471,9 @@ async def test_chat_row_spend_log_names_and_prices_the_deployment_that_served_it
     assert spend_row["model_id"] == "row-serving-deployment"
     assert spend_row["model_group"] == BATCH_MODEL
     assert spend_row["spend"] == pytest.approx(10 * 0.001 + 5 * 0.002)
-    logged_params: Final = as_str_mapping(kwargs["litellm_params"]) or {}
-    assert (as_str_mapping(logged_params.get("litellm_metadata")) or {}).get("generation_name") == "gen-1"
+    seen_by_loggers: Final = as_str_mapping(get_litellm_metadata_from_kwargs(kwargs)) or {}
+    claims_loggers_see: Final = {field for field, value in claimed.items() if seen_by_loggers.get(field) == value}
+    assert claims_loggers_see == {"generation_name"}
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
