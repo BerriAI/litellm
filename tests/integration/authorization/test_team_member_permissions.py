@@ -16,6 +16,7 @@ from integration._support.client import (
 )
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp import peer_of, register_mcp
+from integration._support.mcp_grants import create_toolset
 from pydantic import BaseModel, JsonValue
 
 PERMISSION_ERROR: Final = "team_member_permission_error"
@@ -697,6 +698,36 @@ def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_mcp_server(
         scenario.cleanups.callback(delete_key_if_present, gateway, shared)
         moved: Final = gateway.request("POST", "/key/update", {"key": shared, "team_id": team})
         assert moved.status_code == 200, moved.text
+
+        rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
+        assert rotated.status_code == status, rotated.text
+        if status == 403:
+            assert "only an admin can grant" in rotated.text
+            assert _key_status(gateway, shared) == 200
+            return
+        scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
+
+
+@pytest.mark.parametrize(
+    "team_has_toolset, status", [(False, 403), (True, 200)], ids=["team_lists_no_toolsets", "team_toolset"]
+)
+def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_mcp_toolset(
+    gateway: Gateway, team_has_toolset: bool, status: int
+) -> None:
+    with peer_of("http") as peer, gateway.scenario() as scenario:
+        server: Final = register_mcp(scenario, peer, "regen" + uuid.uuid4().hex[:8])
+        toolset: Final = create_toolset(scenario, ((server, "add"),))
+        team: Final = (
+            scenario.team(team_member_permissions=["/key/regenerate"], object_permission={"mcp_toolsets": [toolset]})
+            if team_has_toolset
+            else scenario.team(team_member_permissions=["/key/regenerate"])
+        )
+        member_key: Final = scenario.key(team_id=team, user_id=scenario.member(team))
+        created: Final = gateway.post(
+            "/key/generate", {"team_id": team, "object_permission": {"mcp_toolsets": [toolset]}}
+        )
+        shared: Final = string_value(created["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, shared)
 
         rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
         assert rotated.status_code == status, rotated.text

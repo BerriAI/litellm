@@ -707,10 +707,16 @@ _REGENERATE_FORBIDDEN_ERROR: Final = "You are not authorized to regenerate this 
 
 
 async def _key_holds_mcp_access_outside_its_team(
-    object_permission: LiteLLM_ObjectPermissionTable,
+    object_permission: LiteLLM_ObjectPermissionTable | None,
     team: LiteLLM_TeamTableCachedObj | None,
     prisma_client: PrismaClient,
 ) -> bool:
+    if object_permission is None:
+        return False
+    team_permission: Final = team.object_permission if team is not None else None
+    team_toolsets: Final = (team_permission.mcp_toolsets if team_permission is not None else None) or ()
+    if any(toolset not in team_toolsets for toolset in object_permission.mcp_toolsets or ()):
+        return True
     try:
         await validate_key_mcp_servers_against_team(
             object_permission=ObjectPermissionDict(
@@ -725,6 +731,11 @@ async def _key_holds_mcp_access_outside_its_team(
     except HTTPException:
         return True
     return False
+
+
+def _key_holds_a_managed_lens_switch(key: LiteLLM_VerificationToken) -> bool:
+    stored_metadata: Final = _StoredKeyMetadata.model_validate(key, from_attributes=True).metadata
+    return lens_switch_changed(None, as_str_mapping(stored_metadata))
 
 
 async def _member_regenerate_denial(
@@ -761,14 +772,17 @@ async def _member_regenerate_denial(
         if key.access_group_ids or object_permission is not None
         else None
     )
-    if key_has_admin_only_grants(
-        key=key,
-        object_permission=object_permission,
-        member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(_configured_default_allowed_routes() or ()),
-        team_access_group_ids=(team.access_group_ids if team is not None else None) or (),
-    ) or (
-        object_permission is not None
-        and await _key_holds_mcp_access_outside_its_team(object_permission, team, prisma_client)
+    if (
+        key_has_admin_only_grants(
+            key=key,
+            object_permission=object_permission,
+            member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(
+                _configured_default_allowed_routes() or ()
+            ),
+            team_access_group_ids=(team.access_group_ids if team is not None else None) or (),
+        )
+        or _key_holds_a_managed_lens_switch(key)
+        or await _key_holds_mcp_access_outside_its_team(object_permission, team, prisma_client)
     ):
         return (
             "This key has access or limits that only an admin can grant, so a team member cannot regenerate it. "

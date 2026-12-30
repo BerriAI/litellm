@@ -17349,12 +17349,63 @@ async def test_member_cannot_take_over_an_ownerless_key_holding_a_toolset_outsid
 
 
 @pytest.mark.asyncio
+async def test_member_cannot_take_over_an_ownerless_key_holding_a_toolset_when_the_team_lists_none() -> None:
+    held: Final = LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", mcp_toolsets=["other-tools"])
+    stored: Final = MappingProxyType({"object_permission_id": "permission-1"})
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored, held)
+    assert exc.value.code == "403"
+    assert "only an admin can grant" in exc.value.message
+
+
+@pytest.mark.asyncio
 async def test_member_rotates_an_ownerless_key_holding_a_toolset_from_the_teams_list() -> None:
     held: Final = LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", mcp_toolsets=["team-tools"])
     stored: Final = MappingProxyType({"object_permission_id": "permission-1"})
     written: Final = await _regenerate_team_key(
         "member", None, ["/key/regenerate"], {}, stored, held, team_object_permission=_TEAM_TOOLSETS
     )
+    assert written["token"] not in ("hashed-shared", None)
+
+
+def _gateway_manages_lens_collection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.lens.collection import CollectionSettings, CollectionState
+    from litellm.proxy import proxy_server
+
+    state: Final = CollectionState(MagicMock(), lambda: None)
+    state.apply(CollectionSettings(mode="everyone"))
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", state, raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", [False, True], ids=["collection_off", "collection_on"])
+async def test_member_cannot_take_over_an_ownerless_key_whose_lens_switch_a_gateway_admin_set(
+    switch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _gateway_manages_lens_collection(monkeypatch)
+    stored: Final = MappingProxyType({"metadata": {"lens_enabled": switch}})
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
+    assert exc.value.code == "403"
+    assert "only an admin can grant" in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True], ids=["unmanaged_gateway", "managed_gateway_no_switch"])
+async def test_member_rotates_an_ownerless_key_whose_lens_switch_a_member_could_set(
+    managed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if managed:
+        _gateway_manages_lens_collection(monkeypatch)
+    stored: Final = MappingProxyType({"metadata": {"owner": "team"} if managed else {"lens_enabled": False}})
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
+    assert written["token"] not in ("hashed-shared", None)
+
+
+@pytest.mark.asyncio
+async def test_member_rotates_an_ownerless_key_limited_to_the_route_presets_a_member_can_set() -> None:
+    stored: Final = MappingProxyType({"allowed_routes": ["llm_api_routes", "info_routes"]})
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
     assert written["token"] not in ("hashed-shared", None)
 
 
