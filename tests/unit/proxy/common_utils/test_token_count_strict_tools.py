@@ -361,6 +361,23 @@ def test_perplexity_leaves_out_title_keywords_and_keeps_a_property_named_title()
     assert billed["properties"] == {"title": {"type": "string"}}
 
 
+@pytest.mark.parametrize("recursive", [True, False])
+def test_perplexity_writes_out_a_root_reference_and_keeps_the_definitions_only_a_recursive_one_still_needs(
+    recursive: bool,
+) -> None:
+    child: Final = {"$ref": "#/$defs/Node"} if recursive else {"type": "string"}
+    sent: Final = {
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"type": "object", "properties": {"children": {"type": "array", "items": child}}}},
+    }
+
+    billed: Final = json.loads(_perplexity_parameters(sent))
+
+    assert "$ref" not in billed
+    assert billed["properties"]["children"]["type"] == "array"
+    assert ("$defs" in billed) is recursive
+
+
 def test_perplexity_keeps_properties_named_like_definition_keys() -> None:
     sent: Final = {"type": "object", "properties": {"$defs": {"type": "string"}, "definitions": {"type": "string"}}}
 

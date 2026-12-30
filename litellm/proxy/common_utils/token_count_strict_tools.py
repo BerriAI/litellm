@@ -141,7 +141,7 @@ def _with_refs_inlined(schema: Mapping[str, object]) -> Mapping[str, object]:
         return schema
     if next(_ref_names(written_out), None) is None:
         return written_out
-    return {key: schema[key] if key in _DEFINITION_KEYS else written_out[key] for key in schema}
+    return {**written_out, **{key: value for key, value in schema.items() if key in _DEFINITION_KEYS}}
 
 
 def _without_strict(tool: Mapping[str, object]) -> Mapping[str, object]:

@@ -5924,6 +5924,22 @@ def _ticket_function(parameters: Mapping[str, object] | None, **strict: bool) ->
     }
 
 
+_OPEN_OBJECT_IN_DEFINITIONS: Final = {
+    "type": "object",
+    "properties": {"meta": {"$ref": "#/$defs/Meta"}},
+    "$defs": {"Meta": {"type": "object", "properties": {"k": {"type": "string"}}, "additionalProperties": True}},
+}
+_OPEN_OBJECT_IN_ANY_OF: Final = {
+    "type": "object",
+    "properties": {
+        "query": {
+            "anyOf": [
+                {"type": "object", "properties": {"k": {"type": "string"}}, "additionalProperties": True},
+                {"type": "null"},
+            ]
+        }
+    },
+}
 _OPEN_NESTED_OBJECT: Final = {
     "type": "object",
     "properties": {
@@ -5997,6 +6013,8 @@ _OPEN_NESTED_OBJECT: Final = {
             id="open-object",
         ),
         pytest.param(_OPEN_NESTED_OBJECT, _OPEN_NESTED_OBJECT, id="open-nested-object"),
+        pytest.param(_OPEN_OBJECT_IN_DEFINITIONS, _OPEN_OBJECT_IN_DEFINITIONS, id="open-object-in-defs"),
+        pytest.param(_OPEN_OBJECT_IN_ANY_OF, _OPEN_OBJECT_IN_ANY_OF, id="open-object-in-any-of"),
     ],
 )
 async def test_an_azure_responses_count_of_an_unset_strict_matches_strict_false_on_the_schema_azure_enforces(
