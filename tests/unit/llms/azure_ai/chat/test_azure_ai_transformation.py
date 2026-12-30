@@ -584,8 +584,8 @@ def test_azure_openai_v1_base_ignores_the_dated_azure_api_version_the_proxy_cli_
             "https://gateway.example.com/api/projects/example-project",
             None,
             "https://cognitiveservices.azure.com/.default",
-            AZURE_AI_AGENTS_SCOPE,
-            id="gateway-project-ignores-a-cognitiveservices-env-scope",
+            "https://cognitiveservices.azure.com/.default",
+            id="gateway-project-keeps-a-cognitiveservices-env-scope",
         ),
         pytest.param(
             "https://gateway.example.com/api/projects/example-project",

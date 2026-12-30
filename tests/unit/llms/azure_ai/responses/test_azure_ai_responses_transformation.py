@@ -1524,10 +1524,9 @@ async def test_aresponses_streams_answers_from_foundry_without_an_agents_own_ins
         (
             "https://gateway.example.com/api/projects/proj",
             None,
-            "https://cognitiveservices.azure.com/.default",
-            AZURE_AI_AGENTS_SCOPE,
+            "api://custom-app/.default",
+            "api://custom-app/.default",
         ),
-        ("https://gateway.example.com/api/projects/proj", None, "api://custom-app/.default", "api://custom-app/.default"),
         (
             "https://res.services.ai.azure.us/api/projects/proj",
             None,
@@ -1565,6 +1564,47 @@ async def test_aresponses_mints_the_service_principal_token_for_the_project_scop
         tenant_id="tenant", client_id="client", client_secret="secret", scope=expected_scope
     )
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-sp-token"
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "model,env_scope,expected_scope",
+    [
+        ("azure_ai/agents/support-agent", "https://cognitiveservices.azure.com/.default", AZURE_AI_AGENTS_SCOPE),
+        ("azure_ai/agents/support-agent", "https://CognitiveServices.azure.com/.default", AZURE_AI_AGENTS_SCOPE),
+        (
+            "azure_ai/gpt-4.1",
+            "https://cognitiveservices.azure.com/.default",
+            "https://cognitiveservices.azure.com/.default",
+        ),
+    ],
+)
+async def test_aresponses_on_a_gateway_project_drops_a_cognitiveservices_scope_only_for_an_agent(
+    monkeypatch, model, env_scope, expected_scope
+):
+    monkeypatch.setenv("AZURE_SCOPE", env_scope)
+    route = respx.post(url__regex=r".*/openai/v1/responses(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=_responses_payload("gpt-4.1"))
+    )
+
+    with (
+        patch("litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id") as mock_entra_id
+    ):  # test-quality-ok: stubs the Entra token fetch to assert the scope a gateway project entry requests
+        mock_entra_id.return_value = lambda: "gateway-sp-token"
+        await litellm.aresponses(
+            model=model,
+            input="What is 2+2?",
+            api_base="https://gateway.example.com/api/projects/proj",
+            tenant_id="tenant",
+            client_id="client",
+            client_secret="secret",
+        )
+
+    mock_entra_id.assert_called_once_with(
+        tenant_id="tenant", client_id="client", client_secret="secret", scope=expected_scope
+    )
+    assert route.calls.last.request.headers["Authorization"] == "Bearer gateway-sp-token"
 
 
 @pytest.mark.asyncio
