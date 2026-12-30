@@ -4479,15 +4479,39 @@ async def test_a_date_only_the_second_reading_finds_right_after_an_escape_is_not
 
 
 @pytest.mark.asyncio
-async def test_a_name_right_before_an_escaped_backslash_pair_keeps_both_backslashes():
-    async with _guardrail_over_regex_presidio(
-        PiiEntityType.PERSON, re.compile(r"Maria Garcia\\?(?=\n)|\bMaria\b"), PiiAction.MASK
-    ) as guardrail:
-        masked: Final = await guardrail.check_pii(
-            text="Signed, Maria Garcia\\\\nPhone", output_parse_pii=False, presidio_config=None, request_data={}
+@pytest.mark.parametrize(
+    "name", [re.compile(r"Maria Garcia\\?(?=\n)"), re.compile(r"Maria Garcia\\?\n")], ids=["before", "with"]
+)
+async def test_a_name_right_before_an_escaped_backslash_pair_keeps_both_backslashes(name: re.Pattern[str]):
+    async with TestServer(_regex_presidio_app(PiiEntityType.PERSON, name, re.compile(r"\bMaria\b"))) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
         )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Signed, Maria Garcia\\\\nPhone", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
 
     assert masked == "Signed, <PERSON>\\\\nPhone"
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_second_reading_finds_across_two_stretches_is_masked_in_the_later_one():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER, re.compile(r"y+\n\ny+ Fax:\n212-555-0199"), PiiAction.MASK
+    ) as guardrail:
+        masked: Final = await guardrail.check_pii(
+            text=f"Phone:\\n{_PHONE} " + "y" * 1_100 + " Fax:\\n212-555-0199",
+            output_parse_pii=False,
+            presidio_config=None,
+            request_data={},
+        )
+
+    assert "212-555-0199" not in masked
 
 
 @pytest.mark.asyncio

@@ -364,6 +364,7 @@ _VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
 _WHITESPACE_ESCAPED_CHARS: Final = MappingProxyType({"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v"})
 _DECODED_READING_REACH: Final = 512
 _NEIGHBORHOOD_SEPARATOR: Final = "\n\n"
+_DETECTION_EDGE_TRIM: Final = "\\ \t\n\r\f\v"
 _NAMED_ENTITY_TYPES: Final = frozenset({"PERSON", "LOCATION", "NRP", "ORGANIZATION", "DATE_TIME"})
 _LEAST_SCORE_ADDED_ALONE: Final = 0.4
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
@@ -746,18 +747,20 @@ class _NeighborhoodsDecoded:
     pieces: tuple[_EscapesDecoded, ...]
 
     def at_original_offsets(self, item: PresidioAnalyzeResponseItem) -> tuple[PresidioAnalyzeResponseItem, ...]:
-        start: Final = _detection_start(item)
-        index: Final = bisect_right(self.starts, start) - 1
+        first: Final = bisect_right(self.starts, _detection_start(item)) - 1
+        last: Final = bisect_right(self.starts, _detection_end_offset(item) - 1) - 1
+        return tuple(chain.from_iterable(self._within_piece(item, index) for index in range(first, last + 1)))
+
+    def _within_piece(self, item: PresidioAnalyzeResponseItem, index: int) -> tuple[PresidioAnalyzeResponseItem, ...]:
         piece_start: Final = self.starts[index]
-        piece_end: Final = piece_start + len(self.pieces[index].text)
-        value: Final = self.pieces[index].text[
-            start - piece_start : min(_detection_end_offset(item), piece_end) - piece_start
-        ]
-        local_start: Final = start - piece_start + len(value) - len(value.lstrip("\\"))
-        local_end: Final = local_start + len(value.strip("\\"))
-        if local_start >= local_end:
+        local_from: Final = max(_detection_start(item), piece_start) - piece_start
+        local_to: Final = min(_detection_end_offset(item) - piece_start, len(self.pieces[index].text))
+        value: Final = self.pieces[index].text[local_from:local_to]
+        trimmed_from: Final = local_from + len(value) - len(value.lstrip(_DETECTION_EDGE_TRIM))
+        trimmed_to: Final = trimmed_from + len(value.strip(_DETECTION_EDGE_TRIM))
+        if trimmed_from >= trimmed_to:
             return ()
-        return (self.pieces[index].at_original_offsets(item | {"start": local_start, "end": local_end}),)
+        return (self.pieces[index].at_original_offsets(item | {"start": trimmed_from, "end": trimmed_to}),)
 
 
 def _neighborhoods_decoded(text: str, runs: Sequence[tuple[int, int]]) -> _NeighborhoodsDecoded:
