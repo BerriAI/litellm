@@ -1303,6 +1303,8 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
         ("us.anthropic.claude-opus-5", "bedrock", None, True),
         ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
         ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("claude-fable-5-2", "litellm_proxy", None, True),
+        ("claude-fable-5-2", "openai", None, False),
         ("us.anthropic.claude-fable-5-2", None, None, False),
         (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
         (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
@@ -1314,7 +1316,7 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
         (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
     ],
 )
-def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+def test_chat_translation_keeps_claude_code_billing_header_for_bedrock_claude_and_proxied_gateways(
     model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
 ) -> None:
     billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
@@ -1339,8 +1341,17 @@ def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_clau
     }
 
 
-@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
-def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock"),
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock"),
+        ("claude-fable-5-2", "litellm_proxy"),
+    ],
+)
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(
+    model: str, custom_llm_provider: str
+) -> None:
     billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
     request: Final[AnthropicMessagesRequest] = {
         "model": model,
@@ -1349,7 +1360,7 @@ def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(mo
         "system": f"{billing}\nBe concise.\nAnswer in French.",
     }
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-        request, custom_llm_provider="bedrock"
+        request, custom_llm_provider=custom_llm_provider
     )
 
     assert translated["messages"][0] == {
