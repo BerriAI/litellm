@@ -59,6 +59,14 @@ class HarnessSessionSetup:
 
 
 @dataclass(frozen=True)
+class HarnessVersionRequest:
+    """The command that prints the runtime's version. `env` must find the same binary the turns run."""
+
+    argv: Sequence[str]
+    env: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class HarnessTurnRequest:
     """One turn of a CLI runtime: the process to run and what to send on stdin."""
 
@@ -122,6 +130,14 @@ class BaseCLIHarnessConfig(BaseHarnessConfig[OptionsT], Generic[OptionsT, Stream
     @abstractmethod
     def get_install_hint(self) -> str:
         """How to install the binary; shown in HarnessInstallFailed."""
+
+    def get_version_request(self, ctx: SessionContext, private_dir: str) -> HarnessVersionRequest | None:
+        """How to print the installed runtime's version, or None when every version is driven the same way."""
+        return None
+
+    def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OptionsT, StreamStateT]:
+        """The config that drives the installed version, from the version command's stdout."""
+        return self
 
     @abstractmethod
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:

@@ -11,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from prisma.errors import ClientNotConnectedError, UniqueViolationError
+
 from litellm.proxy._types import (
     BudgetNewRequest,
     LiteLLM_OrganizationMembershipTable,
@@ -18,6 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     OrganizationAddMemberResponse,
     OrganizationMemberAddRequest,
+    ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -1701,6 +1704,61 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
 
 
 @pytest.mark.asyncio
+async def test_delete_organization_hides_the_credentials_of_teams_in_its_response(monkeypatch):
+    from litellm.proxy._types import (
+        DeleteOrganizationRequest,
+        LiteLLM_OrganizationTableWithMembers,
+        LiteLLM_TeamTable,
+        LitellmUserRoles,
+        UserAPIKeyAuth,
+    )
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    deleted_row: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-doomed",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        created_at=now,
+        updated_at=now,
+        teams=[
+            LiteLLM_TeamTable(
+                team_id="team-joined-mid-delete",
+                metadata={"secret_manager_settings": {"aws_secret_access_key": "stored-secret"}},
+            )
+        ],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", FakeSpendCounters(redis=None).store())
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_jwtkeymapping.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_organizationtable.delete = AsyncMock(return_value=deleted_row)
+
+    @asynccontextmanager
+    async def transaction():
+        yield prisma_client.db
+
+    prisma_client.tx = transaction
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+
+    deleted: Final = await delete_organization(
+        data=DeleteOrganizationRequest(organization_ids=["org-doomed"]),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert [[team.metadata for team in organization.teams] for organization in deleted] == [
+        [{"secret_manager_settings": {"aws_secret_access_key": "***REDACTED***"}}]
+    ]
+
+
+@pytest.mark.asyncio
 async def test_delete_organization_is_refused_while_one_of_its_teams_holds_a_ptu_share(monkeypatch):
     """Deleting an organization deletes its teams, so a team still holding a PTU share stops it the
     way /team/delete does, before any team, member, key, or the organization itself is removed."""
@@ -2411,6 +2469,71 @@ async def test_new_organization_writes_tool_permissions_as_one_json_string() -> 
     assert json.loads(written["mcp_tool_permissions"]) == {server_id: ["search"]}
 
 
+@pytest.mark.asyncio
+async def test_organization_info_hides_team_secret_manager_credentials(monkeypatch):
+    from datetime import datetime, timezone
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import info_organization
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    organization_row: Final = MagicMock()
+    organization_row.model_dump.return_value = {
+        "organization_id": "org-1",
+        "budget_id": "budget-1",
+        "models": [],
+        "created_by": "admin",
+        "updated_by": "admin",
+        "created_at": now,
+        "updated_at": now,
+        "teams": [
+            {
+                "team_id": "team-1",
+                "metadata": {
+                    "secret_manager_settings": {
+                        "aws_access_key_id": "stored-access-key-id",
+                        "aws_region_name": "us-gov-west-1",
+                    }
+                },
+            }
+        ],
+    }
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_organizationtable.find_unique = AsyncMock(return_value=organization_row)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    organization: Final = await info_organization(
+        organization_id="org-1",
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+    )
+
+    assert [team.metadata for team in organization.teams] == [
+        {"secret_manager_settings": {"aws_access_key_id": "***REDACTED***", "aws_region_name": "us-gov-west-1"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("member_of", "org_id"), [((), None), (("org-other",), "org-1")])
+async def test_list_organization_returns_nothing_outside_the_callers_organizations(monkeypatch, member_of, org_id):
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import list_organization
+
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_organizationmembership.find_many = AsyncMock(
+        return_value=[SimpleNamespace(organization_id=organization_id) for organization_id in member_of]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    organizations: Final = await list_organization(
+        org_id=org_id,
+        org_alias=None,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1"),
+    )
+
+    assert organizations == []
+    prisma.db.litellm_organizationtable.find_many.assert_not_called()
+
+
 class _OrgMemberTables:
     """Serves the tables behind the organization member endpoints from rows held in memory.
 
@@ -2454,6 +2577,9 @@ class _OrgMemberTables:
         return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        key: Final = (data["user_id"], data["organization_id"])
+        if key in {(row.user_id, row.organization_id) for row in self.memberships}:
+            raise UniqueViolationError({}, message="Unique constraint failed")
         now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
         membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
         self.memberships = (*self.memberships, membership)
@@ -2629,7 +2755,7 @@ async def test_a_blank_email_never_picks_the_user_who_has_none(monkeypatch: pyte
 @pytest.mark.parametrize(
     ("member", "code"),
     [
-        ({"user_id": "u1"}, "500"),
+        ({"user_id": "u1"}, "400"),
         ({"user_id": "mallory", "user_email": "known@example.com"}, "400"),
         ({"user_email": "shared@example.com"}, "400"),
     ],
@@ -2655,6 +2781,152 @@ async def test_a_refused_member_leaves_no_budget_or_membership(
     assert str(exc_info.value.code) == code
     assert tables.budgets == ()
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
+
+
+def _assert_already_in_organization(error: ProxyException) -> None:
+    assert (error.type, error.param, error.code) == (
+        ProxyErrorTypes.organization_member_already_in_organization,
+        "member",
+        "400",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", [{"user_id": "u1"}, {"user_email": "known@example.com"}], ids=["id", "email"])
+@pytest.mark.parametrize("budget", [{}, {"max_budget_in_organization": 7.0}], ids=["no budget", "budget"])
+async def test_adding_an_existing_member_is_a_400_that_keeps_their_role(
+    monkeypatch: pytest.MonkeyPatch, member: dict[str, str], budget: dict[str, float]
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "org_admin", **member}, **budget)
+
+    _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == "User is already a member of this organization"
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
+    assert tables.budgets == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order", "message", "added"),
+    [
+        (("u2", "u1", "u3"), "User u1 is already a member of this organization", ["u2"]),
+        (("u2", "u2", "u3"), "User u2 is already a member of this organization", ["u2"]),
+        (("u1",), "User u1 is already a member of this organization", []),
+    ],
+    ids=["existing member", "repeated new user", "only an existing member"],
+)
+@pytest.mark.parametrize("max_budget", [None, 7.0], ids=["no budget", "budget"])
+async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_them(
+    monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], message: str, added: list[str], max_budget: float | None
+) -> None:
+    tables: Final = _OrgMemberTables(users=tuple(LiteLLM_UserTable(user_id=user_id) for user_id in ("u1", "u2", "u3")))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member=[{"role": "org_admin", "user_id": user_id} for user_id in order],
+            max_budget_in_organization=max_budget,
+        )
+
+    _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == message
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == [
+        ("u1", "internal_user"),
+        *((user_id, "org_admin") for user_id in added),
+    ]
+    assert len(tables.budgets) == (0 if max_budget is None else len(added))
+
+
+@pytest.mark.asyncio
+async def test_an_empty_member_list_adds_nobody(monkeypatch: pytest.MonkeyPatch) -> None:
+    response: Final = await _add_org_members(monkeypatch, _OrgMemberTables(users=()), member=[])
+
+    assert (response.updated_users, response.updated_organization_memberships) == ([], [])
+
+
+class _FailingOrgMemberTables(_OrgMemberTables):
+    """Fails one write, as when another request adds the row first or the database is down"""
+
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...], failure: str) -> None:
+        self.failure = failure
+        super().__init__(users)
+
+    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        if self.failure == "membership":
+            raise UniqueViolationError({}, message="Unique constraint failed")
+        if self.failure == "membership outage":
+            raise ClientNotConnectedError()
+        return await super()._create_membership(data)
+
+    async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
+        if self.failure == "user":
+            raise UniqueViolationError({}, message="Unique constraint failed")
+        return await super().insert_data(data, table_name)
+
+    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+        if self.failure == "outage":
+            raise ClientNotConnectedError()
+        await super().new_budget(budget_obj=budget_obj, user_api_key_dict=user_api_key_dict)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["outage", "membership outage"], ids=["saving the budget", "saving the membership"])
+async def test_a_database_outage_is_a_503_and_not_an_existing_member(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure=failure)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch, tables, member=[{"role": "internal_user", "user_id": "u1"}], max_budget_in_organization=7.0
+        )
+
+    assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_names_an_existing_member_by_email_when_only_that_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member=[{"role": "org_admin", "user_email": "known@example.com"}])
+
+    _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == "User known@example.com is already a member of this organization"
+
+
+@pytest.mark.asyncio
+async def test_a_membership_created_by_a_concurrent_request_is_a_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure="membership")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
+        )
+
+    _assert_already_in_organization(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_user_created_by_a_concurrent_request_is_not_reported_as_a_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure="user")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"})
+
+    assert exc_info.value.type != ProxyErrorTypes.organization_member_already_in_organization
+    assert exc_info.value.code == "500"
 
 
 _TWO_USERS_ONE_EMAIL: Final = (

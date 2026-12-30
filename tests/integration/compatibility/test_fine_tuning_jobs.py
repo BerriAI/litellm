@@ -148,6 +148,8 @@ def _respond(request: Request) -> Reply:
                 **echoed,
             )
         )
+    if (request.method, path) == ("GET", "/openai/fine_tuning/jobs"):
+        return _reply({"object": "list", "data": [_job(PROVIDER_JOB, "running")], "has_more": False})
     matched: Final = JOB_PATH.match(path)
     if matched and matched.group(1) and request.method == "GET":
         return _reply(_job(matched.group(1), "running"))
@@ -385,10 +387,6 @@ def test_azure_cancel_merges_finetune_settings(rig: Rig) -> None:
 
 
 def test_create_reads_the_documented_custom_llm_provider_header(rig: Rig) -> None:
-    pytest.skip(
-        "BUG: create ignores the documented custom-llm-provider header and returns 500"
-        " Invalid request, No litellm managed file id or custom_llm_provider provided."
-    )
     with rig.sdk("/v1") as client:
         raw: Final = client.fine_tuning.jobs.with_raw_response.create(
             model="gpt-35-turbo-1106", training_file="file-abc", extra_headers={"custom-llm-provider": "azure"}
@@ -399,16 +397,13 @@ def test_create_reads_the_documented_custom_llm_provider_header(rig: Rig) -> Non
         "model": "gpt-35-turbo-1106",
         "training_file": "file-abc",
         "hyperparameters": {},
+        "trainingType": 1,
     }, sent.body
     assert raw.status_code == 200, raw.text
     assert Job.model_validate_json(raw.text) == _client_job(PROVIDER_JOB, "validating_files", "file-abc"), raw.text
 
 
 def test_cancel_reads_the_documented_custom_llm_provider_header(rig: Rig) -> None:
-    pytest.skip(
-        "BUG: cancel ignores the documented custom-llm-provider header and the azure finetune_settings entry"
-        " and sends the cancel to the default OpenAI base URL and key"
-    )
     with rig.sdk("/v1") as client:
         raw: Final = client.fine_tuning.jobs.with_raw_response.cancel(
             PROVIDER_JOB, extra_headers={"custom-llm-provider": "azure"}
@@ -423,10 +418,6 @@ def test_cancel_reads_the_documented_custom_llm_provider_header(rig: Rig) -> Non
 
 
 def test_retrieve_reads_the_documented_custom_llm_provider_header(rig: Rig) -> None:
-    pytest.skip(
-        "BUG: retrieve ignores the documented custom-llm-provider header and returns 400"
-        " Invalid request, No litellm managed file id or custom_llm_provider provided."
-    )
     with rig.sdk("/v1") as client:
         raw: Final = client.fine_tuning.jobs.with_raw_response.retrieve(
             PROVIDER_JOB, extra_headers={"custom-llm-provider": "azure"}
@@ -438,6 +429,19 @@ def test_retrieve_reads_the_documented_custom_llm_provider_header(rig: Rig) -> N
     assert sent.body == b""
     assert raw.status_code == 200, raw.text
     assert Job.model_validate_json(raw.text) == _client_job(PROVIDER_JOB, "running"), raw.text
+
+
+def test_list_reads_the_documented_custom_llm_provider_header(rig: Rig) -> None:
+    with rig.sdk("/v1") as client:
+        raw: Final = client.fine_tuning.jobs.with_raw_response.list(
+            limit=2, extra_headers={"custom-llm-provider": "azure"}
+        )
+    sent: Final = _only(_drained(rig), "GET", f"/openai/fine_tuning/jobs?api-version={AZURE_API_VERSION}&limit=2")
+    assert sent.headers["api-key"] == AZURE_KEY
+    assert raw.status_code == 200, raw.text
+    assert [Job.model_validate(job) for job in JSON_OBJECT.validate_json(raw.text)["data"]] == [
+        _client_job(PROVIDER_JOB, "running")
+    ], raw.text
 
 
 def test_managed_create_sends_the_provider_file_id_of_the_pinned_deployment(rig: Rig) -> None:

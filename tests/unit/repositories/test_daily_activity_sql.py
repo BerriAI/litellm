@@ -321,18 +321,33 @@ def test_entity_rollup_bounds_keys_and_reuses_scope_filters() -> None:
     query = build_entity_rollup_sql(
         _scope(table=DailyActivityTable.TEAM, entity_ids=None, api_keys=("key-1", "key-2")),
         api_key_limit=3,
+        entity_limit=7,
     )
 
-    assert query.sql.count("COALESCE(\"team_id\", '') AS entity_id") == 3
+    assert query.sql.count("COALESCE(\"team_id\", '') AS entity_id") == 4
     assert query.sql.count("GROUP BY date, COALESCE(\"team_id\", '')") == 2
     assert '"team_id" AS entity_id' not in query.sql
     assert "JOIN top_api_keys USING (api_key)" in query.sql
     assert "api_key = ANY($3::text[])" in query.sql
-    assert query.sql.count("api_key = ANY($3::text[])") == 4
+    assert query.sql.count("api_key = ANY($3::text[])") == 5
     assert query.sql.count("api_key <> $4") == 2
     assert "k.entity_id = e.entity_id" in query.sql
     assert "LIMIT $5" in query.sql
-    assert query.params == ("2026-01-01", "2026-01-31", ["key-1", "key-2"], PTU_SENTINEL_API_KEY, 3)
+    assert "LIMIT $6" in query.sql
+    assert query.params == ("2026-01-01", "2026-01-31", ["key-1", "key-2"], PTU_SENTINEL_API_KEY, 3, 7)
+
+
+def test_entity_rollup_keeps_every_entity_unless_a_limit_is_passed() -> None:
+    query = build_entity_rollup_sql(_scope(table=DailyActivityTable.TEAM), api_key_limit=3)
+
+    assert "top_entities" not in query.sql
+    assert query.params[-2:] == (PTU_SENTINEL_API_KEY, 3)
+
+
+@pytest.mark.parametrize("entity_limit", [0, constants.USAGE_TOP_ENTITIES_MAX + 1])
+def test_entity_rollup_rejects_entity_limits_outside_bounds(entity_limit: int) -> None:
+    with pytest.raises(ValueError, match="entity_limit"):
+        build_entity_rollup_sql(_scope(), api_key_limit=1, entity_limit=entity_limit)
 
 
 @pytest.mark.parametrize("api_key_limit", [0, constants.USAGE_TOP_API_KEYS_MAX + 1])

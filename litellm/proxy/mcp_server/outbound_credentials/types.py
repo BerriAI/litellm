@@ -317,16 +317,14 @@ class TokenExchangeConfig(HeaderCarrier):
 
     `profile` selects the wire dialect, since not every IdP speaks RFC 8693:
       - `rfc8693` (default) is the standard token-exchange grant: the inbound token is the
-        `subject_token` (typed by `subject_token_type`), the target is the optional `audience`.
+        `subject_token` (typed by `subject_token_type`), the target is the optional `audience` and/or `resource`.
       - `entra_obo` is Microsoft Entra On-Behalf-Of, which is the RFC 7523 `jwt-bearer` grant rather
         than 8693: the inbound token rides as `assertion`, the target resource is carried in `scopes`
         (`api://<app-id>/.default`, since Entra has no audience parameter), and the Microsoft-only
         `requested_token_use=on_behalf_of` extension makes the jwt-bearer grant a delegation.
-        `subject_token_type` and `audience` are unused in this profile.
+        `subject_token_type`, `audience` and `resource` are unused in this profile.
 
-    `audience` (rfc8693 only) is optional and sent only when the operator configured one, since both
-    `audience` and `resource` are optional in RFC 8693 and the authorization server applies its own
-    default when neither is sent (fabricating one risks `invalid_target`).
+    Omit unconfigured targets so the authorization server can apply its own default.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -336,6 +334,7 @@ class TokenExchangeConfig(HeaderCarrier):
     token_exchange_endpoint: str | None = None
     token_exchange_endpoint_field: Literal["token_exchange_endpoint", "token_url"] = "token_exchange_endpoint"
     audience: str | None = None
+    resource: str | None = None
     client_id: str | None = None
     client_secret: SecretStr | None = None
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post"] | None = None

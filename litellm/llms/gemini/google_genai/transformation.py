@@ -2,6 +2,7 @@
 Transformation for Calling Google models in their native format.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -18,6 +19,7 @@ from litellm.llms.vertex_ai.common_utils import (
     gemini_row_flag,
     has_const,
     supports_response_json_schema,
+    with_branch_required_names_declared,
     with_enums_that_fit,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
@@ -337,7 +339,9 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
                 return
             generate_content_config_dict.pop(schema_key)
             new_json_schema_key = "response_json_schema" if schema_key == "response_schema" else "responseJsonSchema"
-            generate_content_config_dict[new_json_schema_key] = value
+            generate_content_config_dict[new_json_schema_key] = with_branch_required_names_declared(
+                cast(Mapping[str, JsonValue], value)  # cast-ok: a generateContent config is a JSON request body
+            )
         else:
             if json_schema_key is not None:
                 generate_content_config_dict.pop(json_schema_key)

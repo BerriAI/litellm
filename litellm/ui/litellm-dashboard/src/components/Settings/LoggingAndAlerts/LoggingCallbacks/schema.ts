@@ -16,7 +16,7 @@ export const callbackSchema = (requiredFields: Readonly<Record<string, string>>)
 
 export type CallbackFormValues = z.input<ReturnType<typeof callbackSchema>>;
 
-// The agent change alerts are not in the published API schema while the feature is unreleased.
+// Not in the published AlertType: the settings APIs take these two only while change requests are on.
 export type AlertType = components["schemas"]["AlertType"] | "agent_change_proposed" | "agent_change_decided";
 
 export const slackSchema = z.looseObject({ activeAlerts: z.custom<AlertType[]>() });

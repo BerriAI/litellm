@@ -32,6 +32,7 @@ import httpx
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 import litellm
+from litellm._logging import verbose_logger
 
 _SockAddr = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
 
@@ -377,8 +378,9 @@ def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str
 def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_ip: type[SSRFError] = SSRFError) -> str:
     ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
     if is_blocked_ip(ip):
+        verbose_logger.debug("URL validation blocked resolved address %s", ip)
         raise blocked_ip(
-            f"URL targets a blocked address ({ip}). "
+            "URL targets a blocked address. "
             "If this is a legitimate internal service, add the host "
             "to `user_url_allowed_hosts` in general_settings."
         )
