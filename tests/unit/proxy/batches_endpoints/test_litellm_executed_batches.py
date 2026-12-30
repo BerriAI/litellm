@@ -748,6 +748,17 @@ async def test_create_dispatches_each_row_with_the_batch_model_and_the_key_metad
         assert metadata["user_api_key_user_email"] == "user@example.com"
 
 
+async def test_each_row_of_a_batch_from_a_jwt_caller_with_no_key_user_or_team_is_billed_to_that_sign_in() -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import caller_signed_in_without_key
+
+    harness = make_runner(user=UserAPIKeyAuth(api_key=None, jwt_claims={"sub": "svc-unmapped"}))
+    await harness.create_and_finish()
+
+    row_metadata = [call.kwargs["metadata"] for call in harness.router.acompletion.await_args_list]
+    assert len(row_metadata) == 2
+    assert all(caller_signed_in_without_key(metadata) for metadata in row_metadata)
+
+
 async def test_create_dispatches_each_row_with_the_key_team_and_project_tags_as_inherited_tags() -> None:
     user = UserAPIKeyAuth(
         api_key="sk-batch-key",

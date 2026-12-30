@@ -20,6 +20,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
 from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
@@ -330,6 +331,7 @@ def prompt_cache_key_from_user_id(user_id: object) -> str | None:
 PROXY_SUB_CALL_METADATA_KEYS: Final = (
     "user_api_key",
     "user_api_key_hash",
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
     "user_api_key_alias",
     "user_api_key_team_id",
     "user_api_key_team_alias",

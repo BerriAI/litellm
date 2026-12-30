@@ -544,6 +544,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_jwt_caller(true)]
+    #[case::a_key(false)]
+    fn the_spend_log_hears_whether_the_caller_signed_in_without_a_key(
+        #[case] signed_in_without_key: bool,
+    ) {
+        let charged = Charged {
+            signed_in_without_key,
+            ..key()
+        };
+        let sent = input(&charged, &call(None), false);
+        assert_eq!(
+            sent["identity"]["signed_in_without_key"],
+            json!(signed_in_without_key)
+        );
+    }
+
+    #[rstest]
     fn the_master_keys_row_is_logged_under_pythons_alias_for_it() {
         let charged = Charged {
             key_hash: Some("litellm_proxy_master_key".to_owned()),

@@ -2964,6 +2964,13 @@ class LiteLLMProxyRequestSetup:
         return own_api_key
 
     @staticmethod
+    def get_logged_caller(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+        return {
+            "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+            **({SIGNED_IN_WITHOUT_KEY_METADATA_KEY: True} if _signed_in_without_a_key(user_api_key_dict) else {}),
+        }
+
+    @staticmethod
     def get_sanitized_user_information_from_key(
         user_api_key_dict: UserAPIKeyAuth,
     ) -> StandardLoggingUserAPIKeyMetadata:
@@ -3132,11 +3139,7 @@ class LiteLLMProxyRequestSetup:
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
         data[_metadata_variable_name].update(
-            {
-                **user_api_key_logged_metadata,
-                "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
-                SIGNED_IN_WITHOUT_KEY_METADATA_KEY: _signed_in_without_a_key(user_api_key_dict),
-            }
+            {**user_api_key_logged_metadata, **LiteLLMProxyRequestSetup.get_logged_caller(user_api_key_dict)}
         )
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none

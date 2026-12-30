@@ -4815,6 +4815,63 @@ async def test_a_signed_in_caller_with_no_key_user_or_team_gets_a_success_spend_
     assert counted["team_id"] is None
 
 
+def _sub_call_metadata(sub_call: str, caller: UserAPIKeyAuth) -> Mapping[str, object]:
+    from litellm.integrations.websearch_interception.handler import (
+        WebSearchInterceptionLogger,
+        _ParentRequestCorrelation,  # pyright: ignore[reportPrivateUsage]  # the search's parent correlation shape
+    )
+    from litellm.litellm_core_utils.internal_call_metadata import (
+        forwarded_internal_call_metadata,
+        sanitized_forwardable_call_metadata,
+    )
+    from litellm.llms.anthropic.messages.utils import proxy_sub_call_metadata
+    from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
+    from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, SHADOW_EVAL_JUDGE_CALL_ORIGIN
+
+    parent: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=caller, _metadata_variable_name="metadata"
+    )["metadata"]
+    if sub_call == "semantic_search_embedding":
+        return embedding_spend_metadata(caller)
+    if sub_call == "web_search":
+        return WebSearchInterceptionLogger._build_search_request_metadata(  # pyright: ignore[reportPrivateUsage]  # the search's own spend metadata
+            caller, "gpt-4o", _ParentRequestCorrelation(None, None, None, None)
+        )
+    if sub_call == "shadow_eval":
+        return sanitized_forwardable_call_metadata(parent, SHADOW_EVAL_JUDGE_CALL_ORIGIN)
+    if sub_call == "anthropic_compaction_or_safeguard":
+        return proxy_sub_call_metadata(parent)
+    return forwarded_internal_call_metadata(parent, AUTOROUTER_CLASSIFIER_CALL_ORIGIN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sub_call",
+    [
+        "semantic_search_embedding",
+        "web_search",
+        "shadow_eval",
+        "anthropic_compaction_or_safeguard",
+        "autorouter_classifier",
+    ],
+)
+async def test_a_sub_call_for_a_jwt_caller_with_no_key_user_or_team_gets_a_success_spend_row(sub_call: str) -> None:
+    caller_metadata: Final = _sub_call_metadata(sub_call, _caller_signed_in_by("jwt"))
+    base: Final = _kwargs_stamped_for(UserAPIKeyAuth(api_key=None))
+    kwargs: Final = {
+        **base,
+        "litellm_params": {
+            **base["litellm_params"],
+            "metadata": {**caller_metadata, "model_group": "gpt-4o", "model_info": {"id": "deployment-1"}},
+        },
+    }
+
+    row, counted, _ = await _spend_row_written_by(lambda: _log_success(kwargs, via_sidecar=False))
+
+    assert row["spend"] == 0.0125
+    assert counted["token"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("via_sidecar", [False, True], ids=["in_process", "sidecar"])
 async def test_a_success_from_a_caller_who_never_signed_in_and_has_no_key_writes_no_spend_row(
