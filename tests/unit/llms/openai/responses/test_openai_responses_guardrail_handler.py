@@ -9,13 +9,14 @@ import asyncio
 import copy
 import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import reduce
 from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import logging
+import tracemalloc
 
 import httpx
 import pytest
@@ -70,6 +71,8 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDoneEvent,
     RefusalDeltaEvent,
     RefusalDoneEvent,
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
     ResponseIncompleteEvent,
     ResponsePartAddedEvent,
     ResponsesAPIStreamEvents,
@@ -79,6 +82,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
 from litellm.responses.streaming_iterator import build_synthetic_response_events
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALLS_CACHE,
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -90,7 +94,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
+from litellm.types.utils import CallTypes, ChatCompletionMessageToolCall, Function, GenericGuardrailAPIInputs
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -1852,6 +1856,42 @@ class TestOpenAIResponsesHandlerOutputProcessing:
 
         # Should return unchanged response
         assert result == response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_class, event_type",
+        [
+            (ResponseCompletedEvent, "response.completed"),
+            (ResponseIncompleteEvent, "response.incomplete"),
+            (ResponseFailedEvent, "response.failed"),
+        ],
+    )
+    async def test_process_output_response_masks_the_reply_a_terminal_stream_event_carries_and_returns_the_event(
+        self,
+        event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent],
+        event_type: str,
+    ) -> None:
+        reply: Final = ResponsesAPIResponse(
+            id="resp_terminal",
+            created_at=1234567890,
+            output=[
+                ResponseOutputMessage(
+                    id="msg_terminal",
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[ResponseOutputText(annotations=[], text="Call 212-555-0187", type="output_text")],
+                )
+            ],
+        )
+        event: Final = event_class.model_validate({"type": event_type, "response": reply})
+
+        result: Final = await OpenAIResponsesHandler().process_output_response(
+            event, TextsReplacingGuardrail(guardrail_name="mask", texts=("Call <PHONE_NUMBER>",))
+        )
+
+        assert type(result) is event_class
+        assert result.response.output_text == "Call <PHONE_NUMBER>"
 
 
 class TestOpenAIResponsesHandlerHelperMethods:
@@ -3977,6 +4017,19 @@ class TestGetStructuredMessages:
         result = handler.get_structured_messages(data)
         assert result is None
 
+    def test_should_show_the_tool_call_this_worker_cached_for_a_tool_output(
+        self, call_id_this_worker_served_with_ssn_arguments: str
+    ) -> None:
+        call_id: Final = call_id_this_worker_served_with_ssn_arguments
+
+        messages: Final = OpenAIResponsesHandler().get_structured_messages(_orphan_tool_output_request(call_id))
+
+        assert messages is not None
+        assert [message["role"] for message in messages] == ["assistant", "tool", "user"]
+        assert [(call["id"], call["function"]["arguments"]) for call in messages[0]["tool_calls"]] == [
+            (call_id, SSN_LOOKUP_ARGUMENTS)
+        ]
+
     def test_should_return_none_for_a_moderation_style_list_of_strings(self):
         handler = OpenAIResponsesHandler()
         data = {"model": "omni-moderation-latest", "input": ["safe text", "more safe text"]}
@@ -4890,6 +4943,70 @@ def _string_input_request() -> dict:
     }
 
 
+LOOKUP_ARGUMENTS: Final = '{"id": "42"}'
+SSN_LOOKUP_ARGUMENTS: Final = json.dumps({"ssn": SSN})
+
+
+def _cache_lookup_call(call_id: str, arguments: str) -> None:
+    TOOL_CALLS_CACHE.set_cache(
+        key=call_id,
+        value=ChatCompletionMessageToolCall(
+            id=call_id, type="function", function=Function(name="lookup_customer", arguments=arguments)
+        ),
+    )
+
+
+def _lookup_turn(call_id: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"type": "function_call", "call_id": call_id, "name": "lookup_customer", "arguments": LOOKUP_ARGUMENTS},
+        {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+    )
+
+
+@pytest.fixture(params=[False, True], ids=["cold-worker", "warm-worker"])
+def call_id_on_cold_and_warm_worker(request: pytest.FixtureRequest) -> Iterator[str]:
+    call_id: Final = f"toolu_{uuid.uuid4().hex}"
+    if request.param:
+        _cache_lookup_call(call_id, LOOKUP_ARGUMENTS)
+    yield call_id
+    TOOL_CALLS_CACHE.delete_cache(key=call_id)
+
+
+@pytest.fixture
+def call_id_this_worker_served_with_ssn_arguments() -> Iterator[str]:
+    call_id: Final = f"toolu_{uuid.uuid4().hex}"
+    _cache_lookup_call(call_id, SSN_LOOKUP_ARGUMENTS)
+    yield call_id
+    TOOL_CALLS_CACHE.delete_cache(key=call_id)
+
+
+def _ssn_masked(row: object) -> object:
+    serialized: Final = json.dumps(row)
+    return json.loads(serialized.replace(SSN, REDACTED_SSN)) if SSN in serialized else row
+
+
+class SsnMaskingStructuredGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "structured_messages": [_ssn_masked(row) for row in inputs.get("structured_messages") or []]}
+
+
+def _orphan_tool_output_request(call_id: str) -> dict[str, object]:
+    return {
+        "model": "anthropic/claude-sonnet-5-5",
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+            {"role": "user", "content": "Is the account active?"},
+        ],
+    }
+
+
 class TestPerMessageRewriteWriteBack:
     """A guardrail that rewrites per chat row hands the rows back as
     structured_messages, and the handler lands them on the instructions and the
@@ -5068,6 +5185,136 @@ class TestProvenancePatching:
             input=result["input"], responses_api_request={}, only_since_compaction=True
         )
         assert [message["content"] for message in provider_messages] == ["Cat is [NAME].", "Cat name?"]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_patches_in_place_whether_or_not_this_worker_served_the_tool_call(
+        self, call_id_on_cold_and_warm_worker: str
+    ) -> None:
+        call_id: Final = call_id_on_cold_and_warm_worker
+        later_items: Final = [
+            {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "I need the customer record first."}],
+                "encrypted_content": "signed-thinking-blob",
+            },
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "lookup_customer",
+                "arguments": LOOKUP_ARGUMENTS,
+            },
+            {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+            {"role": "user", "content": "Is the account active?"},
+        ]
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "input": [{"role": "user", "content": "Look up " + SSN + " for me."}, *copy.deepcopy(later_items)],
+        }
+        guardrail: Final = _per_message_redactor()
+
+        with patch.object(guardrail.async_handler, "post", side_effect=_per_message_guardrail_server(True)):
+            result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["input"] == [{"role": "user", "content": "Look up " + REDACTED_SSN + " for me."}, *later_items]
+
+    @pytest.mark.asyncio
+    async def test_guardrail_masks_the_arguments_of_the_tool_call_this_worker_cached(
+        self, call_id_this_worker_served_with_ssn_arguments: str
+    ) -> None:
+        call_id: Final = call_id_this_worker_served_with_ssn_arguments
+        data: Final = _orphan_tool_output_request(call_id)
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
+
+        assert SSN not in json.dumps(result["input"])
+        assert [(item["call_id"], item["arguments"]) for item in result["input"] if item["type"] == "function_call"] == [
+            (call_id, json.dumps({"ssn": REDACTED_SSN}))
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_turn",
+        [
+            pytest.param(
+                lambda call_id: [{"type": "function_call_output", "call_id": call_id, "output": "active"}],
+                id="orphan-output",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {"id": call_id, "type": "function_call", "name": "lookup_customer", "arguments": LOOKUP_ARGUMENTS},
+                    {"type": "function_call_output", "call_id": call_id, "output": "active"},
+                ],
+                id="function-call-keyed-by-id",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "*** Begin Patch"},
+                    {"type": "custom_tool_call_output", "call_id": call_id, "output": "Done"},
+                ],
+                id="custom-tool-call",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {"type": "function_call_output", "call_id": call_id, "output": "pending"},
+                    {"type": "function_call_output", "call_id": call_id, "output": "active"},
+                ],
+                id="repeated-output",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {
+                        "id": "cu_1",
+                        "type": "computer_call",
+                        "call_id": call_id,
+                        "action": {"type": "screenshot"},
+                        "pending_safety_checks": [],
+                        "status": "completed",
+                    },
+                    {
+                        "type": "computer_call_output",
+                        "call_id": call_id,
+                        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"},
+                    },
+                ],
+                id="computer-call",
+            ),
+        ],
+    )
+    async def test_rewrite_after_a_tool_turn_patches_in_place_whether_or_not_this_worker_served_its_call(
+        self,
+        call_id_on_cold_and_warm_worker: str,
+        tool_turn: Callable[[str], list[dict[str, object]]],
+    ) -> None:
+        call_id: Final = call_id_on_cold_and_warm_worker
+        tool_items: Final = tool_turn(call_id)
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "input": [*copy.deepcopy(tool_items), {"role": "user", "content": "Is " + SSN + " active?"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
+
+        assert result["input"] == [*tool_items, {"role": "user", "content": "Is " + REDACTED_SSN + " active?"}]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_of_a_long_tool_history_patches_in_place_with_bounded_memory(self) -> None:
+        tool_items: Final = tuple(chain.from_iterable(_lookup_turn(f"toolu_{index}") for index in range(2000)))
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "input": [*copy.deepcopy(tool_items), {"role": "user", "content": "Is " + SSN + " active?"}],
+        }
+
+        tracemalloc.start()
+        try:
+            result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result["input"] == [*tool_items, {"role": "user", "content": "Is " + REDACTED_SSN + " active?"}]
+        assert peak_bytes < 60_000_000
 
     def test_provenance_bails_on_non_mapping_item(self):
         from litellm.llms.openai.responses.guardrail_translation.handler import _input_item_provenance

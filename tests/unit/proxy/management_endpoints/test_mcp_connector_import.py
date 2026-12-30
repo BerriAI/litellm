@@ -17,7 +17,7 @@ from litellm.proxy.management_endpoints.mcp_connector_import import (
     convert_connector_entries,
     sanitize_connector_name,
 )
-from litellm.proxy.mcp_server.mcp_catalog import _read_catalog
+from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
 from litellm.types.mcp import MCPAuth, MCPTransport
 
 
@@ -228,7 +228,7 @@ class TestConvertMcpServersList:
 
 
 class TestConvertCatalogEntries:
-    CATALOG: Final = _read_catalog(True)["servers"]
+    CATALOG: Final = load_mcp_catalog()["servers"]
 
     def _convert(
         self,
@@ -326,3 +326,9 @@ class TestConvertCatalogEntries:
         assert [outcome.name for outcome in outcomes] == names
         urls: Final = {preset.get("url") for preset in self.CATALOG}
         assert {o.request.url for o in outcomes if isinstance(o, ConvertedConnector)} <= urls
+
+
+def test_install_request_keeps_each_named_access_group_once() -> None:
+    request = MCPCatalogInstallRequest(servers=("linear",), access_groups=(" eng", "eng ", "", "  ", "ops"))
+
+    assert request.access_groups == ("eng", "ops")

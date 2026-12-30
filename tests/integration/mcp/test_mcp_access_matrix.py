@@ -856,11 +856,6 @@ def test_forwarded_client_ip_limits_external_callers_to_public_servers_and_make_
 def test_aggregate_mcp_tools_call_refuses_an_internal_only_server_to_an_external_client_ip(
     gateway: Gateway, tmp_path: Path
 ) -> None:
-    pytest.skip(
-        "BUG: with use_x_forwarded_for and mcp_trusted_proxy_ranges, POST /mcp tools/call <internal alias>-add from"
-        " an external X-Forwarded-For runs the tool on an internal-only server, although /mcp tools/list hides that"
-        " server from the same caller and /{alias}/mcp refuses it with 404"
-    )
     settings: Final = {
         "mcp_trusted_proxy_ranges": ["127.0.0.1/32"],
         "mcp_internal_ip_ranges": ["10.0.0.0/8"],

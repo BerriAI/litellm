@@ -375,6 +375,15 @@ class BaseConfig(ABC):
     ) -> dict:
         pass
 
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        return None
+
     def transform_extra_body(
         self,
         extra_body: Mapping[str, object],

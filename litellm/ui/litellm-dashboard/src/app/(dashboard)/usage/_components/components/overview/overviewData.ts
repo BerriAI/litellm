@@ -1,7 +1,7 @@
 import type { ParseKeys, TFunction } from "i18next";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
 import i18n from "@/i18n/i18n";
-import { stackedUsageColor } from "@/components/shared/charts";
+import { stackedUsageColor } from "@/components/shared/charts/stackedUsagePalette";
 import { EMPTY_DAILY_ACTIVITY_METADATA, type DailyActivityMetadata } from "@/components/UsagePage/dailyActivityApi";
 import type { GatewayActivity } from "../gatewayActivity";
 import { subscriptionCoveredProviders } from "../SubscriptionCost/types";

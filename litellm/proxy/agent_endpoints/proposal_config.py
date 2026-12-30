@@ -32,6 +32,9 @@ _AddressPart: TypeAlias = Annotated[str, StringConstraints(pattern=r"^[^/\\?#@\s
 _MAX_CONFIG_BYTES: Final = 262_144
 _MAX_DEPTH: Final = 64
 _MAX_NAMES: Final = 1_048_576
+# A save keeps only an approximation of a whole number outside these.
+_SMALLEST: Final = -(2**63)
+_LARGEST: Final = 2**64 - 1
 _CHECK_FIELD: Final = "Check the proposed field and submit again."
 _EDITABLE: Final = frozenset(("agent_card_params", "litellm_params", "static_headers", "extra_headers"))
 _ADMIN_ONLY: Final = frozenset(
@@ -181,6 +184,18 @@ def _text(value: str, previous: FrozenJsonValue, path: str) -> FrozenJsonValue:
     return value
 
 
+def _as_stored(number: float) -> float:
+    """``number`` as a save gives it back: with no negative zero, and a large whole one written out as an integer."""
+    if number.is_integer() and abs(number) >= 1e16 and _SMALLEST <= number <= _LARGEST:
+        return int(number)
+    return number + 0.0
+
+
+def _kept_exactly(number: int, stored: FrozenJsonValue) -> bool:
+    """Whether a save gives ``number`` back unchanged. One the agent already holds is not the caller's to fix."""
+    return number == stored or _SMALLEST <= number <= _LARGEST
+
+
 def _merged(value: object, previous: FrozenJsonValue, path: str) -> object:
     """Apply a change to the value it edits: objects merge, null removes, and a marker keeps what it stands for.
 
@@ -219,7 +234,9 @@ def _merged(value: object, previous: FrozenJsonValue, path: str) -> object:
             )
         elif isinstance(item, str):
             into[key] = _text(item, old, at)
-        elif item is None or isinstance(item, (int, float)):
+        elif isinstance(item, float):
+            into[key] = _as_stored(item)
+        elif item is None or (isinstance(item, int) and _kept_exactly(item, old)):
             into[key] = item
         else:
             raise _Invalid(at)

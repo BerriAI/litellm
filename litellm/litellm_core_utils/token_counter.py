@@ -36,6 +36,10 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    GEMINI_2_ONE_PAGE_PDF_TOKENS,
+    GEMINI_2_PDF_PAGE_TOKENS,
+    GEMINI_HIGH_PDF_PAGE_TOKENS,
+    GEMINI_PDF_PAGE_TOKENS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
     MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES,
@@ -65,7 +69,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR, gemini_file_detail
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -766,7 +770,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -776,7 +780,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate
@@ -1015,7 +1019,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude", "text"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_high", "gemini_2"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -1194,10 +1198,21 @@ def _is_openai_or_azure_model(model: str) -> bool:
     return _is_openai_chat_model(model) or _openai_model_family(model) is not None or _is_azure_openai_chat_model(model)
 
 
+_GEMINI_MAJOR_VERSION: Final = re.compile(r"gemini-(\d+)")
+
+
+def _gemini_pdf_page_pricing(model: str) -> PdfPagePricing:
+    version: Final = _GEMINI_MAJOR_VERSION.search(model)
+    return "gemini_2" if version is not None and int(version.group(1)) <= 2 else "gemini"
+
+
 def pdf_page_pricing(model: str | None) -> PdfPagePricing:
-    if _is_openai_or_azure_model(model or ""):
+    name: Final = model or ""
+    if _is_openai_or_azure_model(name):
         return "openai"
-    return "text" if _reads_pdf_pages_as_text(model or "") else "claude"
+    if "gemini" in name.lower():
+        return _gemini_pdf_page_pricing(name.lower())
+    return "text" if _reads_pdf_pages_as_text(name) else "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1415,9 +1430,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1435,6 +1454,11 @@ def _count_messages(
                     params.pdf_pricing,
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
+                )
+            elif key == "thinking_blocks":
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1454,6 +1478,30 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    if not isinstance(reasoning_content, str) or reasoning_content == "".join(thinking_block_texts):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -2116,10 +2164,35 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
         case "text":
             return count_function(page.extract_text() or "")
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
-def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
-    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
+_GEMINI_PDF_PAGE_TOKENS: Final = MappingProxyType(
+    {
+        "gemini": GEMINI_PDF_PAGE_TOKENS,
+        "gemini_high": GEMINI_HIGH_PDF_PAGE_TOKENS,
+        "gemini_2": GEMINI_2_PDF_PAGE_TOKENS,
+    }
+)
+
+
+def _pdf_document_tokens(page_tokens: tuple[int, ...], pdf_pricing: PdfPagePricing) -> int:
+    match pdf_pricing:
+        case "text":
+            return sum(page_tokens) + TEXT_READ_PDF_DOCUMENT_TOKENS
+        case "gemini_2" if len(page_tokens) == 1:
+            return GEMINI_2_ONE_PAGE_PDF_TOKENS
+        case _:
+            return sum(page_tokens)
+
+
+def _file_pdf_pricing(pdf_pricing: PdfPagePricing, detail: str | None) -> PdfPagePricing:
+    match pdf_pricing, detail:
+        case "gemini", "high":
+            return "gemini_high"
+        case _:
+            return pdf_pricing
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -2157,9 +2230,8 @@ def _count_inline_pdf_tokens(
     if reader is None:
         return None
     return _pdf_or_none(
-        lambda: (
-            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
-            + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(
+            tuple(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages), pdf_pricing
         )
     )
 
@@ -2199,13 +2271,15 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return _read_claude_page_tokens(page)
         case "text":
             return page.text_tokens
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
     return _pdf_or_none(
-        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(tuple(_read_page_tokens(page, pdf_pricing) for page in pages), pdf_pricing)
     )
 
 
@@ -2632,8 +2706,11 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
 
 
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """Counts what the Responses bridge sends for the item, its ``text`` or else the whole item as a string."""
-    return count_function(str(item.get("text", item)))
+    """A reasoning item in chat message content counts its ``text`` and its ``summary``, the fields a chat provider
+    is sent: Mistral and the Responses bridge the text, Databricks the summary. No chat provider is sent the item's
+    id, status or ``encrypted_content``, which alone is thousands of tokens, so counting them refused, trimmed, rate
+    limited and billed chats for a prompt the provider never got. The summary counts whole, as an upper bound."""
+    return sum(count_function(str(sent)) for sent in (item.get("text"), item.get("summary")) if sent)
 
 
 _TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
@@ -2731,7 +2808,7 @@ def _count_content_list(
                     c.get("file"),
                     count_function,
                     use_default_image_token_count,
-                    pdf_pricing,
+                    _file_pdf_pricing(pdf_pricing, gemini_file_detail(c)),
                 )
             elif c["type"] in _ANTHROPIC_CLIENT_TOOL_TYPES or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS:
                 num_tokens += _count_anthropic_content(

@@ -20,7 +20,7 @@ from tests.integration.management._discovery_child import NO_DUMP, child
 from tests.integration.management._discovery_cloud import STS, Reply, Respond, aws_reply, fake_cloud
 
 SOURCE: Final = DiscoverySource(
-    name="Finance", identity_ref="qa", provider="aws_agentcore", account="123456789012", region="us-east-1"
+    name="Finance", credential_name="qa", provider="aws_agentcore", account="123456789012", region="us-east-1"
 )
 
 
@@ -117,15 +117,10 @@ async def test_real_child_reports_each_provider_failure(
 
 async def test_real_child_refuses_an_invalid_identity_without_calling_the_provider() -> None:
     foundry: Final = DiscoverySource(
-        name="Finance", identity_ref="qa", provider="azure_foundry", account="finance", project="billing"
+        name="Finance", credential_name="qa", provider="azure_foundry", account="finance", project="billing"
     )
     identity: Final = {"AZURE_TENANT_ID": "../tenant", "AZURE_CLIENT_ID": "stub", "AZURE_CLIENT_SECRET": "stub"}
     assert await scan(foundry, identity) == Failed(failure="denied", wait=0)
-
-
-async def test_real_child_denies_a_missing_google_credentials_file(tmp_path: Path) -> None:
-    identity: Final = {"GOOGLE_APPLICATION_CREDENTIALS": str(tmp_path / "missing.json")}
-    assert await scan(VERTEX, identity) == Failed(failure="denied", wait=0)
 
 
 async def test_every_frame_gets_its_own_eight_seconds() -> None:
@@ -377,13 +372,13 @@ async def test_failed_exec_needs_no_wait(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 FOUNDRY: Final = DiscoverySource(
-    name="Finance", identity_ref="qa", provider="azure_foundry", account="finance", project="billing"
+    name="Finance", credential_name="qa", provider="azure_foundry", account="finance", project="billing"
 )
 
 
 VERTEX: Final = DiscoverySource(
     name="Finance",
-    identity_ref="qa",
+    credential_name="qa",
     provider="vertex_ai",
     project="my-project",
     project_number="123",
@@ -400,19 +395,15 @@ _AZURE: Final = {"AZURE_TENANT_ID": "tenant", "AZURE_CLIENT_ID": "stub", "AZURE_
 _AGENTS: Final = ("first", "second")
 
 
-def vertex_identity(directory: Path) -> dict[str, str]:
+def vertex_identity() -> dict[str, str]:
     key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    account: Final = directory / "identity.json"
-    account.write_text(
-        json.dumps(
-            {
-                "client_email": "scan@my-project.iam.gserviceaccount.com",
-                "private_key": key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
-                "token_uri": "https://oauth2.googleapis.com/token",
-            }
-        )
-    )
-    return {"GOOGLE_APPLICATION_CREDENTIALS": str(account)}
+    account: Final = {
+        "type": "service_account",
+        "client_email": "scan@my-project.iam.gserviceaccount.com",
+        "private_key": key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    return {"GOOGLE_SERVICE_ACCOUNT_JSON": json.dumps(account)}
 
 
 def answering(listing: Respond) -> Respond:
@@ -434,7 +425,7 @@ async def listed(provider: str, tmp_path: Path, respond: Respond) -> tuple[Agent
     tls: Final = None if provider == "aws" else tmp_path
     identity: Final = {"aws": {}, "azure": _AZURE}.get(provider)
     with fake_cloud(respond, tls) as environment:
-        credentials: Final = vertex_identity(tmp_path) if identity is None else identity
+        credentials: Final = vertex_identity() if identity is None else identity
         return await asyncio.wait_for(scan(_SOURCES[provider], {**environment, **credentials}), 30)
 
 

@@ -1,9 +1,12 @@
 import asyncio
+import functools
 import gzip
 import importlib
 import io
 import json
+import math
 import os
+import sys
 import tracemalloc
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, get_type_hints
@@ -74,12 +77,17 @@ def _starlette_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path, path_params", [
-    ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
-    ("/vector_stores/vs-safe/files", {}),
-])
+@pytest.mark.parametrize(
+    "path, path_params",
+    [
+        ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
+        ("/vector_stores/vs-safe/files", {}),
+    ],
+)
 async def test_request_vector_store_values_cannot_forge_debug_log_lines(
-    path: str, path_params: Mapping[str, str], caplog: pytest.LogCaptureFixture,
+    path: str,
+    path_params: Mapping[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     untrusted: Final = "private-value\r\nFORGED LOG LINE"
     request: Final = _starlette_request(b"{}", "application/json", path)
@@ -118,6 +126,190 @@ async def test_read_request_body_rejects_non_objects_from_json_fallback(body: by
         await read_request_body(_starlette_request(body, "application/json"))
     assert exc_info.value.code == "400"
     assert exc_info.value.message == "Invalid JSON payload: expected an object"
+
+
+def _json_body_nested(depth: int, fallback_only_token: bytes = b"") -> bytes:
+    inner_depth: Final = depth - 1
+    return b'{"model":"m",' + fallback_only_token + b'"x":' + b"[" * inner_depth + b"]" * inner_depth + b"}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "depth, fallback_only_token",
+    [
+        pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b"", id="just-past-the-limit"),
+        pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b'"n":NaN,', id="past-the-limit-with-nan"),
+        pytest.param(3 * http_parsing_utils.MAX_JSON_NESTING, b"", id="far-past-the-limit"),
+        pytest.param(2500, b'"n":NaN,', id="where-the-native-bridge-runs-out-of-stack"),
+        pytest.param(50_000, b"", id="past-the-stdlib-recursion-limit"),
+    ],
+)
+async def test_json_body_nested_past_the_limit_is_rejected_by_the_fallback_parser_too(
+    depth: int, fallback_only_token: bytes
+) -> None:
+    """A body nested deeper than the limit must never come back parsed, since request handling walks it recursively
+    and the native bridge's stack overflow kills the worker on one such request."""
+    request: Final = _starlette_request(_json_body_nested(depth, fallback_only_token), "application/json")
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(request)
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/x-protobuf", "application/protobuf"])
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
+async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejected(
+    depth: int, content_type: str
+) -> None:
+    """Routes that decode the raw body themselves would otherwise get the deep body the binary path reads as empty."""
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_starlette_request(_json_body_nested(depth), content_type))
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parses_like_route", [True, False])
+@pytest.mark.parametrize("content_type", ["application/json", "application/x-protobuf"])
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 50_000])
+async def test_json_body_nested_past_the_limit_in_a_non_utf8_encoding_is_rejected(
+    depth: int, encoding: str, content_type: str, parses_like_route: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routes that decode the raw body themselves read it the way ``json.loads`` does, in any of its encodings."""
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": parses_like_route}
+    )
+    body: Final = _json_body_nested(depth).decode().encode(encoding)
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_starlette_request(body, content_type))
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("over_the_limit", [False, True], ids=["at-the-repair-limit", "one-code-unit-over"])
+async def test_deep_protobuf_labelled_body_is_checked_up_to_the_repair_limit_with_route_like_parsing_off(
+    over_the_limit: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Above the repair limit the body reads as empty unchecked, as on main, since parsing a large body costs seconds
+    before the key check."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+    limit_mb: Final = 0.25
+    monkeypatch.setattr(http_parsing_utils, "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB", limit_mb)
+    deep: Final = _json_body_nested(http_parsing_utils.MAX_JSON_NESTING + 1).decode().encode("utf-16")
+    padding_units: Final = (int(limit_mb * 1024 * 1024) - len(deep)) // 2 + over_the_limit
+    request: Final = _starlette_request(deep + " ".encode("utf-16-le") * padding_units, "application/x-protobuf")
+    if over_the_limit:
+        assert await read_request_body(request) == {}
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(request)
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+async def test_form_data_metadata_holding_a_number_python_cannot_convert_is_rejected() -> None:
+    mock_request = MagicMock()
+    mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" + "7" * 5000 + "]"}))
+    mock_request.headers = {"content-type": "multipart/form-data"}
+    mock_request.scope = {}
+    mock_request.state._cached_headers = None
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(mock_request)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "metadata"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",
+)
+async def test_json_body_at_the_nesting_limit_still_parses_through_the_fallback() -> None:
+    depth: Final = http_parsing_utils.MAX_JSON_NESTING
+    request: Final = _starlette_request(_json_body_nested(depth, b'"n":NaN,'), "application/json")
+    parsed: Final = await read_request_body(request)
+    assert parsed["model"] == "m"
+    assert math.isnan(parsed["n"])
+    innermost: Final = functools.reduce(lambda level, _: level[0], range(depth - 2), parsed["x"])
+    assert innermost == []
+
+
+def _python_calls_to_decode(text: str) -> int:
+    calls: Final[list[object]] = []
+    sys.setprofile(lambda _frame, event, _arg: calls.append(event) if event == "call" else None)
+    try:
+        decoded: Final = http_parsing_utils.decode_json_within_nesting_limit(text)
+    finally:
+        sys.setprofile(None)
+    assert isinstance(decoded, http_parsing_utils.DecodedJson), decoded
+    return len(calls)
+
+
+def test_decoding_shallow_json_does_not_cost_python_calls_per_member() -> None:
+    """A large metadata string or spend-logs header is decoded on every request that carries one, so the depth
+    check must not walk each member in Python when the text is already within the limit."""
+    few_members: Final = json.dumps([{"a": [i]} for i in range(10)])
+    many_members: Final = json.dumps([{"a": [i]} for i in range(5_000)])
+
+    assert _python_calls_to_decode(many_members) == _python_calls_to_decode(few_members)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",
+)
+@pytest.mark.parametrize(
+    "member",
+    [
+        pytest.param("NaN", id="non-finite-number"),
+        pytest.param(json.dumps("[{" * 2000), id="string-of-opening-brackets"),
+        pytest.param(json.dumps('"]}' * 2000), id="string-of-quotes-and-closing-brackets"),
+        pytest.param(json.dumps("\\") + "," + json.dumps('\\"[') + ',"\\u005b"', id="strings-of-backslashes"),
+        pytest.param(",".join(["[[]]", "{}"] * 2000), id="many-shallow-siblings"),
+    ],
+)
+def test_nesting_limit_counts_only_the_brackets_that_nest(member: str) -> None:
+    limit: Final = http_parsing_utils.MAX_JSON_NESTING
+    at_limit: Final = '{"a":[' * ((limit - 2) // 2) + member + "]}" * ((limit - 2) // 2)
+    past_limit: Final = "[[[" + at_limit + "]]]"
+
+    assert http_parsing_utils.decode_json_within_nesting_limit(at_limit) == http_parsing_utils.DecodedJson(
+        json.loads(at_limit)
+    )
+    assert http_parsing_utils.decode_json_within_nesting_limit(past_limit) == http_parsing_utils.JsonNestedTooDeep()
+
+
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+
+
+def test_json_within_the_limit_that_the_stdlib_parser_cannot_recurse_through_is_not_reported_as_past_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit."""
+    limit: Final = http_parsing_utils.MAX_JSON_NESTING
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    assert http_parsing_utils.decode_json_within_nesting_limit("[" * limit + "]" * limit) == (
+        http_parsing_utils.JsonNestedTooDeep(reason="nested too deep for this Python version to decode")
+    )
+    assert http_parsing_utils.decode_json_within_nesting_limit("[" * (limit + 1) + "]" * (limit + 1)) == (
+        http_parsing_utils.JsonNestedTooDeep()
+    )
 
 
 @pytest.mark.asyncio
@@ -195,7 +387,9 @@ async def test_read_request_body_marks_body_received_once_with_its_size(monkeypa
         events.append((name, dict(attributes)))
 
     monkeypatch.setattr(http_parsing_utils, "phase_event", record)
-    body: Final = meteorjson.dumps({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]})
+    body: Final = meteorjson.dumps(
+        {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]}
+    )
     request: Final = _starlette_request(body, "application/json")
 
     assert await read_request_body(request) == meteorjson.loads(body)
@@ -483,9 +677,7 @@ async def test_form_data_fallbacks_that_are_not_a_json_array_stay_as_sent(raw: s
         ("cooldown_time", "1.5", 1.5),
     ],
 )
-async def test_form_data_numeric_routing_fields_are_decoded_to_numbers(
-    field: str, raw: str, expected: float
-) -> None:
+async def test_form_data_numeric_routing_fields_are_decoded_to_numbers(field: str, raw: str, expected: float) -> None:
     result: Final = await read_request_body(_multipart_request({"model": "primary", "prompt": "1", field: raw}))
     assert result == {"model": "primary", "prompt": "1", field: expected}, result
     assert type(result[field]) is type(expected), result
@@ -882,7 +1074,7 @@ _LONG_DIGIT_BODIES: Final = (
     ),
     pytest.param(
         b'{"spaced": 12345678901234567890123, "list":[18446744073709551616 ,\n18446744073709551617,\t'
-        b'-9223372036854775809,\r\n -12345678901234567890 ]}',
+        b"-9223372036854775809,\r\n -12345678901234567890 ]}",
         id="integers-beyond-64-bits-after-each-separator",
     ),
     pytest.param(
@@ -1012,6 +1204,12 @@ def test_get_tags_from_request_body_with_metadata_tags():
     result = get_tags_from_request_body(request_body=request_body)
 
     assert result == ["tag1", "tag2", "tag3"]
+
+
+def test_get_tags_from_request_body_reads_no_tags_from_a_metadata_string_nested_too_deep():
+    deep_metadata = '{"tags":["litellm:probe","ok"],"a":' + '{"a":' * 1099 + "1" + "}" * 1099 + "}"
+
+    assert get_tags_from_request_body(request_body={"model": "gpt-4", "metadata": deep_metadata}) == []
 
 
 def test_get_tags_from_request_body_with_litellm_metadata_tags():
@@ -1931,6 +2129,24 @@ async def test_form_data_metadata_with_lone_surrogate_escape_is_rejected_like_a_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
+async def test_form_data_metadata_nested_past_the_limit_is_rejected(depth: int) -> None:
+    mock_request = MagicMock()
+    mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" * depth + "]" * depth}))
+    mock_request.headers = {"content-type": "multipart/form-data"}
+    mock_request.scope = {}
+    mock_request.state._cached_headers = None
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(mock_request)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid form payload: metadata nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
 async def test_form_data_metadata_keeps_non_ascii_and_valid_surrogate_pairs():
     mock_request = MagicMock()
     mock_request.form = AsyncMock(
@@ -2484,9 +2700,7 @@ _BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
             {},
             id="brace-then-single-quote",
         ),
-        pytest.param(
-            b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"
-        ),
+        pytest.param(b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"),
         pytest.param(b"{" + _BINARY_TAIL, {}, id="brace-then-binary"),
         pytest.param(_over_the_default_limit('{"a": NaN, '), _REFUSED, id="nan-utf-8"),
         pytest.param(
@@ -2565,16 +2779,12 @@ _BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
             id="brace-last-byte-of-a-chunk",
         ),
         pytest.param(
-            _over_the_default_limit(
-                f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '
-            ),
+            _over_the_default_limit(f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '),
             _REFUSED,
             id="whitespace-run-after-brace-spans-a-chunk",
         ),
         pytest.param(
-            _over_the_default_limit(
-                f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"
-            ),
+            _over_the_default_limit(f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"),
             _REFUSED,
             id="utf-16-brace-last-code-unit-of-a-chunk",
         ),
@@ -2589,9 +2799,7 @@ async def test_sign_in_over_the_default_repair_limit_refuses_only_what_json_load
     body: bytes, expected: Mapping[str, object] | str
 ) -> None:
     assert len(body) > 1024 * 1024
-    assert _stable(
-        await _signed_in(_request_with(body, "application/x-protobuf"))
-    ) == _stable(expected)
+    assert _stable(await _signed_in(_request_with(body, "application/x-protobuf"))) == _stable(expected)
 
 
 @pytest.mark.asyncio
@@ -2615,9 +2823,7 @@ async def test_large_binary_body_starting_like_a_json_object_is_not_refused(
 @pytest.mark.parametrize(
     "body, expected",
     [
-        pytest.param(
-            b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"
-        ),
+        pytest.param(b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"),
         pytest.param(
             b'{"a": NaN, "pad": "' + b"x" * 80 + b'"}',
             {"a": float("nan"), "pad": "x" * 80},
@@ -2633,9 +2839,7 @@ async def test_body_at_the_repair_limit_takes_the_json_read(
         "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
         len(body) / (1024 * 1024),
     )
-    assert _stable(
-        await _signed_in(_request_with(body, "application/x-protobuf"))
-    ) == _stable(expected)
+    assert _stable(await _signed_in(_request_with(body, "application/x-protobuf"))) == _stable(expected)
 
     monkeypatch.setattr(
         http_parsing_utils,

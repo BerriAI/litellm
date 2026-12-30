@@ -38,6 +38,7 @@ const PROXY_TYPE_TITLES: Readonly<Record<string, ToastTitleKey>> = {
   validation_error: "toast.titles.validationError",
   bad_request_error: "toast.titles.requestError",
   team_member_already_in_team: "toast.titles.alreadyExists",
+  organization_member_already_in_organization: "toast.titles.alreadyExists",
 };
 
 const STATUS_TITLES: Readonly<Record<number, ToastTitleKey>> = {
