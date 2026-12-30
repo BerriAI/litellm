@@ -153,6 +153,7 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 _KEY_ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 16
+_PASS_THROUGH_PATH_DECODE_BUDGET_CHARS: Final = 65536
 _QUERY_OR_FRAGMENT: Final = re.compile(r"[?#]")
 _UNGRANTABLE_ROUTE: Final = "\x00"
 
@@ -170,10 +171,14 @@ def _url_path(path: str) -> str:
 
 
 def _percent_decoding_rounds(path: str) -> tuple[str, ...]:
-    """``path`` and each further percent-decoding of it, up to the first round that changes nothing."""
-    decodings: Final = accumulate(
-        range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path
+    """
+    ``path`` and each further percent-decoding of it, up to the first round that changes nothing. A long path gets
+    fewer rounds, so the decoding work any one request can cause stays bounded.
+    """
+    affordable_rounds: Final = min(
+        _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS, _PASS_THROUGH_PATH_DECODE_BUDGET_CHARS // max(len(path), 1)
     )
+    decodings: Final = accumulate(range(affordable_rounds), lambda decoded, _: unquote(decoded), initial=path)
     changed: Final = takewhile(lambda pair: pair[0] != pair[1], pairwise(decodings))
     return (path, *(after for _, after in changed))
 
@@ -289,63 +294,24 @@ class RouteChecks:
         request: Request | None = None,
     ) -> bool:
 
-        if not valid_token.allowed_routes:
+        # Only check if valid_token.allowed_routes is set and is a list with at least one item
+        if valid_token.allowed_routes is None:
+            return True
+        if not isinstance(valid_token.allowed_routes, list):
+            return True
+        if len(valid_token.allowed_routes) == 0:
             return True
 
-        granted: Final = RouteChecks._assert_key_allowed_routes_grant_on_route(
-            route=route, valid_token=valid_token, request=request
-        )
-        if all(
-            RouteChecks._key_allowed_routes_grant_on_route(route=form, valid_token=valid_token, request=request)
-            for form in RouteChecks._other_pass_through_forms(route)
-        ):
-            return granted
-        raise RouteChecks._key_route_not_allowed_exception(route=route, valid_token=valid_token)
-
-    @staticmethod
-    def _key_allowed_routes_grant_on_route(route: str, valid_token: UserAPIKeyAuth, request: Request | None) -> bool:
-        try:
-            return RouteChecks._assert_key_allowed_routes_grant_on_route(
-                route=route, valid_token=valid_token, request=request
-            )
-        except HTTPException:
-            return False
-
-    @staticmethod
-    def _other_pass_through_forms(route: str) -> tuple[str, ...]:
-        """Every other form a pass-through serving ``route`` may forward it as, which a key's own routes must cover too."""
-        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
-            InitPassThroughEndpointHelpers,
-        )
-
-        if not InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
-            return ()
-        return tuple(form for form in RouteChecks.forwarded_pass_through_routes(route) if form != route)
-
-    @staticmethod
-    def _key_route_not_allowed_exception(route: str, valid_token: UserAPIKeyAuth) -> HTTPException:
-        return HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            headers={"x-litellm-error-code": "key_route_not_allowed"},
-            detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
-        )
-
-    @staticmethod
-    def _assert_key_allowed_routes_grant_on_route(
-        route: str,
-        valid_token: UserAPIKeyAuth,
-        request: Request | None,
-    ) -> bool:
-        if not isinstance(valid_token.allowed_routes, list) or not valid_token.allowed_routes:
-            return True
         denied_auth_enforced_pass_through_route = False
 
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
 
-        # explicit check for allowed routes (exact match or prefix match)
+        if RouteChecks._key_route_entries_cover(
+            forwarded_routes=RouteChecks.forwarded_pass_through_routes(route), allowed_routes=route_grants
+        ):
+            return True
+
         for allowed_route in route_grants:
-            if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                return True
             if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
                 route, request, _METHOD_SCOPED_ROUTE_GROUPS[allowed_route]
             ):
@@ -428,11 +394,6 @@ class RouteChecks:
                         ):
                             return True
 
-        # check if wildcard pattern is allowed
-        for allowed_route in route_grants:
-            if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
-                return True
-
         if denied_auth_enforced_pass_through_route:
             raise RouteChecks._auth_pass_through_denied_exception(route=route)
 
@@ -446,7 +407,23 @@ class RouteChecks:
                 ),
             )
 
-        raise RouteChecks._key_route_not_allowed_exception(route=route, valid_token=valid_token)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            headers={"x-litellm-error-code": "key_route_not_allowed"},
+            detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
+        )
+
+    @staticmethod
+    def _key_route_entries_cover(forwarded_routes: Iterable[str], allowed_routes: Collection[str]) -> bool:
+        """Every route a pass-through may forward the request as falls under one of the key's own route entries."""
+        return all(
+            any(
+                RouteChecks._route_matches_allowed_route(route=forwarded, allowed_route=allowed_route)
+                or RouteChecks.route_matches_wildcard_pattern(route=forwarded, pattern=allowed_route)
+                for allowed_route in allowed_routes
+            )
+            for forwarded in forwarded_routes
+        )
 
     @staticmethod
     def _mask_user_id(user_id: str) -> str:

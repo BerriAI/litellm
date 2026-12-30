@@ -5141,6 +5141,7 @@ def test_non_admin_trace_reads_reach_endpoint_visibility_checks(route: str) -> N
 
 
 _DOT_SEGMENT_PAST_THE_DECODING_LIMIT: Final = ("%" + "25" * 70 + "2e") * 2
+_LONG_SEGMENT: Final = "a" * 20000
 
 _DENY_TEST_REGISTERED_ROUTES: Final = {
     "test-uuid-1:subpath:/svc:GET,POST": {
@@ -5468,6 +5469,11 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             id="registered-endpoint-deny-under-an-empty-grant-dot-segments-past-the-decoding-limit",
         ),
         pytest.param(
+            f"/svc/public/{_LONG_SEGMENT}/%25252525252e%25252525252e/%25252525252e%25252525252e/admin",
+            {"allowed_passthrough_routes": ["/svc"]},
+            id="registered-endpoint-grant-long-path-still-escaped-after-its-affordable-rounds",
+        ),
+        pytest.param(
             f"/fal_ai/fal-ai/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/flux-pro/v1.1",
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
             id="fal-ai-deny-dot-segments-past-the-decoding-limit",
@@ -5510,6 +5516,7 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         ("/svc/public/%2e%2e/public/items", "/svc/public"),
         ("/svc/public/items%2Fv2", "/svc/public"),
         ("/svc/public/%2525252e%2525252e/public/items", "/svc/public"),
+        (f"/svc/public/{_LONG_SEGMENT}%20b", "/svc/public"),
         ("/svc/public/items%25252525252525252520x", "/svc/public"),
         ("/svc/public/file%252525252525252525252etxt", "/svc/public"),
         ("/svc/public/%2525252525252525252e%2525252525252525252e/public/items", "/svc/public"),
@@ -5523,6 +5530,7 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         "registered-endpoint-space-encoded-ten-times",
         "registered-endpoint-dot-in-a-name-encoded-eleven-times",
         "registered-endpoint-dot-segments-encoded-ten-times-back-inside-the-grant",
+        "registered-endpoint-long-path-with-one-escape",
     ],
 )
 def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
@@ -6376,6 +6384,22 @@ def test_a_key_own_allowed_routes_hold_on_every_path_a_pass_through_forwards(rou
 @pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
 def test_a_key_own_allowed_routes_still_reach_the_granted_subpath(auth: bool):
     assert _key_route_check_outcome("/v1/live/public/x", auth) == "allowed"
+
+
+def test_a_key_own_allowed_routes_hold_on_a_provider_pass_through_behind_a_root_path(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/litellm")
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/openai/v1/chat/completions"],
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.should_call_route(route="/openai/v1/chat/completions/../../models", valid_token=key)
+
+    assert refused.value.status_code == 403
 
 
 def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:
