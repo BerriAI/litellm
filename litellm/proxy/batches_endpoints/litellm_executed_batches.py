@@ -35,6 +35,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
+    may_gain_key_grant,
     names_vector_stores,
     vector_store_access_check_for_request,
     with_current_object_permissions,
@@ -241,6 +242,7 @@ class _BatchRun:
     request_tags: tuple[str, ...]
     deadline: float
     cache_partition: str | None = None
+    reread_key_grant: bool = False
 
 
 @runtime_checkable
@@ -600,6 +602,7 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             cache_partition=cache_partition,
+            reread_key_grant=await may_gain_key_grant(user_api_key_dict),
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -784,7 +787,9 @@ class LiteLLMExecutedBatchRunner:
     async def _check_access(self, run: _BatchRun, row: Mapping[str, object]) -> None:
         names_stores: Final = names_vector_stores(row)
         caller: Final = (
-            await with_current_object_permissions(run.user_api_key_dict) if names_stores else run.user_api_key_dict
+            await with_current_object_permissions(run.user_api_key_dict, reread_key=run.reread_key_grant)
+            if names_stores
+            else run.user_api_key_dict
         )
         if names_stores:
             await vector_store_access_check_for_request(row, caller)

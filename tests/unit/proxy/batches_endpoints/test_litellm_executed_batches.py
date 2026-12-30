@@ -1775,8 +1775,22 @@ async def test_a_key_given_its_first_allowlist_mid_batch_is_refused_from_the_nex
     harness.router.acompletion.assert_awaited_once()
 
 
-async def test_a_key_table_error_mid_batch_fails_the_row_closed_instead_of_using_the_grant_from_batch_create(
+@pytest.mark.parametrize(
+    ("failure", "allow_requests_on_db_unavailable", "status_code", "error_type", "row_lookups"),
+    [
+        ("unreachable", False, 503, "no_db_connection", 3),
+        ("other", False, 401, "auth_error", 1),
+        ("unreachable", True, 200, None, 1),
+    ],
+    ids=["outage-refused-after-retries", "read-error-refused-like-auth", "outage-allowed-by-setting"],
+)
+async def test_a_key_table_failure_mid_batch_answers_the_row_the_way_direct_auth_answers_it(
     rust_auth_stores: RustAuthStores,
+    failure: Literal["unreachable", "other"],
+    allow_requests_on_db_unavailable: bool,
+    status_code: int,
+    error_type: str | None,
+    row_lookups: int,
 ) -> None:
     token: Final = "hashed-batch-key"
     rust_auth_stores.key.rows[token] = {"token": token}
@@ -1791,23 +1805,55 @@ async def test_a_key_table_error_mid_batch_fails_the_row_closed_instead_of_using
     )
 
     async def answer_while_the_key_table_stops_answering(**_: object) -> ModelResponse:
-        rust_auth_stores.key.rows[token] = native_database_failure("unreachable")
+        rust_auth_stores.key.rows[token] = native_database_failure(failure)
         await delete_cache_key_object(token, cache, None)
-        return chat_response("first")
+        return chat_response("answered")
 
     harness.router.acompletion.side_effect = answer_while_the_key_table_stops_answering
     with (
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
         patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch(
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": allow_requests_on_db_unavailable},
+        ),
+    ):
+        await harness.create_and_finish()
+
+    second: Final = row_response(harness, "second")
+    assert isinstance(second, dict)
+    assert second["status_code"] == status_code
+    assert (None if status_code == 200 else second["body"]["error"]["type"]) == error_type
+    assert [lookup for lookup, _ in rust_auth_stores.key.lookups].count(token) == 1 + row_lookups
+    assert harness.router.acompletion.await_count == (2 if status_code == 200 else 1)
+
+
+async def test_a_caller_with_no_key_row_never_rereads_the_key_table_for_its_rows(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    token: Final = "litellm_proxy_master_key"
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(CHAT_ENDPOINT, "first", vector_store_ids=["vs_granted"]),
+            row_for(CHAT_ENDPOINT, "second", vector_store_ids=["vs_granted"]),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(token=token, user_id="default_user_id"),
+    )
+
+    async def answer_while_the_key_table_stops_answering(**_: object) -> ModelResponse:
+        rust_auth_stores.key.rows[token] = native_database_failure("unreachable")
+        return chat_response("answered")
+
+    harness.router.acompletion.side_effect = answer_while_the_key_table_stops_answering
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
     ):
         _, finished = await harness.create_and_finish()
 
-    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
-    second: Final = row_response(harness, "second")
-    assert isinstance(second, dict)
-    assert second["status_code"] >= 500
-    assert [lookup for lookup, _ in rust_auth_stores.key.lookups].count(token) >= 3
-    harness.router.acompletion.assert_awaited_once()
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert [lookup for lookup, _ in rust_auth_stores.key.lookups].count(token) == 1
 
 
 def team_grant(*vector_stores: str) -> LiteLLM_ObjectPermissionTable:
