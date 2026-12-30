@@ -543,6 +543,7 @@ def test_member_rotating_a_team_key_nobody_owns_cannot_change_its_settings(gatew
         {"metadata": {"customer_org_id": "integration-customer"}},
         {"metadata": {"max_batch_file_records": 5}},
         {"metadata": {"default_estimated_output_tokens": 1}},
+        {"metadata": {"cache_params": {"similarity_threshold": 0.5}}},
     ],
     ids=[
         "permissions",
@@ -553,6 +554,7 @@ def test_member_rotating_a_team_key_nobody_owns_cannot_change_its_settings(gatew
         "customer_binding",
         "batch_limit",
         "output_token_estimate",
+        "semantic_cache",
     ],
 )
 def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
@@ -673,11 +675,12 @@ def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_access_group
         assert _call_model(gateway, replacement, group_model) == 200
 
 
+@pytest.mark.parametrize("by_tool_permission", [False, True], ids=["server_list", "tool_permission"])
 @pytest.mark.parametrize(
     "team_has_server, status", [(False, 403), (True, 200)], ids=["outside_the_team", "team_server"]
 )
 def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_mcp_server(
-    gateway: Gateway, team_has_server: bool, status: int
+    gateway: Gateway, team_has_server: bool, status: int, by_tool_permission: bool
 ) -> None:
     with peer_of("http") as peer, gateway.scenario() as scenario:
         server: Final = register_mcp(scenario, peer, "regen" + uuid.uuid4().hex[:8])
@@ -686,7 +689,10 @@ def test_member_rotates_an_ownerless_key_only_when_the_team_has_its_mcp_server(
             object_permission={"mcp_servers": [server] if team_has_server else []},
         )
         member_key: Final = scenario.key(team_id=team, user_id=scenario.member(team))
-        created: Final = gateway.post("/key/generate", {"object_permission": {"mcp_servers": [server]}})
+        held: Final[dict[str, JsonValue]] = (
+            {"mcp_tool_permissions": {server: ["add"]}} if by_tool_permission else {"mcp_servers": [server]}
+        )
+        created: Final = gateway.post("/key/generate", {"object_permission": held})
         shared: Final = string_value(created["key"])
         scenario.cleanups.callback(delete_key_if_present, gateway, shared)
         moved: Final = gateway.request("POST", "/key/update", {"key": shared, "team_id": team})

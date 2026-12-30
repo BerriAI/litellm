@@ -17231,7 +17231,9 @@ async def test_regenerate_applies_normalized_mcp_object_permission():
     assert regenerated_data.object_permission.mcp_servers == ["server-id"]
 
 
-def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
+def _regenerate_team(
+    permissions: list[str], object_permission: LiteLLM_ObjectPermissionTable | None = None
+) -> LiteLLM_TeamTableCachedObj:
     return LiteLLM_TeamTableCachedObj(
         team_id="team-1",
         members_with_roles=[
@@ -17241,6 +17243,7 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
         ],
         team_member_permissions=permissions,
         access_group_ids=["team-group"],
+        object_permission=object_permission,
     )
 
 
@@ -17263,6 +17266,8 @@ async def _regenerate_team_key(
     stored_fields: Mapping[str, object] = MappingProxyType({}),
     object_permission: LiteLLM_ObjectPermissionTable | None = None,
     cache: UserApiKeyCache | None = None,
+    team_object_permission: LiteLLM_ObjectPermissionTable | None = None,
+    key_in_path: bool = False,
 ) -> Mapping[str, object]:
     from litellm.proxy._types import RegenerateKeyRequest
     from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
@@ -17276,7 +17281,9 @@ async def _regenerate_team_key(
     database.writer_db.litellm_budgettable.find_unique = AsyncMock(
         side_effect=lambda where, **_: _LINKED_BUDGETS.get(where["budget_id"])
     )
-    stores: Final = RustAuthStores(team=FakeTeamStore({"team-1": _regenerate_team(permissions)}))
+    stores: Final = RustAuthStores(
+        team=FakeTeamStore({"team-1": _regenerate_team(permissions, team_object_permission)})
+    )
     if object_permission is not None:
         stores.object_permission.seed(object_permission.object_permission_id, object_permission)
     with (
@@ -17289,8 +17296,8 @@ async def _regenerate_team_key(
     ):
         install_rust_auth_stores(rust, stores)
         await regenerate_key_fn(
-            key=None,
-            data=RegenerateKeyRequest(key="hashed-shared", **body),
+            key="hashed-shared" if key_in_path else None,
+            data=None if key_in_path else RegenerateKeyRequest(key="hashed-shared", **body),
             user_api_key_dict=UserAPIKeyAuth(
                 user_role=LitellmUserRoles.INTERNAL_USER, api_key="hashed-caller", user_id=caller
             ),
@@ -17316,6 +17323,39 @@ async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(
     assert written["token"] not in ("hashed-shared", None)
     assert written.keys().isdisjoint({"team_id", "user_id", "key_alias", "rpm_limit", "models", "expires", "spend"})
     assert written.get("metadata", stored["metadata"]) == stored["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_member_rotates_a_team_key_nobody_owns_with_the_key_in_the_path_and_no_body() -> None:
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, key_in_path=True)
+    assert written["token"] not in ("hashed-shared", None)
+
+
+_TEAM_TOOLSETS: Final = LiteLLM_ObjectPermissionTable(
+    object_permission_id="team-permission", mcp_toolsets=["team-tools"]
+)
+
+
+@pytest.mark.asyncio
+async def test_member_cannot_take_over_an_ownerless_key_holding_a_toolset_outside_the_teams_list() -> None:
+    held: Final = LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", mcp_toolsets=["other-tools"])
+    stored: Final = MappingProxyType({"object_permission_id": "permission-1"})
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key(
+            "member", None, ["/key/regenerate"], {}, stored, held, team_object_permission=_TEAM_TOOLSETS
+        )
+    assert exc.value.code == "403"
+    assert "only an admin can grant" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_member_rotates_an_ownerless_key_holding_a_toolset_from_the_teams_list() -> None:
+    held: Final = LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", mcp_toolsets=["team-tools"])
+    stored: Final = MappingProxyType({"object_permission_id": "permission-1"})
+    written: Final = await _regenerate_team_key(
+        "member", None, ["/key/regenerate"], {}, stored, held, team_object_permission=_TEAM_TOOLSETS
+    )
+    assert written["token"] not in ("hashed-shared", None)
 
 
 @pytest.mark.asyncio

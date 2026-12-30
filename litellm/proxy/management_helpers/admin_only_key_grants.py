@@ -3,7 +3,11 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict
 
-from litellm.constants import ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS, MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY
+from litellm.constants import (
+    ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
+    SEMANTIC_CACHE_PARAMS_KEY,
+)
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.verification_token import LiteLLM_VerificationToken
 from litellm.proxy._types import SpecialMCPServerName
@@ -14,6 +18,7 @@ from litellm.proxy.auth.auth_utils import (
     ESTIMATED_OUTPUT_TOKENS_PER_MODEL_FIELD,
     VECTOR_STORE_INDEX_GRANTS_METADATA_KEY,
 )
+from litellm.proxy.common_utils.callback_config_validation import logging_credential_names
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_IDENTITY_FIELDS
 
 _ADMIN_ONLY_METADATA_KEYS: Final = (
@@ -26,6 +31,7 @@ _ADMIN_ONLY_METADATA_KEYS: Final = (
     ESTIMATED_OUTPUT_TOKENS_FIELD,
     ESTIMATED_OUTPUT_TOKENS_PER_MODEL_FIELD,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
+    SEMANTIC_CACHE_PARAMS_KEY,
     *ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     *CUSTOMER_IDENTITY_FIELDS,
 )
@@ -56,6 +62,7 @@ def key_has_admin_only_grants(
         or any(route not in member_allowed_routes for route in stored.allowed_routes or ())
         or any(group not in team_access_group_ids for group in stored.access_group_ids or ())
         or any((stored.metadata or {}).get(name) for name in _ADMIN_ONLY_METADATA_KEYS)
+        or bool(logging_credential_names((stored.metadata or {}).get("logging")))
         or (object_permission is not None and _object_permission_has_admin_only_grants(object_permission))
     )
 

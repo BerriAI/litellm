@@ -35,6 +35,8 @@ TEAM_GROUPS: Final = frozenset({"team-group"})
         {"metadata": {"max_batch_file_records": 5}},
         {"metadata": {"max_batch_file_uploads_per_day": 5}},
         {"metadata": {"max_file_downloads_per_minute": 5}},
+        {"metadata": {"cache_params": {"similarity_threshold": 0.5}}},
+        {"metadata": {"logging": [{"callback_name": "langfuse", "litellm_credential_name": "team-langfuse"}]}},
         {"access_group_ids": ["other-group"]},
         {"access_group_ids": ["team-group", "other-group"]},
     ],
@@ -53,6 +55,7 @@ def test_a_grant_only_an_admin_can_set_is_reported(stored: Mapping[str, object])
         {"access_group_ids": None},
         {"access_group_ids": ["team-group"]},
         {"metadata": {"auto_registered": True, "jwt_claim_field": "client_id", "jwt_claim_value": "client-1"}},
+        {"metadata": {"logging": [{"callback_name": "langfuse", "callback_vars": {"langfuse_host": "https://x"}}]}},
         {
             "rpm_limit": 50,
             "models": ["model-a"],

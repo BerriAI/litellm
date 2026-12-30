@@ -13,6 +13,7 @@ from litellm.proxy.management_helpers.restarting_key_limits import key_has_limit
     [
         ({"budget_limits": [{"budget_duration": "1d", "max_budget": 10}]}, True),
         ({"tpd_limit": 1000}, True),
+        ({"tpd_limit": 0}, True),
         ({"max_budget": 10}, True),
         ({"max_budget": 0, "budget_duration": "1d"}, True),
         ({"model_max_budget": {"model-a": {"budget_limit": 10, "time_period": "1d"}}}, True),
