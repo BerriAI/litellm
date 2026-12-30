@@ -4710,6 +4710,80 @@ def test_a_forwarded_credential_clone_does_not_bill_its_final_timed_out_attempt_
     assert [(a.attempted_retries, a.deployment_id) for a in attempts] == [(0, "clone-of-configured")]
 
 
+def test_an_earlier_profile_attempt_keeps_its_looked_up_price_after_a_fallback_to_a_deployment_with_its_own_model_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/earlier-model-id-test"
+    sonnet: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-earlier-profile"},
+            },
+            {
+                "model_name": "sonnet-fallback",
+                "litellm_params": {"model": f"bedrock/{sonnet}", "model_id": sonnet, "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-sonnet-fallback"},
+            },
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={
+            "model": f"bedrock/{sonnet}",
+            "custom_llm_provider": "bedrock",
+            "optional_params": {"model_id": sonnet},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 0,
+                "model_info": {"id": "dep-sonnet-fallback"},
+                "previous_models": (
+                    {
+                        "deployment_id": "dep-earlier-profile",
+                        "model": f"bedrock/converse/{profile}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-sonnet-fallback",
+                        "model": f"bedrock/{sonnet}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                ),
+            }
+        },
+        estimated_usage=usage,
+        base_model=None,
+        deployment_id="dep-sonnet-fallback",
+    )
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5", custom_llm_provider="bedrock", prompt_tokens=24
+    )
+    assert copied_profile_cost > 0
+    assert [(a.deployment_id, a.response_cost) for a in attempts] == [
+        ("dep-earlier-profile", pytest.approx(copied_profile_cost))
+    ]
+
+
 def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_the_final_models(monkeypatch):
     """After a fallback hop the final attempt runs on another model group, so the records of the group
     that timed out first name their own deployment model (and its ``base_model`` when the deployment

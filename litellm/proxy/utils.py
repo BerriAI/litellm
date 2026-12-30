@@ -1742,10 +1742,31 @@ def _record_pricing(
     if not isinstance(record_model, str) or record_model == model_call_details.get("model"):
         return model_call_details, base_model
     record_base_model: Final = record.get("base_model")
+    record_model_id: Final = _deployment_model_id(_record_deployment_id(record))
     return (
-        {**model_call_details, "model": record_model, "custom_llm_provider": None},
+        {
+            **{key: value for key, value in model_call_details.items() if key != "model_id"},
+            "model": record_model,
+            "custom_llm_provider": None,
+            "optional_params": _with_model_id(model_call_details.get("optional_params"), record_model_id),
+        },
         record_base_model if isinstance(record_base_model, str) else None,
     )
+
+
+def _deployment_model_id(deployment_id: str | None) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    model_id: Final = _as_str_mapping(_as_str_mapping(deployment).get("litellm_params")).get("model_id")
+    return model_id if isinstance(model_id, str) and model_id else None
+
+
+def _with_model_id(optional_params: object, model_id: str | None) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in _as_str_mapping(optional_params).items() if key != "model_id"}
+    return kept if model_id is None else {**kept, "model_id": model_id}
 
 
 def _billed_earlier_attempt(
