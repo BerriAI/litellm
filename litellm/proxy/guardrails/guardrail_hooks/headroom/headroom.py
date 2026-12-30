@@ -484,14 +484,16 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     ):
         verbose_proxy_logger.debug("Headroom: keeping %s; the caller could not fall back to it by name", requested)
         return False
-    deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
-    if not deployments:
-        verbose_proxy_logger.info("Headroom: keeping the requested model; %s is not a model on this proxy", model)
-        return False
-    if _model_guardrails_change(request_data, model, llm_router):
-        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
-        return False
     try:
+        deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
+        if not deployments:
+            verbose_proxy_logger.info("Headroom: keeping the requested model; %s is not a model on this proxy", model)
+            return False
+        if _model_guardrails_change(request_data, model, llm_router):
+            verbose_proxy_logger.debug(
+                "Headroom: keeping the requested model; %s has guardrails this request lacks", model
+            )
+            return False
         if not await _tags_reach(request_data, model, llm_router, deployments):
             verbose_proxy_logger.debug("Headroom: keeping the requested model; %s lacks this request's tags", model)
             return False
@@ -1185,10 +1187,11 @@ class HeadroomGuardrail(CustomGuardrail):
             effort_rewrites(request_data, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
         )
         returned: Final = body.get("model")
-        if not isinstance(returned, str) or returned in (payload.get("model"), request_data.get("model")):
+        effort_model: Final = returned if isinstance(returned, str) else payload.get("model")
+        if effort_model == request_data.get("model"):
             return efforts
-        if "model" not in self.gateway_turn_request_fields:
-            return {}  # Headroom chose that effort for the model it would move to, not the requested one
+        if not isinstance(returned, str) or "model" not in self.gateway_turn_request_fields:
+            return {}  # Headroom chose that effort for another model than the one that runs
         movable: Final = (
             self.headroom_model is None
             and _fallback_hops_allowed(request_data)

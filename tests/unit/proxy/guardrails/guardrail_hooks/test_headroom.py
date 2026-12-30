@@ -58,6 +58,7 @@ from litellm.types.integrations.custom_logger import (
 )
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
     HeadroomCompressionMode,
@@ -4951,6 +4952,59 @@ async def test_gateway_turn_logs_at_info_when_it_keeps_a_model_the_proxy_lacks(
 
     assert data["model"] == "gpt-5"
     assert "Headroom: keeping the requested model; gpt-4.1-nano is not a model on this proxy" in logged
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_the_model_when_an_admin_returned_name_matches_several_teams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team_models: Final = [
+        *_PROXY_MODELS,
+        *(
+            {
+                "model_name": f"{team}-mini",
+                "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "fake"},
+                "model_info": {"id": f"{team}-mini", "team_id": team, "team_public_model_name": "shared-mini"},
+            }
+            for team in ("team-a", "team-b")
+        ),
+    ]
+    data: Final = _routed_request(["all-proxy-models"])
+    data["metadata"]["user_api_key_auth"].user_role = LitellmUserRoles.PROXY_ADMIN
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "shared-mini"},
+        model_list=team_models,
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "returned",
+    [
+        pytest.param({"model": "gpt-5-mini", "reasoning_effort": "low"}, id="echoes_the_configured_model"),
+        pytest.param({"reasoning_effort": "low"}, id="returns_no_model"),
+    ],
+)
+async def test_gateway_turn_drops_an_effort_chosen_for_the_guardrails_configured_model(
+    monkeypatch: pytest.MonkeyPatch, returned: dict[str, object]
+) -> None:
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"], reasoning_effort="high")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        returned,
+        model="gpt-5-mini",
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    assert (data["model"], data["reasoning_effort"]) == ("gpt-5", "high")
 
 
 @pytest.mark.asyncio
