@@ -1183,10 +1183,18 @@ class StoredCredentialNameRejected(ValueError):
     pass
 
 
+_NOT_ALLOWED_IN_BODY: Final = " is not allowed in request body"
+
+
+def rejection_without_setup_hint(message: str) -> str:
+    head, refused, _ = message.partition(_NOT_ALLOWED_IN_BODY)
+    return f"{head}{refused}" if refused else message
+
+
 def _banned_param_error(param: str) -> ValueError:
     if param == STORED_CREDENTIAL_PARAM:
         return StoredCredentialNameRejected(
-            f"Rejected Request: {param} is not allowed in request body. Naming a stored credential requires "
+            f"Rejected Request: {param}{_NOT_ALLOWED_IN_BODY}. Naming a stored credential requires "
             f"`{param}` in `configurable_clientside_auth_params` on every deployment the request can be served by, "
             "its aliases and fallbacks included, or `general_settings.allow_client_side_credentials = true` in your "
             "proxy config.yaml, a proxy-wide setting that also permits other credential and endpoint overrides."
@@ -1203,7 +1211,7 @@ def _banned_param_error(param: str) -> ValueError:
         else f" To allow specific values only, list them in `general_settings.{setting}`{team_hint}."
     )
     return ValueError(
-        f"Rejected Request: {param} is not allowed in request body. "
+        f"Rejected Request: {param}{_NOT_ALLOWED_IN_BODY}. "
         "Clientside passthrough requires explicit admin opt-in via "
         "either `general_settings.allow_client_side_credentials = true` "
         "(proxy-wide) or `configurable_clientside_auth_params` on the "

@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.auth.auth_utils import is_request_body_safe, rejection_without_setup_hint
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -110,7 +110,7 @@ def _check_merged_request_params(data: Mapping[str, object]) -> None:
     try:
         is_request_body_safe(request_body=data, general_settings={}, llm_router=None, model="")
     except ValueError as e:
-        reason: Final = str(e).partition(". Clientside passthrough")[0]
+        reason: Final = rejection_without_setup_hint(str(e))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": reason}) from e
 
 
