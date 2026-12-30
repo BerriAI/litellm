@@ -21168,6 +21168,40 @@ async def test_check_org_team_limits_judges_an_aliased_team_model_by_the_model_i
 
 
 @pytest.mark.asyncio
+async def test_check_org_team_limits_still_refuses_an_alias_name_the_org_list_does_not_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"my-claude": "claude-outside"})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            }
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-alias-test",
+        budget_id="budget-alias-test",
+        models=["claude-outside"],
+        created_by="admin",
+        updated_by="admin",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _check_org_team_limits(
+            org_table=org_table,
+            data=NewTeamRequest(team_alias="team-1", organization_id="org-alias-test", models=["my-claude"]),
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_check_org_team_limits_lets_a_team_keep_an_aliased_model_it_already_has(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

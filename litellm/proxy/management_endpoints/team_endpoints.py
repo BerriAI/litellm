@@ -1427,10 +1427,11 @@ async def _check_org_team_limits(
                 is_allowed = False
                 if isinstance(m, str) and "*" not in m:
                     try:
-                        is_allowed = (
-                            check_model_access_helper(model=m, llm_router=llm_router, models=org_table.models)
-                            if m in kept_models
-                            else can_org_access_model(model=m, org_object=org_table, llm_router=llm_router)
+                        is_allowed = check_model_access_helper(
+                            model=m, llm_router=llm_router, models=org_table.models
+                        ) and (
+                            m in kept_models
+                            or can_org_access_model(model=m, org_object=org_table, llm_router=llm_router)
                         )
                     except (ProxyException, re.error):
                         is_allowed = False

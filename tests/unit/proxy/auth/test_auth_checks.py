@@ -1964,6 +1964,30 @@ async def test_a_wildcard_that_matches_an_alias_only_through_its_provider_is_jud
     assert await _key_may_call(monkeypatch, alias_kind, "gpt-4o-mini", _OUTSIDE_TARGET, key) is False
 
 
+@pytest.mark.parametrize(("target", "allowed"), [(_OUTSIDE_TARGET, False), ("gpt-5.5", True)])
+@pytest.mark.asyncio
+async def test_an_access_group_on_a_provider_wildcard_is_judged_on_the_group_an_alias_reaches(
+    monkeypatch: pytest.MonkeyPatch, target: str, allowed: bool
+):
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-5.4-nano": target})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test-api-key"},
+                "model_info": {"access_groups": ["openai-only"]},
+            },
+            {
+                "model_name": _OUTSIDE_TARGET,
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-api-key"},
+            },
+        ]
+    )
+    key: Final = UserAPIKeyAuth(token="test-token", models=["openai-only"])
+
+    assert await _can_call("gpt-5.4-nano", key, router) is allowed
+
+
 def _json_only_provider() -> str:
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 

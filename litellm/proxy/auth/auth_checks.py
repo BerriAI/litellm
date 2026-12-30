@@ -5201,7 +5201,9 @@ def check_model_access_helper(
     access_groups: dict[str, list[str]] = defaultdict(list)
 
     if llm_router:
-        access_groups = llm_router.registry().access_groups(model_name=model, team_id=team_id)
+        access_groups = llm_router.registry().access_groups(
+            model_name=served_by if served_by is not None else model, team_id=team_id
+        )
 
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
