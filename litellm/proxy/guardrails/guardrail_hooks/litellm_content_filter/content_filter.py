@@ -282,24 +282,6 @@ async def _stream_then_end_of_stream_chunk(
 
 
 @dataclass(frozen=True, slots=True)
-class _SortedSpans:
-    starts: tuple[int, ...]
-    furthest_ends: tuple[int, ...]
-
-    @classmethod
-    def of(cls, spans: Iterable[tuple[int, int]]) -> "_SortedSpans":
-        ordered: Final = sorted(spans)
-        return cls(
-            starts=tuple(start for start, _ in ordered),
-            furthest_ends=tuple(itertools.accumulate((end for _, end in ordered), max)),
-        )
-
-    def overlap(self, span: tuple[int, int]) -> bool:
-        index: Final = bisect.bisect_left(self.starts, span[1])
-        return index > 0 and self.furthest_ends[index - 1] > span[0]
-
-
-@dataclass(frozen=True, slots=True)
 class _StreamedScanPlan:
     context_chars: int
     holdback_chars: int
@@ -1800,18 +1782,13 @@ class ContentFilterGuardrail(CustomGuardrail):
     ) -> tuple[_MaskedTextMatch, ...]:
         redacted: Final = _redacted_text(spans, self.pattern_redaction_format)
         rendered: Final = redacted.render(text)
-        matches: Final = self._find_pattern_spans(rendered, pattern_entry)
-        tags: Final = _SortedSpans.of(
-            (tag_start, tag_start + len(tag)) for tag_start, tag in zip(redacted.tag_starts, redacted.tags)
-        )
+        checks_rendered: Final = validates_checksums and bool(spans)
         return tuple(
             _MaskedTextMatch(
                 (redacted.original_start(start), redacted.original_end(end)),
-                validates_checksums
-                and tags.overlap((start, end))
-                and self._overlaps_valid_checksum_of((pattern_entry,), rendered, (start, end)),
+                checks_rendered and self._overlaps_valid_checksum_of((pattern_entry,), rendered, (start, end)),
             )
-            for start, end in matches
+            for start, end in self._find_pattern_spans(rendered, pattern_entry)
         )
 
     def _handle_blocked_word_match(
