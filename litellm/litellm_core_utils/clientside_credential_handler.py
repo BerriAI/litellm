@@ -12,11 +12,13 @@ Ensures cooldowns are applied correctly.
 """
 
 import re
-from collections.abc import Mapping, MutableMapping
+import sys
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
@@ -89,6 +91,30 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
+_REQUEST_SHAPE_FIELDS: Final = frozenset(
+    (
+        "api_version",
+        "api_type",
+        "vertex_project",
+        "vertex_location",
+        "region_name",
+        "aws_region_name",
+        "s3_region_name",
+        "watsonx_region_name",
+        "workspace_id",
+        "use_ssl",
+        DISABLE_WORKLOAD_IDENTITY_PARAM,
+    )
+)
+_PROVIDERS_PINNED_BY_A_RUNTIME_ENDPOINT: Final = frozenset(
+    (LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value)
+)
+_DEPLOYMENT_CREDENTIAL_FIELDS: Final = tuple(
+    field
+    for field in ("api_key", "litellm_credential_name", *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE)
+    if field not in _REQUEST_SHAPE_FIELDS
+)
+_PER_USER_COPILOT_FIELDS: Final = frozenset(("litellm_credential_name", "github_copilot_auth_type"))
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
@@ -119,6 +145,8 @@ _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
     )
 )
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
+_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_FALLBACK_TARGETS: Final[TypeAdapter[tuple[JsonValue, ...]]] = TypeAdapter(tuple[JsonValue, ...])
 
 
 def is_blank_credential(value: object) -> bool:
@@ -219,10 +247,172 @@ def _admin_pins_endpoint(litellm_params: Mapping[str, object], endpoint: str) ->
     return any(pattern is not None and (re.match(pattern, endpoint) or pattern == endpoint) for pattern in patterns)
 
 
+def _endpoint_key(endpoint: str) -> str:
+    scheme, separator, rest = endpoint.strip().rstrip("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{separator}{host.lower()}{slash}{path}"
+
+
+def _configured_endpoints(litellm_params: Mapping[str, object]) -> frozenset[str]:
+    sources: Final = (litellm_params, _named_credential_values(MappingProxyType({}), (litellm_params,)))
+    values: Final = chain.from_iterable((source.get(key) for key in _ENDPOINT_KEYS) for source in sources)
+    return frozenset(_endpoint_key(value) for value in values if isinstance(value, str))
+
+
 def _request_chooses_endpoint(litellm_params: Mapping[str, object], key: str, endpoint: object) -> bool:
-    if is_blank_credential(endpoint) or endpoint in (litellm_params.get("api_base"), litellm_params.get("base_url")):
+    if is_blank_credential(endpoint):
         return False
-    return not (key == "api_base" and isinstance(endpoint, str) and _admin_pins_endpoint(litellm_params, endpoint))
+    if not isinstance(endpoint, str):
+        return True
+    if _endpoint_key(endpoint) in _configured_endpoints(litellm_params):
+        return False
+    return not (key == "api_base" and _admin_pins_endpoint(litellm_params, endpoint))
+
+
+def _pins_its_runtime_endpoint(litellm_params: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+
+    model: Final = litellm_params.get("model")
+    provider: Final = litellm_params.get("custom_llm_provider")
+    return is_credential_string(litellm_params.get("aws_bedrock_runtime_endpoint")) and (
+        declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+        in _PROVIDERS_PINNED_BY_A_RUNTIME_ENDPOINT
+    )
+
+
+def _endpoints_in(value: JsonValue) -> Iterator[str]:
+    match value:
+        case dict():
+            yield from (
+                endpoint for key, endpoint in value.items() if key in _ENDPOINT_KEYS and isinstance(endpoint, str)
+            )
+            yield from chain.from_iterable(_endpoints_in(item) for item in value.values())
+        case list():
+            yield from chain.from_iterable(_endpoints_in(item) for item in value)
+        case _:
+            return
+
+
+def _caller_endpoints(caller_request: Mapping[str, object]) -> frozenset[str] | None:
+    try:
+        fallbacks: Final = _FALLBACK_TARGETS.validate_python(
+            tuple(caller_request.get(field) for field in _FALLBACK_FIELDS)
+        )
+    except ValidationError:
+        return None
+    top_level: Final = (caller_request.get(key) for key in _ENDPOINT_KEYS)
+    endpoints: Final = chain(
+        (value for value in top_level if isinstance(value, str)),
+        chain.from_iterable(_endpoints_in(field) for field in fallbacks),
+    )
+    return frozenset(_endpoint_key(endpoint) for endpoint in endpoints)
+
+
+def _set_by_caller(endpoint: object, caller_endpoints: frozenset[str] | None) -> bool:
+    return caller_endpoints is None or not isinstance(endpoint, str) or _endpoint_key(endpoint) in caller_endpoints
+
+
+def request_chooses_endpoint(
+    litellm_params: Mapping[str, object],
+    request_kwargs: Mapping[str, object],
+    caller_request: Mapping[str, object] | None = None,
+) -> bool:
+    caller_endpoints: Final = None if caller_request is None else _caller_endpoints(caller_request)
+    return not _pins_its_runtime_endpoint(litellm_params) and any(
+        _request_chooses_endpoint(litellm_params, key, request_kwargs.get(key))
+        and _set_by_caller(request_kwargs.get(key), caller_endpoints)
+        for key in _ENDPOINT_KEYS
+    )
+
+
+def _opens_an_endpoint(entry: str | Mapping[str, str]) -> bool:
+    return entry in _ENDPOINT_KEYS if isinstance(entry, str) else any(key in _ENDPOINT_KEYS for key in entry)
+
+
+def _proxy_allows_client_side_credentials() -> bool:
+    proxy_server: Final = sys.modules.get("litellm.proxy.proxy_server")
+    match getattr(proxy_server, "general_settings", None):
+        case {"allow_client_side_credentials": True}:
+            return True
+        case _:
+            return False
+
+
+def _admin_opens_endpoints_to_callers(litellm_params: Mapping[str, object]) -> bool:
+    opt_ins: Final = _ENDPOINT_PINS.validate_python(litellm_params.get("configurable_clientside_auth_params"))
+    return any(_opens_an_endpoint(entry) for entry in opt_ins or ()) or _proxy_allows_client_side_credentials()
+
+
+def caller_chooses_endpoint(
+    litellm_params: Mapping[str, object],
+    request_kwargs: Mapping[str, object],
+    caller_request: Mapping[str, object] | None = None,
+) -> bool:
+    return _admin_opens_endpoints_to_callers(litellm_params) and request_chooses_endpoint(
+        litellm_params, request_kwargs, caller_request
+    )
+
+
+def _fields_cleared_on_base_override(litellm_params: Mapping[str, object], fields: Iterable[str]) -> frozenset[str]:
+    from litellm.llms.github_copilot.per_user_auth import github_copilot_auth_mode
+
+    # A per-user OAuth credential must survive the clear: dropping
+    # litellm_credential_name / github_copilot_auth_type would flip the call to
+    # shared mode and send the admin's Copilot token to the redirected host.
+    # Per-user mode ignores the caller's api_base anyway (the session's
+    # validated host wins), so keeping the mode is fail-closed.
+    per_user: Final = github_copilot_auth_mode(
+        litellm_params.get("litellm_credential_name"), litellm_params.get("github_copilot_auth_type")
+    )
+    return frozenset(field for field in fields if not (per_user and field in _PER_USER_COPILOT_FIELDS))
+
+
+def without_deployment_credentials(
+    params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
+    cleared: Final = _fields_cleared_on_base_override(litellm_params, _DEPLOYMENT_CREDENTIAL_FIELDS)
+    return {key: value for key, value in params.items() if key not in cleared}
+
+
+def _configures(value: object) -> bool:
+    match value:
+        case Mapping() if value:
+            return True
+        case _:
+            return is_credential_string(value)
+
+
+def keyless_redirect_refusal(
+    litellm_params: Mapping[str, object],
+    request_kwargs: Mapping[str, object],
+    caller_request: Mapping[str, object] | None = None,
+) -> BadRequestError | None:
+    if not caller_chooses_endpoint(litellm_params, request_kwargs, caller_request):
+        return None
+    if any(not is_blank_credential(request_kwargs.get(field)) for field in _DEPLOYMENT_CREDENTIAL_FIELDS):
+        return None
+    stripped: Final = _fields_cleared_on_base_override(litellm_params, _DEPLOYMENT_CREDENTIAL_FIELDS)
+    if not any(_configures(litellm_params.get(field)) for field in stripped):
+        return None
+    return BadRequestError(
+        message=(
+            "Rejected Request: this model's own credentials are never sent to an api_base or base_url the request "
+            "chose. Send your own api_key with it, or ask the admin to pin the endpoint in "
+            "configurable_clientside_auth_params."
+        ),
+        model=None,
+        llm_provider=None,
+    )
+
+
+def deployment_params_for_request(
+    litellm_params: Mapping[str, object],
+    request_kwargs: Mapping[str, object],
+    caller_request: Mapping[str, object] | None = None,
+) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
+    if not caller_chooses_endpoint(litellm_params, request_kwargs, caller_request):
+        return dict(litellm_params)
+    return without_deployment_credentials(litellm_params, litellm_params)
 
 
 def _sends_pinned_gigachat_token_to_request_endpoint(
@@ -231,7 +421,7 @@ def _sends_pinned_gigachat_token_to_request_endpoint(
     return (
         not is_credential_string(request_kwargs.get("gigachat_access_token"))
         and configures_credential("gigachat_access_token", request_kwargs, litellm_params)
-        and any(_request_chooses_endpoint(litellm_params, key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
+        and request_chooses_endpoint(litellm_params, request_kwargs)
     )
 
 
@@ -305,8 +495,6 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
     # admin's value in ``litellm_params`` and have it forwarded to the
     # redirected upstream.
     if "api_base" in request_kwargs or "base_url" in request_kwargs:
-        from litellm.llms.github_copilot.per_user_auth import github_copilot_auth_mode
-
         if sends_api_key_secret_reference(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is the untyped request dict
             raise BadRequestError(
                 message=(
@@ -317,24 +505,7 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
                 llm_provider=None,
             )
 
-        # A per-user OAuth credential must survive the clear: dropping
-        # litellm_credential_name / github_copilot_auth_type would flip the call to
-        # shared mode and send the admin's Copilot token to the redirected host.
-        # Per-user mode ignores the caller's api_base anyway (the session's
-        # validated host wins), so keeping the mode is fail-closed.
-        credential_name_value: Final[object] = litellm_params.get(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm_params is the untyped request dict
-            "litellm_credential_name"
-        )
-        auth_type: Final[object] = litellm_params.get(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm_params is the untyped request dict
-            "github_copilot_auth_type"
-        )
-        per_user_credential_locked: Final = github_copilot_auth_mode(
-            credential_name_value,  # pyright: ignore[reportUnknownArgumentType]  # value comes from the untyped request dict
-            auth_type,  # pyright: ignore[reportUnknownArgumentType]  # value comes from the untyped request dict
-        )
-        for field in _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE:
-            if per_user_credential_locked and field in ("litellm_credential_name", "github_copilot_auth_type"):
-                continue
+        for field in _fields_cleared_on_base_override(app_params, _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE):
             cast(  # cast-ok: litellm_params is a mutable request dict at runtime
                 "MutableMapping[str, object]", litellm_params
             ).pop(field, None)

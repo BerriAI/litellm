@@ -2325,7 +2325,7 @@ async def test_router_responses_call_with_client_credentials_and_no_rates_bills_
     )
 
     response: Final = await router.aresponses(
-        model="openrouter-mini", input="hi", api_base="https://client-gateway.example/api/v1"
+        model="openrouter-mini", input="hi", api_base="https://client-gateway.example/api/v1", api_key="client-key"
     )
 
     assert math.isclose(_response_cost(response), provider_total)

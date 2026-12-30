@@ -35,6 +35,10 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
     aws_identity_fields_a_caller_key_pair_clears,
     blank_request_credentials_over_configured,
+    caller_chooses_endpoint,
+    deployment_params_for_request,
+    keyless_redirect_refusal,
+    without_deployment_credentials,
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
@@ -54,6 +58,7 @@ from litellm.router_rust.invoke.shaping import (
     as_dict,
     deployment_params_with_request_reasoning_override,
     drop_unsupported_classifier_reasoning_effort,
+    forwarded_caller_authorization,
     metadata_bucket,
     stamp_deployment_num_retries,
     stamp_failed_deployment_id,
@@ -1031,10 +1036,18 @@ _VECTOR_STORE_SEARCH_OPS: Final = frozenset({"vector_stores.main.asearch", "vect
 
 
 def _deployment_params(
-    plan: Plan, deployment: Mapping[str, object]
+    plan: Plan, deployment: Mapping[str, object], request: Mapping[str, object], caller: Mapping[str, object] | None
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
-    params: Final = as_dict(deployment.get("litellm_params"))
+    params: Final = deployment_params_for_request(as_dict(deployment.get("litellm_params")), request, caller)
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
+
+
+def _keyless_redirect_refusal(
+    deployment: Mapping[str, object], request: Mapping[str, object], caller: Mapping[str, object] | None
+) -> Exception | None:
+    params: Final = as_dict(deployment.get("litellm_params"))
+    forwarded: Final = forwarded_caller_authorization(request, params)
+    return keyless_redirect_refusal(params, {**request, **({"api_key": forwarded} if forwarded else {})}, caller)
 
 
 def _validate_decisions_connection(plan: Plan, data: Mapping[str, object], request: Mapping[str, object]) -> None:
@@ -1061,6 +1074,10 @@ def attempt_call(
     params, merged_request, ignored = with_model_cache_controls(
         as_dict(deployment.get("litellm_params")), request, authenticated
     )
+    refused: Final = _keyless_redirect_refusal({"litellm_params": params}, merged_request, authenticated)
+    if refused is not None:
+        kwargs: Final = without(merged_request, *ROUTING_KEYS)
+        return AttemptCall(plan.host_op, kwargs, kwargs, str(params.get("model")), group, refused)
     call: Final = _attempt_call(
         core,
         plan,
@@ -1069,6 +1086,7 @@ def attempt_call(
         group=group,
         requested=requested,
         fallback_model_group=fallback_model_group,
+        caller=authenticated,
     )
     return dataclasses.replace(call, ignored_cache_controls=ignored) if ignored else call
 
@@ -1082,13 +1100,14 @@ def _attempt_call(
     group: str,
     requested: str,
     fallback_model_group: str | None = None,
+    caller: Mapping[str, object] | None = None,
 ) -> AttemptCall:
     """The host call for one attempt of ``plan`` against ``deployment``: the request (as the attempt
     helper receives it), shaped for the deployment and merged with its litellm params."""
     shaping: Final = core.shaping
     kwargs: Final = without(request, *ROUTING_KEYS)
     named: Final = {name: kwargs.pop(name) for name in plan.named if name in kwargs}
-    data: Final = _deployment_params(plan, deployment)
+    data: Final = _deployment_params(plan, deployment, request, caller)
     model_name: Final = str(data.get("model"))
     _validate_decisions_connection(plan, data, request)
     caching: Final = shaping.cache_responses
@@ -1148,7 +1167,13 @@ def _attempt_call(
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "batch" | "cancel_batch" | "vector_store_create":
             if plan.kind == "cancel_batch":
-                data.update(_resolved_credentials(core, deployment, requested))
+                deployment_params: Final = as_dict(deployment.get("litellm_params"))
+                resolved: Final = _resolved_credentials(core, deployment, requested)
+                data.update(
+                    without_deployment_credentials(resolved, deployment_params)
+                    if caller_chooses_endpoint(deployment_params, request, caller)
+                    else resolved
+                )
                 data.pop("litellm_credential_name", None)
             update_kwargs_with_deployment(
                 shaping, deployment, kwargs, usage=core.router_usage, function_name=plan.function_name
@@ -2868,7 +2893,10 @@ class RustEndpoints:
 
         async def try_retrieve(deployment: Mapping[str, object]) -> object:
             try:
-                data: Final = as_dict(deployment.get("litellm_params"))
+                refused: Final = _keyless_redirect_refusal(deployment, kwargs, None)
+                if refused is not None:
+                    raise refused
+                data: Final = deployment_params_for_request(as_dict(deployment.get("litellm_params")), kwargs)
                 deployment_model: Final = data.get("model")
                 provider: object = data.get("custom_llm_provider")  # rebind-ok: inferred when not declared
                 if deployment_model is None:
@@ -2913,8 +2941,12 @@ class RustEndpoints:
             blank: Final = blank_request_credentials_over_configured(
                 kwargs, params, self._core.shaping.default_litellm_params
             )
+            if _keyless_redirect_refusal(deployment, kwargs, None) is not None:
+                return None
             try:
-                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
+                return await self._direct(
+                    "alist_batches", {**deployment_params_for_request(params, kwargs), **without(kwargs, *blank)}
+                )
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 
@@ -2977,6 +3009,9 @@ class RustEndpoints:
         )
 
         async def create_for(deployment: Mapping[str, object]) -> object:
+            refused: Final = _keyless_redirect_refusal(deployment, request, None)
+            if refused is not None:
+                raise refused
             kwargs_copy: Final = safe_deep_copy(dict(request))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
             update_kwargs_with_deployment(
                 self._core.shaping,
@@ -2985,7 +3020,7 @@ class RustEndpoints:
                 usage=self._core.router_usage,
                 function_name="acreate_file",
             )
-            data: Final = as_dict(deployment.get("litellm_params"))
+            data: Final = deployment_params_for_request(as_dict(deployment.get("litellm_params")), request)
             model_name: Final = str(data.get("model"))
             self.counters.total_calls[model_name] += 1
             stripped, provider = self._stripped_model_and_provider(data)
