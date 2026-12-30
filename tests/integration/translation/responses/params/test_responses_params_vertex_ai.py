@@ -85,7 +85,7 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "include": _translated({}),
     "instructions": _translated({"system": [{"type": "text", "text": "Answer in one short sentence."}]}),
     "max_output_tokens": _translated({"max_tokens": 48}),
-    "metadata": _translated({}),
+    "metadata": _refused_unless_dropped("metadata"),
     "parallel_tool_calls": _translated(
         {"tools": [_PROVIDER_WEATHER_TOOL], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
     ),
@@ -172,6 +172,8 @@ ECHOED_IN_LITELLM_RESPONSE: Final[Mapping[str, Mapping[str, JsonValue]]] = {
 }
 
 SILENTLY_IGNORED: Final[Mapping[str, str]] = {
+    "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so Vertex Claude never receives it and the caller "
+    "gets a 200",
     "background": "`background: true` on Vertex Claude is ignored, so the caller gets a finished response instead of "
     "a queued one",
     "background_options": "`background_options` on Vertex Claude is ignored together with `background`, so the "
