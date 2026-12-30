@@ -12,8 +12,9 @@ import psycopg
 import pytest
 from pydantic import JsonValue
 
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
-from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value
+from tests.integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
 
 USER_AGENT: Final = "opencode/1.2.3"
 TAG_ROLLUP: Final = (
@@ -261,8 +262,8 @@ def _usage_of_key(api_key: str) -> Iterator[_Usage]:
         try:
             yield _Usage(database, api_key, f"User-Agent: seeded-{uuid4().hex}", today)
         finally:
-            database.execute('DELETE FROM "LiteLLM_DailyTagSpend" WHERE api_key = $1', (api_key,))
-            database.execute('DELETE FROM "LiteLLM_DailyUserSpend" WHERE api_key = $1', (api_key,))
+            database.execute("DELETE FROM \"LiteLLM_DailyTagSpend\" WHERE api_key = $1 AND model = 'm'", (api_key,))
+            database.execute("DELETE FROM \"LiteLLM_DailyUserSpend\" WHERE api_key = $1 AND model = 'm'", (api_key,))
 
 
 def _requests_per_user(gateway: Gateway, users: frozenset[str], **filters: str) -> dict[JsonValue, JsonValue]:
@@ -325,8 +326,8 @@ def test_usage_an_older_release_stored_counts_for_the_owner_of_the_key(gateway: 
         pytest.param("__db_unavailable_fallback__", id="request_during_a_database_outage"),
     ],
 )
-def test_a_name_litellm_made_up_is_not_listed_as_a_person(gateway: Gateway, scenario: Scenario, name: str) -> None:
-    unhashed_key: Final = scenario.key()
+def test_a_name_litellm_made_up_is_not_listed_as_a_person(gateway: Gateway, name: str) -> None:
+    unhashed_key: Final = f"partner-{uuid4().hex}"
     api_key: Final = sha256(unhashed_key.encode()).hexdigest()
     user: Final = name.format(key=api_key, rotated_key=sha256(uuid4().bytes).hexdigest(), unhashed_key=unhashed_key)
     with _usage_of_key(api_key) as usage:
@@ -352,9 +353,27 @@ def test_a_person_whose_user_id_starts_like_a_key_is_listed(gateway: Gateway) ->
         assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 1, 2)]
 
 
-def test_a_key_owner_is_listed_with_the_tool_they_used_and_not_the_one_others_used_on_their_key(
-    gateway: Gateway, scenario: Scenario
+@pytest.mark.parametrize("owned", [pytest.param(True, id="owned_key"), pytest.param(False, id="team_key")])
+def test_usage_on_a_virtual_key_counts_for_its_owner_whoever_sent_it(
+    gateway: Gateway, scenario: Scenario, owned: bool
 ) -> None:
+    owner, alice, bob = scenario.user(), scenario.user(), scenario.user()
+    users: Final = frozenset({owner, alice, bob})
+    key: Final = scenario.key(user_id=owner) if owned else scenario.key(team_id=scenario.team())
+    with _usage_of_key(sha256(key.encode()).hexdigest()) as usage:
+        for user, requests in ((alice, 3), (bob, 2)):
+            usage.tagged(user, requests)
+            usage.of_user(user, requests)
+
+        listed: Final = {owner: 5} if owned else {}
+        assert _requests_per_user(gateway, users) == listed
+        assert _requests_per_user(gateway, users, tag_filters=usage.tag) == listed
+        active: Final = [1] if owned else []
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": active, "/tag/wau": active, "/tag/mau": active}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, len(active), 5)]
+
+
+def test_a_key_owner_is_listed_with_the_tool_used_most_on_their_keys(gateway: Gateway, scenario: Scenario) -> None:
     owner, alice, bob = scenario.user(), scenario.user(), scenario.user()
     own_key, shared_key = (sha256(scenario.key(user_id=owner).encode()).hexdigest() for _ in range(2))
     with _usage_of_key(own_key) as own, _usage_of_key(shared_key) as shared:
@@ -367,25 +386,39 @@ def test_a_key_owner_is_listed_with_the_tool_they_used_and_not_the_one_others_us
         body: Final = gateway.get("/tag/user-agent/per-user-analytics", {"page_size": "1000"})
 
         rows: Final = tuple(object_value(row) for row in list_value(body["results"]))
-        assert {row["user_id"]: row["user_agent"] for row in rows if row["user_id"] in (owner, alice, bob)} == {
-            owner: own.tag,
-            alice: None,
-            bob: None,
-        }
+        assert {
+            row["user_id"]: (row["user_agent"], row["total_requests"])
+            for row in rows
+            if row["user_id"] in (owner, alice, bob)
+        } == {owner: (shared.tag, 11)}
 
 
-def test_requests_on_somebody_elses_key_are_listed_under_the_user_who_sent_them(
-    gateway: Gateway, scenario: Scenario
-) -> None:
+def test_usage_on_a_deleted_key_counts_for_nobody(gateway: Gateway, scenario: Scenario) -> None:
     owner: Final = scenario.user()
-    sender: Final = scenario.user()
-    users: Final = frozenset({owner, sender})
-    with _usage_of_key(sha256(scenario.key(user_id=owner).encode()).hexdigest()) as usage:
-        usage.tagged(sender, 3)
-        usage.of_user(sender, 3)
+    key: Final = string_value(gateway.post("/key/generate", {"user_id": owner})["key"])
+    with _usage_of_key(sha256(key.encode()).hexdigest()) as usage:
+        usage.tagged(owner, 2)
+        usage.of_user(owner, 2)
+        assert _requests_per_user(gateway, frozenset({owner})) == {owner: 2}
 
-        assert _requests_per_user(gateway, users) == {sender: 3}
-        assert _requests_per_user(gateway, users, tag_filters=usage.tag) == {sender: 3}
+        gateway.post("/key/delete", {"keys": [key]})
+
+        assert _requests_per_user(gateway, frozenset({owner})) == {}
+        assert _requests_per_user(gateway, frozenset({owner}), tag_filters=usage.tag) == {}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [], "/tag/wau": [], "/tag/mau": []}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 0, 2)]
+
+
+def test_usage_on_the_master_key_counts_for_nobody(gateway: Gateway) -> None:
+    user: Final = f"admin-{uuid4().hex}"
+    with _usage_of_key(LITELLM_PROXY_MASTER_KEY_ALIAS) as usage:
+        usage.tagged(user, 2)
+        usage.of_user(user, 2)
+
+        assert _requests_per_user(gateway, frozenset({user})) == {}
+        assert _requests_per_user(gateway, frozenset({user}), tag_filters=usage.tag) == {}
+        assert _active_users(gateway, usage.tag) == {"/tag/dau": [], "/tag/wau": [], "/tag/mau": []}
+        assert _tag_summary(gateway, usage.tag) == [_summary_row(usage.tag, 0, 2)]
 
 
 def test_the_next_user_of_a_shared_key_is_not_shown_the_usage_an_older_release_stored(

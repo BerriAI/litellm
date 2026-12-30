@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -144,7 +145,6 @@ _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
-# A tag row has no user of its own when an older release wrote it or when several users shared its key.
 # Requests let through during a database outage and batches of a key without a user carry a made-up name. For a batch it
 # is "key:<hash of the key>", or the key itself when custom auth returned it unhashed, and then the row has the hash.
 _NOT_A_PERSON: Final = (
@@ -152,9 +152,29 @@ _NOT_A_PERSON: Final = (
     "dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$'"
     " OR dts.api_key = encode(sha256(convert_to(substr(dts.user_id, 5), 'UTF8')), 'hex'))"
 )
-_SENDER: Final = f"CASE WHEN {_NOT_A_PERSON} THEN NULL ELSE NULLIF(dts.user_id, '') END"
-_USER_ID: Final = f"COALESCE({_SENDER}, NULLIF(vt.user_id, ''))"
-_KEY_OWNER_JOIN: Final = 'LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = dts.api_key'
+_NOT_A_VIRTUAL_KEY: Final = f"""
+    dts.api_key <> '{LITELLM_PROXY_MASTER_KEY_ALIAS}'
+    AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" vt WHERE vt.token = dts.api_key)
+    AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" vt WHERE vt.token = dts.api_key)
+"""
+
+
+def _usage_by_person(rollup: str, where_clause: str, not_a_virtual_key: str = _NOT_A_VIRTUAL_KEY) -> str:
+    """Usage on a virtual key is its owner's, whoever sent it, and nobody's once the key is deleted.
+
+    Only usage without a virtual key is the stored user's. A tag row has none when an older release wrote it or when
+    several users shared its key.
+    """
+    return f"""
+        SELECT vt.user_id AS person, dts.*
+        FROM "{rollup}" dts
+        JOIN "LiteLLM_VerificationToken" vt ON vt.token = dts.api_key
+        {where_clause} AND vt.user_id IS NOT NULL
+        UNION ALL
+        SELECT dts.user_id AS person, dts.*
+        FROM "{rollup}" dts
+        {where_clause} AND dts.user_id <> '' AND NOT ({_NOT_A_PERSON}) AND {not_a_virtual_key}
+    """
 
 
 def _per_user_tag_condition(tag_filter: str | None, tag_filters: list[str] | None) -> tuple[str | None, list[str]]:
@@ -272,7 +292,7 @@ async def get_daily_active_users(
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
-        where_clause = f"WHERE dts.date >= $1 AND dts.date <= $2 AND {_USER_ID} IS NOT NULL"
+        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
         params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
@@ -289,14 +309,12 @@ async def get_daily_active_users(
 
         sql_query: Final = f"""
         SELECT 
-            dts.tag,
-            dts.date,
-            COUNT(DISTINCT {_USER_ID}) as active_users
-        FROM "LiteLLM_DailyTagSpend" dts
-        {_KEY_OWNER_JOIN}
-        {where_clause}
-        GROUP BY dts.tag, dts.date
-        ORDER BY dts.date DESC, active_users DESC
+            usage.tag,
+            usage.date,
+            COUNT(DISTINCT usage.person) as active_users
+        FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause)}) usage
+        GROUP BY usage.tag, usage.date
+        ORDER BY usage.date DESC, active_users DESC
         """
 
         db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
@@ -369,7 +387,7 @@ async def get_weekly_active_users(
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
-        where_clause = f"WHERE dts.date >= $1 AND dts.date <= $2 AND {_USER_ID} IS NOT NULL"
+        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
         params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
@@ -388,14 +406,12 @@ async def get_weekly_active_users(
         sql_query: Final = f"""
         WITH weekly_data AS (
             SELECT 
-                dts.tag,
-                dts.date,
-                {_USER_ID} as user_id,
+                usage.tag,
+                usage.date,
+                usage.person as user_id,
                 -- Calculate week number (0 = Week 1 most recent, 1 = Week 2, etc.)
-                FLOOR((DATE '{end_date}' - dts.date::date) / 7) as week_offset
-            FROM "LiteLLM_DailyTagSpend" dts
-            {_KEY_OWNER_JOIN}
-            {where_clause}
+                FLOOR((DATE '{end_date}' - usage.date::date) / 7) as week_offset
+            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause)}) usage
         )
         SELECT 
             tag,
@@ -490,7 +506,7 @@ async def get_monthly_active_users(
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
-        where_clause = f"WHERE dts.date >= $1 AND dts.date <= $2 AND {_USER_ID} IS NOT NULL"
+        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
         params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
@@ -509,14 +525,12 @@ async def get_monthly_active_users(
         sql_query: Final = f"""
         WITH monthly_data AS (
             SELECT 
-                dts.tag,
-                dts.date,
-                {_USER_ID} as user_id,
+                usage.tag,
+                usage.date,
+                usage.person as user_id,
                 -- Calculate month number (0 = Month 1 most recent, 1 = Month 2, etc.)
-                FLOOR((DATE '{end_date}' - dts.date::date) / 30) as month_offset
-            FROM "LiteLLM_DailyTagSpend" dts
-            {_KEY_OWNER_JOIN}
-            {where_clause}
+                FLOOR((DATE '{end_date}' - usage.date::date) / 30) as month_offset
+            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause)}) usage
         )
         SELECT 
             tag,
@@ -619,14 +633,18 @@ async def get_tag_summary(
         sql_query: Final = f"""
         SELECT 
             dts.tag,
-            COUNT(DISTINCT {_USER_ID}) as unique_users,
+            COALESCE(MAX(people.unique_users), 0) as unique_users,
             SUM(dts.api_requests) as total_requests,
             SUM(dts.successful_requests) as successful_requests,
             SUM(dts.failed_requests) as failed_requests,
             SUM(dts.prompt_tokens + dts.completion_tokens) as total_tokens,
             SUM(dts.spend) as total_spend
         FROM "LiteLLM_DailyTagSpend" dts
-        {_KEY_OWNER_JOIN}
+        LEFT JOIN (
+            SELECT usage.tag, COUNT(DISTINCT usage.person) as unique_users
+            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause)}) usage
+            GROUP BY usage.tag
+        ) people ON people.tag = dts.tag
         {where_clause}
         GROUP BY dts.tag
         ORDER BY total_requests DESC
@@ -719,62 +737,42 @@ async def get_per_user_analytics(
         tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
         params: Final = [start_date, end_date, *tag_params]
 
-        period: Final = "dts.date >= $1 AND dts.date <= $2"
-        tagged: Final = f"{period} AND {tag_condition}" if tag_condition else period
+        period: Final = "WHERE dts.date >= $1 AND dts.date <= $2"
+        where_clause: Final = f"{period} AND {tag_condition}" if tag_condition else period
         totals_rollup: Final = "LiteLLM_DailyTagSpend" if tag_condition else "LiteLLM_DailyUserSpend"
-        own_tags_first: Final = "own_requests IS NULL, (tag LIKE 'User-Agent:%') DESC, own_requests DESC,"
+        other_key: Final = "dts.api_key IN (SELECT api_key FROM other_keys)"
         sql_query: Final = f"""
-        WITH tag_usage AS (
-            SELECT dts.api_key, dts.user_id, dts.tag, SUM(dts.api_requests) AS requests
-            FROM "LiteLLM_DailyTagSpend" dts
-            WHERE {tagged}
-            GROUP BY dts.api_key, dts.user_id, dts.tag
-        ),
-        key_totals AS (
-            SELECT
-                dts.api_key,
-                dts.user_id,
-                SUM(dts.successful_requests) AS successful_requests,
-                SUM(dts.failed_requests) AS failed_requests,
-                SUM(dts.api_requests) AS total_requests,
-                SUM(dts.prompt_tokens + dts.completion_tokens) AS total_tokens,
-                SUM(dts.spend) AS spend
-            FROM "{totals_rollup}" dts
-            WHERE {tagged}
-            GROUP BY dts.api_key, dts.user_id
+        WITH other_keys AS (
+            SELECT DISTINCT dts.api_key FROM "{totals_rollup}" dts {where_clause} AND {_NOT_A_VIRTUAL_KEY}
         ),
         shared_keys AS (
-            SELECT DISTINCT api_key FROM tag_usage WHERE COALESCE(user_id, '') = ''
+            SELECT DISTINCT dts.api_key
+            FROM "LiteLLM_DailyTagSpend" dts
+            {where_clause} AND COALESCE(dts.user_id, '') = '' AND {other_key}
         ),
         user_totals AS (
             SELECT
-                {_USER_ID} AS user_id,
+                usage.person AS user_id,
                 COUNT(shared_keys.api_key) > 0 AS used_a_shared_key,
-                SUM(dts.successful_requests) AS successful_requests,
-                SUM(dts.failed_requests) AS failed_requests,
-                SUM(dts.total_requests) AS total_requests,
-                SUM(dts.total_tokens) AS total_tokens,
-                SUM(dts.spend) AS spend
-            FROM key_totals dts
-            {_KEY_OWNER_JOIN}
-            LEFT JOIN shared_keys ON shared_keys.api_key = dts.api_key
-            WHERE {_USER_ID} IS NOT NULL
-            GROUP BY 1
+                SUM(usage.successful_requests) AS successful_requests,
+                SUM(usage.failed_requests) AS failed_requests,
+                SUM(usage.api_requests) AS total_requests,
+                SUM(usage.prompt_tokens + usage.completion_tokens) AS total_tokens,
+                SUM(usage.spend) AS spend
+            FROM ({_usage_by_person(totals_rollup, where_clause, other_key)}) usage
+            LEFT JOIN shared_keys ON shared_keys.api_key = usage.api_key
+            WHERE usage.person <> ''
+            GROUP BY usage.person
         ),
         top_tag AS (
-            SELECT DISTINCT ON (user_id) user_id, tag
-            FROM (
-                SELECT
-                    {_USER_ID} AS user_id,
-                    dts.tag,
-                    SUM(dts.requests) AS requests,
-                    SUM(dts.requests) FILTER (WHERE dts.user_id IS DISTINCT FROM '') AS own_requests
-                FROM tag_usage dts
-                {_KEY_OWNER_JOIN}
-                WHERE {_USER_ID} IS NOT NULL
-                GROUP BY 1, dts.tag
-            ) user_tags
-            ORDER BY user_id, {"" if tag_condition else own_tags_first} requests DESC, tag
+            SELECT DISTINCT ON (usage.person) usage.person AS user_id, usage.tag
+            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause, other_key)}) usage
+            GROUP BY usage.person, usage.tag
+            ORDER BY
+                usage.person,
+                {"" if tag_condition else "(usage.tag LIKE 'User-Agent:%') DESC,"}
+                SUM(usage.api_requests) DESC,
+                usage.tag
         )
         SELECT
             ut.user_id,
