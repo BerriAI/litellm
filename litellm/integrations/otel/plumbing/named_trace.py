@@ -593,7 +593,7 @@ async def _read_named_trace(
         if isinstance(decoded, str):
             return _unread(headers, route, decoded), replay
         body, whole = decoded
-        if whole:
+        if whole and hold.grow(len(body)):
             from litellm.proxy.middleware.request_body_decompression_middleware import keep_decoded_ahead
 
             keep_decoded_ahead(scope, sent, body)

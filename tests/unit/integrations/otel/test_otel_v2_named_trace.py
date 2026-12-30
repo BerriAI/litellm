@@ -1351,6 +1351,21 @@ async def test_a_body_the_app_has_read_gives_its_budget_back_while_the_request_r
 
 
 @pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_reads_it():
+    import gzip
+
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+
+    async with named_trace.read_named_trace({**GZIP_JSON_POST}, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        assert budget.held_bytes == len(sent["body"]) + len(body)
+        assert await replay() == sent
+        assert budget.held_bytes == 0
+
+
+@pytest.mark.asyncio
 async def test_a_compressed_body_names_no_trace_when_the_budget_cannot_cover_its_decoding():
     import gzip
 
