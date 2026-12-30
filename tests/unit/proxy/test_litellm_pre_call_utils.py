@@ -1577,6 +1577,35 @@ async def test_fallbacks_nested_past_the_validation_depth_still_record_the_calle
     ]
 
 
+@pytest.mark.asyncio
+async def test_user_config_fallbacks_nested_past_the_validation_depth_still_record_the_shallow_endpoints() -> None:
+    nested: Final = functools.reduce(
+        lambda inner, _: [{"model": "m", "fallbacks": inner}], range(2 * litellm.ROUTER_MAX_FALLBACKS + 3), []
+    )
+
+    updated: Final = await _request_data_added_by_the_proxy(
+        {
+            "user_config": {
+                "fallbacks": [*nested, {"model": "s", "api_base": "https://sibling.example"}],
+                "model_list": [
+                    {
+                        "model_name": "d",
+                        "litellm_params": {"model": "bedrock/cohere.rerank-v3-5:0", "api_base": "https://deployment.example"},
+                    }
+                ],
+            }
+        },
+        {},
+        {},
+    )
+
+    recorded: Final = updated["proxy_server_request"]["caller_endpoints"]
+    assert {(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]} == {
+        ("api_base", "https://deployment.example"),
+        ("api_base", "https://sibling.example"),
+    }
+
+
 async def _request_data_added_by_the_proxy(
     sent: dict[str, object], request_headers: dict[str, str], general_settings: dict[str, object]
 ) -> dict:

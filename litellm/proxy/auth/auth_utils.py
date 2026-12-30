@@ -1323,8 +1323,12 @@ def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[
                 yield field, source.get(field)
 
 
-def _iter_fallback_targets(value: object, depth: int, *, rules_only: bool) -> Iterator[str | Mapping[str, object]]:
+def _iter_fallback_targets(
+    value: object, depth: int, *, rules_only: bool, stop_at_depth_limit: bool = False
+) -> Iterator[str | Mapping[str, object]]:
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        if stop_at_depth_limit:
+            return
         raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
     if not isinstance(value, list):
         return
@@ -1335,24 +1339,34 @@ def _iter_fallback_targets(value: object, depth: int, *, rules_only: bool) -> It
             yield item
         elif isinstance(item, Mapping):
             yield from _iter_dict_entry_targets(
-                _FALLBACK_RULE.validate_python(item), depth + 1, targets_are_params=targets_are_params
+                _FALLBACK_RULE.validate_python(item),
+                depth + 1,
+                targets_are_params=targets_are_params,
+                stop_at_depth_limit=stop_at_depth_limit,
             )
 
 
 def _iter_dict_entry_targets(
-    entry: Mapping[str, object], depth: int, *, targets_are_params: bool
+    entry: Mapping[str, object], depth: int, *, targets_are_params: bool, stop_at_depth_limit: bool
 ) -> Iterator[str | Mapping[str, object]]:
     values: Final = tuple(entry.values())
     if not (values and all(isinstance(v, list) for v in values)):
         yield entry
     if not isinstance(entry.get("model"), str):
         for target_list in values:
-            yield from _iter_fallback_targets(target_list, depth, rules_only=False)
+            yield from _iter_fallback_targets(
+                target_list, depth, rules_only=False, stop_at_depth_limit=stop_at_depth_limit
+            )
         return
     if not targets_are_params:
-        yield from _iter_fallback_targets(values[0], depth, rules_only=False)
+        yield from _iter_fallback_targets(values[0], depth, rules_only=False, stop_at_depth_limit=stop_at_depth_limit)
     for field in _FALLBACK_FIELDS:
-        yield from _iter_fallback_targets(entry.get(field), depth, rules_only=field in _RULE_ONLY_FALLBACK_FIELDS)
+        yield from _iter_fallback_targets(
+            entry.get(field),
+            depth,
+            rules_only=field in _RULE_ONLY_FALLBACK_FIELDS,
+            stop_at_depth_limit=stop_at_depth_limit,
+        )
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
@@ -1361,9 +1375,16 @@ def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, ma
         reject_federated_credential_reference(litellm_params)
 
 
-def _iter_user_config_fallback_targets(user_config: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+def _iter_user_config_fallback_targets(
+    user_config: Mapping[str, object], *, stop_at_depth_limit: bool = False
+) -> Iterator[Mapping[str, object]]:
     for field in _USER_CONFIG_FALLBACK_FIELDS:
-        for target in _iter_fallback_targets(user_config.get(field), 0, rules_only=field in _RULE_ONLY_FALLBACK_FIELDS):
+        for target in _iter_fallback_targets(
+            user_config.get(field),
+            0,
+            rules_only=field in _RULE_ONLY_FALLBACK_FIELDS,
+            stop_at_depth_limit=stop_at_depth_limit,
+        ):
             if isinstance(target, Mapping):
                 yield target
 
@@ -1819,7 +1840,9 @@ def _reject_request_credential_params(litellm_params: Mapping[str, object], *, m
         reject_api_key_secret_reference(nested_params)
 
 
-def user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def user_config_litellm_params(
+    request_body: Mapping[str, object], *, stop_at_depth_limit: bool = False
+) -> tuple[Mapping[str, object], ...]:
     user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
     if user_config is None:
         return ()
@@ -1830,7 +1853,9 @@ def user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Mapp
         if (litellm_params := _coerce_metadata_to_dict(entry.get("litellm_params"))) is not None
     )
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
-    fallback_targets: Final = tuple(_iter_user_config_fallback_targets(user_config))
+    fallback_targets: Final = tuple(
+        _iter_user_config_fallback_targets(user_config, stop_at_depth_limit=stop_at_depth_limit)
+    )
     return (*nested, *fallback_targets) if defaults is None else (*nested, *fallback_targets, defaults)
 
 

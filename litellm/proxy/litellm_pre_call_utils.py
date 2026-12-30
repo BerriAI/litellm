@@ -2548,7 +2548,9 @@ def _fallback_targets_within_depth(sent_fields: Mapping[str, object]) -> Iterato
 
 def _caller_endpoint_record(sent_fields: Mapping[str, object]) -> Mapping[str, object]:
     targets: Final = _fallback_targets_within_depth(sent_fields)
-    connections: Final = caller_connections((sent_fields, *targets, *user_config_litellm_params(sent_fields)))
+    connections: Final = caller_connections(
+        (sent_fields, *targets, *user_config_litellm_params(sent_fields, stop_at_depth_limit=True))
+    )
     return {CALLER_ENDPOINTS: connections} if connections is not None else {}
 
 
