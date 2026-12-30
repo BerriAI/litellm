@@ -46,6 +46,10 @@ def _served(*contents: str | None) -> ServedTexts:
     return tuple(ServedChoiceText(content) for content in contents)
 
 
+def _served_stream(*contents: str | None) -> ServedTexts:
+    return tuple(ServedChoiceText(content, tool_calls=()) for content in contents)
+
+
 def _choice_texts(response: object) -> ServedTexts:
     texts = served_output_texts(response)
     assert texts is not None, response
@@ -79,7 +83,7 @@ def test_served_output_texts_reads_each_response_shape():
 
 
 def test_served_stream_output_texts_joins_chat_chunks_and_reads_anthropic_sse():
-    assert served_stream_output_texts([_stream_chunk("Card: "), _stream_chunk("<CREDIT_CARD>")]) == _served(MASKED)
+    assert served_stream_output_texts([_stream_chunk("Card: "), _stream_chunk("<CREDIT_CARD>")]) == _served_stream(MASKED)
     sse = (
         'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant",'
         '"content":[],"model":"x","usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
@@ -95,7 +99,7 @@ def test_served_stream_output_texts_joins_chat_chunks_and_reads_anthropic_sse():
 
 def test_served_stream_output_texts_keeps_every_choice_index_when_chunks_carry_one_choice_each():
     chunks = [_stream_chunk("first ", 0), _stream_chunk(MASKED, 1), _stream_chunk("choice", 0)]
-    assert served_stream_output_texts(chunks) == _served("first choice", MASKED)
+    assert served_stream_output_texts(chunks) == _served_stream("first choice", MASKED)
 
 
 def _text_completion_chunk(text: str | None, index: int = 0) -> TextCompletionResponse:
@@ -131,11 +135,13 @@ def test_null_choice_index_joins_choice_zero_without_changing_other_choices(cont
         ),
         _stream_chunk(" answer"),
     )
-    assert served_stream_output_texts(chunks) == _served((content or "") + " answer", "other")
+    assert served_stream_output_texts(chunks) == _served_stream((content or "") + " answer", "other")
     assert chunks[1].choices[0].index is None
 
 
-@pytest.mark.parametrize("content, expected", ((None, None), ("", _served("")), ("answer", _served("answer"))))
+@pytest.mark.parametrize(
+    "content, expected", ((None, None), ("", _served_stream("")), ("answer", _served_stream("answer")))
+)
 def test_null_choice_index_preserves_empty_text_and_ignores_reasoning(
     content: str | None, expected: ServedTexts | None
 ) -> None:
@@ -150,7 +156,7 @@ def test_blanked_output_is_served_as_empty_text_and_overlaid():
     assert served_output_texts(
         {"type": "message", "role": "assistant", "content": [{"type": "text", "text": ""}]}
     ) == _served("")
-    assert served_stream_output_texts([_stream_chunk("")]) == _served("")
+    assert served_stream_output_texts([_stream_chunk("")]) == _served_stream("")
     assert _choice_texts(overlay_served_output_texts(_chat_dict(RAW), _served(""))) == _served("")
 
 
@@ -236,7 +242,7 @@ def _refusal_chunk(refusal: str, index: int = 0) -> ModelResponseStream:
 
 def test_a_served_refusal_stream_overwrites_the_logged_refusal_and_drops_its_token_data():
     served: Final = served_stream_output_texts([_refusal_chunk("I can't "), _refusal_chunk(MASKED)])
-    assert served == (ServedChoiceText(None, f"I can't {MASKED}"),)
+    assert served == (ServedChoiceText(None, f"I can't {MASKED}", tool_calls=()),)
     logged: Final = {
         "id": "x",
         "choices": [
@@ -264,8 +270,8 @@ def test_a_served_refusal_keeps_its_place_beside_the_served_content_of_each_choi
     )
     assert served_output_texts(response) == (ServedChoiceText(None, MASKED), ServedChoiceText("second"))
     assert served_stream_output_texts([_refusal_chunk(MASKED), _stream_chunk("second", 1)]) == (
-        ServedChoiceText(None, MASKED),
-        ServedChoiceText("second"),
+        ServedChoiceText(None, MASKED, tool_calls=()),
+        ServedChoiceText("second", tool_calls=()),
     )
 
 
@@ -314,3 +320,130 @@ def test_an_embedding_response_serves_no_output_text() -> None:
     response: Final = EmbeddingResponse(model="text-embedding-3-small", data=[{"index": 0, "embedding": [0.5]}])
 
     assert served_output_texts(response) is None
+
+
+SECRET_ARGUMENTS: Final = '{"command": "export K=AKIA' + 'IOSFODNN7EXAMPLE"}'
+MASKED_ARGUMENTS: Final = '{"command": "export K=[AWS_ACCESS_KEY_REDACTED]"}'
+
+
+def _tool_call_chunks(arguments: str, index: int = 0, call_id: str = "toolu_1") -> tuple[ModelResponseStream, ...]:
+    return (
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=index,
+                    delta=Delta(
+                        tool_calls=[
+                            {"index": 0, "id": call_id, "type": "function", "function": {"name": "run_shell"}}
+                        ]
+                    ),
+                )
+            ]
+        ),
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=index, delta=Delta(tool_calls=[{"index": 0, "function": {"arguments": arguments}}])
+                )
+            ]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=index, delta=Delta(), finish_reason="tool_calls")]),
+    )
+
+
+def _logged_tool_call_choice(index: int = 0, call_id: str = "toolu_1") -> dict[str, object]:
+    return {
+        "index": index,
+        "finish_reason": "tool_calls",
+        "logprobs": RAW_LOGPROBS,
+        "message": {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "run_shell", "arguments": SECRET_ARGUMENTS},
+                    "caller": {"type": "direct"},
+                }
+            ],
+        },
+    }
+
+
+def _overlaid_choices(logged_choices: list[object], served: ServedTexts | None) -> list[object]:
+    overlaid: Final = overlay_served_output_texts({"id": "x", "choices": logged_choices}, served)
+    assert isinstance(overlaid, dict)
+    choices: Final = overlaid["choices"]
+    assert isinstance(choices, list)
+    return choices
+
+
+def test_a_stream_that_serves_the_logged_tool_call_leaves_the_logged_choice_alone():
+    logged_choice: Final = _logged_tool_call_choice()
+
+    assert _overlaid_choices([logged_choice], served_stream_output_texts(_tool_call_chunks(SECRET_ARGUMENTS))) == [
+        logged_choice
+    ]
+
+
+def test_a_masked_streamed_tool_call_replaces_the_logged_arguments_and_drops_token_data():
+    (choice,) = _overlaid_choices(
+        [_logged_tool_call_choice()], served_stream_output_texts(_tool_call_chunks(MASKED_ARGUMENTS))
+    )
+
+    assert choice["message"]["tool_calls"] == [
+        {
+            "id": "toolu_1",
+            "type": "function",
+            "function": {"name": "run_shell", "arguments": MASKED_ARGUMENTS},
+            "caller": {"type": "direct"},
+        }
+    ]
+    assert (choice["finish_reason"], choice["logprobs"]) == ("tool_calls", None)
+
+
+@pytest.mark.parametrize("served_text", (None, "Permission denied: run_shell"), ids=("no-text", "with-text"))
+def test_a_streamed_tool_call_the_client_never_received_is_dropped_from_the_logged_choice(
+    served_text: str | None,
+) -> None:
+    served_chunks: Final = (
+        *(() if served_text is None else (_stream_chunk(served_text),)),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    )
+
+    (choice,) = _overlaid_choices([_logged_tool_call_choice()], served_stream_output_texts(served_chunks))
+
+    assert (choice["message"]["tool_calls"], choice["message"]["content"], choice["finish_reason"]) == (
+        None,
+        served_text,
+        "stop",
+    )
+    assert SECRET_ARGUMENTS not in repr(choice)
+
+
+def test_each_choice_of_a_stream_keeps_only_the_tool_calls_it_served():
+    served: Final = served_stream_output_texts(
+        (
+            _stream_chunk("no tools here", 0),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+            *_tool_call_chunks(MASKED_ARGUMENTS, index=1, call_id="toolu_2"),
+        )
+    )
+
+    first, second = _overlaid_choices(
+        [_logged_tool_call_choice(0), _logged_tool_call_choice(1, call_id="toolu_2")], served
+    )
+
+    assert (first["message"]["tool_calls"], first["finish_reason"]) == (None, "stop")
+    assert second["message"]["tool_calls"][0]["function"]["arguments"] == MASKED_ARGUMENTS
+
+
+def test_a_non_streamed_record_never_rewrites_the_logged_tool_calls():
+    served: Final = served_output_texts(_chat_response("text beside a call"))
+    logged_choice: Final = _logged_tool_call_choice()
+
+    (choice,) = _overlaid_choices([logged_choice], served)
+
+    assert choice["message"]["tool_calls"] == logged_choice["message"]["tool_calls"]
+    assert choice["finish_reason"] == "tool_calls"

@@ -25,15 +25,19 @@ from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
-from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import Usage
+from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
@@ -1374,3 +1378,131 @@ async def test_stream_provider_failure_is_not_attributed_to_any_guardrail(
     with pytest.raises(RuntimeError, match="provider connection dropped"):
         await _drain_stream_chain(proxy_logging, make_user_api_key_auth(), _failing_provider_stream(), request_data)
     assert request_data["metadata"] == {}
+
+
+_EXAMPLE_AWS_KEY: Final = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
+def _shell_call_chunks() -> tuple[ModelResponseStream, ...]:
+    def chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-shell",
+            model="claude-sonnet-5-6",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    return (
+        chunk(
+            Delta(
+                role="assistant",
+                tool_calls=[
+                    {"index": 0, "id": "toolu_1", "type": "function", "function": {"name": "run_shell", "arguments": ""}}
+                ],
+            )
+        ),
+        chunk(Delta(tool_calls=[{"index": 0, "function": {"arguments": '{"command": "export K='}}])),
+        chunk(Delta(tool_calls=[{"index": 0, "function": {"arguments": f'{_EXAMPLE_AWS_KEY}"}}'}}])),
+        chunk(Delta(), finish_reason="tool_calls"),
+    )
+
+
+async def _served_and_logged_shell_call(
+    proxy_logging: ProxyLogging, user_api_key_dict: UserAPIKeyAuth, test_name: str, metadata: dict[str, object]
+) -> tuple[dict[str, object], dict[str, object]]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-5-6",
+        messages=[{"role": "user", "content": "run the export"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id=test_name,
+        function_id=test_name,
+    )
+    logged: Final = asyncio.get_running_loop().create_future()
+
+    async def _log_success(response: litellm.ModelResponse, _cache_hit: bool) -> None:
+        logged.set_result(
+            StandardLoggingPayloadSetup.get_final_response_obj(
+                response.model_dump(), None, logging_obj.model_call_details
+            )
+        )
+
+    logging_obj._on_deferred_stream_complete = _log_success
+    provider_chunks: Final = _shell_call_chunks()
+
+    async def _provider_stream() -> AsyncIterator[ModelResponseStream]:
+        for provider_chunk in provider_chunks:
+            yield provider_chunk
+        logging_obj._deferred_stream_complete_args = (litellm.stream_chunk_builder(chunks=list(provider_chunks)), False)
+
+    served_chunks: Final = [
+        served_chunk
+        async for served_chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=_provider_stream(),
+            user_api_key_dict=user_api_key_dict,
+            request_data={"model": "claude-sonnet", "metadata": metadata, "litellm_logging_obj": logging_obj},
+        )
+    ]
+    served: Final = litellm.stream_chunk_builder(chunks=served_chunks)
+    return served.model_dump(), await asyncio.wait_for(logged, timeout=5)
+
+
+def _reply_as_client_sees_it(response: dict[str, object]) -> tuple[object, object, object]:
+    choice: Final = response["choices"][0]
+    return choice["message"]["tool_calls"], choice["message"]["content"], choice["finish_reason"]
+
+
+def _masking_pipeline_metadata(guardrail_name: str) -> dict[str, object]:
+    pipeline: Final = GuardrailPipeline(
+        mode="post_call", steps=[PipelineStep(guardrail=guardrail_name, on_pass="allow", on_fail="block")]
+    )
+    return {
+        "_guardrail_pipelines": [("mask-secrets", pipeline)],
+        "_pipeline_managed_guardrails": {guardrail_name},
+        "policy_sources": {"mask-secrets": "model:claude-sonnet"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "metadata"),
+    [
+        pytest.param(
+            ContentFilterGuardrail(
+                guardrail_name="mask-aws-keys",
+                patterns=[
+                    ContentFilterPattern(
+                        pattern_type="prebuilt", pattern_name="aws_access_key", action=ContentFilterAction.MASK
+                    )
+                ],
+                event_hook=GuardrailEventHooks.post_call,
+            ),
+            _masking_pipeline_metadata("mask-aws-keys"),
+            id="content-filter-mask-in-a-pipeline",
+        ),
+        pytest.param(
+            ToolPermissionGuardrail(
+                guardrail_name="deny-shell",
+                rules=[{"id": "deny_run_shell", "tool_name": "run_shell", "decision": "deny"}],
+                default_action="allow",
+                on_disallowed_action="rewrite",
+                event_hook=GuardrailEventHooks.post_call,
+                default_on=True,
+            ),
+            {},
+            id="tool-permission-rewrite",
+        ),
+    ],
+)
+async def test_a_streamed_tool_call_a_guardrail_masks_or_denies_is_logged_as_the_client_received_it(
+    proxy_logging, make_user_api_key_auth, monkeypatch, guardrail, metadata
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    served, logged = await _served_and_logged_shell_call(
+        proxy_logging, make_user_api_key_auth(request_route="/chat/completions"), guardrail.guardrail_name, metadata
+    )
+
+    assert _EXAMPLE_AWS_KEY not in json.dumps(served)
+    assert _reply_as_client_sees_it(logged) == _reply_as_client_sees_it(served)
