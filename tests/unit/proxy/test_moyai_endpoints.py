@@ -364,13 +364,13 @@ async def test_connect_hands_moyai_the_gateway_address_with_its_path_prefix(
     monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
     monkeypatch.setenv("SERVER_ROOT_PATH", "/platform/litellm")
 
-    started = await moyai_connect_start(
+    started: Final = await moyai_connect_start(
         _request(),
         MoyaiConnectStartRequest(moyai_url="https://moyai.example.com", return_to="http://localhost:3000/ui/moyai"),
         _admin(),
     )
-    params = parse_qs(urlparse(started.connect_url).query)
-    exchanged = await _exchange_call(params["code"][0], "https://moyai.example.com")
+    params: Final = parse_qs(urlparse(started.connect_url).query)
+    exchanged: Final = await _exchange_call(params["code"][0], "https://moyai.example.com")
 
     assert params["gateway_url"] == [expected]
     assert exchanged.api_base == expected
