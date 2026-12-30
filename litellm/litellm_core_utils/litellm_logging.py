@@ -4479,9 +4479,8 @@ class Logging(LiteLLMLoggingBaseClass):
         usage: Final = self._discarded_usage(
             discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
         )
-        stated_cost: Final = 0.0 if reply_ms is None else discarded.upstream_charge or 0.0
         if usage is None:
-            return _DiscardedRound(Usage(), stated_cost, 0.0) if stated_cost else None
+            return _DiscardedRound(Usage(), discarded.upstream_charge, 0.0) if discarded.upstream_charge else None
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
         if discarded.httpx_response is not None:
@@ -4496,7 +4495,7 @@ class Logging(LiteLLMLoggingBaseClass):
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
         has_own_price: Final = cost > fee or self.custom_pricing_for(discarded.response)
-        return _DiscardedRound(usage, cost if has_own_price else cost + stated_cost, fee)
+        return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
         """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took. A price per
@@ -4526,10 +4525,9 @@ class Logging(LiteLLMLoggingBaseClass):
             else (() if parked_round is None else (parked_round,))
         )
         if content_policy_fallback:
-            if self._route_priced_cost is not None or len(tool_loop_replies) > 1:
-                self.model_call_details.pop("response_cost", None)
             self.bridged_model_response = None
             self._route_priced_cost = None
+            self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
             self.model_call_details["refused_tool_rounds"] = (
                 *self.model_call_details.get("refused_tool_rounds", ()),

@@ -11683,6 +11683,7 @@ def _messages_call_after_a_discarded_reply(
     content_policy_fallback: bool,
     reported_cost: float | None = None,
     leftover_cost: float | None = None,
+    has_usage: bool = True,
 ) -> LitellmLogging:
     from litellm.utils import _schedule_async_success_logging
 
@@ -11699,6 +11700,8 @@ def _messages_call_after_a_discarded_reply(
     if leftover_cost is not None:
         logging_obj.model_call_details["response_cost"] = leftover_cost
     refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
+    if not has_usage:
+        del refused.usage
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
     return logging_obj
@@ -11735,8 +11738,13 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
 
 
-def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply() -> None:
-    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
+@pytest.mark.parametrize(("route_cost", "reported_cost"), [(0.5, None), (None, 0.5)])
+def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply(
+    route_cost: float | None, reported_cost: float | None
+) -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=route_cost, reported_cost=reported_cost, content_policy_fallback=True
+    )
     logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
     answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
     price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
@@ -11748,6 +11756,14 @@ def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after
     assert own_cost > 0
     assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
     assert payload["response_cost"] == pytest.approx(0.5 + own_cost)
+
+
+def test_the_cost_a_discarded_reply_reported_is_owed_even_when_it_reported_no_usage() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.5, has_usage=False, content_policy_fallback=True
+    )
+
+    assert [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(0, 0.5)]
 
 
 def test_a_reported_cost_of_zero_prices_a_discarded_reply_like_a_direct_one() -> None:
