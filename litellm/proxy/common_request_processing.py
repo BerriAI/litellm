@@ -2261,6 +2261,13 @@ class _AnthropicPassthroughBlockReply:
         )
 
 
+def guardrail_block_as_bad_request(block: ModifyResponseException) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": "Violated guardrail policy", "reason": block.message},
+    )
+
+
 def _responses_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     if isinstance(exc, ModifyResponseException):
         return tuple(chunk.decode() for chunk in OpenAIResponsesHandler().build_block_sse_chunks(exc))

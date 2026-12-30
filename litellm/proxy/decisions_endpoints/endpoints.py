@@ -19,7 +19,7 @@ from litellm.decisions.google_format import (
     google_response,
     systemone_request,
 )
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import BadRequestError, ModifyResponseException
 from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
 from litellm.proxy._types import ProxyException
@@ -30,7 +30,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     run_pre_body_auth_checks,
     user_api_key_auth,
 )
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, guardrail_block_as_bad_request
 from litellm.proxy.common_utils.custom_openapi_spec import FormJsonPart, inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import (
     FORM_JSON_PART,
@@ -518,7 +518,7 @@ async def _process_decisions_data(
         )
     except Exception as error:
         raise await processor.handle_llm_api_exception(
-            e=error,
+            e=guardrail_block_as_bad_request(error) if isinstance(error, ModifyResponseException) else error,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             version=version,

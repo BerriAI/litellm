@@ -23,6 +23,7 @@ from pydantic import TypeAdapter
 from starlette.routing import Match
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -2154,6 +2155,53 @@ def _clairic_vendor_result(state_text: str | None = None) -> Mapping[str, object
         **({"state_text": state_text} if state_text is not None else {}),
     }
 
+
+class _BlockWithoutRaising(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        self.raise_passthrough_exception(
+            violation_message="Bedrock guardrail cannot scan 1 attachment(s)", request_data=data
+        )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "request_body", "upstream_url"),
+    (
+        ("/v1/systemone", _REQUEST, "https://api.perplexity.ai/v1/decisions"),
+        ("/v1/decisions", _OPENAI_FORMAT_REQUEST, "https://api.perplexity.ai/v1/decisions"),
+        ("/v1/extraction", _EXTRACTION_REQUEST, _CLAIRIC_UPSTREAM),
+    ),
+    ids=("systemone", "openai_format", "extraction"),
+)
+def test_a_guardrail_block_with_exceptions_disabled_answers_400_without_calling_the_model(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream_url: str,
+) -> None:
+    if endpoint == "/v1/extraction":
+        _route_invoice_reader_to_clairic(monkeypatch)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_BlockWithoutRaising(guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    upstream: Final = respx_mock.post(upstream_url).respond(json={})
+
+    response: Final = client.post(endpoint, json=request_body)
+
+    assert (response.status_code, upstream.called) == (400, False), response.text
+    assert response.json()["error"]["provider_specific_fields"] == {
+        "error": "Violated guardrail policy",
+        "reason": "Bedrock guardrail cannot scan 1 attachment(s)",
+    }, response.text
 
 @pytest.mark.parametrize(
     ("guardrail_email", "sent_state", "returned_vendor"),

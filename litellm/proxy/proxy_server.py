@@ -621,6 +621,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     close_guarded_stream,
     create_response,
     first_stream_frame_refused,
+    guardrail_block_as_bad_request,
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
@@ -15415,18 +15416,11 @@ async def embeddings(
         return rendered_model_response(response, fastapi_response)
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
-            e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
+            e=guardrail_block_as_bad_request(e) if isinstance(e, ModifyResponseException) else e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-
-
-def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail={"error": "Violated guardrail policy", "reason": block.message},
-    )
 
 
 @router.post(
