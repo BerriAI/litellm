@@ -9,7 +9,17 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
@@ -492,6 +502,10 @@ class UsageEstimator(Protocol):
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+
+
+def _carries_an_event(sse: ServerSentEvent) -> bool:
+    return sse.data not in ("", STREAM_SSE_DONE_STRING)
 
 
 class BaseResponsesAPIStreamingIterator:
@@ -1480,6 +1494,16 @@ class BaseResponsesAPIStreamingIterator:
             error, self.model or "", self.custom_llm_provider or "", _logged_litellm_params(self.logging_obj)
         )
 
+    def _warn_about_events_after_the_terminal_event(self, dropped: int) -> None:
+        if dropped == 0:
+            return
+        verbose_logger.warning(
+            "%s sent %d events after %s, which ends a Responses stream, so they were not relayed",
+            self.custom_llm_provider or "The provider",
+            dropped,
+            getattr(self.completed_response, "type", "the terminal event"),
+        )
+
     def _raise_if_ended_without_terminal_event(self) -> None:
         if self.completed_response is not None:
             return
@@ -1654,6 +1678,9 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         if self.finished:
             raise StopAsyncIteration
         try:
+            if self.completed_response is not None:
+                await self._drop_events_after_the_terminal_event()
+                raise StopAsyncIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
@@ -1700,11 +1727,15 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
-        finally:
-            if self.completed_response is not None or self.finished:
-                self.finished = True
-                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self.aclose()
+
+    async def _drop_events_after_the_terminal_event(self) -> None:
+        dropped: Final = [sse async for sse in self._upstream_events_left() if _carries_an_event(sse)]
+        self.finished = True
+        self._warn_about_events_after_the_terminal_event(len(dropped))
+
+    async def _upstream_events_left(self) -> AsyncIterator[ServerSentEvent]:
+        while (sse := await self._read_upstream_event()) is not None:
+            yield sse
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context"""
@@ -1765,6 +1796,9 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         if self.finished:
             raise StopIteration
         try:
+            if self.completed_response is not None:
+                self._drop_events_after_the_terminal_event()
+                raise StopIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
@@ -1809,11 +1843,11 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
-        finally:
-            if self.completed_response is not None or self.finished:
-                self.finished = True
-                with contextlib.suppress(Exception):
-                    self.close()
+
+    def _drop_events_after_the_terminal_event(self) -> None:
+        dropped: Final = sum(1 for sse in self.stream_iterator if _carries_an_event(sse))
+        self.finished = True
+        self._warn_about_events_after_the_terminal_event(dropped)
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context"""

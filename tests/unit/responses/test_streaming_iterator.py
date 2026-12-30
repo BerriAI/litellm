@@ -11,7 +11,8 @@ import json
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from pathlib import Path
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -2529,66 +2530,57 @@ def _openai_stream_of(*events: Mapping[str, object]) -> httpx.Response:
     )
 
 
+def _terminal_frame(status: str, tokens: int) -> bytes:
+    if status == "error":
+        return _sse_event({"error": {"type": "invalid_request_error", "message": "bad input"}})
+    return _sse_event(
+        {
+            "type": "response.created" if status == "in_progress" else f"response.{status}",
+            "response": {
+                "id": f"resp_{tokens}",
+                "object": "response",
+                "created_at": 1,
+                "model": "test-model",
+                "status": status,
+                "output": [],
+                "usage": {"input_tokens": 1, "output_tokens": tokens, "total_tokens": tokens + 1},
+                "error": {"code": "server_error", "message": "failed"} if status == "failed" else None,
+            },
+        }
+    )
+
+
+_TEXT_DELTA_FRAME: Final = _sse_event(
+    {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hi"}
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", (False, True))
 @pytest.mark.parametrize(
     ("first", "following"),
     (
-        ("completed", None),
-        ("incomplete", "completed"),
-        ("completed", "incomplete"),
-        ("failed", "completed"),
-        ("completed", "error"),
-        ("error", "completed"),
-        ("completed", "open"),
+        ("completed", ()),
+        ("incomplete", ("completed", "error")),
+        ("completed", ("incomplete", "error")),
+        ("completed", ("error",)),
+        ("failed", ("completed", "error")),
+        ("error", ("completed",)),
     ),
 )
-async def test_stream_stops_at_first_terminal_event(is_async: bool, first: str, following: str | None) -> None:
-    def frame(status: str, tokens: int) -> bytes:
-        if status == "error":
-            return _sse_event({"error": {"type": "invalid_request_error", "message": "bad input"}})
-        return _sse_event(
-            {
-                "type": "response.created" if status == "in_progress" else f"response.{status}",
-                "response": {
-                    "id": f"resp_{tokens}",
-                    "object": "response",
-                    "created_at": 1,
-                    "model": "test-model",
-                    "status": status,
-                    "output": [],
-                    "usage": {"input_tokens": 1, "output_tokens": tokens, "total_tokens": tokens + 1},
-                    "error": {"code": "server_error", "message": "failed"} if status == "failed" else None,
-                },
-            }
-        )
-
-    read_past_end: Final = Mock()
-
-    def frames() -> Iterator[bytes]:
-        yield frame("in_progress", 16)
-        yield _sse_event(
-            {
-                "type": "response.output_text.delta",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "hi",
-            }
-        )
-        yield frame(first, 16)
-        read_past_end()
-        if following == "open":
-            pytest.fail("The upstream has no more data and is still open")
-        if following:
-            yield frame(following, 15)
-            yield frame("error", 0)
+async def test_stream_stops_at_first_terminal_event(is_async: bool, first: str, following: tuple[str, ...]) -> None:
+    frames: Final = (
+        _terminal_frame("in_progress", 16),
+        _TEXT_DELTA_FRAME,
+        _terminal_frame(first, 16),
+        *(_terminal_frame(status, 15) for status in following),
+    )
 
     async def async_frames() -> AsyncIterator[bytes]:
-        for chunk in frames():
+        for chunk in frames:
             yield chunk
 
-    response: Final = httpx.Response(200, content=async_frames() if is_async else frames())
+    response: Final = httpx.Response(200, content=async_frames() if is_async else iter(frames))
     iterator_type: Final = ResponsesAPIStreamingIterator if is_async else SyncResponsesAPIStreamingIterator
     stream: Final = iterator_type(
         response=response,
@@ -2616,8 +2608,94 @@ async def test_stream_stops_at_first_terminal_event(is_async: bool, first: str, 
         assert terminal.response.id == created.response.id
     assert await read() is None
     assert await read() is None
-    read_past_end.assert_not_called()
-    assert response.is_closed
+
+
+class _KeepAliveSseUpstream:
+    def __init__(self, body: bytes) -> None:
+        self._body: Final = body
+        self.connections = 0
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.connections += 1
+        with suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(_content_length(head))
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+                    + f"{len(self._body):x}\r\n".encode()
+                    + self._body
+                    + b"\r\n0\r\n\r\n"
+                )
+                await writer.drain()
+        writer.close()
+
+
+def _content_length(head: bytes) -> int:
+    lengths: Final = tuple(
+        int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")
+    )
+    return lengths[0] if lengths else 0
+
+
+def _sync_stream_event_types(client: httpx.Client) -> tuple[str, ...]:
+    stream: Final = SyncResponsesAPIStreamingIterator(
+        response=client.send(client.build_request("POST", "http://upstream/v1/responses", json={}), stream=True),
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+    )
+    return tuple(event.type for event in stream)
+
+
+def _sync_streams(socket_path: Path, rounds: int) -> tuple[tuple[str, ...], ...]:
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket_path))) as client:
+        return tuple(_sync_stream_event_types(client) for _ in range(rounds))
+
+
+async def _async_stream_event_types(client: httpx.AsyncClient) -> tuple[str, ...]:
+    stream: Final = ResponsesAPIStreamingIterator(
+        response=await client.send(client.build_request("POST", "http://upstream/v1/responses", json={}), stream=True),
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+    )
+    return tuple([event.type async for event in stream])
+
+
+async def _async_streams(socket_path: Path, rounds: int) -> tuple[tuple[str, ...], ...]:
+    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(socket_path))) as client:
+        return tuple([await _async_stream_event_types(client) for _ in range(rounds)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("late_frames", ((), ("completed", "error")), ids=("ends_at_terminal", "sends_more_after_it"))
+async def test_stream_reads_the_upstream_to_its_end_so_the_next_request_reuses_the_connection(
+    is_async: bool, late_frames: tuple[str, ...], socket_path: Path
+) -> None:
+    upstream: Final = _KeepAliveSseUpstream(
+        b"".join(
+            (
+                _terminal_frame("in_progress", 16),
+                _TEXT_DELTA_FRAME,
+                _terminal_frame("incomplete", 16),
+                *(_terminal_frame(status, 15) for status in late_frames),
+            )
+        )
+    )
+    server: Final = await asyncio.start_unix_server(upstream.serve, path=str(socket_path))
+    async with server:
+        streams: Final = (
+            await _async_streams(socket_path, rounds=3)
+            if is_async
+            else await asyncio.to_thread(_sync_streams, socket_path, 3)
+        )
+
+    assert streams == (("response.created", "response.output_text.delta", "response.incomplete"),) * 3
+    assert upstream.connections == 1
 
 
 def _off_loop_stream(terminal_type: str, usage: Mapping[str, object] | None) -> httpx.Response:
