@@ -19,7 +19,7 @@ const role = (role_id: string, name: string) => ({
   name,
   description: `About ${name}`,
   permissions: [],
-  built_in: true,
+  version: 1,
 });
 
 const assignment = (role_id: string, name: string | null) => ({
@@ -73,6 +73,29 @@ describe("UserRolesCard", () => {
     expect(screen.queryByText("No roles assigned")).not.toBeInTheDocument();
 
     expect(await screen.findByText("No roles assigned")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add Role" })).toBeEnabled());
+    expect(screen.queryByText(/No roles exist yet/)).not.toBeInTheDocument();
+  });
+
+  it("points to where roles are made when none exist", async () => {
+    held.mockImplementation(() => holding());
+    listRoles.mockImplementation(() => Response.json({ roles: [], templates: [], permissions: [] }));
+    renderWithProviders(<UserRolesCard userId="ann" />);
+
+    expect(await screen.findByText(/Create one in the Roles tab under Internal Users/)).toBeInTheDocument();
+    expect(screen.queryByText("No roles assigned")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add Role" })).toBeDisabled();
+  });
+
+  it("still shows a held role for removal when no roles exist", async () => {
+    held.mockImplementation(() => holding(assignment("gone", null)));
+    listRoles.mockImplementation(() => Response.json({ roles: [], templates: [], permissions: [] }));
+    renderWithProviders(<UserRolesCard userId="ann" />);
+
+    expect(await screen.findByRole("button", { name: "Remove gone" })).toBeInTheDocument();
+    await waitFor(() => expect(listRoles).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByText(/No roles exist yet/)).not.toBeInTheDocument();
   });
 
   it("says why it may not show the roles and offers to try again", async () => {
