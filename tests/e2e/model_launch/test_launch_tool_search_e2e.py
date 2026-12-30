@@ -17,6 +17,7 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import TOOL_NAME, TOOL_SCHEMA
 from model_launch.hosted_conversations import (
+    CLAUDE_MODELS,
     JsonObject,
     KnownBug,
     Recall,
@@ -221,7 +222,7 @@ class TestToolSearchWithDeferredTools:
 
         assert_case_holds(hold, bug)
 
-    @launch_legs(Route.RESPONSES, Mode.NONSTREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.RESPONSES, Mode.NONSTREAM, frozenset({"vertex_ai"}), CAPABILITIES, among=CLAUDE_MODELS)
     def test_responses_on_claude_replays_the_search_from_the_resent_history(
         self,
         proxy: ProxyClient,

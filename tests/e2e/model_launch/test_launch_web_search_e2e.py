@@ -101,7 +101,7 @@ def _turns(tools: tuple[JsonObject, ...], extra_body: JsonObject | None = None) 
 
 def _first_turn(index: int, searched: bool, called: bool) -> None:
     if index == 0 and not (searched and called):
-        raise ShapeNotProduced(f"turn 1 cited a hosted search result: {searched}, called {TOOL_NAME}: {called}")
+        raise ShapeNotProduced(f"turn 1 showed hosted search results: {searched}, called {TOOL_NAME}: {called}")
 
 
 def _grounding_supports(reply: ChatCompletion) -> bool:
@@ -212,7 +212,7 @@ class TestHostedWebSearchWithClientTool:
     @launch_legs(
         Route.MESSAGES,
         Mode.NONSTREAM,
-        OPENAI_ROUTES,
+        GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
         bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs()},
     )

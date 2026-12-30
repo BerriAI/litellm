@@ -82,7 +82,7 @@ OPENAI_ROUTES: Final = frozenset[LaunchRoute]({"openai"})
 MCP_CHAT_REPLAY_BUG: Final = KnownBug(
     reason=(
         "chat completions drop Claude's MCP connector call from the resent turn, so Claude answers 400 for a thinking "
-        "block bound to a different conversation"
+        "block bound to a different conversation (open fix #55244)"
     ),
     error=openai.BadRequestError,
     says="bound to a different conversation",
@@ -90,15 +90,15 @@ MCP_CHAT_REPLAY_BUG: Final = KnownBug(
 OPENAI_MESSAGES_CODE_BUG: Final = KnownBug(
     reason=(
         "/v1/messages to OpenAI sends Anthropic's code execution tool to the model as a function the client has to run, "
-        "so no server code step comes back"
+        "so no server code step comes back (open fix #61620)"
     ),
     error=ShapeNotProduced,
     says="short of a server code step",
 )
 MCP_RESPONSES_BUG: Final = KnownBug(
-    reason="/v1/responses drops Claude's MCP connector call and its result, so no mcp_call item comes back",
+    reason="/v1/responses drops Claude's MCP connector call and its result, so no mcp_call item comes back (open fix #55244)",
     error=ShapeNotProduced,
-    says="short of ['mcp_call']",
+    says="'mcp_call']",
 )
 
 

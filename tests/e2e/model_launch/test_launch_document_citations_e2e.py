@@ -19,6 +19,7 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.hosted_conversations import (
     CHAT_INVENTORY_TOOL,
+    CLAUDE_MODELS,
     MESSAGES_INVENTORY_TOOL,
     RESPONSES_INVENTORY_TOOL,
     JsonObject,
@@ -54,6 +55,7 @@ CALL_THE_TOOL: Final = "Now call get_inventory for Graz and then tell me its uni
 RECALL: Final = "Thanks. Now tell me only the number of units the stock table document lists for Linz."
 STOCK_TABLE_TOOL: Final = "get_stock_table"
 STOCK_TABLE_URL: Final = "https://example.com/stock-table"
+CLAUDE_VERTEX: Final = frozenset[LaunchRoute]({"vertex_ai"})
 RESPONSES_TEXT_FILE_BUG: Final = KnownBug(
     reason=(
         "Claude routes answer 400 for a text/plain input_file, since LiteLLM sends every file as base64, which "
@@ -142,7 +144,7 @@ def _search_result_answer(linz: int, units: int) -> Callable[[ChatCompletionMess
 
 
 class TestDocumentCitations:
-    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_chat_conversation_that_cites_a_document(
         self,
         proxy: ProxyClient,
@@ -154,7 +156,7 @@ class TestDocumentCitations:
     ) -> None:
         self._hold_chat_on_document(proxy, resources, sdk, model, provider_route, bug, stream=False)
 
-    @launch_legs(Route.CHAT_COMPLETIONS, Mode.STREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.CHAT_COMPLETIONS, Mode.STREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_streamed_chat_conversation_that_cites_a_document(
         self,
         proxy: ProxyClient,
@@ -210,9 +212,10 @@ class TestDocumentCitations:
     @launch_legs(
         Route.RESPONSES,
         Mode.NONSTREAM,
-        frozenset({"azure_ai"}),
+        CLAUDE_VERTEX,
         CAPABILITIES,
-        bugs={"azure_ai": RESPONSES_TEXT_FILE_BUG},
+        bugs={"vertex_ai": RESPONSES_TEXT_FILE_BUG},
+        among=CLAUDE_MODELS,
     )
     def test_responses_conversation_that_cites_a_text_file(
         self,
@@ -251,7 +254,7 @@ class TestDocumentCitations:
 
         assert_case_holds(hold, bug)
 
-    @launch_legs(Route.MESSAGES, Mode.STREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.MESSAGES, Mode.STREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_streamed_messages_conversation_that_cites_a_document(
         self,
         proxy: ProxyClient,
