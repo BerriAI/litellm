@@ -12,6 +12,7 @@
 /app/.venv/lib/python3.13/site-packages/aiohttp/_websocket/reader_c.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/audioop/_audioop.abi3.so
 /app/.venv/lib/python3.13/site-packages/backports/zstd/_zstd.cpython-313-ARCH-linux-gnu.so
+/app/.venv/lib/python3.13/site-packages/caio/_native.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/charset_normalizer/cd.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/charset_normalizer/md.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/cryptography/hazmat/bindings/_rust.abi3.so
@@ -50,7 +51,7 @@
 /app/.venv/lib/python3.13/site-packages/ijson.libs/libyajl.so.2.1.1
 /app/.venv/lib/python3.13/site-packages/ijson/backends/_yajl2.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/jiter/jiter.cpython-313-ARCH-linux-gnu.so
-/app/.venv/lib/python3.13/site-packages/litellm/rust_bridge/_rust.abi3.so
+/app/.venv/lib/python3.13/site-packages/litellm_runtime/_rust.abi3.so
 /app/.venv/lib/python3.13/site-packages/lxml/_elementpath.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/builder.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/etree.cpython-313-ARCH-linux-gnu.so
@@ -100,6 +101,7 @@
 /app/.venv/lib/python3.13/site-packages/tokenizers/tokenizers.abi3.so
 /app/.venv/lib/python3.13/site-packages/tornado/speedups.abi3.so
 /app/.venv/lib/python3.13/site-packages/uvloop/loop.cpython-313-ARCH-linux-gnu.so
+/app/.venv/lib/python3.13/site-packages/watchfiles/_rust_notify.abi3.so
 /app/.venv/lib/python3.13/site-packages/websockets/speedups.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/wrapt/_wrappers.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/xmlsec.cpython-313-ARCH-linux-gnu.so

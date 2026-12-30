@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.llms.base_llm.sandbox.transformation import (
+    SANDBOX_EXPIRES_AT_KEY,
     CodeExecutionResult,
     ContainerHandle,
 )
@@ -184,6 +185,12 @@ def _sandbox_unavailable(step: str, error: Exception, output: str = _SANDBOX_UNA
         "CodeInterpreterInterception: %s failed, answering the tool call with the failure: %s", step, error
     )
     return _SandboxUnavailable(output=output)
+
+
+def _provider_has_expired(container: ContainerHandle, now: float) -> bool:
+    hidden_params: Final = as_str_mapping(getattr(container, "hidden_params", None))
+    expires_at: Final = None if hidden_params is None else hidden_params.get(SANDBOX_EXPIRES_AT_KEY)
+    return isinstance(expires_at, (int, float)) and now >= expires_at
 
 
 def _is_code_interpreter_tool(tool: Mapping[str, object]) -> bool:
@@ -931,10 +938,15 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         session_entries: Final = tuple((k, v) for k, v in self._container_cache.items() if v[3] is not None)
         if len(session_entries) < _SESSION_SCOPED_PER_WORKER_CAP:
             return
+        now: Final = time.time()
+        expired_entries: Final = tuple((k, v) for k, v in session_entries if _provider_has_expired(v[0], now))
         owners: Final = (*(entry[3] for _, entry in session_entries), identity)
         largest_share: Final = max(owners.count(owner) for owner in owners)
         largest_holder_entries: Final = tuple((k, v) for k, v in session_entries if owners.count(v[3]) == largest_share)
-        lru_key, lru_entry = min(largest_holder_entries, key=lambda item: (self._is_running(item[1][0]), item[1][2]))
+        lru_key, lru_entry = min(
+            expired_entries or largest_holder_entries,
+            key=lambda item: (self._is_running(item[1][0]), item[1][2]),
+        )
         self._container_cache.pop(lru_key, None)
         await self._delete_container(container=lru_entry[0], params=lru_entry[1])
 

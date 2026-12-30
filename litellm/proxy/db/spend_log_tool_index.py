@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import LiteralString
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS, TOOL_NAME_MAX_UTF8_BYTES
 from litellm.litellm_core_utils.tool_fields import full_names_by_sent_name, recorded_bridged_tools
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
@@ -151,7 +151,7 @@ def tool_name_fits_index(tool_name: object, key_alias: str | None) -> bool:
             return True
     except UnicodeEncodeError:
         pass
-    verbose_proxy_logger.warning(
+    verbose_db_logger.warning(
         "Skipping tool name that is not valid UTF-8 within %d bytes for key alias %r",
         TOOL_NAME_MAX_UTF8_BYTES,
         key_alias,
