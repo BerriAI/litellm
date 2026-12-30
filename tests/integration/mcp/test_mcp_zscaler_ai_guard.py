@@ -23,6 +23,7 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 
 MODES: Final = ("pre_mcp_call", "during_mcp_call", "post_mcp_call")
 POLICY_ID: Final = 27
+TEAM_POLICY_ID: Final = 91
 BLOCKED_DESCRIPTION: Final = "Blocked tool description"
 BLOCKED_INPUT: Final = "block-input"
 BLOCKED_NUMBER: Final = 4111111111111111
@@ -182,6 +183,31 @@ def test_zscaler_blocks_tool_descriptions_during_tools_list(rig: Rig) -> None:
     assert outcome.ok and f"{rig.alias}-echo" in outcome.tools, (outcome.raw, recorded)
     assert f"{rig.alias}-hidden" not in outcome.tools, (outcome.raw, recorded)
     assert len(blocked_scans) == 1 and blocked_scans[0]["direction"] == "IN", recorded
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
+    team: Final = rig.scenario.team(
+        metadata={"zguard_policy_id": TEAM_POLICY_ID},
+        object_permission={"mcp_servers": [rig.server_id]},
+    )
+    key: Final = rig.scenario.key(
+        team_id=team,
+        object_permission={"mcp_servers": [rig.server_id]},
+        guardrails=[f"zscaler-{mode}"],
+    )
+    caller: Final = McpCaller(rig.proxy, key, "mcp", rig.alias)
+
+    marker: Final = f"team-policy-{mode}"
+    outcome: Final = caller.call(f"{rig.alias}-echo", {"text": marker}, server_id=rig.server_id)
+    recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
+
+    assert outcome.ok, outcome.raw
+    direction: Final = "OUT" if mode == "post_mcp_call" else "IN"
+    calls: Final = [
+        payload for payload in recorded if payload["direction"] == direction and marker in payload["content"]
+    ]
+    assert len(calls) == 1 and calls[0]["policyId"] == TEAM_POLICY_ID, recorded
 
 
 @pytest.mark.parametrize("mode", MODES)

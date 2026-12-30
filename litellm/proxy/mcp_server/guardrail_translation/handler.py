@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
 def _blocked(reason: str) -> HTTPException:
@@ -230,7 +231,7 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
         response: "CallToolResult",
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
-        user_api_key_dict: object | None = None,
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
         request_data: dict[str, object] | None = None,
     ) -> object:
         """Scan the text content of an MCP tool result and write masked text back.
@@ -271,10 +272,10 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
         originals: Final = (
             tuple(text for _, text in text_blocks) + tuple(text for _, text in structured_leaves) + structured_labels
         )
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+        guardrailed_inputs: Final = await guardrail_to_apply.apply_mcp_result_guardrail(
             inputs=GenericGuardrailAPIInputs(texts=list(originals)),
             request_data=request_data if request_data is not None else {},
-            input_type="response",
+            user_api_key_dict=user_api_key_dict,
             logging_obj=litellm_logging_obj,
         )
         masked_texts: Final = guardrailed_inputs.get("texts") if guardrailed_inputs else None
