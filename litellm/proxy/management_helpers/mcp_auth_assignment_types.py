@@ -10,12 +10,10 @@ from pydantic import TypeAdapter
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import StoredProfileGrantError
 from litellm.proxy.mcp_server.auth_profile_selection import ProfileRefusal, unusable_profile_detail
-from litellm.types.proxy.management_endpoints.key_requests import (
-    NewKeyPermission,
-    RegenerateKeyRequest,
-    UpdateKeyRequest,
+from litellm.types.proxy.management_endpoints.request_base import (
+    LiteLLM_ObjectPermissionBase,
+    PermissionWithAccounts,
 )
-from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
 
 _SENT: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(Mapping[str, str] | None)
 SERVER_LIST: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(Sequence[str] | None)
@@ -88,7 +86,10 @@ def requested_assignment(
     object_permission: LiteLLM_ObjectPermissionBase | Mapping[str, object] | None,
 ) -> RequestedAssignment:
     """Field left out or no object_permission keeps; null or {} clears; a map replaces the whole map."""
-    if isinstance(object_permission, NewKeyPermission) and "mcp_auth_profiles" in object_permission.model_fields_set:
+    if (
+        isinstance(object_permission, PermissionWithAccounts)
+        and "mcp_auth_profiles" in object_permission.model_fields_set
+    ):
         return _replacing(object_permission.mcp_auth_profiles)
     if isinstance(object_permission, Mapping) and "mcp_auth_profiles" in object_permission:
         return _replacing(_SENT.validate_python(object_permission["mcp_auth_profiles"]))
@@ -133,17 +134,3 @@ def with_map(info: Mapping[str, object], grants: Mapping[str, str] | StoredProfi
     """A key answer with ``grants`` as its permission's account map."""
     permission: Final = as_str_mapping(info.get("object_permission")) or {}
     return {**info, "object_permission": {**permission, "mcp_auth_profiles": grants}}
-
-
-def sends_accounts(data: UpdateKeyRequest | RegenerateKeyRequest | None) -> bool:
-    """Whether the request changes the account map, so what it merges over is read on the writer."""
-    return not isinstance(requested_assignment(data.object_permission if data else None), KeepAssignment)
-
-
-def carrying_accounts(
-    rebuilt: Mapping[str, object], sent: LiteLLM_ObjectPermissionBase | None
-) -> LiteLLM_ObjectPermissionBase:
-    """A rebuilt permission keeps the map the request sent, for the policy hooks and the save."""
-    if isinstance(sent, NewKeyPermission) and "mcp_auth_profiles" in sent.model_fields_set:
-        return NewKeyPermission.model_validate({**rebuilt, "mcp_auth_profiles": sent.mcp_auth_profiles})
-    return LiteLLM_ObjectPermissionBase.model_validate(rebuilt)

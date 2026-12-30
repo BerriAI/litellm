@@ -153,14 +153,10 @@ DEPLOYMENT_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingPr
 REQUEST_BODY_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingProxyType(
     {
         "api_key": Secret("D1"),
-        "aws_access_key_id": Unplanted(),
-        "aws_secret_access_key": Unplanted(),
-        "aws_session_token": Unplanted(),
         "s3_access_key_id": Unplanted(),
         "s3_secret_access_key": Unplanted(),
         "valkey_password": Unplanted(),
         "s3_encryption_key_id": NotSecret("KMS key identifier, not key material"),
-        "litellm_credential_name": NotSecret("name of a credentials table entry, not a credential"),
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
         "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),
