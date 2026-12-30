@@ -6325,8 +6325,12 @@ def test_a_denied_passthrough_route_wins_over_a_grant_on_a_configured_pass_throu
     assert "denied_passthrough_routes" in outcome
 
 
-def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards():
-    route: Final = "/v1/live/public/../admin"
+@pytest.mark.parametrize(
+    "route",
+    ["/v1/live/public/../admin", "/v1/live/public/%2e%2e/admin", "/v1/live/public%2F..%2Fadmin"],
+    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes"],
+)
+def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards(route: str):
     key: Final = UserAPIKeyAuth(
         user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=["/v1/live/public"]
     )
@@ -6334,6 +6338,44 @@ def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwar
     outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
 
     assert outcome.startswith("401: Authentication Error, Only proxy admin")
+
+
+def _key_route_check_outcome(route: str, auth: bool) -> str:
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/v1/live/public"],
+        metadata={"allowed_passthrough_routes": ["/v1/live"]},
+    )
+    with patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+        _configured_pass_throughs(auth),
+    ):
+        try:
+            RouteChecks.should_call_route(
+                route=route, valid_token=key, request=_served_by_configured_pass_through(route)
+            )
+        except HTTPException as refused:
+            return f"{refused.status_code}: {refused.detail}"
+    return "allowed"
+
+
+@pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
+@pytest.mark.parametrize(
+    "route",
+    ["/v1/live/public/../sessions", "/v1/live/public/%2e%2e/sessions", "/v1/live/public%2F..%2Fsessions"],
+    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes"],
+)
+def test_a_key_own_allowed_routes_hold_on_every_path_a_pass_through_forwards(route: str, auth: bool):
+    outcome: Final = _key_route_check_outcome(route, auth)
+
+    assert outcome.startswith("403: Virtual key is not allowed to call this route"), outcome
+    assert outcome.endswith(f"Tried to call route: {route}")
+
+
+@pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
+def test_a_key_own_allowed_routes_still_reach_the_granted_subpath(auth: bool):
+    assert _key_route_check_outcome("/v1/live/public/x", auth) == "allowed"
 
 
 def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:

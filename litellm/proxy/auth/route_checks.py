@@ -289,14 +289,55 @@ class RouteChecks:
         request: Request | None = None,
     ) -> bool:
 
-        # Only check if valid_token.allowed_routes is set and is a list with at least one item
-        if valid_token.allowed_routes is None:
-            return True
-        if not isinstance(valid_token.allowed_routes, list):
-            return True
-        if len(valid_token.allowed_routes) == 0:
+        if not valid_token.allowed_routes:
             return True
 
+        granted: Final = RouteChecks._assert_key_allowed_routes_grant_on_route(
+            route=route, valid_token=valid_token, request=request
+        )
+        if all(
+            RouteChecks._key_allowed_routes_grant_on_route(route=form, valid_token=valid_token, request=request)
+            for form in RouteChecks._other_pass_through_forms(route)
+        ):
+            return granted
+        raise RouteChecks._key_route_not_allowed_exception(route=route, valid_token=valid_token)
+
+    @staticmethod
+    def _key_allowed_routes_grant_on_route(route: str, valid_token: UserAPIKeyAuth, request: Request | None) -> bool:
+        try:
+            return RouteChecks._assert_key_allowed_routes_grant_on_route(
+                route=route, valid_token=valid_token, request=request
+            )
+        except HTTPException:
+            return False
+
+    @staticmethod
+    def _other_pass_through_forms(route: str) -> tuple[str, ...]:
+        """Every other form a pass-through serving ``route`` may forward it as, which a key's own routes must cover too."""
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            InitPassThroughEndpointHelpers,
+        )
+
+        if not InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
+            return ()
+        return tuple(form for form in RouteChecks.forwarded_pass_through_routes(route) if form != route)
+
+    @staticmethod
+    def _key_route_not_allowed_exception(route: str, valid_token: UserAPIKeyAuth) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            headers={"x-litellm-error-code": "key_route_not_allowed"},
+            detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
+        )
+
+    @staticmethod
+    def _assert_key_allowed_routes_grant_on_route(
+        route: str,
+        valid_token: UserAPIKeyAuth,
+        request: Request | None,
+    ) -> bool:
+        if not isinstance(valid_token.allowed_routes, list) or not valid_token.allowed_routes:
+            return True
         denied_auth_enforced_pass_through_route = False
 
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
@@ -405,11 +446,7 @@ class RouteChecks:
                 ),
             )
 
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            headers={"x-litellm-error-code": "key_route_not_allowed"},
-            detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
-        )
+        raise RouteChecks._key_route_not_allowed_exception(route=route, valid_token=valid_token)
 
     @staticmethod
     def _mask_user_id(user_id: str) -> str:
