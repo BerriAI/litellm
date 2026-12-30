@@ -5,7 +5,8 @@ test quality, basedpyright) but only on the changed files, once on the working t
 once on the merge base, and fails when a rule's count across those files grew. That is
 the gates' delta rule narrowed to the diff, so it finishes in seconds. It can't see an
 error the change causes in a file it didn't touch, which is why CI keeps the whole-tree
-gates as the final word.
+gates as the final word. Each run's output is saved to check_light.log in the worktree's git dir, replacing the last
+run's, and a FAIL lists every file it is about on its own `check-light: failed on <path>` line.
 """
 
 import argparse
@@ -35,6 +36,7 @@ from type_check_gate import (
 )
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+LOG_NAME: Final = "check_light.log"
 SCRIPTS: Final = "litellm/scripts"
 STRICT_CONFIG: Final = ".github/linters/ruff-strict.toml"
 TESTS_CONFIG: Final = ".github/linters/ruff-tests.toml"
@@ -303,6 +305,39 @@ def exit_code(found: Sequence[Breach], reformat: Sequence[str]) -> int:
     return 1 if reformat or any(b.rule not in ANY_CAPS for b in found) else 0
 
 
+def _breach_files(breach: Breach, scope: Scope) -> tuple[str, ...]:
+    if breach.findings:
+        return tuple(f.file for f in breach.findings)
+    return next((_only(scope.head, check) for check in CHECKS if check.name == breach.check), scope.head)
+
+
+def failing_files(found: Sequence[Breach], reformat: Sequence[str], scope: Scope) -> tuple[str, ...]:
+    failing: Final = (b for b in found if b.rule not in ANY_CAPS)
+    return tuple(sorted({*reformat, *chain.from_iterable(_breach_files(b, scope) for b in failing)}))
+
+
+def start_log(git: Git = REPO_GIT) -> Path | None:
+    path: Final = Path(git(["rev-parse", "--path-format=absolute", "--git-path", LOG_NAME]).strip())
+    try:
+        path.write_text("")
+    except OSError as error:
+        print(
+            f"check-light: cannot write {path} ({error.strerror}), so this run's output is not saved", file=sys.stderr
+        )
+        return None
+    return path
+
+
+def printer(log: Path | None) -> Callable[[str], None]:
+    def say(line: str) -> None:
+        print(line, flush=True)
+        if log is not None:
+            with log.open("a") as handle:
+                handle.write(f"{line}\n")
+
+    return say
+
+
 def shared_base_point(base_ref: str, git: Git = REPO_GIT) -> str:
     if not git(["merge-base", base_ref, "HEAD"]).strip():
         raise SystemExit(
@@ -317,6 +352,7 @@ def main() -> int:
     parser.add_argument("--base", default=None, help="Comparison ref (default: origin's default branch)")
     args: Final = parser.parse_args()
     started: Final = time.monotonic()
+    say: Final = printer(start_log())
 
     def git(*cmd: str) -> str:
         return _run(("git", *cmd), REPO_ROOT)
@@ -327,9 +363,9 @@ def main() -> int:
         git("ls-files", "--others", "--exclude-standard").splitlines(),
     )
     if not scope.head:
-        print("check-light: no changed Python files. PASS")
+        say("check-light: no changed Python files. PASS")
         return 0
-    print(f"check-light: {len(scope.head)} changed Python file(s) against {base_point[:12]}")
+    say(f"check-light: {len(scope.head)} changed Python file(s) against {base_point[:12]}")
     if any(_is_litellm(f) for f in scope.head):
         ensure_typecheck_env()
     with base_tree(base_point) as base_root:
@@ -338,16 +374,18 @@ def main() -> int:
         )
     reformat: Final = unformatted(scope.head)
     for breach in found:
-        print(render(breach))
+        say(render(breach))
         if breach.rule in ANY_CAPS:
-            print(f"  not failing: CI allows {breach.rule} to grow while the codebase total stays under its cap")
+            say(f"  not failing: CI allows {breach.rule} to grow while the codebase total stays under its cap")
     for path in reformat:
-        print(f"ruff-format: {path} would be reformatted (fix: uv run --no-sync ruff format {path})")
+        say(f"ruff-format: {path} would be reformatted (fix: uv run --no-sync ruff format {path})")
     elapsed: Final = f"{time.monotonic() - started:.0f}s"
     if exit_code(found, reformat):
-        print(f"check-light: FAIL in {elapsed}")
+        for path in failing_files(found, reformat, scope):
+            say(f"check-light: failed on {path}")
+        say(f"check-light: FAIL in {elapsed}")
         return 1
-    print(f"check-light: PASS in {elapsed}. CI still runs the whole-tree gates.")
+    say(f"check-light: PASS in {elapsed}. CI still runs the whole-tree gates.")
     return 0
 
 
