@@ -1697,6 +1697,72 @@ def _hop_router(fallback: str) -> litellm.Router:
     )
 
 
+def _mirrored_router() -> litellm.Router:
+    answered: Final = {"mock_response": "ok"}
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-mirrored",
+                "litellm_params": {"model": CLAUDE_MODEL, "silent_model": "deepseek", **answered},
+            },
+            {"model_name": "deepseek", "litellm_params": {"model": DEEPSEEK_MODEL, **answered}},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "mirrored"),
+    [
+        pytest.param(CanaryMaskingGuardrail, [f"Plan {MASKED}"], id="masked"),
+        pytest.param(CanaryBlockingGuardrail, [], id="blocked"),
+    ],
+)
+async def test_a_silent_model_mirror_receives_replayed_reasoning_only_as_the_guardrail_passed_it(
+    guardrail: Callable[[], CustomGuardrail], mirrored: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _mirrored_router()
+    capture: Final = AttemptCapture()
+    data: Final = {**_chat_request("claude-mirrored", deepcopy(REASONING_CONTENT)), "metadata": {}}
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=guardrail())
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    await router.acompletion(**data)
+    await asyncio.sleep(0.3)
+
+    assert CLAUDE_MODEL in capture.requests
+    assert [
+        message.get("reasoning_content")
+        for message in json.loads(capture.requests.get(DEEPSEEK_MODEL, "[]"))
+        if message.get("reasoning_content")
+    ] == mirrored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages"])
+async def test_a_silent_model_mirror_never_receives_signed_reasoning_its_primary_skipped(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _mirrored_router()
+    capture: Final = AttemptCapture()
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = (
+        {**_chat_request("claude-mirrored", _signed_copy_turn(SIGNATURE)), "metadata": {}}
+        if route == "chat"
+        else {**_messages_request("claude-mirrored", signed_block), "litellm_metadata": {}}
+    )
+    handler: Final = _chat_handler(router) if route == "chat" else _messages_handler(router)
+    await handler.process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    await (router.acompletion if route == "chat" else router.aanthropic_messages)(**data)
+    await asyncio.sleep(0.3)
+
+    assert CANARY in capture.requests[CLAUDE_MODEL]
+    assert DEEPSEEK_MODEL in capture.requests
+    assert CANARY not in capture.requests[DEEPSEEK_MODEL]
+
+
 FORGED_SIGNATURE: Final = "Zm9yZ2VkLXNpZ25hdHVyZQ=="
 
 

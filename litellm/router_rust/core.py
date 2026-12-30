@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import assert_never
 
-from litellm._internal_context import request_parent_otel_span, service_target
+from litellm._internal_context import in_mirrored_call, request_parent_otel_span, service_target
 from litellm.constants import (
     DEFAULT_COOLDOWN_TIME_SECONDS,
     DEFAULT_MAX_RECURSE_DEPTH,
@@ -5600,7 +5600,8 @@ class _Driver:
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
         request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
-        self._refuse_blocked_reasoning(request, deployment, to_fallback=shape.fallback_model_group is not None)
+        to_fallback: Final = shape.fallback_model_group is not None or in_mirrored_call()
+        self._refuse_blocked_reasoning(request, deployment, to_fallback=to_fallback)
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -5613,9 +5614,7 @@ class _Driver:
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
         shaped: Final = shape_attempt_kwargs(
-            self._without_unscanned_reasoning(
-                deployment, call.kwargs, request, to_fallback=shape.fallback_model_group is not None
-            ),
+            self._without_unscanned_reasoning(deployment, call.kwargs, request, to_fallback=to_fallback),
             deployment,
         )
         # The walk's metadata for the attempt's level (retries, fallback hops) and its hop kwargs.

@@ -398,21 +398,54 @@ def _deployment_target(deployment: Mapping[str, object], *, serves_first: bool, 
     )
 
 
+def _silent_models(deployment: Mapping[str, object]) -> tuple[str, ...]:
+    silent_model: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS).get("silent_model")
+    if isinstance(silent_model, str):
+        return (silent_model,)
+    return tuple(name for name in as_object_list(silent_model) or () if isinstance(name, str))
+
+
+def _mirror_targets(group: str, deployments: Sequence[Mapping[str, object]] | None) -> Iterator[_Target]:
+    if not deployments:
+        yield _target({"model": group}, _NO_FIELDS, False, True)
+        return
+    for deployment in deployments:
+        yield _deployment_target(deployment, serves_first=False, requested=False)
+
+
 def _request_targets(request: Mapping[str, object], lookups: ReasoningLookups) -> _RequestTargets:
     registry: Final = lookups.deployments()
-    groups: Final = _model_groups(request, lookups.settings())
+    settings: Final = lookups.settings()
+    groups: Final = _model_groups(request, settings)
     team_id: Final = get_request_team_id(request)
-    deployments: Final = MappingProxyType(
-        {group: registry.deployments(group, team_id=team_id) if registry else None for group in groups}
+
+    def lookup(group: str) -> Sequence[Mapping[str, object]] | None:
+        return registry.deployments(group, team_id=team_id) if registry else None
+
+    deployments: Final = MappingProxyType({group: lookup(group) for group in groups})
+    silent_models: Final = tuple(
+        chain.from_iterable(map(_silent_models, chain.from_iterable(found or () for found in deployments.values())))
     )
+    mirrors: Final = _mirror_groups(silent_models, request, settings)
     requested: Final = deployments.get(_optional_str(request.get("model")) or "")
     serving_order: Final = _serving_order(requested) if requested else None
     return _RequestTargets(
-        tuple(
-            chain.from_iterable(_group_targets(group, request, deployments[group], serving_order) for group in groups)
+        (
+            *chain.from_iterable(_group_targets(group, request, deployments[group], serving_order) for group in groups),
+            *chain.from_iterable(_mirror_targets(group, lookup(group)) for group in mirrors),
         ),
         serving_order,
     )
+
+
+def _mirror_groups(
+    silent_models: Sequence[str], request: Mapping[str, object], settings: FallbackSettings | None
+) -> tuple[str, ...]:
+    if not silent_models:
+        return ()
+    if fallbacks_disabled(request):
+        return tuple(dict.fromkeys(silent_models))
+    return _closure(tuple(silent_models), (), _fallback_lists(request, settings))
 
 
 def _thinking_text(block: object) -> tuple[str, bool] | None:
