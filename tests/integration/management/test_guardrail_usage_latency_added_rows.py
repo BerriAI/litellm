@@ -5,14 +5,17 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from itertools import chain, product
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import yaml
 from integration._support.client import (
     Gateway,
+    Scenario,
     eventually,
     gateway_from_environment,
     list_value,
@@ -110,6 +113,107 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "warm": _Vendor("during_call", 0.0),
 }
 
+_PLAIN_MODEL: Final = "guardrail-latency-rows-plain-model"
+_FALLBACK_MODEL: Final = "guardrail-latency-rows-fallback-model"
+_TWO_STEP_MODEL: Final = "guardrail-latency-rows-two-step-model"
+_STANDBY_MODEL: Final = "guardrail-latency-rows-standby-model"
+_BRIDGED_FALLBACK_MODEL: Final = "guardrail-latency-rows-bridged-fallback-model"
+_BRIDGED_STANDBY_MODEL: Final = "guardrail-latency-rows-bridged-standby-model"
+_UNPRICED_MODEL: Final = "hosted_vllm/guardrail-latency-rows-unpriced"
+# A chat-only provider: /v1/responses reaches it through the Responses-to-chat bridge, which copies the request.
+_BRIDGED_UNPRICED_MODEL: Final = "deepinfra/guardrail-latency-rows-unpriced"
+_BEDROCK_ROLES: Final[Mapping[str, JsonValue]] = {
+    "bedrock-during": "during_call",
+    "bedrock-post": "post_call",
+    "bedrock-during-post": ["during_call", "post_call"],
+    "bedrock-pre": "pre_call",
+}
+_FILTER_ROLES: Final[Mapping[str, str]] = {
+    "filter-during": "during_call",
+    "filter-post": "post_call",
+    "filter-pre": "pre_call",
+}
+_PIPELINES: Final[Mapping[str, tuple[str, str, str]]] = {
+    "pipeline-post": ("post_call", "filter-post", "bedrock-post"),
+    "pipeline-pre": ("pre_call", "filter-pre", "bedrock-pre"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Copied:
+    """A request whose deployment fallback or route adapter copies it while its during run is unstamped, with the
+    guardrail roles and pipeline it names and the Bedrock runs it makes, each of which bills once."""
+
+    path: str
+    stream: bool
+    model: str
+    roles: tuple[str, ...]
+    priced_runs: int
+    pipeline: str | None = None
+
+
+_STREAMED_WITH_POST_CALL: Final[Mapping[str, _Copied]] = {
+    "streamed-chat-filter": _Copied(
+        "/v1/chat/completions", True, _FALLBACK_MODEL, ("bedrock-during", "filter-post"), 1
+    ),
+    "streamed-chat-bedrock": _Copied(
+        "/v1/chat/completions", True, _FALLBACK_MODEL, ("bedrock-during", "bedrock-post"), 2
+    ),
+    "streamed-messages-filter": _Copied("/v1/messages", True, _FALLBACK_MODEL, ("bedrock-during", "filter-post"), 1),
+    "streamed-responses-bedrock": _Copied(
+        "/v1/responses", True, _BRIDGED_FALLBACK_MODEL, ("bedrock-during", "bedrock-post"), 2
+    ),
+}
+_DURING_AND_POST: Final[Mapping[str, _Copied]] = {
+    "during-post-chat": _Copied("/v1/chat/completions", False, _FALLBACK_MODEL, ("bedrock-during-post",), 2),
+    "during-post-messages": _Copied("/v1/messages", False, _FALLBACK_MODEL, ("bedrock-during-post",), 2),
+}
+_PIPELINED: Final[Mapping[str, _Copied]] = {
+    "pipeline-post-json": _Copied(
+        "/v1/chat/completions", False, _FALLBACK_MODEL, ("bedrock-during",), 2, "pipeline-post"
+    ),
+    "pipeline-pre-json": _Copied(
+        "/v1/chat/completions", False, _FALLBACK_MODEL, ("bedrock-during",), 2, "pipeline-pre"
+    ),
+    "pipeline-post-streamed": _Copied(
+        "/v1/chat/completions", True, _FALLBACK_MODEL, ("bedrock-during",), 2, "pipeline-post"
+    ),
+}
+_FILTERED: Final[Mapping[str, tuple[_Copied, int]]] = {
+    "filter-messages-standby": (_Copied("/v1/messages", False, _STANDBY_MODEL, ("filter-during", "filter-post"), 0), 5),
+    "filter-responses-standby": (
+        _Copied("/v1/responses", False, _BRIDGED_STANDBY_MODEL, ("filter-during", "filter-post"), 0),
+        5,
+    ),
+    "filter-chat-fallback": (
+        _Copied("/v1/chat/completions", False, _FALLBACK_MODEL, ("filter-during", "filter-post"), 0),
+        20,
+    ),
+}
+_BUDGETED: Final = "budget-two-step"
+_CONTROL: Final = "control"
+_SINGLE_CELLS: Final[Mapping[str, tuple[str, ...]]] = {
+    _BUDGETED: ("bedrock-during",),
+    _CONTROL: ("bedrock-during",),
+}
+
+
+def _copied_cell_roles() -> Mapping[str, tuple[str, ...]]:
+    """Every copied cell's guardrail roles, its pipeline's steps included, so each cell has guardrails of its own."""
+    cells: Final[Mapping[str, _Copied]] = {
+        **_STREAMED_WITH_POST_CALL,
+        **_DURING_AND_POST,
+        **_PIPELINED,
+        **{cell: copied for cell, (copied, _) in _FILTERED.items()},
+    }
+    return {
+        **{
+            cell: copied.roles + (_PIPELINES[copied.pipeline][1:] if copied.pipeline is not None else ())
+            for cell, copied in cells.items()
+        },
+        **_SINGLE_CELLS,
+    }
+
 
 @dataclass(frozen=True, slots=True)
 class _Rig:
@@ -120,6 +224,10 @@ class _Rig:
     names: Mapping[str, str]
     keys: Mapping[str, str]
     window: Mapping[str, str]
+    scenario: Scenario
+    copies: Mapping[str, Mapping[str, str]]
+    policies: Mapping[str, str]
+    bedrock_run_cost: float
 
 
 def _provider(request: Request) -> Reply:
@@ -145,6 +253,19 @@ def _bedrock(request: Request) -> Reply:
     texts: Final = tuple(object_value(object_value(item)["text"])["text"] for item in content)
     time.sleep(_DOCUMENT_SCAN_SECONDS if texts == (_DOCUMENT,) else _TEXT_SCAN_SECONDS)
     return Reply(body=json.dumps({"action": "NONE", "outputs": [], "assessments": []}).encode())
+
+
+def _priced_bedrock(request: Request) -> Reply:
+    """An ApplyGuardrail endpoint that lets every request through and bills 1,000 content policy units for each run."""
+    usage: Final = {
+        "topicPolicyUnits": 0,
+        "contentPolicyUnits": 1000,
+        "wordPolicyUnits": 0,
+        "sensitiveInformationPolicyUnits": 0,
+        "sensitiveInformationPolicyFreeUnits": 0,
+        "contextualGroundingPolicyUnits": 0,
+    }
+    return Reply(body=json.dumps({"action": "NONE", "outputs": [], "assessments": [], "usage": usage}).encode())
 
 
 def _slow_tool(params: JsonRpc) -> JsonRpc:
@@ -195,8 +316,86 @@ def _code_guardrail(name: str, directory: Path, source: str, class_name: str) ->
     }
 
 
-def _config(path: Path, urls: tuple[str, str, str], servers: Mapping[str, JsonValue], names: Mapping[str, str]) -> Path:
-    provider_url, vendor_url, bedrock_url = urls
+def _vllm(api_base: str, model: str = _UNPRICED_MODEL) -> dict[str, JsonValue]:
+    return {"model": model, "api_base": api_base, "api_key": "synthetic-vllm-key"}
+
+
+def _falling_back(
+    name: str, primary: str, fallbacks: Sequence[str], model: str = _UNPRICED_MODEL
+) -> Mapping[str, JsonValue]:
+    """A deployment whose own ``litellm_params.fallbacks`` take over when its primary fails."""
+    return {
+        "model_name": name,
+        "litellm_params": {
+            **_vllm(primary, model),
+            "num_retries": 0,
+            "fallbacks": [_vllm(base, model) for base in fallbacks],
+        },
+    }
+
+
+def _copied_guardrail(role: str, name: str, priced_url: str) -> Mapping[str, JsonValue]:
+    if role in _FILTER_ROLES:
+        prebuilt: Final[JsonValue] = [{"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}]
+        return {
+            "guardrail_name": name,
+            "litellm_params": {
+                "guardrail": "litellm_content_filter",
+                "mode": _FILTER_ROLES[role],
+                "default_on": False,
+                "patterns": prebuilt,
+            },
+        }
+    bedrock: Final = _bedrock_guardrail(name, priced_url)
+    return {**bedrock, "litellm_params": {**object_value(bedrock["litellm_params"]), "mode": _BEDROCK_ROLES[role]}}
+
+
+def _pipeline_policy(pipeline: str, roles: Mapping[str, str]) -> Mapping[str, JsonValue]:
+    mode, screen, scan = _PIPELINES[pipeline]
+    return {
+        "guardrails": {"add": [roles[screen], roles[scan]]},
+        "pipeline": {
+            "mode": mode,
+            "steps": [
+                {"guardrail": roles[screen], "on_pass": "next", "on_fail": "block"},
+                {"guardrail": roles[scan], "on_pass": "allow", "on_fail": "block"},
+            ],
+        },
+    }
+
+
+def _copy_config(
+    provider_url: str, priced_url: str, copies: Mapping[str, Mapping[str, str]], policies: Mapping[str, str]
+) -> Mapping[str, JsonValue]:
+    succeeding: Final = f"{provider_url}/v1"
+    failing: Final = f"{provider_url}{_FAILING_PREFIX}/v1"
+    pipelined: Final = {cell: copied.pipeline for cell, copied in _PIPELINED.items() if copied.pipeline is not None}
+    return {
+        "model_list": [
+            {"model_name": _PLAIN_MODEL, "litellm_params": _vllm(succeeding)},
+            _falling_back(_FALLBACK_MODEL, failing, (succeeding,)),
+            _falling_back(_TWO_STEP_MODEL, failing, (failing, succeeding)),
+            _falling_back(_STANDBY_MODEL, succeeding, (succeeding,)),
+            _falling_back(_BRIDGED_FALLBACK_MODEL, failing, (succeeding,), _BRIDGED_UNPRICED_MODEL),
+            _falling_back(_BRIDGED_STANDBY_MODEL, succeeding, (succeeding,), _BRIDGED_UNPRICED_MODEL),
+        ],
+        "guardrails": [
+            _copied_guardrail(role, name, priced_url) for roles in copies.values() for role, name in roles.items()
+        ],
+        "policies": {policies[cell]: _pipeline_policy(pipeline, copies[cell]) for cell, pipeline in pipelined.items()},
+    }
+
+
+def _config(
+    path: Path,
+    urls: tuple[str, str, str, str],
+    servers: Mapping[str, JsonValue],
+    names: Mapping[str, str],
+    copies: Mapping[str, Mapping[str, str]],
+    policies: Mapping[str, str],
+) -> Path:
+    provider_url, vendor_url, bedrock_url, priced_url = urls
+    copied: Final = _copy_config(provider_url, priced_url, copies, policies)
     stock: Final = _JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     config: Final[Mapping[str, JsonValue]] = {
         **stock,
@@ -204,7 +403,9 @@ def _config(path: Path, urls: tuple[str, str, str], servers: Mapping[str, JsonVa
             _deployment(_MODEL, f"{provider_url}/v1"),
             _deployment(_FAILING_MODEL, f"{provider_url}{_FAILING_PREFIX}/v1"),
             _deployment(_GUARDED_MODEL, f"{provider_url}/v1", (names[_MODEL_LEVEL],)),
+            *list_value(copied["model_list"]),
         ],
+        "policies": copied["policies"],
         "mcp_servers": dict(servers),
         "guardrails": [
             {
@@ -223,6 +424,7 @@ def _config(path: Path, urls: tuple[str, str, str], servers: Mapping[str, JsonVa
             _bedrock_guardrail(names[_TWO_SCANS], bedrock_url),
             _code_guardrail(names[_LOOP_HOLDER], path.parent, _LOOP_HOLDER_MODULE, "LoopHolder"),
             _code_guardrail(names[_MONOTONIC], path.parent, _MONOTONIC_MODULE, "MonotonicClock"),
+            *list_value(copied["guardrails"]),
         ],
     }
     path.write_text(yaml.safe_dump(config))
@@ -246,17 +448,23 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-latency-rows")
     tag: Final = uuid.uuid4().hex[:12]
     names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _TWO_SCANS, _LOOP_HOLDER, _MONOTONIC)}
+    copies: Final = {
+        cell: {role: f"{cell}-{role}-{tag}" for role in roles} for cell, roles in _copied_cell_roles().items()
+    }
+    policies: Final = {cell: f"{cell}-policy-{tag}" for cell in _PIPELINED}
     alias: Final = f"rows{tag[:6]}"
     with (
         wire_server(answering_model_discovery(_provider)) as provider,
         wire_server(_vendor) as vendor,
         wire_server(_bedrock) as bedrock,
+        wire_server(_priced_bedrock) as priced,
         scripted_peer(ScriptedTool(_TOOL, _slow_tool)) as peer,
         gateway_from_environment() as shared,
         scratch_database("guardrail_latency_rows") as database_url,
     ):
         servers: Final = {alias: _JSON_OBJECT.validate_python(peer.registration())}
-        config: Final = _config(directory / "config.yaml", (provider.url, vendor.url, bedrock.url), servers, names)
+        urls: Final = (provider.url, vendor.url, bedrock.url, priced.url)
+        config: Final = _config(directory / "config.yaml", urls, servers, names, copies, policies)
         with (
             owned_proxy_process(
                 shared,
@@ -279,7 +487,20 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             warm_each_worker(
                 owned, keys["warm"], tuple((path, _body(path, stream, _MODEL)) for path, stream in _ENDPOINT_CALLS)
             )
-            yield _Rig(owned, database_url, alias, server_id, names, keys, _window())
+            run_cost: Final = _one_bedrock_run_cost(owned.gateway, scenario.key(), copies[_CONTROL]["bedrock-during"])
+            yield _Rig(
+                owned, database_url, alias, server_id, names, keys, _window(), scenario, copies, policies, run_cost
+            )
+
+
+def _one_bedrock_run_cost(gateway: Gateway, key: str, guardrail: str) -> float:
+    """What one Bedrock run bills, read from a call to a deployment without fallbacks, which nothing copies."""
+    body: Final = {**_body("/v1/chat/completions", False, _PLAIN_MODEL), "guardrails": [guardrail]}
+    response: Final = gateway.request("POST", "/v1/chat/completions", body, key=key)
+    assert response.status_code == 200, response.text
+    cost: Final = float(response.headers["x-litellm-response-cost"])
+    assert cost > 0, response.headers
+    return cost
 
 
 def _body(path: str, stream: bool, model: str) -> Mapping[str, JsonValue]:
@@ -613,3 +834,163 @@ def test_a_model_level_guardrail_saved_with_during_and_post_modes_counts_its_pos
     counted: Final = _mean_ms(post, "duration") + _mean_ms(during, "latency_added")
     assert detail["avgLatency"] == pytest.approx(counted / 2, abs=0.1), (detail, requests)
     assert _overview_latency(rig, _MODEL_LEVEL) == detail["avgLatency"]
+
+
+def _copied_call(rig: _Rig, key: str, cell: str, copied: _Copied) -> httpx.Response:
+    names: Final = rig.copies[cell]
+    body: Final = {
+        **_body(copied.path, copied.stream, copied.model),
+        "guardrails": [names[role] for role in copied.roles],
+        **({} if copied.pipeline is None else {"policies": [rig.policies[cell]]}),
+    }
+    return rig.owned.gateway.request("POST", copied.path, body, key=key)
+
+
+def _key_rows(rig: _Rig, key: str) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(
+        read_rows(
+            'SELECT status, spend, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
+            (sha256(key.encode()).hexdigest(),),
+            database_url=rig.database_url,
+        )
+    )
+
+
+def _key_spend(rig: _Rig, key: str) -> float:
+    rows: Final = read_rows(
+        'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s',
+        (sha256(key.encode()).hexdigest(),),
+        database_url=rig.database_url,
+    )
+    assert len(rows) == 1, rows
+    return float(str(rows[0]["spend"]))
+
+
+def _evaluated(rig: _Rig, name: str) -> int:
+    count: Final = rig.owned.gateway.get(f"/guardrails/usage/detail/{name}", rig.window)["requestsEvaluated"]
+    assert isinstance(count, int), count
+    return count
+
+
+def _recorded_runs(row: Mapping[str, JsonValue]) -> Mapping[str, int]:
+    names: Final = tuple(
+        string_value(object_value(entry)["guardrail_name"])
+        for entry in list_value(object_value(row["metadata"]).get("guardrail_information") or [])
+    )
+    return {name: names.count(name) for name in names}
+
+
+def _copied_runs(rig: _Rig, cell: str, copied: _Copied) -> Mapping[str, int]:
+    pipeline_steps: Final = () if copied.pipeline is None else _PIPELINES[copied.pipeline][1:]
+    return {rig.copies[cell][role]: 2 if role == "bedrock-during-post" else 1 for role in copied.roles + pipeline_steps}
+
+
+def _assert_each_run_billed_and_counted_once(rig: _Rig, key: str, cell: str, copied: _Copied, requests: int) -> None:
+    runs: Final = _copied_runs(rig, cell, copied)
+    billed: Final = copied.priced_runs * rig.bedrock_run_cost
+    observed: Final = eventually(
+        lambda: (
+            _key_rows(rig, key),
+            _key_spend(rig, key),
+            {name: _evaluated(rig, name) for name in runs},
+        ),
+        lambda seen: (
+            len(seen[0]) == requests
+            and seen[1] >= requests * billed - 1e-9
+            and all(seen[2][name] >= requests * count for name, count in runs.items())
+        ),
+        seconds=70,
+    )
+    rows: Final = observed[0]
+    assert [float(str(row["spend"])) for row in rows] == pytest.approx([billed] * requests), rows
+    assert [_recorded_runs(row) for row in rows] == [runs] * requests, rows
+    assert observed[1] == pytest.approx(requests * billed), observed
+    assert observed[2] == {name: requests * count for name, count in runs.items()}, observed[2]
+
+
+def _assert_copied_calls_answered(rig: _Rig, responses: Sequence[httpx.Response], copied: _Copied) -> None:
+    assert [response.status_code for response in responses] == [200] * len(responses), [
+        response.text for response in responses
+    ]
+    if copied.stream or copied.priced_runs == 0:
+        return
+    assert [float(response.headers["x-litellm-response-cost"]) for response in responses] == pytest.approx(
+        [copied.priced_runs * rig.bedrock_run_cost] * len(responses)
+    ), [dict(response.headers) for response in responses]
+
+
+@pytest.mark.parametrize("cell", tuple(_STREAMED_WITH_POST_CALL))
+def test_a_streamed_call_to_a_deployment_with_fallbacks_bills_and_counts_its_bedrock_during_run_once_beside_a_post_call_guardrail(
+    rig: _Rig, cell: str
+) -> None:
+    copied: Final = _STREAMED_WITH_POST_CALL[cell]
+    key: Final = rig.scenario.key()
+    responses: Final = tuple(_copied_call(rig, key, cell, copied) for _ in range(2))
+    _assert_copied_calls_answered(rig, responses, copied)
+    _assert_each_run_billed_and_counted_once(rig, key, cell, copied, len(responses))
+
+
+@pytest.mark.parametrize("cell", tuple(_DURING_AND_POST))
+def test_one_bedrock_guardrail_run_during_and_after_a_call_that_fell_back_bills_and_counts_each_run_once(
+    rig: _Rig, cell: str
+) -> None:
+    copied: Final = _DURING_AND_POST[cell]
+    key: Final = rig.scenario.key()
+    responses: Final = tuple(_copied_call(rig, key, cell, copied) for _ in range(2))
+    _assert_copied_calls_answered(rig, responses, copied)
+    _assert_each_run_billed_and_counted_once(rig, key, cell, copied, len(responses))
+
+
+@pytest.mark.parametrize("cell", tuple(_PIPELINED))
+def test_a_policy_pipeline_beside_a_bedrock_during_run_that_a_fallback_copied_bills_and_counts_each_run_once(
+    rig: _Rig, cell: str
+) -> None:
+    copied: Final = _PIPELINED[cell]
+    key: Final = rig.scenario.key()
+    responses: Final = tuple(_copied_call(rig, key, cell, copied) for _ in range(2))
+    _assert_copied_calls_answered(rig, responses, copied)
+    _assert_each_run_billed_and_counted_once(rig, key, cell, copied, len(responses))
+
+
+@pytest.mark.parametrize("cell", tuple(_FILTERED))
+def test_a_content_filter_run_during_and_after_a_call_to_a_deployment_with_fallbacks_is_stored_and_counted_once(
+    rig: _Rig, cell: str
+) -> None:
+    copied: Final = _FILTERED[cell][0]
+    key: Final = rig.scenario.key()
+    responses: Final = tuple(_copied_call(rig, key, cell, copied) for _ in range(_FILTERED[cell][1]))
+    _assert_copied_calls_answered(rig, responses, copied)
+    _assert_each_run_billed_and_counted_once(rig, key, cell, copied, len(responses))
+
+
+def _paid_two_step_call(rig: _Rig, key: str, paid_runs: int) -> httpx.Response:
+    """A call whose primary and first fallback fail, so its during run is copied twice. A served call waits for the key
+    to be charged, so the next one is checked against the spend this one added."""
+    body: Final = {
+        **_body("/v1/chat/completions", False, _TWO_STEP_MODEL),
+        "guardrails": [rig.copies[_BUDGETED]["bedrock-during"]],
+    }
+    response: Final = rig.owned.gateway.request("POST", "/v1/chat/completions", body, key=key)
+    if response.status_code == 200:
+        eventually(
+            lambda: _key_spend(rig, key),
+            lambda spend: spend >= (paid_runs + 1) * rig.bedrock_run_cost - 1e-9,
+            seconds=70,
+        )
+    return response
+
+
+def test_a_key_budget_serves_a_two_step_fallback_chain_until_the_bedrock_runs_it_paid_for_reach_it(rig: _Rig) -> None:
+    cost: Final = rig.bedrock_run_cost
+    key: Final = rig.scenario.key(max_budget=5.5 * cost)
+    responses: Final = tuple(_paid_two_step_call(rig, key, index) for index in range(7))
+    assert [response.status_code == 200 for response in responses] == [True] * 6 + [False], [
+        (response.status_code, response.text) for response in responses
+    ]
+    assert TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(responses[6].content)["error"]["type"] == (
+        "budget_exceeded"
+    ), responses[6].text
+    assert [float(response.headers["x-litellm-response-cost"]) for response in responses[:6]] == pytest.approx(
+        [cost] * 6
+    )
+    assert _key_spend(rig, key) == pytest.approx(6 * cost)
