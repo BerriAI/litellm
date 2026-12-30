@@ -467,10 +467,18 @@ pub struct FailedPod {
     pub siblings: Arc<[String]>,
 }
 
-const UNSUPPORTED_OPENROUTER_REQUEST: [&str; 3] = [
+const UNSUPPORTED_OPENROUTER_REQUEST: [&str; 11] = [
     "No endpoints found that support tool use",
     "No endpoints found that support image input",
+    "No endpoints found that support input audio",
+    "No endpoints found that support input video",
+    "No endpoints found that support the requested output modalities",
     "No endpoints found that can handle the requested parameters",
+    "No endpoints found that satisfy the max price",
+    "No endpoints found for the request with quantization",
+    "No allowed providers are available",
+    "All providers have been ignored",
+    "Every candidate endpoint was removed during routing",
 ];
 
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.

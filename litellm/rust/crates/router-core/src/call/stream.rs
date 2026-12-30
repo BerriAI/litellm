@@ -600,7 +600,7 @@ impl<H: RouterHost> Call<'_, H> {
             if failure.is_unsupported_openrouter_request() {
                 let known = inputs.refused_ids.len();
                 inputs.refused_ids = union_of(&inputs.refused_ids, &level.failures.unsupported);
-                if !policy_applies && inputs.refused_ids.len() > known {
+                if inputs.refused_ids.len() > known {
                     budget += 1;
                     level.failures.free_retries += 1;
                 }

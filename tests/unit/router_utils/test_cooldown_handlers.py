@@ -3581,11 +3581,16 @@ def openrouter(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsupported", (TOOLS, LOGPROBS))
+@pytest.mark.parametrize(
+    "settings",
+    ({}, {"num_retries": 0}, {"num_retries": 2, "retry_policy": {"NotFoundErrorRetries": 0}}),
+)
 async def test_a_request_one_openrouter_model_does_not_support_is_served_by_its_sibling(
-    openrouter: respx.Route, unsupported: Mapping[str, object]
+    openrouter: respx.Route, unsupported: Mapping[str, object], settings: Mapping[str, object]
 ) -> None:
     router: Final = Router(
-        model_list=[_openrouter_deployment("g", "basic", "basic"), _openrouter_deployment("g", "full", "full")]
+        model_list=[_openrouter_deployment("g", "basic", "basic"), _openrouter_deployment("g", "full", "full")],
+        **settings,
     )
 
     assert await _served_by(router, "g", unsupported, 20) == ["full"] * 20
@@ -3731,6 +3736,55 @@ async def test_a_stream_that_breaks_after_a_refusal_is_retried_on_the_deployment
 
 
 REQUIRE_PARAMETERS: Final = {"provider": {"require_parameters": True}}
+NO_INPUT_AUDIO: Final = "No endpoints found that support input audio"
+NO_INPUT_VIDEO: Final = "No endpoints found that support input video"
+NO_OUTPUT_MODALITIES: Final = "No endpoints found that support the requested output modalities: image, text"
+NO_MAX_PRICE: Final = "No endpoints found that satisfy the max price for this request"
+NO_QUANTIZATION: Final = "No endpoints found for the request with quantization: int4. To learn more, visit the docs"
+NO_ALLOWED_PROVIDERS: Final = "No allowed providers are available for the selected model. Providers serving it: a"
+ALL_IGNORED: Final = "All providers have been ignored. To change your default ignored providers, visit the settings"
+REMOVED_DURING_ROUTING: Final = (
+    "No endpoints found for example/basic. Every candidate endpoint was removed during routing"
+)
+MODALITIES: Final = {"modalities": ["image", "text"]}
+MAX_PRICE: Final = {"provider": {"max_price": {"prompt": 0.0000001}}}
+ORDER_ONLY: Final = {"provider": {"order": ["a"], "allow_fallbacks": False}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "sent"),
+    [
+        (NO_TOOL_USE, TOOLS),
+        (NO_IMAGE_INPUT, {}),
+        (NO_INPUT_AUDIO, {}),
+        (NO_INPUT_VIDEO, {}),
+        (NO_OUTPUT_MODALITIES, MODALITIES),
+        (NO_REQUESTED_PARAMETERS, LOGPROBS),
+        (NO_MAX_PRICE, {"extra_body": MAX_PRICE}),
+        (NO_QUANTIZATION, {"extra_body": {"provider": {"quantizations": ["int4"]}}}),
+        (NO_ALLOWED_PROVIDERS, {"extra_body": {"provider": {"only": ["a"]}}}),
+        (ALL_IGNORED, {"extra_body": {"provider": {"ignore": ["a"]}}}),
+        (REMOVED_DURING_ROUTING, {"extra_body": ORDER_ONLY}),
+    ],
+)
+async def test_every_refusal_of_what_the_caller_sent_goes_to_the_sibling_without_a_cooldown(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str, sent: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://openrouter.test/api/v1/chat/completions").mock(
+        side_effect=lambda request: (
+            _openrouter_404(message)
+            if json.loads(request.content)["model"] == "example/basic"
+            else httpx.Response(200, json=OK)
+        )
+    )
+    router: Final = Router(
+        model_list=[_openrouter_deployment("g", "basic", "basic"), _openrouter_deployment("g", "full", "full")]
+    )
+
+    assert await _served_by(router, "g", sent, 10) == ["full"] * 10
+    assert await _cooling(router) == []
 
 
 @pytest.mark.parametrize(
@@ -3752,6 +3806,25 @@ REQUIRE_PARAMETERS: Final = {"provider": {"require_parameters": True}}
         (NO_REQUESTED_PARAMETERS, {"temperature": 0}, LOGPROBS, False),
         (NO_REQUESTED_PARAMETERS, REQUIRE_PARAMETERS, LOGPROBS, False),
         (NO_REQUESTED_PARAMETERS, {"max_tokens": 5, "stream": True, "user": "u"}, LOGPROBS, False),
+        (NO_INPUT_AUDIO, {}, {}, True),
+        (NO_INPUT_VIDEO, {}, {}, True),
+        (NO_OUTPUT_MODALITIES, MODALITIES, {}, True),
+        (NO_OUTPUT_MODALITIES, {}, MODALITIES, False),
+        (NO_OUTPUT_MODALITIES, MODALITIES, MODALITIES, False),
+        (NO_MAX_PRICE, MAX_PRICE, {}, True),
+        (NO_MAX_PRICE, {"extra_body": MAX_PRICE}, {}, True),
+        (NO_MAX_PRICE, {}, MAX_PRICE, False),
+        (NO_MAX_PRICE, MAX_PRICE, {"extra_body": MAX_PRICE}, False),
+        (NO_MAX_PRICE, {"provider": {"only": ["a"]}}, {}, False),
+        (NO_QUANTIZATION, {"provider": {"quantizations": ["int4"]}}, {}, True),
+        (NO_QUANTIZATION, {}, {"provider": {"quantizations": ["int4"]}}, False),
+        (NO_ALLOWED_PROVIDERS, {"provider": {"only": ["a"]}}, {}, True),
+        (NO_ALLOWED_PROVIDERS, {}, {"provider": {"only": ["a"]}}, False),
+        (ALL_IGNORED, {"provider": {"ignore": ["a"]}}, {}, True),
+        (ALL_IGNORED, {}, {}, False),
+        (REMOVED_DURING_ROUTING, ORDER_ONLY, {}, True),
+        (REMOVED_DURING_ROUTING, ORDER_ONLY, ORDER_ONLY, False),
+        (REMOVED_DURING_ROUTING, {}, {}, False),
         *((message, TOOLS, {}, False) for message in ABOUT_THE_MODEL),
     ],
 )

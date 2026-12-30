@@ -422,13 +422,36 @@ async fn a_request_openrouter_has_no_provider_for_is_served_by_the_other_deploym
     assert_eq!(*host.sleeps.lock(), [Duration::ZERO]);
 }
 
+#[rstest]
+#[case::retries_off(json!({"num_retries": 0}), Value::Null, Some(1))]
+#[case::a_retry_policy_without_404_retries(json!({"num_retries": 2}), json!({"NotFoundErrorRetries": 0}), Some(1))]
+#[case::two_retries(json!({"num_retries": 2}), Value::Null, Some(3))]
+#[tokio::test]
+async fn a_refusal_takes_no_retry_from_the_budget(
+    #[case] dynamic: Value,
+    #[case] retry_policy: Value,
+    #[case] max_retries: Option<u32>,
+) {
+    let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE)]);
+    let config = RouterConfig {
+        retry_policy: serde_json::from_value(retry_policy).unwrap(),
+        ..mixed(&["a", "b"])
+    };
+    let response = router(config, dynamic, Arc::default())
+        .call(&host, Op::from("acompletion"), request_for("mixed"))
+        .await
+        .unwrap();
+    assert_eq!(response.attempted_retries, 1);
+    assert_eq!(response.max_retries, max_retries);
+}
+
 /// Each deployment is asked once: the scripted fourth attempt would succeed.
 #[rstest]
 #[case::a_lone_deployment(&["a"], json!({"num_retries": 5}), Value::Null, 0)]
 #[case::every_deployment_refuses(&["a", "b", "c"], json!({"num_retries": 1}), Value::Null, 2)]
 #[case::a_retry_policy_grants_more(&["a", "b", "c"], json!({}), json!({"DefaultRetries": 5}), 2)]
-#[case::a_retry_policy_grants_none(&["a", "b", "c"], json!({"num_retries": 5}), json!({"NotFoundErrorRetries": 0}), 0)]
-#[case::no_retries(&["a", "b", "c"], json!({"num_retries": 0}), Value::Null, 0)]
+#[case::a_retry_policy_without_404_retries(&["a", "b", "c"], json!({"num_retries": 5}), json!({"NotFoundErrorRetries": 0}), 2)]
+#[case::no_retries(&["a", "b", "c"], json!({"num_retries": 0}), Value::Null, 2)]
 #[tokio::test]
 async fn a_request_openrouter_has_no_provider_for_is_raised_once_every_deployment_refused(
     #[case] ids: &[&str],
@@ -448,6 +471,7 @@ async fn a_request_openrouter_has_no_provider_for_is_raised_once_every_deploymen
     assert_eq!(*host.sleeps.lock(), vec![Duration::ZERO; retries]);
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_request_openrouter_has_no_provider_for_reaches_the_last_deployment_past_the_budget() {
     let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE); 4]);
@@ -457,6 +481,7 @@ async fn a_request_openrouter_has_no_provider_for_reaches_the_last_deployment_pa
         .await
         .unwrap();
     assert_eq!(response.attempted_retries, 4);
+    assert_eq!(response.max_retries, Some(5));
 }
 
 /// A deployment that refused is not asked again for the request, whatever the others fail with.
@@ -495,6 +520,7 @@ async fn the_failure_of_the_last_deployment_is_the_answer_after_a_refusal(
     assert_eq!(failed.error.attempt().unwrap().status, Some(status));
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_hook_that_insists_on_a_deployment_that_refused_ends_with_the_budget() {
     let router = router(
@@ -540,6 +566,7 @@ async fn weighted_failover_does_not_ask_a_deployment_that_refused_again(#[case] 
     assert_eq!(host.script.lock()[0].1.len(), 7);
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_refusal_leaves_the_retries_of_other_failures_as_configured() {
     let host = SleepingHost::failing(
@@ -554,6 +581,7 @@ async fn a_refusal_leaves_the_retries_of_other_failures_as_configured() {
     assert_eq!(host.script.lock()[0].1.len(), 0);
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_request_openrouter_has_no_provider_for_goes_on_to_the_next_order() {
     let config: RouterConfig = serde_json::from_value(json!({"model_list": [
@@ -570,6 +598,7 @@ async fn a_request_openrouter_has_no_provider_for_goes_on_to_the_next_order() {
     assert_eq!(*host.asked.lock(), ["a", "b"]);
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_model_openrouter_does_not_serve_is_not_retried() {
     let host = SleepingHost::failing(
@@ -613,6 +642,7 @@ async fn opened_stream(router: &Router, host: &SleepingHost) -> StreamOrigin {
         .origin
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_refusal_before_a_stream_leaves_the_streams_own_retries() {
     let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE)]);
@@ -682,6 +712,7 @@ async fn a_streams_retry_goes_on_after_a_refusal(#[case] ids: &[&str], #[case] s
     assert_eq!(asked.len(), ids.len());
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_streams_retries_end_without_a_wait_once_every_deployment_refused() {
     let host = SleepingHost::default();
@@ -708,6 +739,7 @@ async fn a_streams_retries_end_without_a_wait_once_every_deployment_refused() {
     assert_eq!(*host.sleeps.lock(), [Duration::ZERO; 2]);
 }
 
+#[rstest]
 #[tokio::test]
 async fn the_failover_of_a_cut_stream_does_not_ask_a_deployment_that_refused() {
     let config = RouterConfig {

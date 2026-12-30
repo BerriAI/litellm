@@ -1020,9 +1020,25 @@ def is_caller_credential_failure(
 
 
 _NO_TOOL_USE: Final = "No endpoints found that support tool use"
-_NO_IMAGE_INPUT: Final = "No endpoints found that support image input"
+_NO_OUTPUT_MODALITIES: Final = "No endpoints found that support the requested output modalities"
 _NO_REQUESTED_PARAMETERS: Final = "No endpoints found that can handle the requested parameters"
+_REMOVED_DURING_ROUTING: Final = "Every candidate endpoint was removed during routing"
+# Only the caller's messages carry these inputs, never a deployment's config.
+_NO_INPUT_SUPPORT: Final = (
+    "No endpoints found that support image input",
+    "No endpoints found that support input audio",
+    "No endpoints found that support input video",
+)
+_NO_PROVIDER_FOR_PREFERENCE: Final = MappingProxyType(
+    {
+        "No endpoints found that satisfy the max price": frozenset({"max_price"}),
+        "No endpoints found for the request with quantization": frozenset({"quantizations"}),
+        "No allowed providers are available": frozenset({"only"}),
+        "All providers have been ignored": frozenset({"ignore"}),
+    }
+)
 _TOOL_PARAMS: Final = frozenset({"tools", "functions"})
+_MODALITY_PARAMS: Final = frozenset({"modalities"})
 # Left out: what plain requests carry too, which does not tell who asked for the unsupported parameter.
 _OPENROUTER_CHECKED_PARAMS: Final = (
     frozenset(OPENAI_CHAT_COMPLETION_PARAMS)
@@ -1051,7 +1067,7 @@ def is_unsupported_openrouter_request(
     if deployment is None or getattr(exception, "status_code", None) != 404:
         return False
     message: Final = str(exception)
-    if _NO_IMAGE_INPUT in message:
+    if any(refusal in message for refusal in _NO_INPUT_SUPPORT):
         return True
     requested: Final = _with_extra_body(sent)
     configured: Final = tuple(
@@ -1059,11 +1075,19 @@ def is_unsupported_openrouter_request(
     )
     if _NO_TOOL_USE in message:
         return _only_caller_sets(_TOOL_PARAMS, requested, configured)
+    if _NO_OUTPUT_MODALITIES in message:
+        return _only_caller_sets(_MODALITY_PARAMS, requested, configured)
     if _NO_REQUESTED_PARAMETERS in message:
         return _only_caller_sets(_OPENROUTER_CHECKED_PARAMS, requested, configured) or (
             _requires_parameters(requested) and not any(_requires_parameters(source) for source in configured)
         )
-    return False
+    if _REMOVED_DURING_ROUTING in message:
+        return _only_caller_sets(tuple(_provider(requested)), *_provider_preferences(requested, configured))
+    return any(
+        _only_caller_sets(names, *_provider_preferences(requested, configured))
+        for refusal, names in _NO_PROVIDER_FOR_PREFERENCE.items()
+        if refusal in message
+    )
 
 
 def _with_extra_body(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1080,8 +1104,18 @@ def _sets_any(names: Collection[str], params: Mapping[str, object]) -> bool:
     return any(params.get(name) is not None for name in names)
 
 
+def _provider(params: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(params.get("provider")) or {}
+
+
+def _provider_preferences(
+    requested: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
+    return _provider(requested), tuple(map(_provider, configured))
+
+
 def _requires_parameters(params: Mapping[str, object]) -> bool:
-    return bool((as_str_mapping(params.get("provider")) or {}).get("require_parameters"))
+    return bool(_provider(params).get("require_parameters"))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

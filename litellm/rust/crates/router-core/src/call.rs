@@ -1505,11 +1505,11 @@ impl<H: RouterHost> Call<'_, H> {
                 request,
             );
             inputs.refused_ids = union_of(&inputs.refused_ids, &level.failures.unsupported);
-            // Asking the next deployment after such a refusal takes no retry from the budget.
-            if !policy_applies && num_retries > 0 {
-                level.failures.free_retries = level.failures.unsupported.len() as u32;
-            }
-            let budget = (num_retries + level.failures.free_retries, policy_applies);
+            // Asking the next deployment after such a refusal takes no retry from the budget,
+            // whatever the budget or retry policy, since the refused request never ran.
+            level.failures.free_retries = level.failures.unsupported.len() as u32;
+            let allowed = num_retries + level.failures.free_retries;
+            let budget = (allowed, policy_applies);
             let step = level.retry_step(&failure, budget, retry, (healthy, untried), all, &lookup);
             let backoff = match step {
                 RetryStep::Raise => return Err(refused_or(refusal, failed)),
@@ -1535,7 +1535,7 @@ impl<H: RouterHost> Call<'_, H> {
                     "Exception",
                 ]))));
             }
-            if num_retries == 0 {
+            if num_retries == 0 && !failure.is_unsupported_openrouter_request() {
                 return Err(refused_or(refusal, failed));
             }
             if retry == 0 {
@@ -1576,8 +1576,8 @@ impl<H: RouterHost> Call<'_, H> {
                 let raised = refused_or(refusal, failed);
                 self.host.observe(&RouterEvent::RetriesExhausted {
                     model_group: target.group.clone(),
-                    attempted: num_retries,
-                    max: num_retries,
+                    attempted: allowed,
+                    max: allowed,
                     level: at.level,
                     picked: raised.error.attempt().is_none(),
                 });
@@ -1588,14 +1588,14 @@ impl<H: RouterHost> Call<'_, H> {
                 retry: retry + 1,
                 delay,
             });
-            let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
+            let attempted = self.attempt(level, &inputs, (retry + 1, allowed)).await;
             if let Err(next) = &attempted {
                 level.chain.record(next);
                 level.failures.record(next);
             }
             match attempted {
                 Ok(mut response) => {
-                    response.max_retries = Some(num_retries);
+                    response.max_retries = Some(allowed);
                     return Ok(response);
                 }
                 Err(next) if next.error.attempt().is_some_and(|f| f.create_may_exist) => {
