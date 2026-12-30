@@ -70,20 +70,28 @@ def _publicly_served(deployment: Mapping[str, object]) -> bool:
             return not is_undiscoverable_deployment(deployment)
 
 
-def _published_by_every_model_group(model_group: str, router: "Router", team_id: str | None) -> bool:
-    deployments: Final = router.registry().deployments(model_group, team_id=team_id) or ()
-    return any(_publicly_served(deployment) for deployment in deployments)
+def publishes_every_model_group() -> bool:
+    match litellm.public_model_groups:
+        case [*names]:
+            return EVERY_MODEL_GROUP in names
+        case _:
+            return False
 
 
-def is_public_model_group(model_group: str, router: "Router", team_id: str | None) -> bool:
-    public_names: Final = litellm.public_model_groups or ()
-    return model_group in public_names or (
-        EVERY_MODEL_GROUP in public_names and _published_by_every_model_group(model_group, router, team_id)
+def _published_by_every_model_group(model_group: str, router: "Router") -> bool:
+    registry: Final = router.registry()
+    routed_group: Final = registry.resolve(model_group, kind="alias") or model_group
+    return any(_publicly_served(deployment) for deployment in registry.deployments(routed_group) or ())
+
+
+def is_public_model_group(model_group: str, router: "Router") -> bool:
+    return model_group in (litellm.public_model_groups or ()) or (
+        publishes_every_model_group() and _published_by_every_model_group(model_group, router)
     )
 
 
 async def _published_model_group_names(public_names: Sequence[str], router: "Router") -> Sequence[str]:
-    if EVERY_MODEL_GROUP not in public_names:
+    if not publishes_every_model_group():
         return public_names
     from litellm.proxy.proxy_server import every_model_group_name
 
@@ -91,8 +99,8 @@ async def _published_model_group_names(public_names: Sequence[str], router: "Rou
     return tuple(
         dict.fromkeys(
             (
-                *(name for name in every_name if _published_by_every_model_group(name, router, None)),
-                *(name for name in public_names if name != EVERY_MODEL_GROUP),
+                *(name for name in every_name if _published_by_every_model_group(name, router)),
+                *(name for name in public_names if EVERY_MODEL_GROUP not in name),
             )
         )
     )

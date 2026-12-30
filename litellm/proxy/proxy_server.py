@@ -21310,7 +21310,7 @@ def get_model_group_info(
     ## check for public model groups
     if litellm.public_model_groups is not None:
         for mg in model_groups:
-            if is_public_model_group(mg.model_group, llm_router, team_id):
+            if is_public_model_group(mg.model_group, llm_router):
                 mg.is_public_model_group = True
 
     return model_groups
@@ -21598,7 +21598,7 @@ async def model_group_info(
     return {
         "data": [
             *(
-                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id)
+                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id, llm_router)
                 for listed_name, lookup_id in requested_entries
             ),
             *(group for group in agent_groups if group.model_group not in verdict.hidden),
@@ -21637,13 +21637,15 @@ def _listing_with_aliases_to_unpaused_models(
     )
 
 
-def _model_group_row_listed_as(row: ModelGroupInfoProxy, listed_name: str, lookup_id: str) -> ModelGroupInfoProxy:
+def _model_group_row_listed_as(
+    row: ModelGroupInfoProxy, listed_name: str, lookup_id: str, router: Router
+) -> ModelGroupInfoProxy:
     if listed_name == lookup_id:
         return row
     return row.model_copy(
         update={
             "model_group": listed_name,
-            "is_public_model_group": listed_name in (litellm.public_model_groups or ()),
+            "is_public_model_group": is_public_model_group(listed_name, router),
         }
     )
 

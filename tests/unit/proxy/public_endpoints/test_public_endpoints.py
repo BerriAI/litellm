@@ -218,10 +218,10 @@ def test_public_ai_hub_info_is_public_by_default(monkeypatch):
 
 @pytest.mark.parametrize(
     ("public_model_groups", "publishes_every_model_group"),
-    [(["*"], True), (["gpt-4", "*"], True), (["gpt-4"], False), (None, False)],
+    [(["*"], True), (["gpt-4", "*"], True), (["gpt-4"], False), (None, False), ("openai/*", False)],
 )
 def test_public_ai_hub_info_says_whether_every_model_group_is_published(
-    monkeypatch: pytest.MonkeyPatch, public_model_groups: list[str] | None, publishes_every_model_group: bool
+    monkeypatch: pytest.MonkeyPatch, public_model_groups: list[str] | str | None, publishes_every_model_group: bool
 ) -> None:
     app: Final = FastAPI()
     app.include_router(router)
