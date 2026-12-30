@@ -1033,6 +1033,23 @@ def _without_tokens(value: str) -> str:
     return redact_tokens(strip_null_bytes(value), REDACTED_BY_LITELM_STRING)
 
 
+def _joined_tokens(entries: object) -> str:
+    return "".join(
+        token
+        for entry in as_object_list(entries) or ()
+        if isinstance(token := entry if isinstance(entry, str) else message_field(entry, "token"), str)
+    )
+
+
+def _logprobs_spell_a_token(logprobs: object) -> bool:
+    fields: Final = as_str_mapping(logprobs)
+    token_lists: Final = (
+        (logprobs,) if fields is None else tuple(fields.get(name) for name in ("content", "refusal", "tokens"))
+    )
+    spelled: Final = tuple(strip_null_bytes(_joined_tokens(tokens)) for tokens in token_lists)
+    return any(_without_tokens(text) != text for text in spelled)
+
+
 def _truncated_for_db(value: str, max_length: int) -> str:
     if len(value) <= max_length:
         return value
@@ -1077,7 +1094,8 @@ def _sanitize_request_body_for_spend_logs_payload(
     At every nesting level, also strips keys listed in _SENSITIVE_REQUEST_BODY_KEYS (e.g. secret_fields,
     which holds raw HTTP headers including Authorization tokens), and replaces string values under keys
     SensitiveDataMasker classifies as credentials with REDACTED_BY_LITELM_STRING, except inside tool payloads
-    and logprobs. When enabled, token-shaped substrings (e.g. a GitHub token in a tool result) are masked everywhere.
+    and logprobs. When enabled, token-shaped substrings (e.g. a GitHub token in a tool result) are masked everywhere,
+    and logprobs whose tokens join into one are dropped.
     """
     if visited is None:
         visited = set()
@@ -1104,6 +1122,8 @@ def _sanitize_request_body_for_spend_logs_payload(
     def _stored_value(key: str, value: object) -> object:
         if mask_credentials and _is_request_body_credential(key, value):
             return REDACTED_BY_LITELM_STRING
+        if key == "logprobs" and _logprobs_spell_a_token(value):
+            return None
         bounded_summary: Final = _bounded_compaction_summary(request_body, key, value, keep_compaction_blocks)
         if bounded_summary is not None:
             return bounded_summary
