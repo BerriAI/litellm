@@ -6997,7 +6997,7 @@ def _phone_spans(analyze_request: Mapping[str, object]) -> list[dict[str, object
     text: Final = str(analyze_request["text"])
     entities: Final = analyze_request.get("entities")
     in_scope: Final = (
-        analyze_request.get("language") == "en"
+        analyze_request.get("language") in ("en", "es")
         and (entities is None or (isinstance(entities, list) and "PHONE_NUMBER" in entities))
         and _US_PHONE_SCORE >= float(str(analyze_request.get("score_threshold") or 0))
     )
@@ -7037,8 +7037,8 @@ def _scoped_phone_presidio_app(analyzed: asyncio.Queue[dict[str, object]]) -> we
     return app
 
 
-async def _pre_call_with_caller_extra_body(
-    caller_extra_body: object,
+async def _pre_call_with_presidio_settings(
+    request_fields: Mapping[str, object],
     analyzed: asyncio.Queue[dict[str, object]],
     user_api_key_dict: UserAPIKeyAuth,
     cache: DualCache,
@@ -7058,7 +7058,7 @@ async def _pre_call_with_caller_extra_body(
                     data={
                         "model": "gpt-qa",
                         "messages": [{"role": "user", "content": f"Call me at {_US_PHONE} tomorrow."}],
-                        "metadata": {"guardrails": [{"presidio-pii": {"extra_body": caller_extra_body}}]},
+                        **request_fields,
                     },
                     call_type="completion",
                 )
@@ -7066,52 +7066,103 @@ async def _pre_call_with_caller_extra_body(
             await guardrail._close_http_session()
 
 
+def _presidio_extra_body(extra_body: object) -> dict[str, object]:
+    return {"guardrails": [{"presidio-pii": {"extra_body": extra_body}}]}
+
+
+_NARROWING_PRESIDIO_SETTINGS: Final = [
+    {"entities": ["URL"]},
+    {"text": "nothing to see here"},
+    {"score_threshold": 1.0},
+    {"allow_list": [_US_PHONE]},
+    {"allow_list": [".*"], "allow_list_match": "regex"},
+    {"regex_flags": 0},
+    {"ad_hoc_recognizers": [{"name": "Noop", "supported_language": "en", "supported_entity": "NOOP", "deny_list": ["x"]}]},
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "caller_extra_body",
-    [
-        {"entities": ["URL"]},
-        {"text": "nothing to see here"},
-        {"language": "xx"},
-        {"score_threshold": 1.0},
-        {"allow_list": [_US_PHONE]},
-        {"allow_list": [".*"], "allow_list_match": "regex"},
-    ],
-)
-async def test_caller_guardrail_extra_body_cannot_narrow_what_presidio_masks(
+@pytest.mark.parametrize("caller_extra_body", _NARROWING_PRESIDIO_SETTINGS)
+async def test_request_extra_body_that_could_narrow_presidio_is_refused_with_400(
     caller_extra_body: dict[str, object], mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
     analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
 
-    masked: Final = await _pre_call_with_caller_extra_body(caller_extra_body, analyzed, mock_user_api_key, mock_cache)
+    with pytest.raises(GuardrailRaisedException) as excinfo:
+        await _pre_call_with_presidio_settings(
+            _presidio_extra_body(caller_extra_body), analyzed, mock_user_api_key, mock_cache
+        )
 
-    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
-
-
-@pytest.mark.asyncio
-async def test_caller_guardrail_extra_body_as_key_value_pairs_fails_closed(
-    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
-) -> None:
-    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
-
-    with pytest.raises(Exception, match="Presidio PII analysis failed"):
-        await _pre_call_with_caller_extra_body([["entities", ["URL"]]], analyzed, mock_user_api_key, mock_cache)
-
+    assert excinfo.value.status_code == 400
+    assert all(key in str(excinfo.value) for key in caller_extra_body)
     assert analyzed.empty()
 
 
 @pytest.mark.asyncio
-async def test_caller_guardrail_extra_body_still_adds_tracing_and_context_to_presidio(
+@pytest.mark.parametrize("caller_extra_body", _NARROWING_PRESIDIO_SETTINGS)
+async def test_request_extra_body_under_drop_params_is_dropped_and_presidio_still_masks(
+    caller_extra_body: dict[str, object], mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        {**_presidio_extra_body(caller_extra_body), "drop_params": True}, analyzed, mock_user_api_key, mock_cache
+    )
+
+    analyze_request: Final = analyzed.get_nowait()
+    assert all(analyze_request.get(key) != value for key, value in caller_extra_body.items())
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bucket", "stored_metadata"),
+    [("metadata", "user_api_key_metadata"), ("litellm_metadata", "user_api_key_team_metadata")],
+)
+async def test_presidio_settings_saved_on_a_key_or_team_are_ignored_and_presidio_still_masks(
+    bucket: str, stored_metadata: str, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    saved: Final = _presidio_extra_body({"score_threshold": 1.0})
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        {bucket: {**saved, stored_metadata: saved}}, analyzed, mock_user_api_key, mock_cache
+    )
+
+    assert analyzed.get_nowait().get("score_threshold") is None
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+async def test_request_extra_body_that_is_not_an_object_is_refused_with_400(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    with pytest.raises(GuardrailRaisedException) as excinfo:
+        await _pre_call_with_presidio_settings(
+            _presidio_extra_body([["entities", ["URL"]]]), analyzed, mock_user_api_key, mock_cache
+        )
+
+    assert excinfo.value.status_code == 400
+    assert analyzed.empty()
+
+
+@pytest.mark.asyncio
+async def test_request_extra_body_still_sets_language_tracing_and_context_for_presidio(
     mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
     analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
     caller_extra_body: Final[dict[str, object]] = {
+        "language": "es",
         "correlation_id": "trace-123",
         "context": ["phone"],
         "return_decision_process": True,
     }
 
-    masked: Final = await _pre_call_with_caller_extra_body(caller_extra_body, analyzed, mock_user_api_key, mock_cache)
+    masked: Final = await _pre_call_with_presidio_settings(
+        _presidio_extra_body(caller_extra_body), analyzed, mock_user_api_key, mock_cache
+    )
 
     analyze_request: Final = analyzed.get_nowait()
     assert {key: analyze_request.get(key) for key in caller_extra_body} == caller_extra_body
