@@ -2382,12 +2382,16 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
     return MappingProxyType({key: value for key, value in hints.items() if value is not None})
 
 
+def _pre_call_close_reason(failure: Exception) -> str:
+    if isinstance(failure, UnloadedCredentialError):
+        return websocket_close_reason(failure.close_reason, fallback="Pre-call error")
+    return "Pre-call error"
+
+
 def _responses_ws_close(failure: Exception) -> tuple[int, str]:
     match failure:
-        case UnloadedCredentialError():
-            return 1008, websocket_close_reason(failure.close_reason, fallback="Pre-call error")
-        case EndpointNotSupportedByModelError():
-            return 1008, "Pre-call error"
+        case UnloadedCredentialError() | EndpointNotSupportedByModelError():
+            return 1008, _pre_call_close_reason(failure)
         case _:
             return 1011, "Internal server error"
 
@@ -3195,7 +3199,7 @@ async def _responses_websocket_session(
             )
         except (WebSocketDisconnect, RuntimeError, OSError):
             pass
-        await websocket.close(code=1008, reason="Pre-call error")
+        await websocket.close(code=1008, reason=_pre_call_close_reason(e))
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()

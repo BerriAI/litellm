@@ -20,6 +20,7 @@ from fastapi import (
 from pydantic import BaseModel
 
 from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import UnloadedCredentialError
 from litellm.proxy._types import (
     CommonProxyErrors,
     LitellmUserRoles,
@@ -1148,6 +1149,8 @@ async def test_prompt(
         raise e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except UnloadedCredentialError as e:
+        raise HTTPException(status_code=400, detail=e.message)
     except Exception as e:
         verbose_proxy_logger.exception("Error testing prompt: %s", e)
         raise HTTPException(status_code=500, detail=str(e))

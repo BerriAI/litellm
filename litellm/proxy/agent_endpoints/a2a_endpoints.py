@@ -698,7 +698,7 @@ async def _handle_stream_message(
                             "jsonrpc": "2.0",
                             "id": request_id,
                             "error": {
-                                "code": -32603,
+                                "code": -32602 if str(getattr(proxy_exc, "code", "")) == "400" else -32603,
                                 "message": getattr(
                                     proxy_exc,
                                     "message",
@@ -741,10 +741,9 @@ async def _handle_stream_message(
                 {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": f"Streaming error: {e}",
-                    },
+                    "error": {"code": -32602, "message": e.message}
+                    if isinstance(e, litellm.BadRequestError)
+                    else {"code": -32603, "message": f"Streaming error: {e}"},
                 }
             )
 

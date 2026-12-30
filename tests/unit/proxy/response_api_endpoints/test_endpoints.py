@@ -32,6 +32,7 @@ import litellm
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
+from litellm.exceptions import UnloadedCredentialError
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -3942,8 +3943,14 @@ class TestResponsesWSFirstFrameModelAuth:
                 False,
             ),
             (ValueError("bad metadata"), (500, "server_error"), "Pre-call error", True),
+            (
+                UnloadedCredentialError("gone-cred", "gpt-5.4", "openai"),
+                (400, "invalid_request_error"),
+                "No credential named 'gone-cred' is loaded",
+                True,
+            ),
         ],
-        ids=["rate-limited", "other-failure"],
+        ids=["rate-limited", "other-failure", "unloaded-credential"],
     )
     async def test_endpoint_refuses_a_rate_limited_open_with_the_turn_refusal_frame(
         self,

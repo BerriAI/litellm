@@ -169,3 +169,35 @@ def test_a_service_key_document_in_prompt_frontmatter_is_rejected(prompt_client:
 
     assert response.status_code == 400, response.text
     assert "api_key is not allowed in request body" in response.json()["detail"]
+
+
+def test_a_prompt_on_a_model_naming_an_unloaded_credential_answers_400_naming_it() -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "prompt-nocred",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+            }
+        ]
+    )
+    dotprompt: Final = "---\nmodel: prompt-nocred\n---\n\nUser: Hello"
+    original: Final = proxy_server.app.dependency_overrides.copy()
+    proxy_server.app.dependency_overrides[proxy_server.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="internal", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    try:
+        with pytest.MonkeyPatch.context() as proxy_globals:
+            proxy_globals.setattr(proxy_server, "llm_router", router)
+            response: Final = TestClient(proxy_server.app).post(
+                "/prompts/test", json={"dotprompt_content": dotprompt}
+            )
+    finally:
+        proxy_server.app.dependency_overrides = original
+        router.retire()
+
+    assert response.status_code == 400, response.text
+    assert "No credential named 'gone-cred' is loaded" in response.json()["detail"]

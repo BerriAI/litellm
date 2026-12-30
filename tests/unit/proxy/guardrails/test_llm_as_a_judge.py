@@ -620,6 +620,43 @@ async def test_apply_guardrail_judge_error_fails_open(mock_completion):
     assert result is inputs
 
 
+def _judge_naming_an_unloaded_credential(on_failure: str) -> LLMAsAJudgeGuardrail:
+    from litellm import Router
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "judge",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+            }
+        ]
+    )
+    return _make_guardrail(judge_model="judge", on_failure=on_failure, router_provider=lambda: router)
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_judge_whose_model_names_an_unloaded_credential_refuses_naming_it():
+    from litellm.exceptions import UnloadedCredentialError
+
+    request_data: Final[dict] = {"messages": [], "metadata": {}}
+
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'gone-cred' is loaded"):
+        await _judge_naming_an_unloaded_credential("block").apply_guardrail(
+            {"texts": ["response"]}, request_data, "response"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_logging_judge_whose_model_names_an_unloaded_credential_lets_the_call_through():
+    inputs: Final = {"texts": ["response"]}
+
+    result: Final = await _judge_naming_an_unloaded_credential("log").apply_guardrail(
+        inputs, {"messages": [], "metadata": {}}, "response"
+    )
+
+    assert result is inputs
+
+
 # ---------------------------------------------------------------------------
 # judge_model credential/provider resolution — route through the proxy Router
 # ---------------------------------------------------------------------------
