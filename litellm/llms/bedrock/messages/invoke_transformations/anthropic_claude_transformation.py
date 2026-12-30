@@ -23,6 +23,7 @@ from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     carried_thinking_keys,
     carries_signed_compaction_block,
+    supports_server_side_fallback,
     validated_object_mapping,
     without_unsupported_server_side_fallback_beta,
 )
@@ -151,6 +152,9 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        supports_fallback_betas: Final = supports_server_side_fallback(
+            bedrock_capability_model(model, getattr(litellm_params, "base_model", None)), "bedrock", model_info
+        )
         served: Final = (
             (
                 ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01,
@@ -160,6 +164,8 @@ class AmazonAnthropicClaudeMessagesConfig(
                 ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13,
                 bedrock_supports_thinking_token_count(model, model_info),
             ),
+            (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_06_01, supports_fallback_betas),
+            (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_07_01, supports_fallback_betas),
             (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._flags_resumption(model, litellm_params)),
         )
         return frozenset(beta.value for beta, supported in served if supported)

@@ -4027,6 +4027,7 @@ class ProxyBaseLLMRequestProcessing:
         rate_limited_model: str | None = None,
         skip_guardrails: bool = False,
         logging_auth: UserAPIKeyAuth | None = None,
+        guardrails_only: bool = False,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
         self.route_type = route_type
@@ -4220,6 +4221,7 @@ class ProxyBaseLLMRequestProcessing:
             user_api_key_dict=user_api_key_dict,
             data=self.data,
             call_type=route_type,
+            guardrails_only=guardrails_only,
             skip_guardrails=skip_guardrails,
         )
         await _enforce_guardrail_added_tag_budgets(

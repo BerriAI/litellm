@@ -4380,7 +4380,7 @@ export interface paths {
         put?: never;
         /**
          * Connect Claude Code
-         * @description Issue a new personal gateway grant. Sign in separately in the official Claude Code client.
+         * @description Turn on the calling user's own access to this route. Sign in separately in the official Claude Code client.
          */
         post: operations["connect_claude_code_credentials__credential_name__user_connection_post"];
         /**
@@ -34399,8 +34399,6 @@ export interface components {
         ClaudeCodeGrant: {
             /** Base Path */
             base_path: string;
-            /** Connection Token */
-            connection_token: string;
         };
         /**
          * Click
