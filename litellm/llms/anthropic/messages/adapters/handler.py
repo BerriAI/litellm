@@ -1006,12 +1006,16 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             if strips_mcp_servers
             else tools
         )
-        request_tools: Final = tools_with_claude_toolsets_checked(
-            mcp_checked_tools,
-            model,
-            str(target_provider),
-            drop_params=drop_params,
-            carries_claude_toolsets=carries_claude_toolsets(model, target_provider, deployment_model_info),
+        request_tools: Final = (
+            mcp_checked_tools
+            if "tools" in drop_policy(provider_kwargs).additional_drop_params
+            else tools_with_claude_toolsets_checked(
+                mcp_checked_tools,
+                model,
+                str(target_provider),
+                drop_params=drop_params,
+                carries_claude_toolsets=carries_claude_toolsets(model, target_provider, deployment_model_info),
+            )
         )
 
         request_data: Final[dict[str, object]] = {

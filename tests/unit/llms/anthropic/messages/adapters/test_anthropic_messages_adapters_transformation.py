@@ -8061,3 +8061,16 @@ def test_adapter_completion_input_keeps_a_claude_toolset_for_claude_on_bedrock_c
 
     assert request is not None
     assert request["tools"][0] == _ADAPTER_COMPUTER_TOOLSET
+
+
+def test_adapter_completion_input_leaves_a_claude_toolset_for_additional_drop_params_that_drop_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = AnthropicAdapter().translate_completion_input_params(
+        _adapter_request("openai/gpt-4o", additional_drop_params=["tools", "tool_choice"])
+    )
+
+    assert request is not None
+    assert request["tools"][0] == _ADAPTER_COMPUTER_TOOLSET

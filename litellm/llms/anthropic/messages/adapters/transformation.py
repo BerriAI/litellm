@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
-from litellm.litellm_core_utils.tool_fields import truncate_tool_name
+from litellm.litellm_core_utils.tool_fields import drop_policy, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
@@ -569,7 +569,7 @@ def _kwargs_with_claude_toolsets_checked(kwargs: Mapping[str, object], *, drop_p
     tools: Final = as_object_list(kwargs.get("tools"))
     model: Final = kwargs.get("model")
     caller_provider: Final = kwargs.get("custom_llm_provider")
-    if not tools or not isinstance(model, str):
+    if not tools or not isinstance(model, str) or "tools" in drop_policy(kwargs).additional_drop_params:
         return kwargs
     try:
         provider_model, provider, _, _ = get_llm_provider(

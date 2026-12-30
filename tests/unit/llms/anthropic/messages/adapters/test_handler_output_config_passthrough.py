@@ -374,6 +374,18 @@ def test_claude_toolsets_a_chat_route_cannot_send_answer_400_naming_each_toolset
     )
 
 
+def test_claude_toolsets_are_left_for_additional_drop_params_that_drop_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "gemini", "additional_drop_params": ["tools", "tool_choice"]},
+        model="gemini-3.8-flash",
+        tools=[_COMPUTER_TOOLSET, _WEATHER_TOOL],
+    )
+
+    assert completion_kwargs["tools"][0] == _COMPUTER_TOOLSET
+
+
 _CLAUDE_BASE_MODEL: Final = {"base_model": "anthropic.claude-sonnet-5-5"}
 _NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
 
