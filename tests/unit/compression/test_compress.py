@@ -613,6 +613,38 @@ def test_a_multi_line_message_is_cut_at_line_breaks() -> None:
     assert set(tail.split("\n")) <= whole_lines
 
 
+def _incident_report(topic: str, root_cause: str) -> str:
+    return f"{topic} incident report. Root cause: {root_cause}.\n" + "\n".join(
+        f"Incident {topic} {i}: the billing service timed out while the payment gateway retried the charge."
+        for i in range(1_000)
+    )
+
+
+def test_a_second_relevant_message_keeps_its_opening_line_in_the_room_the_first_cut_leaves() -> None:
+    alpha: Final = _incident_report("Alpha", "a full disk on billing-db-3")
+    beta: Final = _incident_report("Beta", "an expired TLS certificate on gateway-7")
+    messages: Final = [
+        {"role": "user", "content": alpha},
+        {"role": "assistant", "content": "noted alpha"},
+        {"role": "user", "content": beta},
+        {"role": "assistant", "content": "noted beta"},
+        {"role": "user", "content": "What was the root cause of the alpha and beta incidents where billing timed out?"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=5_000,
+        compression_target=14_000,
+    )
+
+    sent: Final = [str(message["content"]) for message in result["messages"]]
+    assert "a full disk on billing-db-3" in sent[0] and _CUT_MARKER.search(sent[0])
+    assert "an expired TLS certificate on gateway-7" in sent[2] and _CUT_MARKER.search(sent[2])
+    assert result["compressed_tokens"] <= 14_000
+
+
 @pytest.mark.parametrize(
     "attachment",
     [

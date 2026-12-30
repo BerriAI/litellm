@@ -621,6 +621,17 @@ def _truncate_leaving_room_for_stubs(
     )
 
 
+def _attachment_held_as_stub(
+    original_messages: Sequence[Mapping[str, object]], indices: tuple[int, ...], cut_made: bool
+) -> bool:
+    """
+    A cut holds room for every left-out message, planning one with an image or
+    document as a stub, since its text does not show its size, so it is kept
+    out of the room the cut leaves.
+    """
+    return cut_made and len(indices) == 1 and _has_attachment(original_messages[indices[0]].get("content"))
+
+
 def _select_kept_indices_for_budget(
     normalized_messages: Sequence[Mapping[str, object]],
     original_messages: Sequence[dict[str, object]],
@@ -679,6 +690,8 @@ def _select_kept_indices_for_budget(
     for _score, indices, can_truncate, extra_tokens in candidate_units:
         if any(idx in kept_indices for idx in indices):
             continue
+        if _attachment_held_as_stub(original_messages, indices, cut_made=bool(truncated_overrides)):
+            continue
         msg_tokens = extra_tokens if extra_tokens is not None else sum(costs.text(idx) for idx in indices)
         remaining = compression_target - current_tokens
 
@@ -714,7 +727,6 @@ def _select_kept_indices_for_budget(
             truncated_overrides[indices[0]] = cut[0].message
             kept_indices.update((indices[0], *cut[1]))
             current_tokens += cut[0].tokens
-            break
 
     return kept_indices, truncated_overrides
 
