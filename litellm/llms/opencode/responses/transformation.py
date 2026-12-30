@@ -1,11 +1,15 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
 
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-from litellm.llms.opencode.common_utils import attach_go_reported_cost, go_api_base, go_headers
+from litellm.llms.opencode.common_utils import (
+    attach_opencode_reported_cost,
+    opencode_api_base,
+    opencode_headers,
+)
 from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponseFailedEvent,
@@ -20,16 +24,21 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
 
-class OpenCodeGoResponsesConfig(OpenAIResponsesAPIConfig):
+class OpenCodeResponsesConfig(OpenAIResponsesAPIConfig):
+    llm_provider: ClassVar[LlmProviders] = LlmProviders.OPENCODE
+
     @property
     def custom_llm_provider(self) -> LlmProviders:
-        return LlmProviders.OPENCODE_GO
+        return self.llm_provider
 
     def supports_native_websocket(self) -> bool:
         return False
 
     def get_complete_url(self, api_base: str | None, litellm_params: Mapping[str, object]) -> str:
-        return ensure_api_route(go_api_base(api_base).rstrip("/").removesuffix("/v1"), "v1/responses")
+        return ensure_api_route(
+            opencode_api_base(api_base, provider=self.llm_provider.value).rstrip("/").removesuffix("/v1"),
+            "v1/responses",
+        )
 
     def validate_environment(
         self,
@@ -37,7 +46,13 @@ class OpenCodeGoResponsesConfig(OpenAIResponsesAPIConfig):
         model: str,
         litellm_params: GenericLiteLLMParams | None,
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
-        return go_headers(headers, litellm_params, litellm_params.api_key if litellm_params else None, model)
+        return opencode_headers(
+            headers,
+            litellm_params,
+            litellm_params.api_key if litellm_params else None,
+            model,
+            self.llm_provider.value,
+        )
 
     def transform_response_api_response(
         self,
@@ -48,7 +63,7 @@ class OpenCodeGoResponsesConfig(OpenAIResponsesAPIConfig):
         response: Final = super().transform_response_api_response(
             model=model, raw_response=raw_response, logging_obj=logging_obj
         )
-        attach_go_reported_cost(response, response.usage)
+        attach_opencode_reported_cost(response, response.usage, provider=self.llm_provider.value)
         return response
 
     def transform_streaming_response(
@@ -61,5 +76,9 @@ class OpenCodeGoResponsesConfig(OpenAIResponsesAPIConfig):
             model=model, parsed_chunk=dict(parsed_chunk), logging_obj=logging_obj
         )
         if isinstance(event, ResponseCompletedEvent | ResponseFailedEvent | ResponseIncompleteEvent):
-            attach_go_reported_cost(event.response, event.response.usage)
+            attach_opencode_reported_cost(event.response, event.response.usage, provider=self.llm_provider.value)
         return event
+
+
+class OpenCodeGoResponsesConfig(OpenCodeResponsesConfig):
+    llm_provider: ClassVar[LlmProviders] = LlmProviders.OPENCODE_GO

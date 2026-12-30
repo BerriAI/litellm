@@ -91,6 +91,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
+from litellm.llms.base_llm.responses.codex_compat import is_codex_responses_lite_metadata_key
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
@@ -1377,7 +1378,8 @@ class BaseResponsesAPIStreamingIterator:
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
         service_tier) plus the text, tool arguments and web searches relayed so far, with counted
-        usage since the provider never sent any. None when nothing was relayed yet,
+        usage since the provider never sent any. A stream a guardrail refused before any
+        output still bills its prompt. Otherwise None when nothing was relayed yet,
         the stream already reached its terminal event and billed itself, or its failure
         log already billed the relayed output. A response the provider failed while the
         stream was read on has no failure log, so it is billed here, with the usage the
@@ -1387,7 +1389,9 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._relayed_billable_output or self._relayed_web_search_calls):
+        if reported is None and not (
+            self._relayed_billable_output or self._relayed_web_search_calls or self.logging_obj.stream_success_refused
+        ):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -2763,6 +2767,17 @@ def _connection_model_group(litellm_metadata: Mapping[str, object]) -> str | Non
     return model_group if isinstance(model_group, str) else None
 
 
+def _files_copied_to(
+    model_file_id_mapping: Mapping[str, Mapping[str, str]], model_info: object
+) -> Mapping[str, Mapping[str, str]]:
+    model_id: Final = (as_str_mapping(model_info) or {}).get("id")
+    return {
+        file_id: dict(provider_file_ids)
+        for file_id, provider_file_ids in model_file_id_mapping.items()
+        if isinstance(model_id, str) and model_id in provider_file_ids
+    }
+
+
 async def _enforce_frame_project_quota(
     quota_callbacks: Sequence[ProjectQuotaCallback],
     user_api_key_dict: UserAPIKeyAuth | None,
@@ -3127,16 +3142,19 @@ def _unmask_responses_event(response_str: str, pii_tokens: Mapping[str, str], un
 class GuardedResponsesWsFrame:
     """A ``response.create`` frame after the proxy's pre_call guardrails ran on it: the frame to forward (guardrails
     may rewrite ``input`` and ``instructions``), the guardrail records that bill against this turn only, the
-    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, and how
-    to bill the turn as its own failed request when the deployment then refuses it."""
+    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
+    to bill the turn as its own failed request when the deployment then refuses it, and each managed file the
+    frame names that the key may read, mapped to its provider file id per deployment as on HTTP."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()
     pii_tokens: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     bill_refusal: Callable[[Exception], Awaitable[None]] | None = None
+    model_file_id_mapping: Mapping[str, Mapping[str, str]] = field(default_factory=lambda: MappingProxyType({}))
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
+ResponsesWsModelCheck: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[bool | Exception]]
 ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
 
 
@@ -3443,12 +3461,13 @@ def _replayable_input_items(items: Sequence[object], model: str, custom_llm_prov
     )
 
 
-def _restored_container_fields(
-    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+def _upstream_container_fields(
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
-    restored: Final = {
+    client_metadata: Final = container.get("client_metadata")
+    upstream: Final = {
         "input": (
             _replayable_input_items(input_items, model, custom_llm_provider)
             if _is_json_array(input_items)
@@ -3459,24 +3478,36 @@ def _restored_container_fields(
             if isinstance(previous_response_id, str)
             else previous_response_id
         ),
+        "client_metadata": (
+            {key: value for key, value in client_metadata.items() if not is_codex_responses_lite_metadata_key(key)}
+            if _is_json_object(client_metadata) and not keeps_responses_lite
+            else client_metadata
+        ),
     }
-    return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
+    return MappingProxyType({key: value for key, value in upstream.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(
-    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+def _frame_model(msg_obj: Mapping[str, object]) -> object:
+    nested: Final = msg_obj.get("response")
+    return nested.get("model", msg_obj.get("model")) if _is_json_object(nested) else msg_obj.get("model")
+
+
+def _upstream_response_create(
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
     nested_fields: Final = (
-        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+        _upstream_container_fields(nested, model, custom_llm_provider, keeps_responses_lite)
+        if _is_json_object(nested)
+        else EMPTY_MAPPING
     )
-    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
+    top_fields: Final = _upstream_container_fields(msg_obj, model, custom_llm_provider, keeps_responses_lite)
     if not nested_fields and not top_fields:
         return None
-    restored_nested: Final = (
+    upstream_nested: Final = (
         {"response": {**nested, **nested_fields}} if _is_json_object(nested) and nested_fields else EMPTY_MAPPING
     )
-    return {**msg_obj, **top_fields, **restored_nested}
+    return {**msg_obj, **top_fields, **upstream_nested}
 
 
 class ResponsesWebSocketStreaming:
@@ -3537,6 +3568,7 @@ class ResponsesWebSocketStreaming:
         # Model name authorized at connection time; enforced on every
         # response.create frame to prevent deployment-substitution attacks.
         self.authorized_model: str | None = authorized_model
+        self._opening_model: Final = _frame_model(_json_object_or_none(first_message) or EMPTY_MAPPING)
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
@@ -3861,6 +3893,13 @@ class ResponsesWebSocketStreaming:
             modified = True
         return modified
 
+    def _resends_opening_model_elsewhere(self, client_model: object) -> bool:
+        return (
+            bool(self.authorized_model)
+            and client_model != self.authorized_model
+            and (self._opening_model is None or client_model == self._opening_model)
+        )
+
     def _with_request_defaults(self, msg_obj: dict[str, object]) -> dict[str, object]:
         if self.request_defaults is None:
             return msg_obj
@@ -3889,6 +3928,9 @@ class ResponsesWebSocketStreaming:
           win, ``extra_body`` entries override.
         - Overwrites any ``model`` field with the connection-authorized model
           to prevent deployment-substitution attacks (always applied).
+        - Drops Codex's Responses-Lite marker from ``client_metadata`` when
+          the frame names the socket's opening model and the gateway sends
+          the turn to another model.
         - Walks the ``input`` and ``instructions`` fields, calls ``check_pii``
           on every text block, and stores the resulting ``pii_tokens`` map in
           ``self.request_data["metadata"]`` for later unmasking.
@@ -3903,16 +3945,21 @@ class ResponsesWebSocketStreaming:
         if parsed.get("type") != "response.create":
             return message
 
+        named_model: Final = _frame_model(parsed)
+        client_model: Final = self._opening_model if named_model is None else named_model
         authorized_obj: Final = self._with_request_defaults(parsed)
         defaults_applied: Final = authorized_obj != parsed
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(
-            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+        upstream_obj: Final = _upstream_response_create(
+            authorized_obj,
+            self.authorized_model or "",
+            self.custom_llm_provider,
+            keeps_responses_lite=not self._resends_opening_model_elsewhere(client_model),
         )
-        msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
-        frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
+        msg_obj: Final = authorized_obj if upstream_obj is None else upstream_obj
+        frame_modified: Final = model_modified or upstream_obj is not None or defaults_applied
 
         if not self.guardrail_callbacks:
             return json.dumps(msg_obj) if frame_modified else message
@@ -4264,6 +4311,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        socket_model_check: ResponsesWsModelCheck | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4272,10 +4320,12 @@ class ManagedResponsesWebSocketHandler:
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.guardrail_callbacks: tuple[PresidioGuardrailCallback, ...] = tuple(guardrail_callbacks or ())
         self._pii_tokens: Mapping[str, str] = {}
+        self._model_file_id_mapping: Mapping[str, Mapping[str, str]] = MappingProxyType({})
         self.logging_obj = logging_obj
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
+        self.socket_model_check: ResponsesWsModelCheck | None = socket_model_check
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4623,6 +4673,11 @@ class ManagedResponsesWebSocketHandler:
             # cross-connection multi-turn when spend logs are committed)
             call_kwargs["previous_response_id"] = previous_response_id
 
+    async def _is_socket_model(self, name: str, turn: Mapping[str, object]) -> bool | Exception:
+        return name == self.model_group or (
+            self.socket_model_check is not None and await self.socket_model_check(name, turn)
+        )
+
     @staticmethod
     def _resolve_provider(model: str | None) -> str | None:
         """Resolve the LLM provider for a model string, or None if unresolvable."""
@@ -4853,14 +4908,18 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame that repeats the connection's public alias (model_group) must
-        # reuse the router-resolved self.model; passing the alias raw to
-        # litellm.aresponses fails in get_llm_provider. A genuinely different
-        # provider-prefixed per-frame model is still honored.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
-        model: Final[str] = (
-            self.model if requested_model is None or requested_model == self.model_group else requested_model
+        socket_model: Final = (
+            True
+            if requested_model is None
+            else await self._is_socket_model(requested_model, MappingProxyType(dict(call_kwargs)))
         )
+        if isinstance(socket_model, Exception):
+            if self._failure is None:
+                self._failure = socket_model
+            await _reject_guarded_turn(self.websocket, guarded, socket_model, quota_settlements)
+            return
+        model: Final[str] = requested_model if requested_model is not None and not socket_model else self.model
 
         previous_response_id: Final[str | None] = _optional_str(call_kwargs.pop("previous_response_id", None))
         current_messages: Final = self._input_to_messages(call_kwargs.get("input"))
@@ -4873,6 +4932,10 @@ class ManagedResponsesWebSocketHandler:
         client_input: Final = call_kwargs.get("input")
         self._apply_history(call_kwargs, previous_response_id, current_messages, prior_history)
         self._inject_credentials(call_kwargs, model=model)
+        self._model_file_id_mapping = MappingProxyType({**self._model_file_id_mapping, **guarded.model_file_id_mapping})
+        own_copies: Final = _files_copied_to(self._model_file_id_mapping, self.extra_kwargs.get("model_info"))
+        if own_copies:
+            call_kwargs["model_file_id_mapping"] = own_copies
         if guarded.guardrail_information:
             call_kwargs["litellm_metadata"] = self._metadata_with_turn_guardrails(
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information
