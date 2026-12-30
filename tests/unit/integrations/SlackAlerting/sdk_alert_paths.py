@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import ModuleType
 from typing import Final
 from uuid import UUID
 
@@ -19,7 +20,6 @@ from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.types.integrations.slack_alerting import AgentChangeAlertType, AgentChangeEvent, ConfigurableAlertType
 from litellm.types.router import AlertingConfig
 
-_SWITCH: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
 _COMPLETION: Final = {
     "id": "c",
     "object": "chat.completion",
@@ -49,6 +49,13 @@ class _Receiver(BaseHTTPRequestHandler):
         pass
 
 
+def _proxy_setting(on: bool) -> None:
+    """Stands in for a proxy's general settings: the real module needs FastAPI, which this process lacks."""
+    proxy: Final = ModuleType("litellm.proxy.proxy_server")
+    proxy.__dict__["general_settings"] = {"enable_change_requests": on}
+    sys.modules[proxy.__name__] = proxy  # test-quality-ok: this script has a process of its own
+
+
 async def _wait_for(sender: SlackAlerting, count: int) -> None:
     deadline: Final = time.monotonic() + 10
     while len(_received) < count and time.monotonic() < deadline:
@@ -69,7 +76,7 @@ async def _router(base: str) -> None:
 
 
 async def _change_alert(base: str) -> None:
-    os.environ[_SWITCH] = "true"  # test-quality-ok: this script has a process of its own
+    _proxy_setting(True)
     os.environ["WEBHOOK_URL"] = base + "/webhook"  # test-quality-ok: this script has a process of its own
     sender: Final = SlackAlerting(
         alerting=["slack", "webhook"],
@@ -93,7 +100,7 @@ async def _change_alert(base: str) -> None:
 def _setting() -> None:
     adapter: Final = TypeAdapter(ConfigurableAlertType)
     for value in ("true", "false"):
-        os.environ[_SWITCH] = value  # test-quality-ok: this script has a process of its own
+        _proxy_setting(value == "true")
         try:
             _received.append((value, str(adapter.validate_python("agent_change_decided"))))
         except ValidationError:

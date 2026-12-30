@@ -25,7 +25,7 @@ const useLiveSpend = (recent: Period, selected: Period, hasChosenDates: boolean)
   const readsSelected = hasRecentSpend || (probe.data !== undefined && hasChosenDates);
   const live = useApiInsights(selected, readsSelected);
   const hasRealSpend = hasRecentSpend || spendIn(live) > 0;
-  const foundNothing = probe.data ? !readsSelected || live.data !== undefined : probe.isError;
+  const foundNothing = probe.data ? !readsSelected || live.data !== undefined : probe.errorUpdatedAt > 0;
   return { live, hasRealSpend, isDemo: !hasRealSpend && foundNothing };
 };
 

@@ -191,6 +191,10 @@ class MCPToolResultError(Exception):
     created before the reload.
     """
 
+    def __init__(self, message: str, *, answered_to_model: bool = False) -> None:
+        super().__init__(message)
+        self.answered_to_model: Final = answered_to_model
+
 
 class MCPServerListError(Exception):
     """Carrier for a classified per-server listing fault (``faults.list_outcomes.ServerListFault``).
