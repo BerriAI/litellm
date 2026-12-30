@@ -6,6 +6,7 @@ Test to verify the Google GenAI generate_content handler functionality
 import asyncio
 import json
 import time
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.google_genai import agenerate_content, agenerate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
@@ -119,8 +121,6 @@ async def test_bridged_stream_generate_content_sends_no_cost_headers_before_the_
 @pytest.mark.asyncio
 async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_transport: None):
     from collections.abc import AsyncGenerator
-
-    from litellm.google_genai import agenerate_content_stream
 
     api_base: Final = "http://upstream.test/v1"
     with respx.mock() as upstream:
@@ -765,3 +765,483 @@ async def test_stream_generate_content_bridged_to_another_provider_adds_no_provi
 
     assert get_hidden_params_dict(stream) == {}
     assert [frame async for frame in stream] == []
+
+
+_GUARDRAIL_CONFIG: Final = {"guardrailIdentifier": "word-block", "guardrailVersion": "DRAFT", "trace": "disabled"}
+_LLAMA_INVOKE_BODY: Final = {
+    "generation": "blocked",
+    "prompt_token_count": 3,
+    "generation_token_count": 1,
+    "stop_reason": "stop",
+}
+_CONVERSE_BODY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "blocked"}]}},
+    "stopReason": "guardrail_intervened",
+    "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4},
+}
+
+
+def _sent_guardrail(request: httpx.Request) -> object:
+    if "/invoke" in request.url.path:
+        return {
+            "guardrailIdentifier": request.headers.get("X-Amzn-Bedrock-GuardrailIdentifier"),
+            "guardrailVersion": request.headers.get("X-Amzn-Bedrock-GuardrailVersion"),
+        }
+    return json.loads(request.content).get("guardrailConfig")
+
+
+@pytest.mark.parametrize(
+    ("model", "upstream_path", "upstream_body"),
+    [
+        (
+            "bedrock/invoke/us.meta.llama4-maverick-17b-instruct-v1:0",
+            "/model/us.meta.llama4-maverick-17b-instruct-v1:0/invoke",
+            _LLAMA_INVOKE_BODY,
+        ),
+        ("bedrock/us.anthropic.claude-haiku-5-5", "/model/us.anthropic.claude-haiku-5-5/converse", _CONVERSE_BODY),
+    ],
+    ids=["invoke", "converse"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_on_bedrock_sends_the_deployment_guardrail(
+    _httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    upstream_path: str,
+    upstream_body: dict[str, object],
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"https://bedrock-runtime.us-east-1.amazonaws.com{upstream_path}").mock(
+            return_value=httpx.Response(200, json=upstream_body)
+        )
+        await agenerate_content(
+            model=model,
+            contents=[{"role": "user", "parts": [{"text": "Tell me about pineapple"}]}],
+            aws_region_name="us-east-1",
+            guardrailConfig=_GUARDRAIL_CONFIG,
+        )
+
+    sent: Final = _sent_guardrail(route.calls.last.request)
+    assert isinstance(sent, dict)
+    assert sent["guardrailIdentifier"] == "word-block"
+    assert sent["guardrailVersion"] == "DRAFT"
+
+
+_GEMINI_ONLY_REQUEST_FIELDS: Final = {
+    "systemInstruction": {"parts": [{"text": "Be brief"}]},
+    "system_instruction": {"parts": [{"text": "Be brief"}]},
+    "generationConfig": {"temperature": 0.2},
+    "generation_config": {"temperature": 0.2},
+    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+    "tool_config": {"functionCallingConfig": {"mode": "AUTO"}},
+    "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+    "safety_settings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+    "cachedContent": "cachedContents/abc",
+    "cached_content": "cachedContents/abc",
+    "labels": {"team": "search"},
+    "continuationToken": "page-2",
+    "continuation_token": "page-2",
+    "cacheControl": {"ttl": "60s"},
+    "cache_control": {"ttl": "60s"},
+    "serviceTier": "flex",
+    "service_tier": "flex",
+    "store": True,
+    "modelArmorConfig": {"promptTemplateName": "t"},
+    "model_armor_config": {"promptTemplateName": "t"},
+    "outputConfig": {"format": "text"},
+    "output_config": {"format": "text"},
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_adapter_sends_provider_params_but_not_gemini_request_fields(
+    _httpx_transport: None, stream: bool
+):
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = agenerate_content_stream if stream else agenerate_content
+        response: Final = await entrypoint(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            top_k=40,
+            messages=[{"role": "user", "content": "Not from contents"}],
+            include_fallback_errors=True,
+            **_GEMINI_ONLY_REQUEST_FIELDS,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["top_k"] == 40
+    assert body.keys().isdisjoint(_GEMINI_ONLY_REQUEST_FIELDS)
+    assert body.keys().isdisjoint(
+        {"agenerate_content", "agenerate_content_stream", "contents", "include_fallback_errors"}
+    )
+    assert body["messages"][-1] == {"role": "user", "content": "Hello"}
+    assert "Not from contents" not in json.dumps(body)
+
+
+_PROXY_CALLER_FIELDS: Final = {
+    "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+    "messages": [{"role": "user", "content": "Not from contents"}],
+    "system": "Not from systemInstruction",
+    "unknown_field": "x",
+    "top_k": 9,
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_deployment_params_but_no_caller_body_field(
+    _httpx_transport: None, stream: bool
+):
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = agenerate_content_stream if stream else agenerate_content
+        response: Final = await entrypoint(
+            model="hosted_vllm/grok",
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            repetition_penalty=1.1,
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": _PROXY_CALLER_FIELDS},
+            **_PROXY_CALLER_FIELDS,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["repetition_penalty"] == 1.1
+    assert body.keys().isdisjoint({"system", "unknown_field", "top_k"})
+    assert body["messages"] == [{"role": "user", "content": "Hello"}]
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/qaprofile"
+
+
+@pytest.mark.asyncio
+async def test_generate_content_through_the_router_keeps_the_deployment_model_id_over_the_callers(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "profiled",
+                "litellm_params": {
+                    "model": "bedrock/converse/us.anthropic.claude-haiku-5-5",
+                    "aws_region_name": "us-east-1",
+                    "model_id": _PROFILE_ARN,
+                },
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "model_id": "us.anthropic.claude-haiku-5-5",
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(
+            url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse"
+        ).mock(return_value=httpx.Response(200, json=_CONVERSE_BODY))
+        await router.agenerate_content(
+            model="profiled",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    assert "application-inference-profile" in route.calls.last.request.url.path
+
+
+@pytest.mark.parametrize(
+    "caller_guardrail",
+    [None, "anything", _GUARDRAIL_CONFIG, {"guardrailIdentifier": "another-guardrail", "guardrailVersion": "1"}],
+    ids=["null", "string", "same-as-deployment", "another-guardrail"],
+)
+@pytest.mark.parametrize(
+    ("model", "upstream_path", "upstream_body"),
+    [
+        (
+            "bedrock/invoke/us.meta.llama4-maverick-17b-instruct-v1:0",
+            "/model/us.meta.llama4-maverick-17b-instruct-v1:0/invoke",
+            _LLAMA_INVOKE_BODY,
+        ),
+        ("bedrock/converse/us.anthropic.claude-haiku-5-5", "/model/us.anthropic.claude-haiku-5-5/converse", _CONVERSE_BODY),
+    ],
+    ids=["invoke", "converse"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_keeps_the_deployment_guardrail_whatever_the_caller_sends(
+    _httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    upstream_path: str,
+    upstream_body: dict[str, object],
+    caller_guardrail: object,
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "guarded",
+                "litellm_params": {"model": model, "aws_region_name": "us-east-1", "guardrailConfig": _GUARDRAIL_CONFIG},
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Tell me about pineapple"}]}],
+        "guardrailConfig": caller_guardrail,
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"https://bedrock-runtime.us-east-1.amazonaws.com{upstream_path}").mock(
+            return_value=httpx.Response(200, json=upstream_body)
+        )
+        await router.agenerate_content(
+            model="guarded",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    sent: Final = _sent_guardrail(route.calls.last.request)
+    assert isinstance(sent, dict)
+    assert sent["guardrailIdentifier"] == "word-block"
+    assert sent["guardrailVersion"] == "DRAFT"
+
+
+_GEMINI_NAMED_DEPLOYMENT_PARAMS: Final = {
+    "labels": {"team": "search"},
+    "cache_control": {"type": "ephemeral"},
+    "output_config": {"effort": "low"},
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_through_the_router_sends_deployment_params_named_like_gemini_fields(
+    _httpx_transport: None, stream: bool
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    **_GEMINI_NAMED_DEPLOYMENT_PARAMS,
+                },
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "labels": {"team": "caller"},
+        "cacheControl": {"ttl": "60s"},
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = router.agenerate_content_stream if stream else router.agenerate_content
+        response: Final = await entrypoint(
+            model="chat",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == _GEMINI_NAMED_DEPLOYMENT_PARAMS
+    assert "cacheControl" not in body
+
+
+def test_sync_generate_content_through_the_router_sends_deployment_params_named_like_gemini_fields(
+    _httpx_transport: None,
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    **_GEMINI_NAMED_DEPLOYMENT_PARAMS,
+                },
+            }
+        ]
+    )
+    caller_body: Final = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        router.generate_content(
+            model="chat",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == _GEMINI_NAMED_DEPLOYMENT_PARAMS
+
+
+def _routed_to_upstream(deployment_params: Mapping[str, object]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+
+
+async def _upstream_body_after_hooks(
+    router: litellm.Router, caller_params: Mapping[str, object], hook_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    caller_data: Final = {
+        "model": "chat",
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        **caller_params,
+        "proxy_server_request": {"url": "http://proxy.test", "method": "POST", "body": None},
+    }
+    refresh_proxy_server_request_body_snapshot(caller_data)
+    hooked_data: Final = {**caller_data, **hook_params}
+    refresh_proxy_server_request_body_snapshot(hooked_data, guardrails_applied=True)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        await router.agenerate_content(**hooked_data)
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.parametrize(
+    "deployment_params", [{"repetition_penalty": 1.1}, {}], ids=["deployment-sets-it", "deployment-leaves-it"]
+)
+@pytest.mark.parametrize(
+    "caller_params",
+    [{}, {"repetition_penalty": 1.0}, {"repetition_penalty": None}],
+    ids=["caller-leaves-it", "caller-sends-another", "caller-sends-null"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_hook_sets(
+    _httpx_transport: None, deployment_params: Mapping[str, object], caller_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), caller_params, {"repetition_penalty": 1.5, "min_p": 0.2}
+    )
+
+    assert body["repetition_penalty"] == 1.5
+    assert body["min_p"] == 0.2
+
+
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_keeps_the_deployment_value_over_a_caller_value_no_hook_changed(
+    _httpx_transport: None,
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream({"chat_template_kwargs": {"enable_thinking": False}}),
+        {"chat_template_kwargs": {"enable_thinking": True}},
+        {"min_p": 0.2},
+    )
+
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["min_p"] == 0.2
+
+
+@pytest.mark.parametrize(
+    "deployment_params",
+    [{"chat_template_kwargs": {"enable_thinking": False}}, {}],
+    ids=["deployment-sets-it", "deployment-leaves-it"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_a_setting_a_pre_call_hook_assigns_equal_to_the_callers(
+    _httpx_transport: None, deployment_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params),
+        {"chat_template_kwargs": {"enable_thinking": True}},
+        {"chat_template_kwargs": {"enable_thinking": True}},
+    )
+
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+_HOOK_GEMINI_NAMED_PARAMS: Final = {"labels": {"team": "hook"}, "output_config": {"effort": "high"}}
+_CALLER_GEMINI_NAMED_PARAMS: Final = {
+    "labels": {"team": "caller"},
+    "output_config": {"effort": "medium"},
+    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+}
+
+
+@pytest.mark.parametrize(
+    "deployment_params", [_GEMINI_NAMED_DEPLOYMENT_PARAMS, {}], ids=["deployment-sets-them", "deployment-leaves-them"]
+)
+@pytest.mark.parametrize(
+    "caller_params", [{}, _CALLER_GEMINI_NAMED_PARAMS], ids=["caller-leaves-them", "caller-sends-others"]
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_settings_named_like_gemini_fields_a_pre_call_hook_sets(
+    _httpx_transport: None, deployment_params: Mapping[str, object], caller_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), caller_params, _HOOK_GEMINI_NAMED_PARAMS
+    )
+
+    assert {key: body.get(key) for key in _HOOK_GEMINI_NAMED_PARAMS} == _HOOK_GEMINI_NAMED_PARAMS
+
+
+@pytest.mark.parametrize(
+    "deployment_params", [_GEMINI_NAMED_DEPLOYMENT_PARAMS, {}], ids=["deployment-sets-them", "deployment-leaves-them"]
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_only_the_deployment_settings_named_like_gemini_fields(
+    _httpx_transport: None, deployment_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), _CALLER_GEMINI_NAMED_PARAMS, {"min_p": 0.2}
+    )
+
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == {
+        key: deployment_params.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS
+    }
+    assert body["min_p"] == 0.2

@@ -1,26 +1,70 @@
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from typing import Final, cast
 
 from openai.types.chat import ChatCompletionStreamOptionsParam
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers,
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.routing_common_utils import (
+    CALLER_SET_PARAM_NAMES_KEY,
+    DEPLOYMENT_PROVIDER_PARAMS_KWARG,
+    ROUTER_ONLY_CALL_KWARGS,
+)
 from litellm.llms.anthropic.messages.utils import proxy_sub_call_logging_kwargs
+from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
+from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams, ModelResponse
+from litellm.utils import get_non_default_completion_params
 
 from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+_GENERATE_CONTENT_REQUEST_SHAPE_KWARGS: Final = frozenset(
+    {
+        CallTypes.generate_content.value,
+        CallTypes.agenerate_content.value,
+        CallTypes.generate_content_stream.value,
+        CallTypes.agenerate_content_stream.value,
+        "contents",
+        "model",
+        "config",
+        "generationConfig",
+        "generation_config",
+        "systemInstruction",
+        "system_instruction",
+        "tools",
+        "toolConfig",
+        "tool_config",
+    }
+)
+_GENERATE_CONTENT_ONLY_KWARGS: Final = _GENERATE_CONTENT_REQUEST_SHAPE_KWARGS | frozenset(
+    {
+        *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
+        "safety_settings",
+        "cached_content",
+        "continuation_token",
+        "cacheControl",
+        "cache_control",
+        "serviceTier",
+        "service_tier",
+        "store",
+        "modelArmorConfig",
+        "model_armor_config",
+        "outputConfig",
+        "output_config",
+    }
+)
 _RESPONSE_CACHE_CONTROLS: Final = ("cache", "caching")
 
 
@@ -33,6 +77,72 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.mark_logging_complete(event_type="sync_failure")
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
+
+
+_ABSENT: Final = object()
+_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _field_names(value: object) -> frozenset[str] | None:
+    try:
+        return frozenset(_FIELD_NAMES.validate_python(value, strict=True))
+    except ValidationError:
+        return None
+
+
+def _recorded_caller_set_names(extra_kwargs: Mapping[str, object]) -> frozenset[str] | None:
+    proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
+    return _field_names(proxy_request.get(CALLER_SET_PARAM_NAMES_KEY)) if proxy_request is not None else None
+
+
+def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
+    body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
+    if body is None:
+        return {}
+    caller_set: Final = _recorded_caller_set_names(extra_kwargs)
+    if caller_set is None:
+        return body
+    return {key: value for key, value in body.items() if key in caller_set}
+
+
+def _deployment_provider_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = object_mapping(extra_kwargs.get(DEPLOYMENT_PROVIDER_PARAMS_KWARG))
+    return params if params is not None else {}
+
+
+def _params_the_caller_did_not_set(
+    merged: Mapping[str, object], caller_fields: Mapping[str, object], deployment: Mapping[str, object]
+) -> Iterator[tuple[str, object]]:
+    for key, value in merged.items():
+        if caller_fields.get(key, _ABSENT) != value:
+            yield key, value
+        elif key in deployment:
+            yield key, deployment[key]
+
+
+def _provider_specific_params(
+    extra_kwargs: Mapping[str, object], translated: Mapping[str, object]
+) -> Mapping[str, object]:
+    never_forwarded: Final = ROUTER_ONLY_CALL_KWARGS | {DEPLOYMENT_PROVIDER_PARAMS_KWARG} | translated.keys()
+    kept_out_of_the_request: Final = never_forwarded | _GENERATE_CONTENT_ONLY_KWARGS
+    gemini_named_provider_params: Final = (
+        _GENERATE_CONTENT_ONLY_KWARGS - _GENERATE_CONTENT_REQUEST_SHAPE_KWARGS - never_forwarded
+    )
+    deployment: Final = _deployment_provider_params(extra_kwargs)
+    forwarded: Final = dict(
+        _params_the_caller_did_not_set(
+            get_non_default_completion_params(extra_kwargs), _caller_request_fields(extra_kwargs), deployment
+        )
+    )
+    from_request: Final = {key: value for key, value in forwarded.items() if key not in kept_out_of_the_request}
+    from_deployment: Final = {key: value for key, value in deployment.items() if key in gemini_named_provider_params}
+    gemini_named_from_request: Final = (
+        {key: value for key, value in forwarded.items() if key in gemini_named_provider_params}
+        if _recorded_caller_set_names(extra_kwargs) is not None
+        else {}
+    )
+    return {**from_request, **from_deployment, **gemini_named_from_request}
 
 
 def _parent_logging_controls(
@@ -99,7 +209,12 @@ class GenerateContentToCompletionHandler:
             **(extra_kwargs or {}),
         )
 
-        completion_kwargs: Final = dict[str, object](completion_request)
+        completion_kwargs: Final = dict[str, object](
+            {
+                **completion_request,
+                **(_provider_specific_params(extra_kwargs, completion_request) if extra_kwargs is not None else {}),
+            }
+        )
 
         # Forward extra_kwargs that should be passed to completion call
         if extra_kwargs is not None:
