@@ -83,6 +83,7 @@ async def prompt_management_acompletion(
         kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
         usage=core.router_usage,
         splits_stream_timeout=True,
+        resolves_key_by_endpoint=True,
     )
     params: Final = as_dict(deployment.get("litellm_params"))
     data: Final = dict(params)

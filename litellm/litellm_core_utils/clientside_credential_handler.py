@@ -193,6 +193,8 @@ def configured_key_kept_off_another_provider(
     model: Final = deployment_params.get("model")
     if caller_endpoint is None or not isinstance(model, str) or not is_blank_credential(request_kwargs.get("api_key")):
         return MappingProxyType({})
+    if not is_blank_credential(request_kwargs.get("custom_llm_provider")):
+        return MappingProxyType({})
     if not is_openai_compatible_endpoint(caller_endpoint):
         return MappingProxyType({})
     credential_values: Final = _named_credential_values(request_kwargs, (deployment_params, *defaults))

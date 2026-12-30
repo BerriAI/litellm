@@ -249,8 +249,27 @@ def _config_base_for_health_check(
         allow_client_side_credentials,
         selected_by_id=selected_by_id,
     ):
-        return {**config_params, **configured_key_kept_off_another_provider(request_params, config_params)}
+        return dict(config_params)
     return {key: value for key, value in config_params.items() if key not in _CONFIG_CONNECTION_FIELDS}
+
+
+_ENDPOINT_KEYED_PROBE_MODES: Final = frozenset({"chat", "completion", "embedding", "audio_transcription", "rerank"})
+
+
+def _configured_key_kept_off_the_probed_endpoint(
+    probe_mode: str | None,
+    request_params: Mapping[str, object],
+    probe_params: Mapping[str, object],
+    config_base: Mapping[str, object],
+) -> Mapping[str, object]:
+    if probe_mode not in _ENDPOINT_KEYED_PROBE_MODES:
+        return MappingProxyType({})
+    endpoint_keys: Final = ("api_base", "base_url")
+    configured: Final = {
+        **{key: value for key, value in probe_params.items() if key not in endpoint_keys},
+        **{key: config_base[key] for key in endpoint_keys if key in config_base},
+    }
+    return configured_key_kept_off_another_provider(request_params, configured)
 
 
 def _model_info_for_mode_resolution(
@@ -2839,6 +2858,9 @@ async def test_model_connection(
             **_admin_api_key_from_request(
                 _OBJECT_MAPPING.validate_python(request_litellm_params),
                 _OBJECT_MAPPING.validate_python(litellm_params),
+            ),
+            **_configured_key_kept_off_the_probed_endpoint(
+                probe_mode, request_params, _OBJECT_MAPPING.validate_python(litellm_params), config_base
             ),
             "secret_fields": SecretFields(raw_headers=RedactedDict(raw_headers)),
         }

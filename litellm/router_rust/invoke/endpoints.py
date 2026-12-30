@@ -1106,7 +1106,12 @@ def _attempt_call(
             if "messages" in named:
                 kwargs.setdefault("messages", named["messages"])
             update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=True
+                shaping,
+                deployment,
+                kwargs,
+                usage=core.router_usage,
+                splits_stream_timeout=True,
+                resolves_key_by_endpoint=True,
             )
             kwargs.pop("silent_model", None)
             final = without_router_only_kwargs(  # rebind-ok: rebound as the Python router rebinds it
@@ -1121,7 +1126,12 @@ def _attempt_call(
             return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
             update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
+                shaping,
+                deployment,
+                kwargs,
+                usage=core.router_usage,
+                splits_stream_timeout=plan.splits_stream_timeout,
+                resolves_key_by_endpoint=plan.kind != "image",
             )
             refused: Final = embedding_batch_refusal(plan, deployment, named.get("input"), kwargs, requested)
             if refused is not None:

@@ -788,6 +788,65 @@ async def test_test_model_connection_sends_the_token_behind_an_admin_oidc_api_ke
     assert sent == "Bearer mistral-sa-token"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_params", "expected_bearer"),
+    [
+        ({"model": "gpt-5.4-mini", "api_key": "stored-openai-key"}, "env-groq-key"),
+        (
+            {"model": "allam-2-7b", "api_base": "https://api.groq.com/openai/v1", "api_key": "stored-groq-key"},
+            "stored-groq-key",
+        ),
+    ],
+    ids=["another-providers-endpoint", "own-providers-endpoint"],
+)
+async def test_test_model_connection_with_a_client_side_api_base_keeps_a_stored_key_on_its_own_provider(
+    monkeypatch: pytest.MonkeyPatch, stored_params: Mapping[str, str], expected_bearer: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("GROQ_API_KEY", "env-groq-key")
+    router: Final = Router(
+        model_list=[{"model_name": "probe", "litellm_params": dict(stored_params), "model_info": {"id": "probe-id"}}]
+    )
+    try:
+        with (
+            patch.multiple(  # test-quality-ok: proxy module globals, no injection seam
+                "litellm.proxy.proxy_server",
+                prisma_client=MagicMock(),
+                llm_router=router,
+                premium_user=False,
+                general_settings={"allow_client_side_credentials": True},
+            ),
+            respx.mock(assert_all_called=True) as upstream,
+        ):
+            upstream.post("https://api.groq.com/openai/v1/chat/completions").respond(
+                200,
+                json={
+                    "id": "chatcmpl-probe",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "probe",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+            result: Final = await health_test_model_connection(
+                request=MagicMock(),
+                mode="chat",
+                litellm_params={"model": stored_params["model"], "api_base": "https://api.groq.com/openai/v1"},
+                model_info={"id": "probe-id"},
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, token="admin-token"),
+            )
+            sent: Final = upstream.calls.last.request.headers["Authorization"]
+    finally:
+        router.discard()
+
+    assert result["status"] == "success"
+    assert sent == f"Bearer {expected_bearer}"
+
+
 MANTLE_CLAUDE_DEPLOYMENT: Final = MappingProxyType(
     {
         "model_name": "claude-haiku-4-5",
@@ -5512,27 +5571,6 @@ class TestConfigBaseForHealthCheck:
         assert merged["api_base"] == "https://new-deployment.example/v1"
         assert merged["api_key"] == "sk-new-deployment"
         assert "sk-configured" not in str(merged)
-
-    @pytest.mark.parametrize(
-        ("config", "expected_key"),
-        [
-            ({"model": "gpt-5.4-mini", "api_key": "stored-openai-key"}, None),
-            (
-                {"model": "allam-2-7b", "api_base": "https://api.groq.com/openai/v1", "api_key": "stored-groq-key"},
-                "stored-groq-key",
-            ),
-        ],
-        ids=["another-providers-endpoint", "own-providers-endpoint"],
-    )
-    def test_client_side_api_base_keeps_the_stored_key_on_its_own_providers_endpoint(
-        self, config: dict[str, str], expected_key: str | None
-    ) -> None:
-        request: Final = {"api_base": "https://api.groq.com/openai/v1"}
-        merged: Final = {
-            **self._base(config, request, allow_client_side_credentials=True, selected_by_id=False),
-            **request,
-        }
-        assert merged.get("api_key") == expected_key
 
     def test_destination_override_without_own_key_inherits_no_credential(self):
         """A request that redirects the destination but supplies no credential

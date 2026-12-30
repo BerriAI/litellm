@@ -1,4 +1,5 @@
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -195,3 +196,73 @@ def test_a_caller_endpoint_never_starts_a_chatgpt_login_for_a_deployment_with_it
 
     assert response.choices[0].message.content == "hi"
     assert any_request.call_count == 0
+
+
+MISTRAL_BASE: Final = "https://api.mistral.ai/v1"
+DEEPINFRA_BASE: Final = "https://api.deepinfra.com/v1/openai"
+
+
+def _embed(router: Router, base: str) -> object:
+    return router.embedding(model="m", input="hi", api_base=base)
+
+
+def _rerank(router: Router, base: str) -> object:
+    return asyncio.run(router.arerank(model="m", query="q", documents=["a"], api_base=base))
+
+
+def _image(router: Router, base: str) -> object:
+    return router.image_generation(model="m", prompt="hi", api_base=base)
+
+
+def _chat_as_openai(router: Router, base: str) -> object:
+    return router.completion(
+        model="m", messages=[{"role": "user", "content": "hi"}], api_base=base, custom_llm_provider="openai"
+    )
+
+
+def _sync_responses(router: Router, base: str) -> object:
+    return router.responses(model="m", input="hi", api_base=base)
+
+
+@pytest.mark.parametrize(
+    ("model", "call", "base", "expected_bearer"),
+    [
+        ("text-embedding-3-small", _embed, MISTRAL_BASE, "env-mistral-key"),
+        ("rerank-english-v3.0", _rerank, DEEPINFRA_BASE, "env-deepinfra-key"),
+        ("gpt-image-1", _image, GROQ_BASE, "deployment-key"),
+        ("gpt-5.4-mini", _chat_as_openai, GROQ_BASE, "deployment-key"),
+        ("gpt-5.4-mini", _sync_responses, GROQ_BASE, "deployment-key"),
+    ],
+    ids=[
+        "embedding-uses-the-endpoint-providers-env-key",
+        "rerank-uses-the-endpoint-providers-env-key",
+        "image-keeps-the-deployments-key",
+        "a-named-provider-keeps-the-deployments-key",
+        "sync-responses-keeps-the-deployments-key",
+    ],
+)
+def test_each_call_type_with_a_caller_api_base_sends_the_key_its_provider_resolves(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    call: Callable[[Router, str], object],
+    base: str,
+    expected_bearer: str,
+) -> None:
+    for name, value in (
+        ("OPENAI_API_KEY", "env-openai-key"),
+        ("GROQ_API_KEY", "env-groq-key"),
+        ("MISTRAL_API_KEY", "env-mistral-key"),
+        ("DEEPINFRA_API_KEY", "env-deepinfra-key"),
+    ):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[{"model_name": "m", "litellm_params": {"model": model, "api_key": "deployment-key"}}],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        upstream: Final = mock.route().mock(return_value=httpx.Response(401, json={"error": {"message": "no"}}))
+        with pytest.raises(litellm.AuthenticationError):
+            call(router, base)
+
+    assert {request.request.headers["authorization"] for request in upstream.calls} == {f"Bearer {expected_bearer}"}

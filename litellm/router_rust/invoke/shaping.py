@@ -812,6 +812,7 @@ def update_kwargs_with_deployment(
     splits_stream_timeout: bool = False,
     opens_responses_socket: bool = False,
     caller_only_keys: frozenset[str] = frozenset(),
+    resolves_key_by_endpoint: bool = False,
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
     deployment_params: Final = as_dict(deployment.get("litellm_params"))
@@ -845,9 +846,9 @@ def update_kwargs_with_deployment(
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
     key_kept_off_another_provider: Final = (
-        NO_PARAMS
-        if function_name == "_ageneric_api_call_with_fallbacks"
-        else configured_key_kept_off_another_provider(kwargs, deployment_params, defaults)
+        configured_key_kept_off_another_provider(kwargs, deployment_params, defaults)
+        if resolves_key_by_endpoint
+        else NO_PARAMS
     )
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
