@@ -333,11 +333,15 @@ def _request_index(messages: Sequence[Mapping[str, object]], harness_markers: Ma
 
 
 def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None, harness_markers: MarkerPairs) -> str:
-    if request is not None:
-        return human_text(messages[request].get("content"), harness_markers)
-    return next(
-        (_content_to_text(msg.get("content", "")) for msg in reversed(messages) if msg.get("role") == "user"), ""
+    last_user: Final = next(
+        (index for index in reversed(range(len(messages))) if messages[index].get("role") == "user"), None
     )
+    if last_user is None:
+        return ""
+    last_content: Final = messages[last_user].get("content", "")
+    if request is None or (request == last_user and not _holds_tool_result(last_content)):
+        return _content_to_text(last_content)
+    return human_text(messages[request].get("content"), harness_markers)
 
 
 def _request_limit(model: str, stub_attachments_past_tokens: int | None, compression_trigger: int) -> int:
@@ -935,7 +939,6 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
-    reads_request_past_tool_results: bool = True,
     harness_markers: MarkerPairs = SYSTEM_REMINDER_MARKERS,
 ) -> CompressedResult:
     """
@@ -984,12 +987,9 @@ def compress(
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
-            no special handling, and a result that saves nothing is still returned.
-        reads_request_past_tool_results: Take the newest text the user typed as the request,
-            ranking history against it and keeping it whole while tool results follow it. A
-            route with no live proof of that passes False, so history is ranked against the
-            last user message and only that message is kept whole, as before. Chat completions
-            input keeps that rule too, since its tool results never arrive as user turns.
+            no special handling, a result that saves nothing is still returned, and the last
+            user message is the request even when it holds only tool results, since a request
+            kept whole beside dropped tool calls sends the model back to make them again.
         harness_markers: The marker pairs around text a coding agent adds to a user turn
             that its user never typed, such as ``<system-reminder>`` blocks, which are never
             taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
@@ -1052,7 +1052,6 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
-                reads_request_past_tool_results=reads_request_past_tool_results,
                 harness_markers=harness_markers,
             )
 
@@ -1069,7 +1068,7 @@ def compress(
 
     # Extract query for relevance scoring
     request_markers: Final = (*harness_markers, *_CLIENT_NOTICE_MARKERS)
-    reads_request: Final = reads_request_past_tool_results and _is_anthropic_call_type(call_type_str)
+    reads_request: Final = not drops_left_out_tool_exchanges and _is_anthropic_call_type(call_type_str)
     request_index: Final = _request_index(original_messages, request_markers) if reads_request else None
     query: Final = _ranking_query(original_messages, request_index, request_markers)
 
