@@ -38,6 +38,8 @@ def _marker(request: Request) -> str:
 def _upstream(request: Request) -> Reply:
     if request.target.startswith("/primary/"):
         return Reply(status=401, body=_PRIMARY_REFUSAL)
+    if not request.target.endswith("/chat/completions"):
+        return Reply()
     marker: Final = _marker(request)
     return chat_reply(f"chatcmpl-{marker}", "gpt-4o-mini", f"{FALLBACK_TEXT_PREFIX}{marker}", stream=False)
 
@@ -79,7 +81,7 @@ def _fallback_bodies(wire: Wire) -> tuple[dict[str, JsonValue], ...]:
     return tuple(
         JSON_OBJECT.validate_json(request.body)
         for request in wire.drain()
-        if request.method == "POST" and request.target.startswith("/fallback-model/")
+        if request.target.startswith("/fallback-model/") and request.target.endswith("/chat/completions")
     )
 
 
