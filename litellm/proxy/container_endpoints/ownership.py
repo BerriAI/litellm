@@ -252,7 +252,10 @@ async def record_container_owner(
             }
         )
 
-    _CONTAINER_OWNER_CACHE.set_cache(model_object_id, owner)
+    recorded_owner: Final = getattr(existing, "created_by", None) if existing is not None else owner
+    _CONTAINER_OWNER_CACHE.set_cache(
+        model_object_id, recorded_owner if recorded_owner is not None else _NEGATIVE_OWNER_SENTINEL
+    )
     _CONTAINER_STORED_ID_CACHE.set_cache(model_object_id, container_id)
     # Drop the caller's own list-cache entry so the just-created container
     # shows up on their next ``GET /v1/containers``. Other callers with
@@ -377,8 +380,10 @@ def _container_provider_candidates(model: object, team_id: str | None, llm_route
     upstreams: Final = (
         llm_router.registry().resolve(model, kind="upstreams", team_id=team_id) if llm_router is not None else ()
     )
-    routed: Final = tuple(dict.fromkeys(provider or _DEFAULT_CONTAINER_PROVIDER for _, provider in upstreams))
-    return routed or (declared_provider(model) or _DEFAULT_CONTAINER_PROVIDER,)
+    routed: Final = tuple(provider for _, provider in upstreams if provider)
+    declared: Final = declared_provider(model)
+    preferred: Final = routed or ((declared,) if declared else ())
+    return tuple(dict.fromkeys((*preferred, _DEFAULT_CONTAINER_PROVIDER)))
 
 
 async def _key_may_use_container(

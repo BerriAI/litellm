@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.container_endpoints.ownership import (
     assert_user_can_access_container,
+    record_container_owners_from_responses_response,
     refuse_code_interpreter_containers_the_key_may_not_use,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -147,8 +148,17 @@ async def test_a_raw_container_id_is_checked_under_the_providers_the_model_route
         ("gpt-5", "azure", False),
         (None, "openai", True),
         ("unrouted-model", "openai", True),
+        ("hosted_vllm/qwen-3", "openai", True),
+        ("hosted_vllm/qwen-3", "azure", False),
     ],
-    ids=["declared-azure", "undeclared-is-not-azure", "no-model-is-openai", "unrouted-model-is-openai"],
+    ids=[
+        "declared-azure",
+        "undeclared-is-not-azure",
+        "no-model-is-openai",
+        "unrouted-model-is-openai",
+        "declared-hosted-vllm-still-checks-openai",
+        "declared-hosted-vllm-is-not-azure",
+    ],
 )
 async def test_a_model_the_router_cannot_route_is_checked_under_the_provider_it_declares(
     container_owners: ContainerOwners, model: str | None, recorded_under: str, admitted: bool
@@ -168,6 +178,43 @@ async def test_a_litellm_encoded_container_id_is_checked_as_the_container_it_wra
 
     assert await _refusal(_naming(encoded), OWNER) is None
     assert await _refusal(_naming(encoded), OTHER) == FORBIDDEN
+
+
+@pytest.mark.asyncio
+async def test_a_container_made_through_the_container_routes_stays_usable_on_another_openai_compatible_provider(
+    container_owners: ContainerOwners,
+) -> None:
+    await container_owners.record(CONTAINER, OWNER)
+    vllm_router: Final = _router("hosted_vllm/qwen-3")
+
+    assert await _refusal(_naming(CONTAINER, model="container-model"), OWNER, vllm_router) is None
+    assert await _refusal(_naming(CONTAINER, model="container-model"), OTHER, vllm_router) == FORBIDDEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "recorder"),
+    [
+        (OWNER, ADMIN),
+        (
+            UserAPIKeyAuth(api_key="key-team", team_id="team-1"),
+            UserAPIKeyAuth(api_key="key-teammate", user_id="teammate", team_id="team-1"),
+        ),
+    ],
+    ids=["admin-recorded-it", "teammate-recorded-it"],
+)
+async def test_the_owner_keeps_its_container_after_another_permitted_caller_records_a_response_naming_it(
+    container_owners: ContainerOwners, owner: UserAPIKeyAuth, recorder: UserAPIKeyAuth
+) -> None:
+    await container_owners.record(CONTAINER, owner)
+    await record_container_owners_from_responses_response(
+        response={"output": [{"type": "code_interpreter_call", "container_id": CONTAINER}]},
+        user_api_key_dict=recorder,
+    )
+
+    assert await _refusal(_naming(CONTAINER), owner) is None
+    assert await assert_user_can_access_container(CONTAINER, owner, "openai") == (CONTAINER, "openai")
+    assert await _refusal(_naming(CONTAINER), OTHER) == FORBIDDEN
 
 
 @pytest.mark.asyncio
