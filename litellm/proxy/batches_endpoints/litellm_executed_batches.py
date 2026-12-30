@@ -43,6 +43,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    user_config_without_proxy_owned_metadata,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -639,6 +640,9 @@ class LiteLLMExecutedBatchRunner:
                 )
             except ValueError as e:
                 return str(e)
+            user_config: Final = body.get("user_config")
+            if user_config is not None and as_str_mapping(user_config) is None:
+                return "user_config must be a JSON object"
             return None
 
         return reject
@@ -748,7 +752,7 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        user_config: Final = body.get("user_config")
+        user_config: Final = user_config_without_proxy_owned_metadata(body.get("user_config"))
         if user_config is None:
             return _dump(await self._router_call(run.endpoint)(**params))
         return _dump(

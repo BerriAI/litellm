@@ -1384,7 +1384,7 @@ def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> 
     return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
 
 
-def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+def user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
     """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
     after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
     dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
@@ -4227,7 +4227,7 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
-    sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(
+    sanitized_user_config: Final = user_config_without_proxy_owned_metadata(
         _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
     )
     if sanitized_user_config is not None:

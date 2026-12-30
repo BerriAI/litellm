@@ -1481,7 +1481,9 @@ class RoutedChatRow:
     caller_deployment_bodies: tuple[Mapping[str, object], ...]
 
 
-async def run_chat_row_through_a_router(row_extra: Mapping[str, object]) -> RoutedChatRow:
+async def run_chat_row_through_a_router(
+    row_extra: Mapping[str, object], user: UserAPIKeyAuth | None = None
+) -> RoutedChatRow:
     router: Final = Router(
         model_list=[
             {
@@ -1497,6 +1499,7 @@ async def run_chat_row_through_a_router(row_extra: Mapping[str, object]) -> Rout
     harness: Final = make_runner(
         content=jsonl(chat_row("row-1", "hi", **row_extra)),
         general_settings=MappingProxyType({"allow_client_side_credentials": True}),
+        user=user,
     )
     harness.router.acompletion.side_effect = router.acompletion
     with respx.mock(assert_all_called=False) as upstream:
@@ -1532,6 +1535,52 @@ async def test_chat_row_whose_user_config_lacks_the_batch_model_fails_without_re
 
     assert row.finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
     assert (row.batch_deployment_bodies, row.caller_deployment_bodies) == ((), ())
+
+
+async def test_chat_row_user_config_defaults_cannot_set_the_rows_team_or_system_tags(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    user_config: Final = {
+        **caller_user_config(BATCH_MODEL),
+        "default_litellm_params": {
+            "metadata": {"user_api_key_team_id": "another-team", "user_api_key_team_alias": "another-alias"},
+            "tags": ["litellm:forged", "caller-tag"],
+        },
+    }
+    teamless_caller: Final = UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1")
+
+    row: Final = await run_chat_row_through_a_router({"user_config": user_config}, user=teamless_caller)
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
+    payload_metadata: Final = as_str_mapping(payload.get("metadata")) or {}
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert payload_metadata.get("user_api_key_team_id") is None
+    assert payload_metadata.get("user_api_key_team_alias") is None
+    assert "litellm:forged" not in cast("list[str]", payload.get("request_tags") or [])
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [3, [{"model_name": BATCH_MODEL}], "", json.dumps({"model_list": []})],
+    ids=["number", "list", "empty-string", "json-string"],
+)
+async def test_create_rejects_a_row_whose_user_config_is_not_an_object(user_config: object) -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", user_config=user_config)),
+        general_settings=MappingProxyType({"allow_client_side_credentials": True}),
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+
+    assert raised.value.code == "400"
+    assert raised.value.message == "Invalid batch input file: line 1: user_config must be a JSON object"
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
 
 
 async def test_chat_row_with_a_null_user_config_runs_on_the_batch_deployment_without_it(httpx_transport: None) -> None:
