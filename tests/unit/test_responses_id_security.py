@@ -1744,3 +1744,102 @@ class TestDeleteAnswersWithTheIdTheClientHolds:
         assert [hook._decrypt_response_id(logged_id) for logged_id in recorder.callback_response_ids] == [
             (_RAW_UPSTREAM_RESPONSE_ID, "admin-user", "admin-team")
         ]
+
+
+class TestExtraBodyPreviousResponseIdIsAuthorized:
+    """The SDK merges extra_body over the request, so an id sent there reaches the provider and gets the same check."""
+
+    @pytest.mark.asyncio
+    async def test_unmanaged_id_inside_extra_body_is_rejected(self, salt_key_env):
+        data = {"input": "hi", "extra_body": {"previous_response_id": _FABRICATED_UNMANAGED_ID}}
+
+        with pytest.raises(HTTPException) as refusal:
+            await _hook().async_pre_call_hook(
+                user_api_key_dict=_auth(), cache=DualCache(), data=data, call_type="aresponses"
+            )
+
+        assert refusal.value.status_code == 403
+        assert "allow_unmanaged_response_ids" in refusal.value.detail
+
+    @pytest.mark.asyncio
+    async def test_another_users_id_inside_extra_body_is_rejected(self, salt_key_env):
+        hook = _hook()
+        victim_id = _issue_managed_id(hook, _auth())
+        data = {"input": "hi", "extra_body": {"previous_response_id": victim_id}}
+
+        with pytest.raises(HTTPException) as refusal:
+            await hook.async_pre_call_hook(
+                user_api_key_dict=_auth(user_id="stranger-user", team_id="stranger-team"),
+                cache=DualCache(),
+                data=data,
+                call_type="aresponses",
+            )
+
+        assert refusal.value.status_code == 403
+        assert "not associated with the user" in refusal.value.detail
+
+    @pytest.mark.asyncio
+    async def test_extra_body_id_that_overrides_an_owned_top_level_id_is_the_one_checked(self, salt_key_env):
+        hook = _hook()
+        owner = _auth()
+        data = {
+            "previous_response_id": _issue_managed_id(hook, owner),
+            "extra_body": {"previous_response_id": _FABRICATED_UNMANAGED_ID},
+        }
+
+        with pytest.raises(HTTPException) as refusal:
+            await hook.async_pre_call_hook(user_api_key_dict=owner, cache=DualCache(), data=data, call_type="aresponses")
+
+        assert refusal.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_owners_id_inside_extra_body_reaches_the_provider_as_its_provider_id(self, salt_key_env):
+        hook = _hook()
+        owner = _auth()
+        data = {"input": "hi", "extra_body": {"previous_response_id": _issue_managed_id(hook, owner), "store": True}}
+
+        first = TypeAdapter(dict[str, object]).validate_python(
+            await hook.async_pre_call_hook(user_api_key_dict=owner, cache=DualCache(), data=data, call_type="aresponses")
+        )
+        retried = TypeAdapter(dict[str, object]).validate_python(
+            await hook.async_pre_call_hook(
+                user_api_key_dict=owner, cache=DualCache(), data=first, call_type="aresponses"
+            )
+        )
+
+        for result in (first, retried):
+            assert result["previous_response_id"] == _FABRICATED_PROVIDER_RESPONSE_ID
+            assert result["extra_body"] == {"store": True}
+
+    @pytest.mark.asyncio
+    async def test_opted_in_proxy_forwards_an_unmanaged_extra_body_id_untouched(self, salt_key_env):
+        data = {"input": "hi", "extra_body": {"previous_response_id": _FABRICATED_UNMANAGED_ID}}
+
+        result = TypeAdapter(dict[str, object]).validate_python(
+            await _hook(general_settings={"allow_unmanaged_response_ids": True}).async_pre_call_hook(
+                user_api_key_dict=_auth(), cache=DualCache(), data=data, call_type="aresponses"
+            )
+        )
+
+        assert result["previous_response_id"] == _FABRICATED_UNMANAGED_ID
+        assert result["extra_body"] == {}
+
+
+class TestResponseIdRefusal:
+    def test_refused_id_gives_the_reason_the_route_would_answer(self, salt_key_env):
+        hook = _hook()
+        victim_id = _issue_managed_id(hook, _auth())
+        stranger = _auth(user_id="stranger-user", team_id="stranger-team")
+
+        unmanaged_refusal = hook.response_id_refusal(_FABRICATED_UNMANAGED_ID, stranger)
+        foreign_refusal = hook.response_id_refusal(victim_id, stranger)
+
+        assert unmanaged_refusal is not None and "allow_unmanaged_response_ids" in unmanaged_refusal
+        assert foreign_refusal is not None and "not associated with the user" in foreign_refusal
+
+    def test_owned_and_opted_in_ids_are_not_refused(self, salt_key_env):
+        hook = _hook()
+        owner = _auth()
+
+        assert hook.response_id_refusal(_issue_managed_id(hook, owner), owner) is None
+        assert hook.response_id_refusal(_FABRICATED_UNMANAGED_ID, _admin()) is None

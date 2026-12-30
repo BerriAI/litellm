@@ -82,9 +82,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
     with_notice_when_the_file_or_batch_create_may_exist,
 )
+from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
     PASSTHROUGH_BATCH_LINE_SHAPE,
+    ResponseIdRefuser,
     check_batch_file_upload,
     raise_batch_file_validation_failure,
 )
@@ -336,6 +338,15 @@ def _validate_passthrough_upload(
         param=param,
         code=400,
     )
+
+
+def _response_id_refuser(
+    proxy_logging_obj: ProxyLogging, user_api_key_dict: UserAPIKeyAuth
+) -> ResponseIdRefuser | None:
+    hook: Final = proxy_logging_obj.get_proxy_hook("responses_id_security")
+    if not isinstance(hook, ResponsesIDSecurity):
+        return None
+    return functools.partial(hook.response_id_refusal, user_api_key_dict=user_api_key_dict)
 
 
 async def _scan_batch_upload(
@@ -821,6 +832,7 @@ async def create_file(
                 _MAX_BATCH_FILE_SIZE_MB_ADAPTER.validate_python(general_settings.get("max_batch_file_size_mb")),
                 PASSTHROUGH_BATCH_LINE_SHAPE if passthrough else BATCH_LINE_SHAPE,
                 batch_file_record_limit(user_api_key_dict, general_settings_view()),
+                None if passthrough else _response_id_refuser(proxy_logging_obj, user_api_key_dict),
             )
             if batch_file_failure is not None:
                 raise_batch_file_validation_failure(batch_file_failure)
