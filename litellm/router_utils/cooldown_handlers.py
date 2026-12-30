@@ -1006,7 +1006,20 @@ def is_missing_caller_api_key_failure(
         return False
     if _call_credential_values(model_call_details).get("api_key"):
         return False
-    return not _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key")
+    if _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key"):
+        return False
+    return not _has_shared_provider_key(deployment)
+
+
+def _has_shared_provider_key(deployment: Deployment) -> bool:
+    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone."""
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
+        deployment.litellm_params.model
+    )
+    if litellm.api_key or (provider is not None and getattr(litellm, f"{provider}_key", None)):
+        return True
+    environment: Final = litellm.validate_environment(model=deployment.litellm_params.model)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # an untyped dict
+    return environment.get("keys_in_environment") is True  # pyright: ignore[reportUnknownMemberType]  # see above
 
 
 def is_caller_credential_failure(

@@ -365,11 +365,38 @@ def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
 
 
 async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up(
-    make_core: MakeCore, host: SharedLoggingHost
+    make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
     core: Final = make_core(
-        model_list=[deployment("g", "a", order=1, **takes_caller_keys), deployment("g", "b", order=2, **takes_caller_keys)],
+        model_list=[
+            deployment("g", "a", order=1, **takes_caller_keys),
+            deployment("g", "b", order=2, **takes_caller_keys),
+        ],
+        num_retries=2,
+        cooldown_time=60,
+    )
+    host.answer("*", fresh(auth_error))
+    host.unstamped_models = frozenset({"openai/a", "openai/b"})
+
+    result: Final = await attempt(core, "g", litellm_logging_obj=request_logging())
+
+    assert isinstance(result, litellm.AuthenticationError)
+    assert "b" in host.deployments_called()
+    assert "b" not in cooled_down(core, ["a", "b"])
+
+
+async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_key_is_rejected(
+    make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "rejected-by-the-provider")
+    takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "a", order=1, **takes_caller_keys),
+            deployment("g", "b", order=2, **takes_caller_keys),
+        ],
         num_retries=2,
         cooldown_time=60,
     )
@@ -378,7 +405,7 @@ async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up
 
     _ = await attempt(core, "g", litellm_logging_obj=request_logging())
 
-    assert "b" not in cooled_down(core, ["a", "b"])
+    assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
 
 
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:
