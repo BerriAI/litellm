@@ -11,6 +11,7 @@ PAUSED: Final = "hub-paused"
 PARTLY_PAUSED: Final = "hub-partly-paused"
 ALIAS_TO_NAMED: Final = "hub-alias-to-named"
 ALIAS_TO_HIDDEN: Final = "hub-alias-to-hidden"
+ALIAS_TO_PAUSED: Final = "hub-alias-to-paused"
 UNSERVED: Final = "hub-unserved"
 TEAM_INTERNAL: Final = "hub-team-internal"
 TEAM_PUBLIC: Final = "hub-team-public"
@@ -54,7 +55,7 @@ def _router() -> litellm.Router:
                 "model_info": {"blocked": True},
             },
         ],
-        model_group_alias={ALIAS_TO_NAMED: NAMED, ALIAS_TO_HIDDEN: HIDDEN},
+        model_group_alias={ALIAS_TO_NAMED: NAMED, ALIAS_TO_HIDDEN: HIDDEN, ALIAS_TO_PAUSED: PAUSED},
     )
 
 
@@ -83,7 +84,7 @@ async def test_star_publishes_every_discoverable_group_and_wildcard_child(monkey
     assert not any("*" in name for name in names), names
     assert HIDDEN not in names
     assert PARTLY_PAUSED in names and PAUSED not in names, names
-    assert ALIAS_TO_NAMED in names and ALIAS_TO_HIDDEN not in names, names
+    assert ALIAS_TO_NAMED in names and not {ALIAS_TO_HIDDEN, ALIAS_TO_PAUSED} & set(names), names
     assert not any(name.startswith(("hubhidden/", "hubpaused/")) for name in names), names
     assert not {TEAM_INTERNAL, TEAM_PUBLIC} & set(names), names
 
@@ -115,6 +116,7 @@ async def test_a_list_without_star_publishes_exactly_the_listed_names(monkeypatc
         (["*"], "hubpaused/gpt-4o", None, False),
         (["*"], ALIAS_TO_NAMED, None, True),
         (["*"], ALIAS_TO_HIDDEN, None, False),
+        (["*"], ALIAS_TO_PAUSED, None, False),
         (["*"], UNSERVED, None, False),
         (["*"], TEAM_INTERNAL, None, False),
         (["*"], TEAM_PUBLIC, TEAM_ID, False),
