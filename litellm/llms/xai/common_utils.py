@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from typing import Final
 
 import httpx
@@ -18,9 +19,10 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
 _GROK_VERSION: Final = re.compile(r"grok-(\d{1,4})(?:\.(\d{1,4}))?")
-# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3 and
-# on grok-4-latest, which it serves with grok-4.3, checked 2026-12-26
-_FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = (4, 5)
+# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3,
+# grok-4.20-multi-agent, and grok-4-latest, which it serves with grok-4.3, checked 2026-12-26 and 2026-12-30. xAI numbers
+# versions as decimals, so grok-4.20 (released between grok-4.1 and grok-4.3) reads as 4.2
+_FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = Decimal("4.5")
 
 
 def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = None) -> bool:
@@ -33,7 +35,9 @@ def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = 
     if isinstance(declared_none, bool):
         return declared_none
     version: Final = _GROK_VERSION.match(model.removeprefix("xai/"))
-    return version is not None and (int(version[1]), int(version[2] or 0)) < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
+    return (
+        version is not None and Decimal(f"{version[1]}.{version[2] or 0}") < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
+    )
 
 
 def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:

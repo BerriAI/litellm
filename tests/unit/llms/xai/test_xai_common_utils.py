@@ -144,7 +144,7 @@ def test_get_valid_models_lists_xai_models_and_falls_back_to_empty_on_a_malforme
         ("grok-3-mini", True),
         ("grok-4.5", False),
         ("xai/grok-4.7", False),
-        ("grok-4.20-0309-reasoning", False),
+        ("grok-4.20-multi-agent", True),
         ("grok-5", False),
         ("grok-latest", False),
         ("grok-build-latest", False),
