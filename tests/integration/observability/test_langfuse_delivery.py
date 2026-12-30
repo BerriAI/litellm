@@ -624,7 +624,11 @@ class _OtelBackends:
 
 @contextmanager
 def _otel_backends(
-    sinks: SpanSinks, callbacks: Sequence[str], environment: Mapping[str, str], directory: Path
+    sinks: SpanSinks,
+    callbacks: Sequence[str],
+    environment: Mapping[str, str],
+    directory: Path,
+    guardrails: Sequence[Mapping[str, JsonValue]] = (),
 ) -> Iterator[_OtelBackends]:
     assert os.environ.get("LITELLM_LICENSE"), (
         "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
@@ -632,10 +636,16 @@ def _otel_backends(
     config: Final = _PROXY_CONFIG.validate_python(yaml.safe_load(STOCK_CONFIG.read_text()))
     settings: Final = {**_SETTINGS.validate_python(config["litellm_settings"]), "callbacks": list(callbacks)}
     path: Final = directory / "otel-backends.yaml"
-    path.write_text(yaml.safe_dump({**config, "litellm_settings": settings}))
+    path.write_text(yaml.safe_dump({**config, "litellm_settings": settings, "guardrails": list(guardrails)}))
+
+    def upstream(request: Request) -> Reply:
+        if b"provider-error" in request.body:
+            return Reply(status=400, body=b'{"error":{"message":"refused by the provider","type":"invalid_request_error"}}')
+        return _completion("answer")
+
     with (
         gateway_from_environment() as gateway,
-        wire_server(lambda _: _completion("answer")) as provider,
+        wire_server(upstream) as provider,
         owned_proxy(
             gateway,
             directory,
@@ -676,27 +686,40 @@ def otel_v2_backends(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFa
 def otel_v1_backends(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_OtelBackends]:
     with _otel_backends(
         audit_sinks,
-        ("langfuse_otel", "arize", "otel"),
+        ("otel", "langfuse_otel", "arize"),
         {"LITELLM_OTEL_V2": "false"},
         tmp_path_factory.mktemp("otel-v1-backends"),
+        guardrails=(
+            {
+                "guardrail_name": "word-block",
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "blocked_words": [{"keyword": "guardrail-block", "action": "BLOCK"}],
+                },
+            },
+        ),
     ) as rig:
         yield rig
 
 
-def _marked_chat(rig: _OtelBackends, key: str, headers: Mapping[str, str]) -> str:
+def _marked_chat(
+    rig: _OtelBackends, key: str, headers: Mapping[str, str], *, word: str = "", status: int = 200
+) -> str:
     trace_id: Final = uuid.uuid4().hex
     response: Final = rig.gateway.request(
         "POST",
         "/v1/chat/completions",
         {
             "model": rig.model,
-            "messages": [{"role": "user", "content": "prompt-" + trace_id}],
+            "messages": [{"role": "user", "content": f"prompt-{trace_id} {word}".strip()}],
             "cache": {"no-cache": True},
         },
         key=key,
         headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01", **headers},
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == status, response.text
     return trace_id
 
 
@@ -760,31 +783,55 @@ def test_otel_v2_disabled_callback_gets_nothing_of_a_cached_keys_request_while_o
     assert not any(looked_up in json.dumps(span["attributes"]) for span in first)
 
 
+_V1_EXPECTED_SPAN: Final = {
+    "success": "litellm_request",
+    "provider-error": "Failed Proxy Server Request",
+    "guardrail-block": "guardrail",
+}
+_V1_LOGGER_SPANS: Final = frozenset((*_V1_EXPECTED_SPAN.values(), "raw_gen_ai_request"))
+
+
+@pytest.mark.parametrize("outcome", ["success", "provider-error", "guardrail-block"])
 @pytest.mark.parametrize(
-    ("stored", "silent"),
+    ("stored", "header", "silent"),
     [
-        pytest.param(_STORED_LIST, "tenant", id="langfuse_otel"),
-        pytest.param(("otel",), "operator", id="otel"),
-        pytest.param(("arize",), "arize", id="arize"),
+        pytest.param(_STORED_LIST, None, "tenant", id="key-list-langfuse_otel"),
+        pytest.param((), "langfuse_otel", "tenant", id="header-langfuse_otel"),
+        pytest.param(("arize",), None, "arize", id="key-list-arize"),
+        pytest.param((), "arize", "arize", id="header-arize"),
+        pytest.param(("otel",), None, "operator", id="key-list-otel"),
+        pytest.param((), "otel", "operator", id="header-otel"),
     ],
 )
-def test_otel_v1_disabled_callback_stops_only_its_own_logger_for_that_key(
-    otel_v1_backends: _OtelBackends, stored: tuple[str, ...], silent: Literal["operator", "tenant", "arize"]
+def test_otel_v1_disabled_callback_exports_nothing_of_the_request_however_it_ends(
+    otel_v1_backends: _OtelBackends,
+    outcome: Literal["success", "provider-error", "guardrail-block"],
+    stored: tuple[str, ...],
+    header: str | None,
+    silent: Literal["operator", "tenant", "arize"],
 ) -> None:
     rig: Final = otel_v1_backends
     sinks: Final = {"operator": rig.sinks.operator, "tenant": rig.sinks.tenant, "arize": rig.sinks.arize}
-    key: Final = rig.scenario.key(metadata={"litellm_disabled_callbacks": list(stored)})
-    disabled: Final = "prompt-" + _marked_chat(rig, key, {})
+    key: Final = rig.scenario.key(**({"metadata": {"litellm_disabled_callbacks": list(stored)}} if stored else {}))
+    word: Final = "" if outcome == "success" else outcome
+    status: Final = 200 if outcome == "success" else 400
 
-    def delivered(sink: str, marker: str) -> tuple[str, ...]:
-        return tuple(span["name"] for span in recorded_spans(sink)[1] if marker in json.dumps(span["attributes"]))
+    def names(sink: str, trace_id: str) -> tuple[str, ...]:
+        return tuple(span["name"] for span in _spans_of(sink, trace_id))
 
+    def arrived(found: tuple[str, ...]) -> bool:
+        return _V1_EXPECTED_SPAN[outcome] in found
+
+    disabled: Final = _marked_chat(
+        rig, key, {"x-litellm-disable-callbacks": header} if header else {}, word=word, status=status
+    )
     for name, sink in sinks.items():
         if name != silent:
-            eventually(lambda sink=sink: delivered(sink, disabled), bool, seconds=30)
-    control: Final = "prompt-" + _marked_chat(rig, rig.scenario.key(), {})
-    eventually(lambda: delivered(sinks[silent], control), bool, seconds=30)
-    assert delivered(sinks[silent], disabled) == ()
+            eventually(lambda sink=sink: names(sink, disabled), arrived, seconds=30)
+    control: Final = _marked_chat(rig, rig.scenario.key(), {}, word=word, status=status)
+    eventually(lambda: names(sinks[silent], control), arrived, seconds=30)
+    exported: Final = names(sinks[silent], disabled)
+    assert (tuple(name for name in exported if name in _V1_LOGGER_SPANS) if silent == "operator" else exported) == ()
 
 
 def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_headers_off_the_client(

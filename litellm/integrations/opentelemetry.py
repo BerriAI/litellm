@@ -1162,6 +1162,20 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     def _capture_proxy_failure_exception_text(self) -> bool:
         return True
 
+    def _is_disabled_for_request(self, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        """Whether the request's key or headers turned this logger off, by the rule the model-call span follows.
+
+        The proxy hooks get no ``litellm_params``, so the header names come from what auth recorded for the request.
+        """
+        from litellm.integrations.otel.plumbing.context import request_disabled_backends
+        from litellm.litellm_core_utils.litellm_logging import callback_disabled_dynamically
+
+        stored: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
+        disabled: Final = [*request_disabled_backends(), *(stored if isinstance(stored, list) else ())]
+        return bool(disabled) and callback_disabled_dynamically(
+            self, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=disabled)
+        )
+
     async def async_post_call_failure_hook(
         self,
         request_data: dict[str, object],
@@ -1213,6 +1227,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # Pre-request latency (request_data carries the propagated
             # metadata on the failure path; omitted if it failed before handoff).
             self.set_preprocessing_duration_attribute(parent_otel_span, request_data)
+
+            if self._is_disabled_for_request(user_api_key_dict):
+                parent_otel_span.end(end_time=self._to_ns(datetime.now()))
+                return
 
             _span_name: Final = "Failed Proxy Server Request"
 
@@ -1309,7 +1327,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             self.set_preprocessing_duration_attribute(parent_span, kwargs)
 
             # 3. Guardrail span
-            self._create_guardrail_span(kwargs=kwargs, context=ctx)
+            if not self._is_disabled_for_request(user_api_key_dict):
+                self._create_guardrail_span(kwargs=kwargs, context=ctx)
 
         return response
 

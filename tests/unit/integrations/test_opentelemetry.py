@@ -61,11 +61,14 @@ from litellm.integrations.opentelemetry import (
     _normalize_team_metadata_keys,
 )
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
+from litellm.integrations.otel.plumbing.context import set_request_disabled_backends
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes
+from litellm.types.utils import ModelResponse
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
@@ -6114,6 +6117,71 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
                 traceback_str=None,
             )
         )
+
+
+_GUARDRAIL_RECORD: Final = {"guardrail_name": "word-block", "guardrail_mode": "pre_call", "start_time": 1.0}
+
+
+@pytest.mark.parametrize("hook", ["failure", "success"])
+@pytest.mark.parametrize(
+    ("callback_name", "stored", "from_auth", "premium", "exports"),
+    [
+        pytest.param("langfuse_otel", ["s3", "langfuse_otel"], (), True, False, id="key-list"),
+        pytest.param("arize", None, ("s3", "arize"), True, False, id="header"),
+        pytest.param(None, ["otel"], (), True, False, id="generic"),
+        pytest.param("arize", ["langfuse_otel", "otel"], ("s3",), True, True, id="other-loggers-disabled"),
+        pytest.param("arize", ["arize"], (), False, True, id="not-premium"),
+        pytest.param("arize", None, (), True, True, id="nothing-disabled"),
+    ],
+)
+def test_proxy_hooks_export_no_span_of_a_logger_the_request_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+    callback_name: str | None,
+    stored: list[str] | None,
+    from_auth: tuple[str, ...],
+    premium: bool,
+    exports: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", premium)
+    monkeypatch.setattr(litellm, "allow_dynamic_callback_disabling", True)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider, callback_name=callback_name)
+    root: Final = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+    auth: Final = UserAPIKeyAuth(
+        metadata={"litellm_disabled_callbacks": stored} if stored else {}, parent_otel_span=root
+    )
+    metadata: Final = {"standard_logging_guardrail_information": [_GUARDRAIL_RECORD]}
+
+    async def run() -> None:
+        set_request_disabled_backends(frozenset(from_auth))
+        if hook == "failure":
+            await otel.async_post_call_failure_hook({"metadata": metadata}, ValueError("boom"), auth)
+            return
+        logging_obj: Final = Logging(
+            model="gpt-4o",
+            messages=[],
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime(2026, 5, 26),
+            litellm_call_id="call",
+            function_id="fn",
+        )
+        logging_obj.model_call_details.update(
+            {
+                "litellm_params": {"metadata": metadata},
+                "standard_logging_object": {"guardrail_information": [_GUARDRAIL_RECORD], "metadata": metadata},
+            }
+        )
+        await otel.async_post_call_success_hook({"litellm_logging_obj": logging_obj}, auth, ModelResponse())
+
+    asyncio.run(run())
+
+    own_spans: Final = {"Failed Proxy Server Request", "guardrail"} if hook == "failure" else {"guardrail"}
+    ended_root: Final = {"Received Proxy Server Request"} if hook == "failure" else set()
+    assert {span.name for span in exporter.get_finished_spans()} == ended_root | (own_spans if exports else set())
 
 
 _PROXY_KEY_ERROR: Final = "Authentication Error, invalid proxy key"
