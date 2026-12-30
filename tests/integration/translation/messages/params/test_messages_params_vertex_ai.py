@@ -127,7 +127,14 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "speed": _unsupported_by_model("speed='fast'."),
     "inference_geo": _unsupported_by_vertex("inference_geo"),
     "safeguards": _forwarded({"safeguards": [{"type": "dangerous_tool_use"}]}, beta="dangerous-tool-use-2026-09-03"),
-    "thread": _unsupported_by_vertex("thread"),
+    "thread": ParamContract(
+        drop_params_off=Rejected(
+            "litellm.BadRequestError: message threads are not supported for provider vertex_ai. Send the request "
+            "without thread, or set drop_params to serve it without a server-side thread",
+            {"error_code": "thread_unsupported_request"},
+        ),
+        drop_params_on=Forwarded({}),
+    ),
     "resumption": _unsupported_by_vertex("resumption"),
     "server_timeout_minutes": _unsupported_by_vertex("server_timeout_minutes"),
     "diagnostics": _unsupported_by_vertex("diagnostics"),
