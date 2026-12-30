@@ -117,7 +117,7 @@
     "zod": "$zod",
     "prismjs": "1.30.0",
     "js-yaml": "4.3.2",
-    "brace-expansion": "5.0.12",
+    "brace-expansion": "5.1.6",
     "glob": "13.0.0",
     "minimatch": "11.0.25",
     "ws": "8.23.1",
