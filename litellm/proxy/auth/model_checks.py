@@ -1604,7 +1604,7 @@ def expand_wildcard_deployments_for_model_info(
     for deployment in deployments:
         model_name = str(deployment.get("model_name") or "")
         raw_params = deployment.get("litellm_params")
-        litellm_params_dict: dict[str, object] = raw_params if isinstance(raw_params, dict) else {}
+        litellm_params_dict: Mapping[str, object] = as_str_mapping(raw_params) or {}
         litellm_model = str(litellm_params_dict.get("model") or "")
         if not _check_wildcard_routing(model_name):
             expanded.append(deployment)
