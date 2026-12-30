@@ -53,16 +53,11 @@ GPT_6_1_SOL_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         "request or declared as the model's default_reasoning_effort. To drop unsupported params set "
         "`litellm.drop_params = True`"
     ),
-    "context_management": _refused_unless_dropped(
-        "LlmProviders.AZURE does not support parameters: {'context_management': [{'type': 'compaction', "
-        "'compact_threshold': 200000}]}, for model=gpt-6.1-sol. To drop these, set `litellm.drop_params=True` or "
-        "for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
-    ),
 }
 
-FORWARDED_DESPITE_DROP_PARAMS: Final = {
-    "context_management": "Azure refuses `context_management` as unsupported, yet `drop_params=True` forwards it "
-    "to Azure instead of dropping it",
+REFUSED_DESPITE_AZURE_SUPPORT: Final = {
+    "context_management": "Azure accepts `context_management` on gpt-6.1-sol (live check 2026-12-30), yet LiteLLM "
+    "refuses it as unsupported unless `drop_params=True`, which forwards it",
 }
 
 
@@ -83,6 +78,6 @@ def test_responses_params_azure_gpt_6_1_sol(
     gateway: Gateway,
     provider: SharedProvider,
 ) -> None:
-    if drop_params and param in FORWARDED_DESPITE_DROP_PARAMS:
-        pytest.skip(f"BUG: {FORWARDED_DESPITE_DROP_PARAMS[param]}")
+    if not drop_params and param in REFUSED_DESPITE_AZURE_SUPPORT:
+        pytest.skip(f"BUG: {REFUSED_DESPITE_AZURE_SUPPORT[param]}")
     assert_param_contract(GPT_6_1_SOL_TEST_CASE, param, contract, drop_params, gateway, provider)
