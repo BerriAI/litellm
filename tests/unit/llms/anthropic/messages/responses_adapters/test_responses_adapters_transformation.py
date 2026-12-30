@@ -286,6 +286,17 @@ class TestOutputConfigStructuredOutput:
                     (_OPEN_UNDER_ANY_OF, "open-object-under-any-of-goes-up-as-is"),
                 )
             ),
+            *(
+                pytest.param(
+                    {"output_format": {"type": "json_schema", "schema": schema, "strict": True}},
+                    {"type": "json_schema", "name": "structured_output", "schema": schema, "strict": False},
+                    id=case_id,
+                )
+                for schema, case_id in (
+                    (_WITH_MAP, "explicit-strict-true-with-a-map-downgrades-to-loose"),
+                    (_WITH_FREE_FORM, "explicit-strict-true-with-a-free-form-object-downgrades-to-loose"),
+                )
+            ),
             pytest.param(
                 {"output_config": {"format": {"type": "json_schema", "schema": _OPTIONAL_NICKNAME}}},
                 {

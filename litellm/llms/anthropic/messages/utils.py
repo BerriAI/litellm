@@ -215,10 +215,12 @@ _OPENAI_STRICT_MODE_TYPE_KEYWORDS: Final = frozenset({"type", "anyOf", "enum"})
 def openai_json_schema_payload(output_format: object, *, name: str = "structured_output") -> dict[str, object] | None:
     """Build the OpenAI ``json_schema`` payload shared by the Messages-to-Chat and Messages-to-Responses bridges.
 
-    A ``json_schema`` format goes up strict, matching Anthropic structured outputs, unless the caller
-    explicitly sets ``strict: false``, the schema is not JSON, or it uses constructs OpenAI strict mode
-    rejects (such as maps or free-form objects). In those cases the schema goes up unchanged with
-    ``strict: false``.
+    Strict mode is advisory for both omitted ``strict`` and explicit ``strict: true``: when the schema
+    fits OpenAI's strict mode rules it is closed with ``additionalProperties: false`` and sent with
+    ``strict: true``; when the schema is not JSON or uses constructs OpenAI strict mode rejects (such as
+    maps or free-form objects), it is downgraded to ``strict: false`` and forwarded unchanged so the
+    provider does not reject the request with HTTP 400. An explicit ``strict: false`` always bypasses
+    strict rewriting and forwards the schema unchanged with ``strict: false``.
     """
     output_format_object: Final = object_mapping(output_format)
     if output_format_object is None or output_format_object.get("type") != "json_schema":

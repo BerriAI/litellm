@@ -4832,9 +4832,13 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
             ),
         ],
     )
-    def test_schema_rejected_by_openai_strict_mode_falls_back_to_strict_false(self, schema):
+    @pytest.mark.parametrize(
+        "strict_options",
+        [pytest.param({}, id="omitted-strict"), pytest.param({"strict": True}, id="explicit-strict-true")],
+    )
+    def test_schema_rejected_by_openai_strict_mode_falls_back_to_strict_false(self, schema, strict_options):
         result = self.adapter.translate_anthropic_output_format_to_openai(
-            {"type": "json_schema", "schema": schema}
+            {"type": "json_schema", "schema": schema, **strict_options}
         )
         assert result == {
             "type": "json_schema",
