@@ -12374,6 +12374,31 @@ def test_a_refusal_after_a_failed_bridged_tool_round_is_billed_for_its_own_token
     assert owed == [(105, 0.5), (13, pytest.approx(charge or 0.07))]
 
 
+def test_two_failed_attempts_are_both_owed_on_top_of_the_answer() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 1000, "output_tokens": 200})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_route_cost(0.5)
+    for provider, charge in (("anthropic", None), ("edenai", 0.03)):
+        logging_obj.model_call_details["custom_llm_provider"] = provider
+        if charge is not None:
+            logging_obj.record_upstream_charge(charge)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+        logging_obj.carry_failed_attempt_usage()
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    alone: Final = _logging_obj_answered_by(reply, False, "anthropic").response_cost_calculator(result=reply)
+    logging_obj._success_handler_helper_fn(result=reply)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert payload["total_tokens"] == 3600
+    assert payload["response_cost"] == pytest.approx(0.5 + 0.03 + alone)
+
+
 def test_the_stated_cost_of_every_tool_round_is_owed_when_the_next_call_fails() -> None:
     from litellm.utils import _schedule_async_success_logging
 

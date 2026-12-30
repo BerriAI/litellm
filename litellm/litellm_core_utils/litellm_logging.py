@@ -4541,10 +4541,11 @@ class Logging(LiteLLMLoggingBaseClass):
         served: Final = (
             self._discarded_rounds(replies) if own_prices else (() if parked_round is None else (parked_round,))
         )
+        if own_prices:
+            self.model_call_details.pop("response_cost", None)
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
-            self.model_call_details.pop("response_cost", None)
             self.litellm_params = {
                 key: value for key, value in self._litellm_params_view.items() if key not in _CUSTOM_PRICING_KEYS
             }
