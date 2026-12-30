@@ -592,6 +592,7 @@ def _what_the_provider_and_loggers_saw(provider_call: dict[str, object]) -> dict
     logger_settings: Final = _fields(provider_call.get("standard_callback_dynamic_params"))
     return {
         "model": provider_call.get("model"),
+        "call_type": provider_call.get("call_type"),
         "messages": provider_call.get("messages"),
         "user": provider_call.get("user"),
         "metadata_fields": sorted(metadata),
@@ -711,6 +712,28 @@ def test_the_queue_answers_and_calls_the_provider_as_chat_does_for_the_same_requ
     chat_status, chat_body, chat_call = chat
     queue_status, queue_body, queue_call = queued
 
+    assert queue_call == chat_call
+    assert (queue_status, queue_body) == (chat_status, chat_body)
+
+
+def test_the_queue_routes_a_client_user_config_as_chat_does(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_client_side_credentials": True})
+    callers_own_deployment: Final = {
+        "model": "openai/gpt-4o-mini",
+        "api_key": "callers-own-key",
+        "mock_response": "from the caller's own deployment",
+    }
+    user_config: Final = {"model_list": [{"model_name": "gpt-4", "litellm_params": callers_own_deployment}]}
+    chat, queued = _send_to_both_routes(client, auth_as, monkeypatch, {}, {"messages": HI, "user_config": user_config})
+    chat_status, chat_body, chat_call = chat
+    queue_status, queue_body, queue_call = queued
+
+    assert chat_status == 200
     assert queue_call == chat_call
     assert (queue_status, queue_body) == (chat_status, chat_body)
 
