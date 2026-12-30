@@ -1335,7 +1335,9 @@ def _may_name_claude(model: str) -> bool:
 
 
 def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(without_bedrock_route_prefix(model))
+    model_id: Final = _bedrock_model_id_without_region(
+        without_bedrock_route_prefix(model.removeprefix("bedrock/").removeprefix("converse_like/"))
+    )
     names_its_model: Final = any(resource in model_id for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
     if not model_id.startswith("arn:") or names_its_model:
         return _may_name_claude(model_id)
