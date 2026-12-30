@@ -8,6 +8,7 @@ server-side using litellm router's search tools.
 
 import asyncio
 import math
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -606,10 +607,10 @@ def _model_can_call_the_search_tool(kwargs: Mapping[str, object], model: str, cu
 
 
 def _proxy_llm_router() -> "Router | None":
-    try:
-        from litellm.proxy.proxy_server import llm_router
-    except ImportError:
+    if "litellm.proxy.proxy_server" not in sys.modules:
         return None
+    from litellm.proxy.proxy_server import llm_router
+
     return llm_router
 
 

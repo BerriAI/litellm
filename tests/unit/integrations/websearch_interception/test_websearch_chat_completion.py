@@ -1112,6 +1112,71 @@ async def test_a_plain_web_search_options_request_still_searches_where_litellm_l
     assert "web_search_options" not in converted
 
 
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/wso-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "searches"),
+    [({"base_model": "us.anthropic.claude-sonnet-5-6"}, True), ({}, False)],
+    ids=["base_model names a tool-calling model", "no base_model"],
+)
+async def test_a_streamed_drop_params_request_to_an_inference_profile_searches_only_when_its_base_model_calls_tools(
+    model_info: dict[str, str], searches: bool
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {
+            "model": f"bedrock/converse/{_PROFILE_ARN}",
+            "custom_llm_provider": "bedrock",
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+            "stream": True,
+            "drop_params": True,
+            "model_info": model_info,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert (converted is not None) is searches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_by_default", [False, True], ids=["fallback allowed", "deny by default"])
+async def test_drop_params_web_search_options_skip_the_search_when_the_unregistered_fallback_is_denied(
+    deny_by_default: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    perplexity_search: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    from litellm.proxy import proxy_server
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "unit-test")
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(search_tools=[])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {"search_tool_deny_by_default": deny_by_default})
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    searches: Final = not deny_by_default
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=searches)
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        drop_params=True,
+        metadata={"user_api_key_auth": UserAPIKeyAuth(api_key="virtual-key-hash")},
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert (SEARCH_TOOL_NAME in claude.calls[0].request.content.decode()) is searches
+    assert (claude.call_count, perplexity_search.call_count) == ((2, 1) if searches else (1, 0))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("key_search_tools", "searches"),
