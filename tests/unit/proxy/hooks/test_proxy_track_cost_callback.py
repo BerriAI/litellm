@@ -47,6 +47,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _get_budget_reservation_from_metadata,
     _IncrementSpendCounters,
     _should_track_cost_callback,
+    caller_signed_in_without_key,
     _update_database_and_spend_counters,
     is_pre_routing_rejection,
     run_spend_event,
@@ -4870,6 +4871,27 @@ async def test_a_sub_call_for_a_jwt_caller_with_no_key_user_or_team_gets_a_succe
 
     assert row["spend"] == 0.0125
     assert counted["token"] is None
+
+
+@pytest.mark.parametrize(
+    "caller, flagged",
+    [
+        (UserAPIKeyAuth(api_key=None, jwt_claims={"sub": "svc-unmapped"}), True),
+        (UserAPIKeyAuth(api_key=None, user_id="mapped-user", jwt_claims={"email": "mapped-user"}), False),
+        (UserAPIKeyAuth(api_key="hashed-key", jwt_claims={"sub": "svc-mapped-to-a-key"}), False),
+        (UserAPIKeyAuth(api_key="hashed-key"), False),
+    ],
+    ids=["jwt_with_no_logged_key", "jwt_mapped_to_a_user", "jwt_mapped_to_a_key", "virtual_key"],
+)
+def test_callbacks_see_the_sign_in_flag_only_for_a_caller_with_no_logged_key(
+    caller: UserAPIKeyAuth, flagged: bool
+) -> None:
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=caller, _metadata_variable_name="metadata"
+    )["metadata"]
+
+    assert caller_signed_in_without_key(metadata) is flagged
+    assert ("user_api_key_signed_in_without_key" in metadata) is flagged
 
 
 @pytest.mark.asyncio

@@ -2965,9 +2965,11 @@ class LiteLLMProxyRequestSetup:
 
     @staticmethod
     def get_logged_caller(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+        logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        signed_in_without_any_key: Final = logged_api_key is None and _signed_in_without_a_key(user_api_key_dict)
         return {
-            "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
-            **({SIGNED_IN_WITHOUT_KEY_METADATA_KEY: True} if _signed_in_without_a_key(user_api_key_dict) else {}),
+            "user_api_key": logged_api_key,
+            **({SIGNED_IN_WITHOUT_KEY_METADATA_KEY: True} if signed_in_without_any_key else {}),
         }
 
     @staticmethod
