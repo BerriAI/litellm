@@ -1006,14 +1006,22 @@ class ResponsesAPIRequestUtils:
         if not isinstance(request_input, list):
             return
         items: Final = cast(list[object], request_input)  # cast-ok: untyped client json
+        items[:] = ResponsesAPIRequestUtils.without_encrypted_reasoning(items, should_strip=should_strip)
+
+    @staticmethod
+    def without_encrypted_reasoning(
+        request_input: Sequence[object],
+        *,
+        should_strip: Callable[[Mapping[str, object]], bool] | None = None,
+    ) -> tuple[object, ...]:
         stripped: Final = tuple(
             ResponsesAPIRequestUtils.readable_reasoning(reasoning)
             if (reasoning := ResponsesAPIRequestUtils._encrypted_reasoning_item(item)) is not None
             and (should_strip is None or should_strip(reasoning))
             else item
-            for item in items
+            for item in request_input
         )
-        items[:] = (item for item in stripped if item is not None)
+        return tuple(item for item in stripped if item is not None)
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
