@@ -6747,6 +6747,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
+        self._share_refusal_log_changes()
         self._copy_logged_provider_to_litellm_params()
         self._label_prepared_failure_usage_with_served_tier()
 

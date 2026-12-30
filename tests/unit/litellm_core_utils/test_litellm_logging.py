@@ -22008,6 +22008,7 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
             assert isinstance(payload, dict)
             logged.put(("refusal", payload["response_cost"]))
             kwargs["named_by_callback"] = True
+            kwargs["applied_guardrails"] = ["added-by-callback"]
             start_attempt("gpt-5.4-mini")
             with pytest.raises(ValueError, match="fallback failed") as raised:
                 raise ValueError("fallback failed")
@@ -22034,7 +22035,9 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
         async def async_log_failure_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
-            logged.put(("failure", kwargs.get("named_by_callback")))
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, dict)
+            logged.put(("failure", (kwargs.get("named_by_callback"), payload["metadata"]["applied_guardrails"])))
 
     async def records_all(kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object) -> None:
         payload: Final = kwargs["standard_logging_object"]
@@ -22082,7 +22085,7 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
     refusal_cost: Final = seen.pop("refusal")
     assert isinstance(refusal_cost, float) and refusal_cost > 0
     assert seen == {
-        "failure": True,
+        "failure": (True, ["added-by-callback"]),
         "status": "failure",
         "holds the exception": False,
         "billed": 0,
