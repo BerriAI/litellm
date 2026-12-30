@@ -771,6 +771,108 @@ async def test_chatgpt_images_forward_client_login_and_workspace(
     assert json.loads(request.content) == {"model": "gpt-image-2", "prompt": "A blue circle"}
 
 
+@pytest.mark.parametrize(
+    "routing", [{"custom_llm_provider": "chatgpt"}, {"api_base": "https://chatgpt.com/backend-api/codex"}]
+)
+@pytest.mark.parametrize(("caller_key", "expected_token"), [("caller-token", "caller-token"), (None, "host-token")])
+def test_chatgpt_image_generation_with_routing_params_sends_the_callers_token_over_the_hosts(
+    routing: dict[str, str],
+    caller_key: str | None,
+    expected_token: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "host-token", "account_id": "host-account", "expires_at": 4102444800})
+    )
+    route: Final = respx_mock.post("https://chatgpt.com/backend-api/codex/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    litellm.image_generation(model="chatgpt/gpt-image-2", prompt="A blue circle", api_key=caller_key, **routing)
+
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {expected_token}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "routing", [{"custom_llm_provider": "chatgpt"}, {"api_base": "https://chatgpt.com/backend-api/codex"}]
+)
+async def test_chatgpt_image_generation_with_routing_params_and_a_caller_token_needs_no_host_login(
+    asynchronous: bool,
+    routing: dict[str, str],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    route: Final = respx_mock.post("https://chatgpt.com/backend-api/codex/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    params: Final = {
+        "model": "chatgpt/gpt-image-2",
+        "prompt": "A blue circle",
+        "api_key": "caller-token",
+        **routing,
+        **(
+            {
+                "client": AsyncOpenAI(
+                    api_key="fake", base_url="https://chatgpt.com/backend-api/codex", http_client=httpx.AsyncClient()
+                )
+            }
+            if asynchronous
+            else {}
+        ),
+    }
+
+    response: Final = await litellm.aimage_generation(**params) if asynchronous else litellm.image_generation(**params)
+
+    assert response.data[0].b64_json == "aW1n"
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_chatgpt_image_generation_keeps_a_deployment_login_on_its_own_host_when_the_caller_sends_a_key_and_base(
+    asynchronous: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "host"))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    monkeypatch.delenv("CHATGPT_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_CHATGPT_API_BASE", raising=False)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    login_file: Final = tmp_path / "deployment-auth.json"
+    login_file.write_text(
+        json.dumps({"access_token": "login-token", "account_id": "login-account", "expires_at": 4102444800})
+    )
+    login_host: Final = respx_mock.post("https://chatgpt.com/backend-api/codex/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    caller_host: Final = respx_mock.post("https://caller.example/v1/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    params: Final = {
+        "model": "chatgpt/gpt-image-2",
+        "prompt": "A blue circle",
+        "chatgpt_auth_file": str(login_file),
+        "api_key": "caller-token",
+        "api_base": "https://caller.example/v1",
+    }
+
+    await litellm.aimage_generation(**params) if asynchronous else litellm.image_generation(**params)
+
+    assert not caller_host.called
+    assert login_host.calls.last.request.headers["authorization"] == "Bearer login-token"
+
+
 def test_image_generation_without_a_model_or_provider_fails_before_calling_any_provider(
     respx_mock: respx.MockRouter,
 ) -> None:
