@@ -667,23 +667,38 @@ def _validate_tag_list_date_range(start_date: str | None, end_date: str | None) 
         )
 
 
-async def _stored_tags_used_in_scope(
-    prisma_client: "PrismaClient", tag_records: "Sequence[_TagRecord]", scoped_where: Mapping[str, object]
+_STORED_TAGS_USED_BY_KEYS: Final = (
+    'SELECT t.tag_name FROM "LiteLLM_TagTable" t WHERE EXISTS ('
+    'SELECT 1 FROM "LiteLLM_DailyTagSpend" d WHERE d.tag = t.tag_name AND d.api_key = ANY($1::text[]) '
+    "AND ($2::text IS NULL OR d.date >= $2) AND ($3::text IS NULL OR d.date <= $3)) "
+    'ORDER BY t.tag_name COLLATE "C"'
+)
+
+
+async def _stored_tags_used_by_keys(
+    prisma_client: "PrismaClient", api_keys: Sequence[str], start_date: str | None, end_date: str | None
 ) -> "Sequence[_TagRecord]":
-    if not tag_records:
-        return []
-    stored_names: Final = [record.tag_name for record in tag_records]
-    daily_tag_spend: Final = _table(DailyTagSpendRepository(prisma_client))
-    used_names: Final = {
-        row["tag"]
-        for start in range(0, len(stored_names), IN_LIST_CHUNK_SIZE)
-        for row in await daily_tag_spend.group_by(
-            by=["tag"],
+    from litellm.proxy.utils import query_raw_rows
+
+    dated: Final = start_date is not None and end_date is not None
+    used_rows: Final = await query_raw_rows(
+        prisma_client.db,
+        _STORED_TAGS_USED_BY_KEYS,
+        list(api_keys),
+        start_date if dated else None,
+        end_date if dated else None,
+    )
+    used_names: Final = [str(row["tag_name"]) for row in used_rows]
+    tag_table: Final = _table(TagRepository(prisma_client))
+    pages: Final = [
+        await tag_table.find_many(
             # bounded-ok: one slice of at most IN_LIST_CHUNK_SIZE stored tag names
-            where={**scoped_where, "tag": {"in": stored_names[start : start + IN_LIST_CHUNK_SIZE]}},
+            where={"tag_name": {"in": used_names[start : start + IN_LIST_CHUNK_SIZE]}},
+            include={"litellm_budget_table": True},
         )
-    }
-    return [record for record in tag_records if record.tag_name in used_names]
+        for start in range(0, len(used_names), IN_LIST_CHUNK_SIZE)
+    ]
+    return tuple(chain.from_iterable(pages))
 
 
 @router.get(
@@ -749,13 +764,10 @@ async def list_tags(
         )
 
         ## QUERY STORED TAGS ##
-        all_tag_records: Final = await _table(TagRepository(prisma_client)).find_many(
-            include={"litellm_budget_table": True},
-        )
         tag_records: Final = (
-            all_tag_records
+            await _table(TagRepository(prisma_client)).find_many(include={"litellm_budget_table": True})
             if tag_scope is None
-            else await _stored_tags_used_in_scope(prisma_client, all_tag_records, dynamic_tag_where)
+            else await _stored_tags_used_by_keys(prisma_client, tag_scope["api_key"]["in"], start_date, end_date)
         )
 
         stored_tag_names: Final[set[str]] = set()

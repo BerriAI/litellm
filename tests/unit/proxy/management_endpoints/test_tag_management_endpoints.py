@@ -1289,17 +1289,15 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
             mock_db.litellm_verificationtoken = fake_token_table
 
             mock_db.litellm_dailytagspend.group_by = AsyncMock(
-                side_effect=[
-                    [
-                        {
-                            "tag": "dynamic-owned-tag",
-                            "_min": {"created_at": "2025-02-02T00:00:00Z"},
-                            "_max": {"updated_at": "2025-03-02T00:00:00Z"},
-                        },
-                    ],
-                    [{"tag": "stored-owned-tag"}],
+                return_value=[
+                    {
+                        "tag": "dynamic-owned-tag",
+                        "_min": {"created_at": "2025-02-02T00:00:00Z"},
+                        "_max": {"updated_at": "2025-03-02T00:00:00Z"},
+                    },
                 ]
             )
+            mock_db.query_raw = AsyncMock(return_value=[{"tag_name": "stored-owned-tag"}])
 
             stored_tag = Mock()
             stored_tag.tag_name = "stored-owned-tag"
@@ -1312,9 +1310,7 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
             stored_tag.updated_at = datetime(2025, 1, 1)
             stored_tag.created_by = "admin-user"
             stored_tag.litellm_budget_table = None
-            unused_stored_tag = Mock()
-            unused_stored_tag.tag_name = "stored-tag-of-another-user"
-            mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[stored_tag, unused_stored_tag])
+            mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[stored_tag])
 
             response = client.get(
                 "/tag/list",
@@ -1327,21 +1323,15 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 "dynamic-owned-tag",
             ]
             assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
-            scoped_where = {"api_key": {"in": ["current-owned-key", "owned-key"]}}
-            assert [call.kwargs for call in mock_db.litellm_dailytagspend.group_by.await_args_list] == [
-                {
-                    "by": ["tag"],
-                    "where": {"tag": {"not": None}, **scoped_where},
-                    "min": {"created_at": True},
-                    "max": {"updated_at": True},
-                    "order": [{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
-                    "take": constants.USAGE_TOP_TAGS_DEFAULT,
-                },
-                {
-                    "by": ["tag"],
-                    "where": {"tag": {"in": ["stored-owned-tag", "stored-tag-of-another-user"]}, **scoped_where},
-                },
-            ]
+            owned_keys = ["current-owned-key", "owned-key"]
+            assert mock_db.litellm_dailytagspend.group_by.await_args.kwargs["where"] == {
+                "tag": {"not": None},
+                "api_key": {"in": owned_keys},
+            }
+            assert mock_db.query_raw.await_args.args[1:] == (owned_keys, None, None)
+            assert mock_db.litellm_tagtable.find_many.await_args.kwargs["where"] == {
+                "tag_name": {"in": ["stored-owned-tag"]}
+            }
 
     finally:
         app.dependency_overrides.clear()
@@ -1381,6 +1371,7 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
 
             mock_db.litellm_dailytagspend.group_by = AsyncMock(return_value=[])
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
+            mock_db.query_raw = AsyncMock(return_value=[])
 
             response = client.get("/tag/list", headers={"Authorization": "Bearer new-user-key"})
 
