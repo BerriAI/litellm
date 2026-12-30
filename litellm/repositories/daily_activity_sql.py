@@ -254,8 +254,8 @@ def _validate_api_key_limit(api_key_limit: int) -> None:
         raise ValueError(f"api_key_limit must be between 1 and {constants.USAGE_TOP_API_KEYS_MAX}")
 
 
-def _validate_entity_limit(entity_limit: int) -> None:
-    if not 1 <= entity_limit <= constants.USAGE_TOP_ENTITIES_MAX:
+def _validate_entity_limit(entity_limit: int | None) -> None:
+    if entity_limit is not None and not 1 <= entity_limit <= constants.USAGE_TOP_ENTITIES_MAX:
         raise ValueError(f"entity_limit must be between 1 and {constants.USAGE_TOP_ENTITIES_MAX}")
 
 
@@ -371,7 +371,7 @@ def build_entity_rollup_sql(
     scope: DailyActivityScope,
     *,
     api_key_limit: int,
-    entity_limit: int = constants.USAGE_TOP_ENTITIES_DEFAULT,
+    entity_limit: int | None = None,
     page_dates: tuple[str, str] | None = None,
 ) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
@@ -397,7 +397,7 @@ def build_entity_rollup_sql(
             WHERE {where_clause}
             GROUP BY {entity_id}
             ORDER BY SUM(spend) DESC, SUM(api_requests) DESC, {entity_id}
-            LIMIT ${top_entities_limit_param}
+            LIMIT ${top_entities_limit_param}::bigint
         ),
         entity_api_keys AS (
             SELECT {entity_id} AS entity_id,

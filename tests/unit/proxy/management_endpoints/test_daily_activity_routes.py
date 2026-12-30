@@ -300,7 +300,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
-        entity_limit: int = constants.USAGE_TOP_ENTITIES_DEFAULT,
+        entity_limit: int | None = None,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)

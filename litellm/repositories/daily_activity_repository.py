@@ -405,7 +405,7 @@ class DailyActivityRepository:
         scope: DailyActivityScope,
         *,
         api_key_limit: int,
-        entity_limit: int = constants.USAGE_TOP_ENTITIES_DEFAULT,
+        entity_limit: int | None = None,
         include_entity_breakdown: bool,
         include_guardrails: bool,
     ) -> DailyReportSnapshot:
@@ -459,7 +459,7 @@ class DailyActivityRepository:
         *,
         include_entity_breakdown: bool,
         api_key_limit: int,
-        entity_limit: int = constants.USAGE_TOP_ENTITIES_DEFAULT,
+        entity_limit: int | None = None,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)

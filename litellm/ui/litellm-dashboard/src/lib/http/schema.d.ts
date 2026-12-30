@@ -19170,7 +19170,7 @@ export interface paths {
          *         end_date: End date for the analytics period (YYYY-MM-DD)
          *         tag_filter: Optional filter to specific tag (legacy)
          *         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
-         *         limit: Number of tags to return, User-Agent tags first and then most requests first
+         *         limit: Number of tags to return. User-Agent tags are kept first when the cap cuts tags, then most requests
          *
          *     Returns:
          *         TagSummaryResponse: Summary analytics data by tag
@@ -62077,8 +62077,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -68655,8 +68655,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -69804,8 +69804,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -82438,8 +82438,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89392,8 +89392,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Defaults to 1000 tags. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89823,7 +89823,7 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
-                /** @description Number of tags to return, User-Agent tags first and then most requests first */
+                /** @description Number of tags to return. User-Agent tags are kept first when the cap cuts tags, then most requests */
                 limit?: number;
             };
             header?: never;
@@ -90096,8 +90096,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -92301,8 +92301,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
-                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. */
-                entity_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */

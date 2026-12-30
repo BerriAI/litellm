@@ -784,10 +784,10 @@ def test_tag_list_and_summary_keep_the_winning_tags_when_capped(gateway: Gateway
         summary: Final = gateway.request("GET", "/tag/summary", params={**window, "limit": "2"})
         assert summary.status_code == 200, summary.text
         assert [(tag["tag"], tag["total_requests"], tag["total_spend"]) for tag in summary.json()["results"]] == [
-            (user_agent, 1, 1.0),
             (most_requests, 9, 20.0),
+            (user_agent, 1, 1.0),
         ]
 
         uncapped: Final = gateway.request("GET", "/tag/summary", params=window)
         assert uncapped.status_code == 200, uncapped.text
-        assert [tag["tag"] for tag in uncapped.json()["results"]] == [user_agent, most_requests, lowest, highest_spend]
+        assert [tag["tag"] for tag in uncapped.json()["results"]] == [most_requests, lowest, highest_spend, user_agent]

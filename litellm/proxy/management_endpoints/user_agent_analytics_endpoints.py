@@ -579,7 +579,7 @@ async def get_tag_summary(
     ),
     limit: int = Query(
         default=constants.USAGE_TOP_TAGS_DEFAULT,
-        description="Number of tags to return, User-Agent tags first and then most requests first",
+        description="Number of tags to return. User-Agent tags are kept first when the cap cuts tags, then most requests",
         ge=1,
         le=constants.USAGE_TOP_TAGS_MAX,
     ),
@@ -593,7 +593,7 @@ async def get_tag_summary(
         end_date: End date for the analytics period (YYYY-MM-DD)
         tag_filter: Optional filter to specific tag (legacy)
         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
-        limit: Number of tags to return, User-Agent tags first and then most requests first
+        limit: Number of tags to return. User-Agent tags are kept first when the cap cuts tags, then most requests
 
     Returns:
         TagSummaryResponse: Summary analytics data by tag
@@ -628,6 +628,7 @@ async def get_tag_summary(
             params.append(f"%{tag_filter}%")
 
         sql_query: Final = f"""
+        SELECT * FROM (
         SELECT 
             dts.tag,
             COUNT(DISTINCT vt.user_id) as unique_users,
@@ -642,6 +643,8 @@ async def get_tag_summary(
         GROUP BY dts.tag
         ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag
         LIMIT ${len(params) + 1}
+        ) capped
+        ORDER BY total_requests DESC, tag
         """
 
         db_response: Final = _TAG_SUMMARY_ROWS.validate_python(

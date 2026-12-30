@@ -337,6 +337,12 @@ def test_entity_rollup_bounds_keys_and_reuses_scope_filters() -> None:
     assert query.params == ("2026-01-01", "2026-01-31", ["key-1", "key-2"], PTU_SENTINEL_API_KEY, 3, 7)
 
 
+def test_entity_rollup_keeps_every_entity_unless_a_limit_is_passed() -> None:
+    query = build_entity_rollup_sql(_scope(table=DailyActivityTable.TEAM), api_key_limit=3)
+
+    assert query.params[-1] is None
+
+
 @pytest.mark.parametrize("entity_limit", [0, constants.USAGE_TOP_ENTITIES_MAX + 1])
 def test_entity_rollup_rejects_entity_limits_outside_bounds(entity_limit: int) -> None:
     with pytest.raises(ValueError, match="entity_limit"):
