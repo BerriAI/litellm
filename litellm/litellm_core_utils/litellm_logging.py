@@ -9299,11 +9299,11 @@ def get_custom_logger_compatible_class(
                     return callback
                 if isinstance(callback, NewRelicLogger):
                     return callback
-        elif logging_integration == "mixpanel":
+        elif logging_integration in ("mixpanel", "wildedge"):
             from litellm.integrations.otel.logger import OpenTelemetryV2
 
             for callback in _in_memory_loggers:
-                if isinstance(callback, OpenTelemetryV2) and callback.callback_name == "mixpanel":
+                if isinstance(callback, OpenTelemetryV2) and callback.callback_name == logging_integration:
                     return callback
         return None
 

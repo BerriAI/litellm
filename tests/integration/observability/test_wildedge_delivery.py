@@ -62,7 +62,7 @@ def test_wildedge_receives_authenticated_completion_trace(tmp_path: Path, gatewa
         )
         environment: Final = {
             "LITELLM_OTEL_V2": "true",
-            "WILDEDGE_PROJECT_SECRET": secret,
+            "WILDEDGE_PROJECT_SECRET": f" {secret}\n",
             "WILDEDGE_INGEST_URL": collector.url + "/api/otlp/",
         }
         with owned_proxy(gateway, tmp_path, environment, config=config, workers=2, database_setup=()) as proxy:

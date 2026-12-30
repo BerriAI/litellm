@@ -12,8 +12,8 @@ def wildedge_preset(
     config_overrides: OpenTelemetryV2Config | None = None,
     allow_missing_credentials: bool = False,
 ) -> OpenTelemetryV2Config:
-    secret: Final = os.environ.get("WILDEDGE_PROJECT_SECRET", "")
-    if not secret.strip():
+    secret: Final = os.environ.get("WILDEDGE_PROJECT_SECRET", "").strip()
+    if not secret:
         raise ValueError("Set WILDEDGE_PROJECT_SECRET to the WildEdge project secret.")
     endpoint: Final = os.environ.get("WILDEDGE_INGEST_URL", "https://ingest.wildedge.dev/api/otlp").strip()
     if not endpoint:
