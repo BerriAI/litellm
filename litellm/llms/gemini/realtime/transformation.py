@@ -260,7 +260,7 @@ class _ContextWindowCompressionSetup(TypedDict, total=False):
 
 
 def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
-    return next((key for key in keys if settings.get(key) is not None), None)
+    return next((key for key in reversed(tuple(settings)) if key in keys and settings[key] is not None), None)
 
 
 def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> object:
@@ -361,6 +361,14 @@ def _requested_litellm_events(value: object) -> frozenset[str]:
     return frozenset(
         name for name in (as_object_list(value) or ()) if isinstance(name, str) and name in _LITELLM_EVENTS
     )
+
+
+def _accepted_litellm_events(value: object, drop_params: bool) -> frozenset[str] | None:
+    if value is None:
+        return frozenset()
+    if as_object_list(value) is None or (not drop_params and _malformed_litellm_events(value) is not None):
+        return None
+    return _requested_litellm_events(value)
 
 
 def _malformed_litellm_events(value: object) -> str | None:
@@ -1202,8 +1210,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return setup
 
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
-        if _LITELLM_EVENTS_KEY in session:
-            self._litellm_events = _requested_litellm_events(session[_LITELLM_EVENTS_KEY])
+        accepted_events: Final = (
+            _accepted_litellm_events(session[_LITELLM_EVENTS_KEY], self.drop_params)
+            if _LITELLM_EVENTS_KEY in session
+            else None
+        )
+        if accepted_events is not None:
+            self._litellm_events = accepted_events
         # Gemini Live closes the socket (1007) when the rate changes after the first audio input.
         if self._input_audio_sample_rate_fixed:
             if _declared_input_audio_sample_rate(session) not in (None, self._input_audio_sample_rate_hz):

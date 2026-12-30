@@ -46,7 +46,7 @@ is served from the Vertex `eu` endpoint. It is covered by the unit tests in
 Gemini Live context window compression (`context_window_compression` on the
 session), `litellm.session.go_away`, and `litellm.function_call.cancelled` (sent
 only to a session that lists them in `litellm_events`) have no e2e here yet.
-Google sends `goAway` about 50 seconds before it ends a connection, which is
+Google sends `goAway` 30 to 50 seconds before it ends a connection, which is
 about 9 minutes in on the 10-minute Live models, and sends
 `toolCallCancellation` when the user speaks over a pending tool call on
 gemini-2.5-flash-native-audio, while the newer Live models never sent one in

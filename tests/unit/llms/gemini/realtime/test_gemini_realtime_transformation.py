@@ -3775,6 +3775,13 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
                 "context_window_compression": {"trigger_tokens": 9000},
                 "contextWindowCompression": {"triggerTokens": 5000},
             },
+            {"triggerTokens": 5000, "slidingWindow": {}},
+        ),
+        (
+            {
+                "contextWindowCompression": {"triggerTokens": 5000},
+                "context_window_compression": {"trigger_tokens": 9000},
+            },
             {"triggerTokens": 9000, "slidingWindow": {}},
         ),
         (
@@ -3783,11 +3790,11 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
         ),
         (
             {"context_window_compression": {"trigger_tokens": 9000, "triggerTokens": 5000}},
-            {"triggerTokens": 9000, "slidingWindow": {}},
+            {"triggerTokens": 5000, "slidingWindow": {}},
         ),
         (
             {"context_window_compression": {"sliding_window": {"target_tokens": 512, "targetTokens": 256}}},
-            {"slidingWindow": {"targetTokens": 512}},
+            {"slidingWindow": {"targetTokens": 256}},
         ),
         (
             {
@@ -3796,7 +3803,7 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
                     "slidingWindow": {"targetTokens": 256},
                 }
             },
-            {"slidingWindow": {"targetTokens": 512}},
+            {"slidingWindow": {"targetTokens": 256}},
         ),
     ],
 )
@@ -3851,6 +3858,7 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
             "session.contextWindowCompression.slidingWindow.targetTokens",
         ),
         ({"context_window_compression": {"trigger_tokens": 2**63}}, "session.context_window_compression.trigger_tokens"),
+        ({"context_window_compression": {"trigger_tokens": -5.0}}, "session.context_window_compression.trigger_tokens"),
         (
             {"context_window_compression": {"trigger_tokens": "9" * 20}},
             "session.context_window_compression.trigger_tokens",
@@ -4022,6 +4030,31 @@ def test_session_update_with_well_formed_litellm_events_is_not_rejected(litellm_
     session: Final = {"litellm_events": litellm_events}
 
     assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_later_malformed_litellm_events_keeps_the_events_already_asked_for(drop_params: bool) -> None:
+    config: Final = _config_asking_for(_GO_AWAY_EVENT, drop_params=drop_params)
+    config.record_accepted_session_update({"litellm_events": _GO_AWAY_EVENT})
+    config.record_accepted_session_update({"litellm_events": {"litellm.session.go_away": True}})
+    (events,) = _events_per_frame(config, [_GO_AWAY_FRAME])
+
+    assert [event["type"] for event in events] == [_GO_AWAY_EVENT]
+
+
+def test_a_later_list_with_an_unknown_litellm_event_keeps_the_events_already_asked_for() -> None:
+    config: Final = _config_asking_for(_GO_AWAY_EVENT)
+    config.record_accepted_session_update({"litellm_events": [_CANCELLED_EVENT, "litellm.session.resumed"]})
+    go_away_events, cancellation_events = _events_per_frame(config, [_GO_AWAY_FRAME, _CANCELLATION_FRAME])
+
+    assert ([event["type"] for event in go_away_events], cancellation_events) == ([_GO_AWAY_EVENT], [])
+
+
+def test_a_later_null_litellm_events_turns_them_off() -> None:
+    config: Final = _config_asking_for(_GO_AWAY_EVENT)
+    config.record_accepted_session_update({"litellm_events": None})
+
+    assert _events_per_frame(config, [_GO_AWAY_FRAME]) == ([],)
 
 
 def test_drop_params_keeps_only_the_litellm_events_it_knows() -> None:
