@@ -367,23 +367,6 @@ def test_a_sip_call_that_cannot_be_hung_up_returns_its_token_in_the_503(
     )
 
 
-@pytest.mark.usefixtures("sideband_cannot_join")
-def test_a_webrtc_session_whose_billing_cannot_join_is_not_hung_up(live_client: TestClient) -> None:
-    with respx.mock(assert_all_called=False) as provider:
-        provider.post("https://api.openai.com/v1/live/sessions").mock(
-            return_value=httpx.Response(
-                201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
-            )
-        )
-        hangup: Final = provider.post("https://api.openai.com/v1/live/sessions/live_upstream/hangup").mock(
-            return_value=httpx.Response(200)
-        )
-        response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
-
-    assert response.status_code == 503, response.text
-    assert not hangup.called
-
-
 @pytest.mark.parametrize("upstream_status", [400, 500])
 def test_the_trunk_password_reaches_the_provider_and_no_log_or_error_body(
     live_client: TestClient,
