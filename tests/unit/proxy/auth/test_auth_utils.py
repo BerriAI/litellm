@@ -30,6 +30,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
+    _unkeyed_caller_endpoints,
     query_only_fields,
     _check_valid_ip,
     _warn_ip_allowlist_trusts_every_forwarder,
@@ -5030,16 +5031,29 @@ def test_a_base_url_that_never_reaches_a_model_call_needs_no_caller_key(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("dispatched_to_pass_through", "is_allowed"),
+    ("dispatched_to", "is_allowed"),
     [
-        pytest.param(True, True, id="user_defined_pass_through"),
-        pytest.param(False, False, id="built_in_handler_on_the_same_path"),
+        pytest.param("url_pass_through", True, id="url_backed_pass_through"),
+        pytest.param("adapter_pass_through", False, id="adapter_backed_pass_through_calls_a_model"),
+        pytest.param("built_in", False, id="built_in_handler_on_the_same_path"),
     ],
 )
 async def test_a_pass_through_body_api_base_needs_no_caller_key_before_the_key_lookup(
-    monkeypatch: pytest.MonkeyPatch, dispatched_to_pass_through: bool, is_allowed: bool
+    monkeypatch: pytest.MonkeyPatch, dispatched_to: str, is_allowed: bool
 ) -> None:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER,
+    )
+
     def built_in_handler() -> None: ...
+
+    url_pass_through: Final = _pass_through_endpoint()
+    setattr(url_pass_through, LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER, True)
+    endpoints: Final = {
+        "url_pass_through": url_pass_through,
+        "adapter_pass_through": _pass_through_endpoint(),
+        "built_in": built_in_handler,
+    }
 
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(_PROXY_WIDE))
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
@@ -5051,7 +5065,7 @@ async def test_a_pass_through_body_api_base_needs_no_caller_key_before_the_key_l
             "path": route,
             "headers": [],
             "query_string": b"",
-            "endpoint": _pass_through_endpoint() if dispatched_to_pass_through else built_in_handler,
+            "endpoint": endpoints[dispatched_to],
         }
     )
     check: Final = partial(
@@ -5137,7 +5151,7 @@ def test_an_api_key_sent_only_in_the_query_string_is_not_the_callers_own_key() -
     )
 
 
-def test_many_repeated_blank_key_fallback_targets_are_checked_in_linear_time() -> None:
+def test_many_repeated_blank_key_fallback_targets_judge_each_distinct_endpoint_once() -> None:
     router: Final = Router(
         model_list=[
             {
@@ -5151,10 +5165,21 @@ def test_many_repeated_blank_key_fallback_targets_are_checked_in_linear_time() -
             }
         ]
     )
-    targets: Final = [{"model": "gpt-5.6", "api_key": ""}] * 6000
-    started: Final = time.monotonic()
-    _assert_gpt_request({"api_base": _CONFIGURED_HOST, "fallbacks": targets}, {}, router, None)
-    assert time.monotonic() - started < 5
+
+    def endpoint_judgments(target_count: int) -> int:
+        admin_chose: Final = MagicMock(return_value=True)
+        request_body: Final = {
+            "api_base": _CONFIGURED_HOST,
+            "fallbacks": [{"model": "gpt-5.6", "api_key": ""}] * target_count,
+        }
+        unkeyed: Final = tuple(_unkeyed_caller_endpoints(request_body, request_body, admin_chose, frozenset()))
+        assert unkeyed == ()
+        return admin_chose.call_count
+
+    assert endpoint_judgments(6000) == endpoint_judgments(1)
+    _assert_gpt_request(
+        {"api_base": _CONFIGURED_HOST, "fallbacks": [{"model": "gpt-5.6", "api_key": ""}] * 6000}, {}, router, None
+    )
 
 
 def test_an_api_base_sent_only_in_the_query_string_is_ignored_by_the_caller_key_check() -> None:

@@ -76,6 +76,7 @@ from litellm.secret_managers.main import (
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER,
 )
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
@@ -2249,7 +2250,7 @@ async def pre_db_read_auth_checks(
         body_skips_batch=parsed_body_skips_comma_batch(request),
         url_model=handler_url_model(request),
         query_only_fields=query_only_fields(request),
-        forwards_body_verbatim=request_dispatched_to_pass_through_endpoint(request),
+        forwards_body_verbatim=request_dispatched_to_url_pass_through_endpoint(request),
     )
     try:
         check_body()
@@ -3869,6 +3870,14 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     configured route shadowed by such a catch-all is dispatched ahead of it unless
     ``LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST`` is set.
     """
+    return _dispatched_endpoint_carries(request, LITELLM_PASS_THROUGH_ENDPOINT_MARKER)
+
+
+def request_dispatched_to_url_pass_through_endpoint(request: Request | None) -> bool:
+    return _dispatched_endpoint_carries(request, LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER)
+
+
+def _dispatched_endpoint_carries(request: Request | None, marker: str) -> bool:
     if request is None:
         return False
     scope: Final = getattr(request, "scope", None)
@@ -3878,7 +3887,7 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # Identity check against True (not truthiness): the marker is set to the literal
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
-    return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+    return getattr(endpoint, marker, False) is True
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:
