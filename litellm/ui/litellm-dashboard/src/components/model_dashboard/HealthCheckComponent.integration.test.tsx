@@ -327,34 +327,19 @@ describe("HealthCheckComponent", () => {
         expect(runButton()).toBeEnabled();
       });
 
-      it.each([
-        ["keeps the row of a hung check on the same page", false],
-        ["allows a new full run after changing the page, 90 seconds after the last check started", true],
-      ])("%s", async (_name, changesPage) => {
-        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-        vi.useFakeTimers({ shouldAdvanceTime: true });
-        try {
-          const answers = holdHealthChecks();
-          await renderHealthCheck(props);
-          const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
-          mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": older } });
-          await user.click(runButton());
-          if (changesPage) await user.click(screen.getByTestId("pagination-next"));
-          for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
-          expect(checkedIds()).toEqual(everyId);
+      it("blocks a second full run, but no row or selected run, until the last check answers", async () => {
+        const answers = holdHealthChecks();
+        await renderHealthCheck(props);
+        await userEvent.setup().click(runButton());
+        await goToNextPage();
+        for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
+        expect(checkedIds()).toEqual(everyId);
+        expect(runButton()).toBeDisabled();
+        rowButtons().forEach((button) => expect(button).toBeEnabled());
 
-          await act(async () => vi.advanceTimersByTimeAsync(80_000));
-          expect(runButton()).toBeDisabled();
-          await act(async () => vi.advanceTimersByTimeAsync(20_000));
-          if (changesPage) {
-            expect(runButton()).toBeEnabled();
-            return;
-          }
-          expect(rowButtons()[0]).toBeDisabled();
-          expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
-        } finally {
-          vi.useRealTimers();
-        }
+        await act(async () => answers["id-alpha"]());
+
+        await waitFor(() => expect(runButton()).toBeEnabled());
       });
 
       it("shows results that arrive after leaving the tab, also when they are not stored", async () => {
