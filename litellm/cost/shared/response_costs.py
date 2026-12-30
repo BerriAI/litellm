@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -7,11 +8,10 @@ from litellm.cost.shared.constants import IMAGE_CALL_TYPES, SPEECH_CALL_TYPES, V
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
-from litellm.litellm_core_utils.core_helpers import PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage
-from litellm.utils import CostPerToken
+from litellm.utils import CallTypes, CostPerToken
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -51,7 +51,32 @@ def provider_stated_cost_is_overridden(
     )
 
 
-PROVIDERS_STATING_THE_CALL_COST: Final = PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS | {"litellm_proxy", "openrouter"}
+_CHAT_CALL_TYPES: Final = frozenset(
+    {CallTypes.completion.value, CallTypes.acompletion.value, CallTypes.anthropic_messages.value}
+)
+_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_DECISIONS_CALL_TYPES: Final = frozenset({CallTypes.decisions.value, CallTypes.adecisions.value})
+
+PROVIDERS_STATING_EVERY_CALL_COST: Final = frozenset({"litellm_proxy", "opencode", "opencode_go"})
+PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "openrouter": _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _DECISIONS_CALL_TYPES,
+        "xai": _CHAT_CALL_TYPES,
+        "perplexity": _CHAT_CALL_TYPES,
+        "empiriolabs": _CHAT_CALL_TYPES,
+        "vercel_ai_gateway": _DECISIONS_CALL_TYPES,
+    }
+)
+
+
+def _provider_states_the_call_cost(custom_llm_provider: object, call_type: str | None) -> bool:
+    if not isinstance(custom_llm_provider, str):
+        return False
+    if custom_llm_provider in PROVIDERS_STATING_EVERY_CALL_COST:
+        return True
+    return (call_type or CallTypes.completion.value) in PROVIDER_STATED_COST_CALL_TYPES.get(
+        custom_llm_provider, frozenset()
+    )
 
 
 def provider_states_its_own_speech_cost(custom_llm_provider: object) -> bool:
@@ -62,10 +87,11 @@ def deployment_price_yields_to_provider_stated_cost(
     *, custom_llm_provider: object, router_model_id: str | None, call_type: str | None
 ) -> bool:
     """Whether a call of this type to a Router deployment that sets its own price bills the cost its provider states
-    on every response instead: an upstream LiteLLM proxy's ``x-litellm-response-cost``, OpenRouter's ``usage.cost``,
-    or the usage fields of a provider billed from them. A speech call bills a stated cost only from a provider that
-    states its own speech cost."""
-    if custom_llm_provider not in PROVIDERS_STATING_THE_CALL_COST:
+    instead: an upstream LiteLLM proxy's ``x-litellm-response-cost`` and OpenCode's usage cost on every call,
+    OpenRouter's ``usage.cost`` and the usage fields of xAI, Perplexity and EmpirioLabs on chat calls, and the decisions
+    cost OpenRouter and Vercel AI Gateway report. A call with no known type counts as a chat call. A speech call bills a
+    stated cost only from a provider that states its own speech cost."""
+    if not _provider_states_the_call_cost(custom_llm_provider, call_type):
         return False
     if call_type in SPEECH_CALL_TYPES and not provider_states_its_own_speech_cost(custom_llm_provider):
         return False

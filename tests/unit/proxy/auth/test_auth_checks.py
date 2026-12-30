@@ -2604,8 +2604,11 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
         ("/v1/audio/speech", "opencode/tts-real", True),
         ("/v1/chat/completions", "xai/grok-4.20-0309-non-reasoning", True),
         ("/v1/chat/completions", "ollama/qwen3:0.6b", False),
+        ("/v1/embeddings", "litellm_proxy/embed-real", True),
         ("/v1/audio/speech", "litellm_proxy/tts-real", False),
         ("/v1/images/generations", "litellm_proxy/image-real", False),
+        ("/v1/embeddings", "openrouter/openai/text-embedding-3-small", False),
+        ("/v1/audio/transcriptions", "xai/grok-voice-transcribe-2.0", False),
     ],
 )
 @pytest.mark.asyncio
@@ -2613,8 +2616,9 @@ async def test_an_over_budget_team_is_refused_a_zero_priced_deployment_billed_at
     route: str, model: str, billed: bool
 ) -> None:
     """These providers state each call's cost, which bills over the deployment's zero price, so the zero price does
-    not waive the team's budget. Ollama states no cost, an image call keeps the deployment's price, and only OpenCode
-    states a speech call's cost, so those zero prices bill nothing and stay waived."""
+    not waive the team's budget. Ollama states no cost, an image call keeps the deployment's price, only OpenCode
+    states a speech call's cost, and OpenRouter and xAI state none for embeddings or transcription, so those zero
+    prices bill nothing and stay waived."""
     router: Final = litellm.Router(
         model_list=[
             {
@@ -2649,6 +2653,25 @@ async def test_an_over_budget_team_is_refused_a_zero_priced_deployment_billed_at
         return
     with pytest.raises(litellm.BudgetExceededError):
         await run_checks()
+
+
+def test_a_zero_priced_deployment_sent_through_a_litellm_proxy_by_flag_is_not_free() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "flagged-proxy",
+                "litellm_params": {
+                    "model": "openai/gpt-real",
+                    "api_base": "http://127.0.0.1:4000",
+                    "use_litellm_proxy": True,
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            }
+        ]
+    )
+
+    assert is_model_cost_zero(model="flagged-proxy", llm_router=router, call_types=("acompletion",)) is False
 
 
 MCP_DISCOVERY_REST_ROUTES = [

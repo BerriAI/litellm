@@ -12878,6 +12878,32 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert rig[3] == [primary_model, primary_model, fallback_model]
 
 
+@pytest.mark.parametrize(("call_types", "admits"), ((("aimage_generation", "image_generation"), False), (("acompletion",), True)))
+def test_a_priced_fallback_is_admitted_only_when_the_zero_priced_model_asked_for_bills_this_call(
+    call_types: tuple[str, ...], admits: bool
+) -> None:
+    """A zero-priced litellm_proxy deployment bills nothing on an image call, so auth waived the budget and a priced
+    fallback is refused, while a chat call bills the upstream's stated cost and was budget checked at auth."""
+    from litellm.proxy.common_request_processing import _fallback_pricing_admits
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "zero-priced-proxy",
+                "litellm_params": {
+                    "model": "litellm_proxy/image-real",
+                    "api_base": "http://127.0.0.1:4000",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            },
+            {"model_name": "priced", "litellm_params": {"model": "gpt-4o", "api_key": "fake"}},
+        ]
+    )
+
+    assert _fallback_pricing_admits("zero-priced-proxy", "priced", router, call_types) is admits
+
+
 class _RecordingSuccessLogger(CustomLogger):
     def __init__(self):
         super().__init__()

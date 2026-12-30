@@ -753,7 +753,7 @@ def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict, call
     served_call_types: Final = call_types or (MODE_CALL_TYPES.get(model_info.get("mode")),)
     return any(
         deployment_price_yields_to_provider_stated_cost(
-            custom_llm_provider=_deployment_provider(litellm_params),
+            custom_llm_provider=_deployment_billing_provider(litellm_params),
             router_model_id=model_id if isinstance(model_id, str) else None,
             call_type=call_type,
         )
@@ -813,6 +813,10 @@ def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> b
 
 def _deployment_provider(litellm_params: Mapping[str, object]) -> object:
     return litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
+
+
+def _deployment_billing_provider(litellm_params: Mapping[str, object]) -> object:
+    return "litellm_proxy" if litellm_params.get("use_litellm_proxy") is True else _deployment_provider(litellm_params)
 
 
 def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Mapping[str, object]) -> float | None:
@@ -1312,11 +1316,11 @@ def request_skips_budget_checks(
         or is_zero_cost_mcp_tool_call(route=route, request_body=request_body)
     ):
         return True
-    return is_model_cost_zero(
-        model=model,
-        llm_router=llm_router,
-        call_types=tuple(call_type.value for call_type in get_call_types_for_route(route) or ()),
-    )
+    return is_model_cost_zero(model=model, llm_router=llm_router, call_types=route_call_types(route))
+
+
+def route_call_types(route: str) -> tuple[str, ...]:
+    return tuple(call_type.value for call_type in get_call_types_for_route(route) or ())
 
 
 _OPAQUE_CONTROL_ITEMS: Final = TypeAdapter(tuple[object, ...])
