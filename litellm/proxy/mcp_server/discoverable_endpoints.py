@@ -112,6 +112,7 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
     exchange_idp_subject_token,
     token_exchange_available,
 )
+from litellm.proxy.mcp_server.mcp_catalog import missing_client_detail
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshOwnershipProven,
     RefreshTokenPresented,
@@ -1402,6 +1403,19 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _raise_if_client_missing(server: MCPServer) -> None:
+    if detail := missing_client_detail(server):
+        raise HTTPException(status_code=400, detail=dict(detail))
+
+
+async def _raise_if_client_is_placeholder(server: MCPServer, client_id: str) -> None:
+    """Registering a server answers with the server's own name as the client ID when the gateway keeps the real one.
+    Another worker may have saved that client after this one loaded the server, so the database is read first."""
+    if client_id in (server.alias, server.server_name, server.name, server.server_id) and missing_client_detail(server):
+        await _reuse_persisted_dcr_client_if_available(server)
+        _raise_if_client_missing(server)
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1420,6 +1434,7 @@ async def authorize_with_server(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
+    await _raise_if_client_is_placeholder(resolved_server, client_id)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -2249,6 +2264,22 @@ def _without_upstream_client_management(registration: Mapping[str, object]) -> M
     return {key: value for key, value in registration.items() if key not in _UPSTREAM_CLIENT_MANAGEMENT_KEYS}
 
 
+async def _reuse_winning_dcr_client(mcp_server: MCPServer, current_redirect_uri: str | None = None) -> bool:
+    """After a save lost to another sign-in, adopt the winner's client. The primary is read first so a
+    lagging replica cannot hide the winner; when the primary cannot be read, the replica copy may still
+    answer, and a replica without the winner ends in the same failed save as an unreachable primary."""
+    try:
+        return await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
+    except Exception as exc:  # noqa: BLE001  # the primary dropped after the losing save; try the replica
+        verbose_logger.debug(
+            "register_client_with_server: primary read of the winning DCR client failed for server_id=%s, "
+            "reading the replica: %s",
+            mcp_server.server_id,
+            exc,
+        )
+        return await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri)
+
+
 async def _persist_dcr_client_registration(
     mcp_server: MCPServer,
     registration_response: object,
@@ -2388,11 +2419,7 @@ async def _persist_dcr_client_registration(
             _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
             return "persisted"
         if stored is not None:
-            return (
-                "reused"
-                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
-                else "failed"
-            )
+            return "reused" if await _reuse_winning_dcr_client(mcp_server, current_redirect_uri) else "failed"
         if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
             if replace_stale_client:
                 await upsert_mcp_server_oauth_client_credentials(
@@ -2405,8 +2432,7 @@ async def _persist_dcr_client_registration(
                 server_id=mcp_server.server_id,
                 credentials=credentials,
             ):
-                winner: Final = await _load_store_dcr_credentials(mcp_server, for_write=True)
-                return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
+                return "reused" if await _reuse_winning_dcr_client(mcp_server) else "failed"
         _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
         return "persisted"
     except Exception as exc:  # noqa: BLE001
@@ -2478,9 +2504,10 @@ async def _post_dcr_registration(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        status_code, detail = dcr_fault_detail(
-            classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
-        )
+        fault: Final = classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
+        if exc.response.status_code in (401, 403):
+            _raise_if_client_missing(server)
+        status_code, detail = dcr_fault_detail(fault)
         raise HTTPException(status_code=status_code, detail=detail) from exc
     return response
 
@@ -2663,6 +2690,8 @@ async def register_client_with_server(
     ):
         return dummy_return
 
+    if resolved_server.effective_registration_url is None:
+        _raise_if_client_missing(resolved_server)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -3923,18 +3952,17 @@ async def openid_configuration(request: Request):
     # the signing keys and verify liteLLM-issued tokens.
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
-            get_mcp_jwt_signer,
+            get_all_mcp_jwt_signing_algorithms,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
+        algorithms: Final = get_all_mcp_jwt_signing_algorithms()
+        if algorithms and isinstance(response, dict):
             request_base_url: Final = get_request_base_url(request)
-            if isinstance(response, dict):
-                response = {
-                    **response,
-                    "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
-                    "id_token_signing_alg_values_supported": ["RS256"],
-                }
+            response = {
+                **response,
+                "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
+                "id_token_signing_alg_values_supported": list(algorithms),
+            }
     except ImportError:
         pass
 
@@ -3946,21 +3974,21 @@ async def jwks_json(request: Request):
     """
     JSON Web Key Set endpoint.
 
-    Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-    MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+    Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
 
     Returns an empty key set if MCPJWTSigner is not configured.
     """
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
-            get_mcp_jwt_signer,
+            get_all_mcp_jwt_jwks,
+            get_signing_mcp_jwt_signers,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
+        signers: Final = get_signing_mcp_jwt_signers()
+        if signers:
             return JSONResponse(
-                content=signer.get_jwks(),
-                headers={"Cache-Control": f"public, max-age={signer.jwks_max_age}"},
+                content=get_all_mcp_jwt_jwks(),
+                headers={"Cache-Control": f"public, max-age={min(signer.jwks_max_age for signer in signers)}"},
             )
     except ImportError:
         pass

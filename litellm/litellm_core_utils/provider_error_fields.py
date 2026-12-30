@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -58,16 +58,35 @@ def redact_prompt_fields_from_provider_error(
 ) -> object:
     if not isinstance(fields, Mapping):
         return fields
-    root: Final[dict[object, object]] = {}  # mutable-ok: populated iteratively from work stack
+    return map_nested_error_strings(
+        _OBJECT_MAPPING.validate_python(fields), redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS
+    )
+
+
+def map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str] | None = None,
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
+    if transform is not None and isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
     stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
-        (_OBJECT_MAPPING.validate_python(fields), root)
+        (value, root)
     ]
     while stack:
         current, target = stack.pop()
         if isinstance(current, Mapping) and isinstance(target, dict):
             for key, item in _OBJECT_MAPPING.validate_python(current).items():
-                if isinstance(key, str) and key.lower() in PROMPT_BEARING_PROVIDER_ERROR_KEYS:
+                if isinstance(key, str) and key.lower() in redacted_keys:
                     target[key] = REDACTED_BY_LITELM_STRING
+                elif transform is not None and isinstance(item, str):
+                    target[key] = transform(item)
                 elif isinstance(item, Mapping):
                     child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
                     target[key] = child_dict
@@ -80,7 +99,9 @@ def redact_prompt_fields_from_provider_error(
                     target[key] = item
         elif isinstance(current, list) and isinstance(target, list):
             for item in _OBJECT_LIST.validate_python(current):
-                if isinstance(item, Mapping):
+                if transform is not None and isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
                     child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
                     target.append(child_dict_item)
                     stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))

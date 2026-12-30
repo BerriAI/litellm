@@ -2,8 +2,10 @@ import asyncio
 import copy
 import itertools
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from importlib import import_module
@@ -21,7 +23,7 @@ from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, Prisma
 
 import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
-from litellm.litellm_core_utils.health_check_helpers import TEST_IMAGE_BASE64
+from litellm.litellm_core_utils.health_check_helpers import INTERACTIONS_HEALTH_CHECK_PROMPT, TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -3564,6 +3566,31 @@ async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachab
 
 
 @pytest.mark.asyncio
+async def test_the_unreachable_pool_warning_follows_the_database_facility_level(
+    _rust_pool_ping: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_db_logger
+
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+    caplog.set_level(logging.WARNING)
+
+    def unreachable_pool_warnings() -> list[str]:
+        return [record.name for record in caplog.records if "pool is unreachable" in record.getMessage()]
+
+    _forget_db_health_cache()
+    verbose_db_logger.setLevel(logging.ERROR)
+    try:
+        await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    finally:
+        verbose_db_logger.setLevel(logging.NOTSET)
+    assert unreachable_pool_warnings() == []
+
+    _forget_db_health_cache()
+    await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    assert unreachable_pool_warnings() == ["LiteLLM Proxy"]
+
+
+@pytest.mark.asyncio
 async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout(
     _rust_pool_ping: AsyncMock,
 ) -> None:
@@ -4042,6 +4069,23 @@ async def test_health_endpoint_keeps_an_unrestricted_non_admin_key_to_its_own_te
     )
 
     assert probed == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("bedrock-nova", True), ("bedrock-nova_team-b_9f2c", False)])
+async def test_health_scope_lets_a_teamless_key_owners_access_group_reach_only_deployments_no_team_owns(
+    model: str, allowed: bool
+):
+    from litellm.proxy.health_endpoints._health_endpoints import _key_may_call_model
+
+    may_call: Final = await _key_may_call_model(
+        model,
+        UserAPIKeyAuth(api_key="hashed-test-key", models=[], user_id="health-scope-owner"),
+        LiteLLM_UserTable(user_id="health-scope-owner", models=["bedrock-group"]),
+        _router_for(_TEAM_MODEL_LIST),
+    )
+
+    assert may_call is allowed
 
 
 @pytest.mark.asyncio
@@ -5268,6 +5312,41 @@ def test_health_test_connection_keeps_error_and_raw_request_through_the_allowlis
     assert not {"api_key", "timeout", "exception"} & set(body["result"])
 
 
+def test_health_test_connection_probes_through_interactions_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    app: Final = FastAPI()
+    app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with (
+        patch(  # test-quality-ok: the endpoint reads the proxy-global DB client and 500s when it is None; it has no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        respx.mock(assert_all_called=True) as respx_mock,
+    ):
+        interactions: Final = respx_mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        ).respond(
+            json={
+                "id": "int_health",
+                "object": "interaction",
+                "model": "gemini-omni-next",
+                "status": "completed",
+                "outputs": [],
+                "usage": {"total_input_tokens": 2, "total_output_tokens": 3},
+            }
+        )
+        response: Final = TestClient(app).post(
+            "/health/test_connection",
+            json={"mode": "interactions", "litellm_params": {"model": "gemini/gemini-omni-next", "api_key": "test-key"}},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "success", response.text
+    assert json.loads(interactions.calls[0].request.content)["input"] == INTERACTIONS_HEALTH_CHECK_PROMPT
+
+
 def test_health_test_connection_uses_request_headers_as_secret_fields_and_hides_them() -> None:
     app: Final = FastAPI()
     app.include_router(_health_endpoints_module.router)
@@ -5430,6 +5509,14 @@ class TestConfigBaseForHealthCheck:
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 
+    @pytest.mark.parametrize(
+        "param", ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_region_name"]
+    )
+    def test_request_naming_an_aws_key_or_region_still_inherits_config_credentials(self, param: str) -> None:
+        base: Final = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
+        assert base["vertex_credentials"] == "configured-creds"
+        assert base["api_key"] == "sk-configured"
+
     def test_add_model_flow_keeps_its_own_credentials(self):
         """Adding a second deployment for an already-configured name sends a
         complete connection; it is tested as sent, not as configured."""
@@ -5584,14 +5671,30 @@ class TestConfigBaseForHealthCheck:
         assert merged["rpm"] == 100
         assert "sk-configured" not in str(merged)
 
-    def test_blank_request_api_key_inherits_config_auth(self):
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_inherits_config_auth(self, blank):
         base: Final = self._base(
             self.CONFIG,
-            {"model": "openai/gpt-4o", "api_key": ""},
+            {"model": "openai/gpt-4o", "api_key": blank},
             selected_by_id=False,
         )
 
         assert base["api_key"] == "sk-configured"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    @pytest.mark.parametrize("field", ["aws_profile_name", "aws_role_name", "aws_bedrock_runtime_endpoint"])
+    def test_a_blank_request_aws_field_inherits_the_configured_aws_keys(self, field, blank):
+        config: Final = {
+            "model": "bedrock/us.anthropic.claude-haiku-5-5",
+            "aws_access_key_id": "configured-key",
+            "aws_secret_access_key": "configured-secret",
+            field: "configured-value",
+        }
+        base: Final = self._base(
+            config, {"model": "bedrock/us.anthropic.claude-haiku-5-5", field: blank}, selected_by_id=False
+        )
+
+        assert (base["aws_access_key_id"], base["aws_secret_access_key"]) == ("configured-key", "configured-secret")
 
     def test_request_api_key_inherits_saved_endpoint_when_selected_by_id(self):
         config: Final = {**self.CONFIG, "api_version": "test-version"}
@@ -5912,6 +6015,47 @@ class TestTestConnectionUsesTheNamedCredential:
         assert probe.headers["authorization"] == f"Bearer {self.OTHER_DEPLOYMENT_KEY}"
         assert probe.url.host == "other-deployment.example"
 
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_probes_with_the_deployments_own_key(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_key": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(model="xai/grok-4", api_key=self.CREDENTIAL_KEY),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_base_probes_the_deployments_own_endpoint(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_base": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(
+                    model="xai/grok-4", api_key=self.CREDENTIAL_KEY, api_base="https://configured.example/v1"
+                ),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.url.host == "configured.example"
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
     def test_deployment_probed_by_id_keeps_the_endpoint_it_is_configured_with(self, monkeypatch):
         """The model detail page always echoes back the credential the deployment already uses."""
         from litellm.types.router import Deployment, LiteLLM_Params
@@ -6173,6 +6317,76 @@ async def test_health_services_endpoint_ms_teams_surfaces_delivery_failure():
             await health_services_endpoint(service="ms_teams")
 
     assert "status 400" in str(exc_info.value.message)
+
+
+def _slack_test_alert_patches(proxy_logging: MagicMock) -> contextlib.ExitStack:
+    stack: Final = contextlib.ExitStack()
+    stack.enter_context(
+        patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
+            "litellm.proxy.proxy_server.general_settings",
+            {"alerting": ["slack"]},
+        )
+    )
+    stack.enter_context(
+        patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
+            "litellm.proxy.proxy_server.proxy_logging_obj",
+            proxy_logging,
+        )
+    )
+    stack.enter_context(patch("litellm.proxy.proxy_server.prisma_client", None))
+    return stack
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_webhooks",
+    [None, {"llm_exceptions": "", "budget_alerts": "https://chat.example.com/hooks/budget"}],
+    ids=["no-webhook", "one-alert-type-without-webhook"],
+)
+async def test_health_services_endpoint_slack_reports_alert_types_without_a_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhooks: dict[str, str] | None
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = SlackAlerting(alerting=["slack"], alert_to_webhook_url=saved_webhooks)
+    proxy_logging: Final = MagicMock(slack_alerting_instance=slack_alerting, alerting_handler=AsyncMock())
+
+    with _slack_test_alert_patches(proxy_logging), pytest.raises(ProxyException) as exc_info:
+        await health_services_endpoint(service="slack")
+
+    assert exc_info.value.code == "422"
+    assert "SLACK_WEBHOOK_URL" in exc_info.value.message
+    proxy_logging.alerting_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_webhook", "saved_webhooks"),
+    [
+        ("https://chat.example.com/hooks/default", None),
+        (None, {"llm_exceptions": "https://chat.example.com/hooks/exceptions"}),
+    ],
+    ids=["default-webhook", "webhook-for-each-alert-type"],
+)
+async def test_health_services_endpoint_slack_sends_test_alerts_when_every_alert_type_has_a_webhook(
+    monkeypatch: pytest.MonkeyPatch, default_webhook: str | None, saved_webhooks: dict[str, str] | None
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = SlackAlerting(
+        alerting=["slack"], alert_to_webhook_url=saved_webhooks, default_webhook_url=default_webhook
+    )
+    proxy_logging: Final = MagicMock(slack_alerting_instance=slack_alerting, alerting_handler=AsyncMock())
+
+    with _slack_test_alert_patches(proxy_logging):
+        result: Final = await health_services_endpoint(service="slack")
+
+    assert result["status"] == "success"
+    assert proxy_logging.alerting_handler.await_count == 1
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,6 @@ Supported for both `v1/chat/completions` (via the prompt-management hook) and
 import bisect
 import copy
 import itertools
-import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
@@ -44,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     supports_anthropic_cache_control,
     tool_call_is_rebuilt_as_server_tool_use,
 )
+from litellm.llms.openai.common_utils import openai_api_base_from_secrets
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
@@ -86,7 +86,6 @@ OPENAI_PROMPT_CACHE_BREAKPOINT_BLOCK_TYPES: Final = frozenset(
     {"text", "image", "image_url", "file", "input_audio", "input_text", "input_image", "input_file"}
 )
 OPENAI_API_HOST: Final = "api.openai.com"
-OPENAI_API_BASE_ENV_VARS: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE")
 _OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _CONTENT_PART_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -559,10 +558,7 @@ def _sends_openai_shaped_chat(model: str, custom_llm_provider: str) -> bool:
 def targets_openai_api(api_base: object) -> bool:
     import litellm
 
-    resolved: Final = next(
-        (value for value in (api_base, litellm.api_base, *map(os.getenv, OPENAI_API_BASE_ENV_VARS)) if value),
-        None,
-    )
+    resolved: Final = api_base or litellm.api_base or openai_api_base_from_secrets()
     if not isinstance(resolved, str):
         return True
     host: Final = urlparse(resolved).hostname
@@ -1682,6 +1678,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         tools: list[AllToolParamValues] | None = None,
         enable_prompt_caching: bool | None = None,
         request_kwargs: object = None,
+        model_infos: Iterable[Mapping[str, object] | None] = (),
     ) -> list[AllMessageValues]:
         """Return the messages auto prompt caching will send, default breakpoints included.
 
@@ -1707,8 +1704,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                         system=AnthropicCacheControlHook._request_system(request_kwargs),
                         cache_control=AnthropicCacheControlHook._request_value(request_kwargs, "cache_control"),
                         request_kwargs=request_kwargs,
+                        model_info=model_info,
                     )
-                    for model in models
+                    for model, model_info in itertools.zip_longest(models, model_infos)
+                    if model is not None
                 )
                 if candidate
             ),
