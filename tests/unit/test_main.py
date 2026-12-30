@@ -12318,8 +12318,13 @@ _DEPLOYMENT_ENTRA_TOKEN: Final = "-".join(("deployment", "entra", "token", "f6e5
     [
         (_CALLER_ENTRA_TOKEN, _CALLER_ENTRA_TOKEN),
         (_DEPLOYMENT_ENTRA_TOKEN, "deployment-key"),
+        (_CALLER_ENTRA_TOKEN[:4] + "x" * (len(_CALLER_ENTRA_TOKEN) - 8) + _CALLER_ENTRA_TOKEN[-4:], "deployment-key"),
     ],
-    ids=["callers-own-token", "deployment-token-after-the-callers-was-dropped"],
+    ids=[
+        "callers-own-token",
+        "deployment-token-after-the-callers-was-dropped",
+        "deployment-token-that-masks-like-the-callers",
+    ],
 )
 def test_azure_completion_uses_the_callers_token_from_the_masked_request_snapshot_over_the_deployment_key(
     openai_api_response, token_in_use: str, expected_credential: str

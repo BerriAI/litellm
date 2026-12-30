@@ -11,7 +11,10 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
+import hashlib
+import hmac
 import re
+import secrets
 from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
@@ -20,7 +23,6 @@ from pydantic import TypeAdapter
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
-from litellm.litellm_core_utils.sensitive_data_masker import CALLER_CREDENTIAL_LOG_MASKER
 from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
@@ -92,8 +94,14 @@ _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
 
 
-def credential_as_logged(value: object) -> object:
-    return CALLER_CREDENTIAL_LOG_MASKER.mask_value(value) if isinstance(value, str) and value else value
+CALLER_AZURE_AD_TOKEN_FINGERPRINT: Final = "caller_azure_ad_token_fingerprint"
+_CREDENTIAL_FINGERPRINT_KEY: Final = secrets.token_bytes(32)
+
+
+def credential_fingerprint(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return hmac.new(_CREDENTIAL_FINGERPRINT_KEY, value.encode(), hashlib.sha256).hexdigest()
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

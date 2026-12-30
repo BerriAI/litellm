@@ -77,6 +77,8 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    CALLER_AZURE_AD_TOKEN_FINGERPRINT,
+    credential_fingerprint,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -104,7 +106,6 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.sensitive_data_masker import CALLER_CREDENTIAL_LOG_MASKER, mask_credentials_in_payload
@@ -3775,8 +3776,10 @@ class LiteLLMProxyRequestSetup:
         )
 
 
-_HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers"})
+_HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers", "headers"})
 _URL_PARAMS: Final = frozenset({"api_base", "base_url"})
+_URL_SECRET_QUERY_NAMES: Final = frozenset({"sig", "signature", "code"})
+_TOOL_LIST_PARAMS: Final = frozenset({"tools", "mcp_servers"})
 
 
 def _is_logged_credential_header(name: str, custom: str | None) -> bool:
@@ -3796,21 +3799,53 @@ def _logged_header_dict(headers: Mapping[str, object]) -> Mapping[str, object]:
     return headers if redacted == headers else redacted
 
 
-def _logged_param(name: str, value: object) -> object:
-    nested: Final = as_str_mapping(value)
+def _is_secret_query_name(name: str) -> bool:
+    return name.lower() in _URL_SECRET_QUERY_NAMES or CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
+
+
+def _logged_url(url: str) -> str:
+    parts: Final = urlsplit(url)
+    query: Final = parse_qsl(parts.query, keep_blank_values=True)
+    if parts.password is None and not any(_is_secret_query_name(name) for name, _ in query):
+        return url
+    netloc: Final = (
+        parts.netloc
+        if parts.password is None
+        else f"{parts.username or ''}:{REDACTED_HEADER_VALUE}@{parts.netloc.rsplit('@', 1)[1]}"
+    )
+    logged_query: Final = urlencode(
+        [(name, REDACTED_HEADER_VALUE if _is_secret_query_name(name) else value) for name, value in query], safe="*"
+    )
+    return urlunsplit((parts.scheme, netloc, parts.path, logged_query, parts.fragment))
+
+
+def _logged_tool(entry: object) -> object:
+    fields: Final = as_str_mapping(entry)
+    return entry if fields is None else _with_caller_credentials_masked(fields, nested=True)
+
+
+def _logged_tool_list(entries: Sequence[object]) -> object:
+    logged: Final = [_logged_tool(entry) for entry in entries]
+    return entries if all(after is before for after, before in zip(logged, entries)) else logged
+
+
+def _logged_param(name: str, value: object, nested: bool) -> object:
+    fields: Final = as_str_mapping(value)
     if name in _HEADER_DICT_PARAMS:
-        return value if nested is None else _logged_header_dict(nested)
-    if name == "extra_body":
-        return value if nested is None else _with_caller_credentials_masked(nested)
+        return value if fields is None else _logged_header_dict(fields)
+    if name == "extra_body" and not nested:
+        return value if fields is None else _with_caller_credentials_masked(fields, nested=True)
+    if name in _TOOL_LIST_PARAMS and not nested and isinstance(value, list):
+        return _logged_tool_list(_OBJECT_LIST_ADAPTER.validate_python(value))
     if name in _URL_PARAMS and isinstance(value, str):
-        return mask_api_base_credentials(value)
+        return _logged_url(value)
     if not CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name):
         return value
     return (as_str_mapping(mask_credentials_in_payload({name: value}, CALLER_CREDENTIAL_LOG_MASKER)) or {}).get(name)
 
 
-def _with_caller_credentials_masked(fields: Mapping[str, object]) -> Mapping[str, object]:
-    logged: Final = {name: _logged_param(name, value) for name, value in fields.items()}
+def _with_caller_credentials_masked(fields: Mapping[str, object], nested: bool = False) -> Mapping[str, object]:
+    logged: Final = {name: _logged_param(name, value, nested) for name, value in fields.items()}
     return fields if all(logged[name] is value for name, value in fields.items()) else logged
 
 
@@ -3866,6 +3901,11 @@ def refresh_proxy_server_request_body_snapshot(
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
+    caller_azure_ad_token_fingerprint: Final = credential_fingerprint(data.get("azure_ad_token"))
+    if caller_azure_ad_token_fingerprint is not None:
+        proxy_server_request[CALLER_AZURE_AD_TOKEN_FINGERPRINT] = caller_azure_ad_token_fingerprint
+    elif CALLER_AZURE_AD_TOKEN_FINGERPRINT in proxy_server_request:
+        del proxy_server_request[CALLER_AZURE_AD_TOKEN_FINGERPRINT]
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
         proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))

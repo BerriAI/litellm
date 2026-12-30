@@ -1464,30 +1464,64 @@ async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_t
     )
 
 
-def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_keys_and_gateway_auth() -> None:
+def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secrets_tool_auth_and_gateway_auth() -> None:
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
-    url_key: Final = "-".join(("caller", "url", "key", "0123456789abcdef"))
+    url_password: Final = "-".join(("caller", "url", "password", "0123456789"))
+    url_signature: Final = "-".join(("caller", "url", "sig", "0123456789abcdef"))
     gateway_auth: Final = " ".join(("Bearer", "-".join(("caller", "gateway", "0123456789abcdef"))))
+    mcp_token: Final = "-".join(("caller", "mcp", "token", "0123456789abcdef"))
+    camel_case_secret: Final = "-".join(("caller", "camel", "token", "0123456789abcdef"))
     short_password: Final = "".join(("Summer", "2026!!"))
-    not_secret: Final = {"litellm_credential_name": "prod-openai", "cache_key": "conversation-cache", "eos_token": "</s>"}
+    not_secret: Final = {
+        "litellm_credential_name": "prod-openai",
+        "cache_key": "conversation-cache",
+        "eos_token": "</s>",
+        "anthropic_auth_type": "oauth",
+        "token_exchange_endpoint": "https://sts.example/token",
+    }
+    sent_api_base: Final = f"https://user:{url_password}@example.com/v1?sig={url_signature}&api-version=2024-10-21"
     data: Final = {
         "model": "gpt-4o-mini",
         **not_secret,
         "azure_password": short_password,
-        "api_base": f"https://example.com/v1beta?key={url_key}",
-        "extra_headers": {"Helicone-Auth": gateway_auth, "Idempotency-Key": "request-0001"},
+        "api_base": sent_api_base,
+        "extra_headers": {"Helicone-Auth": gateway_auth, "Idempotency-Key": "request-0001", "x-routing-key": "eu-1"},
+        "extra_body": {"accessToken": camel_case_secret},
+        "tools": [{"type": "mcp", "server_url": "https://mcp.example", "authorization": mcp_token}],
         "proxy_server_request": {"body": None},
     }
 
     refresh_proxy_server_request_body_snapshot(data)
 
     body: Final = data["proxy_server_request"]["body"]
-    assert [value for value in (url_key, gateway_auth, short_password) if value in json.dumps(body)] == []
+    secrets: Final = (url_password, url_signature, gateway_auth, mcp_token, camel_case_secret, short_password)
+    assert [value for value in secrets if value in json.dumps(body)] == []
     assert body["azure_password"] == "*" * len(short_password)
     assert {name: body[name] for name in not_secret} == not_secret
-    assert body["extra_headers"] == {"Helicone-Auth": "***REDACTED***", "Idempotency-Key": "request-0001"}
-    assert (data["azure_password"], data["api_base"]) == (short_password, f"https://example.com/v1beta?key={url_key}")
+    assert body["api_base"] == "https://user:***REDACTED***@example.com/v1?sig=***REDACTED***&api-version=2024-10-21"
+    assert body["extra_headers"] == {
+        "Helicone-Auth": "***REDACTED***",
+        "Idempotency-Key": "request-0001",
+        "x-routing-key": "eu-1",
+    }
+    assert body["tools"][0]["server_url"] == "https://mcp.example"
+    assert (data["azure_password"], data["api_base"], data["tools"][0]["authorization"]) == (
+        short_password,
+        sent_api_base,
+        mcp_token,
+    )
+
+
+def test_body_snapshot_of_a_deeply_nested_extra_body_keeps_it_as_sent() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    nested: Final = functools.reduce(lambda inner, _: {"extra_body": inner}, range(600), {"prompt_cache_key": "kept"})
+    data: Final = {"model": "gpt-4o-mini", "extra_body": nested, "proxy_server_request": {"body": None}}
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert data["proxy_server_request"]["body"]["extra_body"] is nested
 
 
 @pytest.mark.asyncio
