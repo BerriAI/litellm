@@ -4,6 +4,7 @@ import functools
 import io
 import json
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -39,7 +40,11 @@ _BATCH_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OUTPUT_CAP_FIELDS: Final = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 MAX_BATCH_ROW_MODELS: Final = 1000
 MAX_BATCH_ROW_MODEL_CHARS: Final = 512
-_UPLOAD_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-upload-count")
+_UPLOAD_COUNT_THREADS: Final = 2
+_UPLOAD_COUNTER: Final = ThreadPoolExecutor(
+    max_workers=_UPLOAD_COUNT_THREADS, thread_name_prefix="litellm-batch-upload-count"
+)
+_UPLOAD_COUNT_SLOTS: Final = threading.BoundedSemaphore(_UPLOAD_COUNT_THREADS)
 _BATCH_CREATE_COUNTER: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="litellm-batch-create-count")
 
 _Args = TypeVarTuple("_Args")
@@ -57,13 +62,19 @@ async def run_upload_count(count: Callable[[Unpack[_Args]], _R | None], *args: U
     the batch-create threads, so a batch create never queues behind a large upload.
 
     The file has already reached the provider, so a count that fails leaves it uncounted, held to the size estimate or
-    a read at batch create, instead of failing an upload the provider kept.
+    a read at batch create, instead of failing an upload the provider kept. An upload that arrives while every count
+    thread is busy is left uncounted the same way, so no upload waits behind another one's count.
     """
+    if not _UPLOAD_COUNT_SLOTS.acquire(blocking=False):
+        verbose_proxy_logger.info("Every batch upload count thread is busy, so this upload is left uncounted")
+        return None
     try:
         return await _run_on(_UPLOAD_COUNTER, count, *args)
     except Exception as e:  # noqa: BLE001  # a failed count must not fail an upload the provider already stored
         verbose_proxy_logger.warning("Could not count the uploaded batch file, so it is left uncounted: %s", e)
         return None
+    finally:
+        _UPLOAD_COUNT_SLOTS.release()
 
 
 async def run_batch_create_count(count: Callable[[Unpack[_Args]], _R], *args: Unpack[_Args]) -> _R:
@@ -219,7 +230,7 @@ def _summarize_lines(
 
 UploadReadability: TypeAlias = Literal["served", "never_served", "maybe_served"]
 
-_COUNT_AT_UPLOAD_MAX_BYTES: Final = 50 * 1024 * 1024
+_COUNT_AT_UPLOAD_MAX_BYTES: Final = 20 * 1024 * 1024
 _MIN_BATCH_ROW_BYTES: Final = 100
 
 

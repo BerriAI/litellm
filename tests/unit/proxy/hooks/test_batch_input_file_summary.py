@@ -429,3 +429,16 @@ def test_counting_an_upload_handle_reads_it_a_line_at_a_time():
         assert sum(group.request_count for group in summary.row_groups) == 2_000
         assert peak < len(content) // 4
         assert handle.tell() == 0
+
+
+@pytest.mark.asyncio
+async def test_an_upload_arriving_while_every_count_thread_is_busy_is_left_uncounted_at_once():
+    release: Final = threading.Event()
+    busy: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(2))
+    await asyncio.sleep(0)
+    try:
+        assert await asyncio.wait_for(run_upload_count(lambda: "counted"), timeout=1) is None
+    finally:
+        release.set()
+        await asyncio.gather(*busy)
+    assert await run_upload_count(lambda: "counted") == "counted"
