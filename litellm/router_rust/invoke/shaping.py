@@ -555,7 +555,7 @@ _NO_OVERRIDES: Final[Mapping[str, object]] = MappingProxyType({})
 _CONFIGURED_DATABRICKS_AUTH_KEYS: Final = frozenset({*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key"})
 
 
-def _configured_databricks_auth_a_caller_overrides(
+def configured_databricks_auth_a_caller_overrides(
     deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> Mapping[str, object]:
     """The request values that keep configured Databricks credentials off this call: the configured pair is blanked
@@ -565,13 +565,13 @@ def _configured_databricks_auth_a_caller_overrides(
     if deployment_provider(deployment_params) not in _DATABRICKS_PROVIDERS:
         return _NO_OVERRIDES
     caller_base: Final = any(kwargs.get(key) not in (None, "") for key in ("api_base", "base_url"))
-    caller_pair: Final = any(kwargs.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
+    caller_pair: Final = _caller_sent_a_pair(defaults, kwargs)
     if not (caller_base or caller_pair):
         return _NO_OVERRIDES
     pair: Final = tuple(
         key
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
-        if _configured_not_sent(key, deployment_params, defaults, kwargs)
+        if _configured_not_sent(key, deployment_params, defaults, kwargs, caller_pair=caller_pair)
     )
     replaces_key: Final = (
         caller_pair
@@ -610,10 +610,23 @@ def _named_credential_values(
     return CredentialAccessor.get_credential_values(name) if name is not None else _NO_OVERRIDES
 
 
+def _caller_sent_a_pair(defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
+    """Prompt deployments and ``Router.chat.completions`` merge the router defaults into the request before shaping,
+    so a request pair whose every key matches them is read as those defaults."""
+    return any(bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
+
+
 def _configured_not_sent(
-    key: str, deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+    key: str,
+    deployment_params: Mapping[str, object],
+    defaults: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    *,
+    caller_pair: bool,
 ) -> bool:
-    return key not in kwargs and configures_credential(key, kwargs, deployment_params, defaults)
+    if key not in kwargs:
+        return configures_credential(key, kwargs, deployment_params, defaults)
+    return not caller_pair and bool(defaults.get(key)) and kwargs.get(key) == defaults.get(key)
 
 
 # --- the deployment --------------------------------------------------------------------------
@@ -913,7 +926,7 @@ def update_kwargs_with_deployment(
         kwargs.pop(key)
     for key in _blank_databricks_pair_over_configured(deployment_params, defaults, kwargs):
         kwargs.pop(key)
-    kwargs.update(_configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs))
+    kwargs.update(configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs))
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

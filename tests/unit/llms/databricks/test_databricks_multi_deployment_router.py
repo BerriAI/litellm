@@ -1,4 +1,7 @@
 import base64
+import contextlib
+from datetime import datetime
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from uuid import uuid4
@@ -10,6 +13,7 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.litellm_core_utils import litellm_logging
 from litellm.types.decisions import NoulAnswer
 
 _WS_A: Final = "https://workspace-a.cloud.databricks.com"
@@ -869,6 +873,112 @@ async def test_caller_pair_sharing_the_router_default_client_id_is_used_whole(re
 
     assert response.choices[0].message.content == "from workspace a"
     assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
+
+
+def _pat_deployment() -> dict[str, object]:
+    return {
+        "model_name": "pat-model",
+        "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _BASE_A, "api_key": "deployment-pat"},
+    }
+
+
+def _proxy_logging_obj() -> litellm_logging.Logging:
+    return litellm_logging.Logging(
+        model="prompt-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=str(uuid4()),
+        function_id="prompt-call",
+    )
+
+
+def _prompt_router(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_params: dict[str, object], **router_kwargs: object
+) -> Router:
+    _ = (tmp_path / "brief.prompt").write_text(
+        "---\ninput:\n  schema:\n    question: string\n---\nUser: {{question}}\n"
+    )
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    return Router(
+        model_list=[
+            _pat_deployment(),
+            {"model_name": "prompt-model", "litellm_params": {"prompt_id": "brief", **prompt_params}},
+        ],
+        **router_kwargs,  # pyright: ignore[reportArgumentType]  # Router's keyword arguments, as each test sets them
+    )
+
+
+@responses.activate
+def test_router_chat_completions_keep_the_deployment_api_key_over_a_router_default_pair(
+    respx_mock: respx.MockRouter,
+) -> None:
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(model_list=[_pat_deployment()], default_litellm_params=dict(_CONFIGURED_PAIR))
+
+    response: Final = router.chat.completions.create(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+        model="pat-model", messages=[{"role": "user", "content": "hi"}]
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer deployment-pat"
+
+
+@responses.activate
+@pytest.mark.asyncio
+async def test_prompt_deployment_target_keeps_its_api_key_over_a_router_default_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _prompt_router(
+        tmp_path, monkeypatch, {"model": "dotprompt/pat-model"}, default_litellm_params=dict(_CONFIGURED_PAIR)
+    )
+
+    response: Final = await router.acompletion(
+        model="prompt-model",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_variables={"question": "hi"},
+        litellm_logging_obj=_proxy_logging_obj(),
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer deployment-pat"
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_params", "router_kwargs"),
+    [
+        ({"model": "dotprompt/pat-model"}, {"default_litellm_params": dict(_CONFIGURED_PAIR)}),
+        ({"model": "dotprompt/databricks/dbrx-instruct", "api_base": _BASE_A, **_CONFIGURED_PAIR}, {}),
+    ],
+    ids=["routed_target_with_router_default_pair", "direct_call_with_prompt_deployment_pair"],
+)
+async def test_prompt_deployment_never_sends_a_configured_pair_to_a_caller_api_base(
+    prompt_params: dict[str, object],
+    router_kwargs: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    caller_token: Final = responses.post(_CALLER_TOKEN_URL, json={"access_token": "caller-token", "expires_in": 3600})
+    respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
+    router: Final = _prompt_router(tmp_path, monkeypatch, prompt_params, **router_kwargs)
+
+    with contextlib.suppress(litellm.APIConnectionError):
+        await router.acompletion(
+            model="prompt-model",
+            messages=[{"role": "user", "content": "hi"}],
+            prompt_variables={"question": "hi"},
+            litellm_logging_obj=_proxy_logging_obj(),
+            api_base=_CALLER_BASE,
+            num_retries=0,
+        )
+
+    assert caller_token.call_count == 0
 
 
 @responses.activate
