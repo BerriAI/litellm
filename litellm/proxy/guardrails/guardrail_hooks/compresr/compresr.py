@@ -344,6 +344,11 @@ def _retrieve_calls_are_answered(request_data: Mapping[str, object]) -> bool:
     )
 
 
+def _retrieve_call_hash(tool_call: Mapping[str, object]) -> str:
+    arguments: Final = tool_call.get("arguments", {})
+    return str(arguments.get("hash", "")) if _is_str_object_dict(arguments) else ""
+
+
 def _extract_compresr_tool_calls(response: object) -> list[dict[str, object]]:
     return [
         {"id": tc.get("id"), "type": "function", "name": tc.get("name"), "arguments": tc.get("arguments", {})}
@@ -704,6 +709,25 @@ class CompresrGuardrail(CustomGuardrail):
             verbose_proxy_logger.warning("Compresr: originals-store byte cap hit, evicted hash=%s", key)
         return bounded
 
+    def _issued_for(self, store_key: str | None) -> bool:
+        return bool(store_key) and self._originals_by_call_id.get(store_key or "", ({}, 0.0))[1] > time.monotonic()
+
+    def _holds_original(self, store_key: str | None, hash_value: str) -> bool:
+        if not store_key:
+            return False
+        originals, expiry = self._originals_by_call_id.get(store_key, ({}, 0.0))
+        return expiry > time.monotonic() and hash_value in originals
+
+    def _another_compresr_holds(self, store_key: str | None, tool_calls: Sequence[Mapping[str, object]]) -> bool:
+        hashes: Final = frozenset(map(_retrieve_call_hash, tool_calls))
+        registered: Final[Sequence[object]] = litellm.callbacks
+        return any(
+            isinstance(callback, CompresrGuardrail)
+            and callback is not self
+            and any(callback._holds_original(store_key, hash_value) for hash_value in hashes)
+            for callback in registered
+        )
+
     def _retrieve_original(self, store_key: str | None, hash_value: str) -> str | None:
         """Stored original for a marker hash, or None if not issued for this
         request (unknown, expired, or from another caller's scope)."""
@@ -727,8 +751,7 @@ class CompresrGuardrail(CustomGuardrail):
         seen: Final[set[str]] = set()
         resolved_any = False
         for idx, tc in enumerate(tool_calls):
-            arguments = tc.get("arguments", {})
-            hash_value = str(arguments.get("hash", "")) if _is_str_object_dict(arguments) else ""
+            hash_value = _retrieve_call_hash(tc)
             if idx >= _MAX_RETRIEVALS_PER_LOOP:
                 result = "[compresr: retrieval limit reached for this turn]"
             elif hash_value in seen:
@@ -1119,8 +1142,9 @@ class CompresrGuardrail(CustomGuardrail):
         self._prune_originals()
         store_key: Final = _scoped_store_key(logging_obj)
         retrieved, resolved_any = self._resolve_retrievals(store_key, tool_calls)
-        if not resolved_any:
-            # Nothing this guardrail stored resolved; skip the extra provider round-trip.
+        if not resolved_any and (
+            not self._issued_for(store_key) or self._another_compresr_holds(store_key, tool_calls)
+        ):
             return AgenticLoopPlan(run_agentic_loop=False)
 
         if _is_responses_api_response(response):

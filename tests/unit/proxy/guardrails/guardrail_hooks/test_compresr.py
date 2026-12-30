@@ -39,6 +39,7 @@ from litellm.proxy.guardrails.guardrail_hooks.compresr.compresr import (
     _scoped_store_key,
     has_compresr_retrieve_tool,
 )
+from litellm.types.integrations.custom_logger import AgenticLoopPlan
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 FAKE_API_BASE = "https://compresr.example.com"
@@ -1379,6 +1380,58 @@ async def test_retrieve_follow_up_cannot_satisfy_a_required_choice_with_another_
     assert plan.request_patch is not None
     assert plan.request_patch.optional_params["tool_choice"] == (follow_up_choice or tool_choice)
 
+
+
+async def _plan_for_hash(guardrail: CompresrGuardrail, hash_value: str) -> AgenticLoopPlan:
+    return await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "q"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs={},
+    )
+
+
+@pytest.mark.asyncio
+async def test_retrieve_call_for_an_unknown_hash_is_answered_instead_of_reaching_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {"a" * 24: TOOL_OUTPUT})
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24)
+
+    assert plan.run_agentic_loop is True
+    assert plan.request_patch is not None
+    tool_result: Final = plan.request_patch.messages[-1]
+    assert tool_result["role"] == "tool"
+    assert tool_result["tool_call_id"] == "call_abc"
+    assert "not found" in tool_result["content"]
+
+
+@pytest.mark.asyncio
+async def test_retrieve_call_for_a_hash_another_compresr_guardrail_holds_is_left_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    holder: Final = _make_guardrail()
+    bystander: Final = _make_guardrail()
+    hash_value: Final = "f" * 24
+    holder._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
+    bystander._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {"a" * 24: "other text"})
+    monkeypatch.setattr(litellm, "callbacks", [bystander, holder])
+
+    bystander_plan: Final = await _plan_for_hash(bystander, hash_value)
+    holder_plan: Final = await _plan_for_hash(holder, hash_value)
+
+    assert bystander_plan.run_agentic_loop is False
+    assert holder_plan.request_patch is not None
+    assert holder_plan.request_patch.messages[-1]["content"] == TOOL_OUTPUT
 
 @pytest.mark.asyncio
 async def test_agentic_plan_preserves_list_shaped_assistant_text(guardrail: CompresrGuardrail):
