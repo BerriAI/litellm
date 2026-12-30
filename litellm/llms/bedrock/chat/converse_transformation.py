@@ -1630,9 +1630,9 @@ class AmazonConverseConfig(BaseConfig):
                     # Computer use tool with function format
                     func = tool["function"]
                     transformed_tool = {
+                        **func.get("parameters", {}),
                         "type": tool_type,
                         "name": func.get("name", ANTHROPIC_COMPUTER_TOOL_NAME),
-                        **func.get("parameters", {}),
                     }
                 else:
                     # Direct tools - just need to ensure name is present

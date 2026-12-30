@@ -114,6 +114,29 @@ class TestExtractRequestToolNames:
         data: Final = {"tools": [{"type": "function", "function": {"name": "get_weather"}}, tool]}
         assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", *names]
 
+    def test_openai_chat_namespace_counts_under_its_members_not_its_own_name(self) -> None:
+        data: Final = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "multi_agent_v1",
+                    "tools": [
+                        {"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}},
+                        {"type": "function", "function": {"name": "wait_agent"}},
+                        {"type": "bash_20250124", "name": "bash"},
+                    ],
+                }
+            ]
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent", "wait_agent", "bash"]
+
+    def test_openai_chat_typed_tools_keep_their_place_before_legacy_functions(self) -> None:
+        data: Final = {
+            "tools": [{"type": "bash_20250124", "name": "bash"}, {"type": "function", "function": {"name": "get_weather"}}],
+            "functions": [{"name": "run_sql"}],
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["bash", "get_weather", "run_sql"]
+
     def test_openai_responses_function_tools(self):
         data = {
             "tools": [
@@ -327,6 +350,40 @@ class TestCheckToolsAllowlist:
                 route="/v1/chat/completions",
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+        assert exc_info.value.message == f"Tool(s) {[denied_name]} are not in the allowed tools list for this key/team."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("allowed_tools", "denied_name"),
+        [
+            pytest.param(["get_weather", "spawn_agent"], None, id="members_allowed"),
+            pytest.param(["get_weather", "multi_agent_v1"], "spawn_agent", id="only_the_namespace_name_allowed"),
+        ],
+    )
+    async def test_namespace_members_are_checked_on_chat_route(
+        self, allowed_tools: list[str], denied_name: str | None
+    ) -> None:
+        body: Final = {
+            "tools": [
+                {"type": "function", "function": {"name": "get_weather"}},
+                {
+                    "type": "namespace",
+                    "name": "multi_agent_v1",
+                    "tools": [{"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}],
+                },
+            ]
+        }
+        check: Final = check_tools_allowlist(
+            request_body=body,
+            valid_token=_token(metadata={"allowed_tools": allowed_tools}),
+            team_object=None,
+            route="/v1/chat/completions",
+        )
+        if denied_name is None:
+            assert await check is None
+            return
+        with pytest.raises(ProxyException) as exc_info:
+            await check
         assert exc_info.value.message == f"Tool(s) {[denied_name]} are not in the allowed tools list for this key/team."
 
     @pytest.mark.asyncio
