@@ -131,6 +131,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import (
     caller_aws_field_paths,
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -1147,6 +1148,12 @@ def _strip_client_callback_credentials(
             "Configure these on the team or key callback settings instead.",
             ", ".join(sorted(stripped)),
         )
+
+
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
+) -> None:
+    _strip_client_callback_credentials(data)
 
 
 async def _usd_request_prices(
@@ -3931,6 +3938,25 @@ def guardrail_request_context(
     }
 
 
+async def _validated_header_end_user_id(header_user: str, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -4126,7 +4152,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict)
         if "user" not in data:
             data["user"] = user
 
