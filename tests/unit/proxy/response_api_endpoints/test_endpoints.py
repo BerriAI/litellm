@@ -6698,6 +6698,7 @@ class TestResponsesWSFirstFrameModelAuth:
         key_fields: Mapping[str, object] = MappingProxyType({}),
         router_fallbacks: Sequence[Mapping[str, list[str]]] = (),
         user_api_key_cache: UserApiKeyCache | None = None,
+        custom_auth: bool = False,
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
@@ -6741,11 +6742,12 @@ class TestResponsesWSFirstFrameModelAuth:
             router_settings={"model_group_alias": dict(model_group_alias)},
             **key_fields,
         )
+        user_api_key_dict.authenticated_by_custom_auth = custom_auth
         empty_settings: Final[dict[str, object]] = {}
 
         with (
             patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
-            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch("litellm.proxy.proxy_server.user_custom_auth", AsyncMock() if custom_auth else None),
             patch("litellm.proxy.proxy_server.general_settings", empty_settings),
             patch("litellm.proxy.proxy_server.llm_model_list", []),
             patch("litellm.proxy.proxy_server.llm_router", router),
@@ -6998,6 +7000,29 @@ class TestResponsesWSFirstFrameModelAuth:
         routed.assert_not_awaited()
         ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
         error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == litellm.budget_exceeded_status_code
+        assert "ws-target" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_custom_auth_socket_on_an_alias_checks_its_target_budget_only_under_post_custom_auth_checks(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        spent_target: Final = {"model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}}}
+        with patch.object(litellm, "enable_post_custom_auth_checks", False, create=True):
+            served_ws, served_routed = await self._open_socket_on_router_settings_alias(
+                opening=opening, model="ws-named", key_models=["ws-target"], key_fields=spent_target, custom_auth=True
+            )
+        with patch.object(litellm, "enable_post_custom_auth_checks", True, create=True):
+            refused_ws, refused_routed = await self._open_socket_on_router_settings_alias(
+                opening=opening, model="ws-named", key_models=["ws-target"], key_fields=spent_target, custom_auth=True
+            )
+
+        served_ws.close.assert_not_awaited()
+        assert served_routed.await_args.kwargs["data"]["model"] == "ws-target"
+        refused_routed.assert_not_awaited()
+        refused_ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(refused_ws.send_text.await_args.args[0])
         assert error_frame["status"] == litellm.budget_exceeded_status_code
         assert "ws-target" in error_frame["error"]["message"]
 

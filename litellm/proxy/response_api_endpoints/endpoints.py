@@ -2411,6 +2411,31 @@ def _ws_pre_call_request(
     return request
 
 
+async def _alias_target_within_key_and_user_model_budgets(
+    websocket: WebSocket, target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
+) -> str:
+    from litellm.proxy.auth.user_api_key_auth import check_key_model_budget_with_fallback, check_user_model_budget
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    if user_api_key_dict.authenticated_by_custom_auth and not getattr(litellm, "enable_post_custom_auth_checks", False):
+        return target
+    request_data: Final[dict[str, object]] = {"model": target}  # mutable-ok: auth writes its budget fallback here
+    await check_key_model_budget_with_fallback(
+        valid_token=user_api_key_dict,
+        model_max_budget_limiter=model_max_budget_limiter,
+        model_name=target,
+        request_data=request_data,
+        request=_ws_pre_call_request(websocket, target),
+        llm_model_list=llm_router.registry().all(),
+        llm_router=llm_router,
+    )
+    served: Final = str(request_data["model"])
+    await check_user_model_budget(
+        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, models=(served,)
+    )
+    return served
+
+
 async def _alias_target_within_model_budget(
     websocket: WebSocket, target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
 ) -> str:
@@ -2418,26 +2443,14 @@ async def _alias_target_within_model_budget(
     from litellm.proxy.auth.auth_exception_handler import (
         _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # the budget refusal HTTP gives
     )
-    from litellm.proxy.auth.user_api_key_auth import check_key_model_budget_with_fallback, check_user_model_budget
-    from litellm.proxy.proxy_server import current_general_settings, model_max_budget_limiter
+    from litellm.proxy.proxy_server import current_general_settings
     from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 
     if is_model_cost_zero(model=target, llm_router=llm_router):
         return target
-    request_data: Final[dict[str, object]] = {"model": target}  # mutable-ok: auth writes its budget fallback here
     try:
-        await check_key_model_budget_with_fallback(
-            valid_token=user_api_key_dict,
-            model_max_budget_limiter=model_max_budget_limiter,
-            model_name=target,
-            request_data=request_data,
-            request=_ws_pre_call_request(websocket, target),
-            llm_model_list=llm_router.registry().all(),
-            llm_router=llm_router,
-        )
-        served: Final = str(request_data["model"])
-        await check_user_model_budget(
-            valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, models=(served,)
+        served: Final = await _alias_target_within_key_and_user_model_budgets(
+            websocket, target, user_api_key_dict, llm_router
         )
         with own_hold_excluded(user_api_key_dict.budget_reservation):
             admitted: Final = await _enforce_responses_ws_first_frame_model_auth(
