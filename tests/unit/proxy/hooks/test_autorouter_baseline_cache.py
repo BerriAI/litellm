@@ -304,6 +304,18 @@ async def test_baseline_is_still_counted_when_the_request_asks_for_resumption(
     assert captured.observation.plan is not None and captured.observation.plan.total_tokens == 6000
 
 
+async def test_baseline_is_not_counted_for_a_resumed_turn_whose_paused_output_is_billed_but_not_in_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig: Final = _Rig(monkeypatch)
+    with _transport(_upstream) as upstream:
+        await _call(rig.router, rig.logging(), request={"resumption": {"type": "enabled", "token": "paused-turn"}})
+        captured: Final = _observation(await rig.capture.payload())
+    assert json.loads(upstream.calls.last.request.content)["resumption"] == {"type": "enabled", "token": "paused-turn"}
+    assert captured.observation.usage is not None
+    assert captured.observation.plan is None and captured.observation.reason == "resumed_turn"
+
+
 async def test_count_failure_preserves_initial_observed_equivalence(monkeypatch: pytest.MonkeyPatch) -> None:
     async def count(model: str, api_key: str, body: Mapping[str, JsonValue]) -> int | None:
         return None

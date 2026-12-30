@@ -1,5 +1,4 @@
 import json
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,8 +12,9 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
+from litellm.proxy.utils import hash_token
 from tests.integration._support.anthropic_sse import message_json
-from tests.integration._support.client import Gateway, Scenario, eventually
+from tests.integration._support.client import Gateway, eventually, string_value
 from tests.integration._support.database import scratch_database
 from tests.integration._support.database_relay import database_relay, plaintext_database_url
 from tests.integration._support.ports import allocate_port
@@ -124,17 +124,15 @@ def test_the_python_child_is_started_with_the_supervisors_own_command(tmp_path: 
     assert [child[: len(own_command)] for child in python_children] == [own_command]
 
 
-def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_request(
-    tmp_path: Path, scenario: Scenario
-) -> None:
+def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_request(tmp_path: Path) -> None:
     deployment: Final = uuid4().hex
-    cold_key: Final = scenario.key()
-    setup_key: Final = scenario.key()
+    requested_key: Final = f"sk-{uuid4().hex}"
     model: Final = "claude-haiku-5-5"
     body: Final = {"model": "local", "max_tokens": 12, "messages": [{"role": "user", "content": "hello"}]}
     with (
+        scratch_database("rust_outage") as database_url,
         owned_redis(tmp_path) as redis,
-        database_relay(os.environ["DATABASE_URL"], b"LiteLLM_VerificationToken", outage_seconds=30) as (relay, url),
+        database_relay(database_url, hash_token(requested_key).encode(), outage_seconds=30) as (relay, url),
         wire_server(lambda _: Reply(body=message_json(f"msg_{uuid4().hex}", model, "ok"))) as provider,
         forwarded_proxy(
             EntryPoint.LITELLM,
@@ -157,6 +155,7 @@ def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_reques
                 },
             },
             tmp_path,
+            DB_PUSH,
             environment={
                 "DATABASE_URL": plaintext_database_url(url),
                 "REDIS_HOST": redis.host,
@@ -165,6 +164,9 @@ def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_reques
         ) as proxy,
         httpx.Client(base_url=proxy.url, timeout=30, trust_env=False) as client,
     ):
+        gateway: Final = Gateway(client, MASTER_KEY, provider.url, database_url)
+        cold_key: Final = string_value(gateway.post("/key/generate", {"key": requested_key})["key"])
+        setup_key: Final = string_value(gateway.post("/key/generate", {})["key"])
         setup: Final = client.post(
             "/v1/messages", json=body, headers={"Authorization": f"Bearer {setup_key}", "x-litellm-test": "setup"}
         )
@@ -183,7 +185,7 @@ def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_reques
         assert first.json()["content"][0]["text"] == "ok"
         assert len(provider.drain()) == 1
         fallback_rows: Final = eventually(
-            lambda: scenario.gateway.rows(
+            lambda: gateway.rows(
                 'SELECT "user" FROM "LiteLLM_SpendLogs" WHERE model_id=%s AND "user"=%s',
                 (deployment, DB_UNAVAILABLE_FALLBACK_USER_ID),
             ),
