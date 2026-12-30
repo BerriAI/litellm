@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from pytest_mock import MockerFixture
 
 from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
@@ -75,7 +76,9 @@ def test_current_user_returns_the_saved_alias_without_email(caller, mocker):
     find_unique.assert_awaited_once_with(where={"user_id": user_id})
 
 
-def test_current_user_returns_the_saved_email_when_the_session_carries_none(caller, mocker):
+def test_current_user_returns_the_saved_email_when_the_session_carries_none(
+    caller: None, mocker: MockerFixture
+) -> None:
     user_id: Final = "adfs-user-1"
     authenticate_as(UserAPIKeyAuth(user_id=user_id, user_role=LitellmUserRoles.PROXY_ADMIN))
     find_unique: Final = AsyncMock(
@@ -97,7 +100,9 @@ def test_current_user_returns_the_saved_email_when_the_session_carries_none(call
     }
 
 
-def test_current_user_keeps_the_session_email_without_reading_the_saved_row(caller, mocker):
+def test_current_user_keeps_the_session_email_without_reading_the_saved_row(
+    caller: None, mocker: MockerFixture
+) -> None:
     authenticate_as(
         UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER, user_email="u1@example.com")
     )
