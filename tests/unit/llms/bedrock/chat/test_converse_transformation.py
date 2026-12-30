@@ -16655,13 +16655,11 @@ def _converse_resumption_call(
 @pytest.mark.usefixtures("local_model_cost_map")
 @_RESUMPTION_FIELDS_ON_CONVERSE
 @pytest.mark.parametrize("entry_point", ("chat_completions", "responses"))
-def test_converse_refuses_the_invoke_only_resumption_fields_and_names_the_invoke_route(
+def test_converse_refuses_resumption_fields_sent_without_the_beta_and_names_the_invoke_route(
     monkeypatch: pytest.MonkeyPatch,
     entry_point: Literal["chat_completions", "responses"],
     resumption_fields: Mapping[str, object],
 ) -> None:
-    """Resumption is "InvokeModel only (not Converse)" on Bedrock
-    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
     monkeypatch.setattr(litellm, "drop_params", False)
 
     with pytest.raises(litellm.UnsupportedParamsError, match=re.escape(_INVOKE_ROUTE_FOR_THE_CONVERSE_MODEL)) as refused:
@@ -16674,7 +16672,7 @@ def test_converse_refuses_the_invoke_only_resumption_fields_and_names_the_invoke
 @pytest.mark.usefixtures("local_model_cost_map")
 @_RESUMPTION_FIELDS_ON_CONVERSE
 @pytest.mark.parametrize("entry_point", ("chat_completions", "responses"))
-def test_converse_drops_the_invoke_only_resumption_fields_under_drop_params_with_a_warning(
+def test_converse_drops_resumption_fields_sent_without_the_beta_under_drop_params_with_a_warning(
     caplog: pytest.LogCaptureFixture,
     entry_point: Literal["chat_completions", "responses"],
     resumption_fields: Mapping[str, object],
@@ -16741,3 +16739,27 @@ def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model:
     assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
     assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
     assert BedrockModelInfo.get_bedrock_route(model) == "converse"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "client_beta",
+    (
+        {"anthropic_beta": ["resumption-2026-10-08"]},
+        {"extra_headers": {"anthropic-beta": "resumption-2026-10-08"}},
+    ),
+    ids=("body_beta", "header_beta"),
+)
+def test_converse_sends_resumption_fields_when_the_client_sends_the_beta(
+    monkeypatch: pytest.MonkeyPatch, client_beta: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    respond: Final = _converse_resumption_call(
+        "chat_completions", False, {**client_beta, "resumption": {"type": "enabled"}, "server_timeout_minutes": 15}
+    )
+
+    sent_fields: Final = json.loads(respond.call_args.args[0].content)["additionalModelRequestFields"]
+    assert sent_fields["resumption"] == {"type": "enabled"}
+    assert sent_fields["server_timeout_minutes"] == 15
+    assert "resumption-2026-10-08" in sent_fields["anthropic_beta"]

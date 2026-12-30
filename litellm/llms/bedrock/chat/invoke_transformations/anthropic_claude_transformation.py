@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
@@ -86,6 +86,19 @@ def _client_betas(betas: object) -> tuple[str, ...] | None:
         if all(isinstance(item, str) for item in items)
         else None
     )
+
+
+def _with_client_betas(client_value: object, beta_list: Sequence[str], *, keeps_dangerous_tool_use: bool) -> object:
+    if client_value is None:
+        return list(beta_list)
+    client_betas: Final = _client_betas(client_value)
+    if client_betas is None:
+        return client_value
+    dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+    kept: Final = (
+        client_betas if keeps_dangerous_tool_use else tuple(b for b in client_betas if b != dangerous_tool_use)
+    )
+    return sorted({*kept, *beta_list})
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -297,16 +310,15 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             ),
         )
         if beta_list:
-            client_betas: Final = (
-                _client_betas(OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta")) or ()
+            _anthropic_request["anthropic_beta"] = (
+                _with_client_betas(
+                    OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta"),
+                    beta_list,
+                    keeps_dangerous_tool_use="safeguards" in optional_params,
+                )
+                if serves_resumption and ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value in beta_list
+                else beta_list
             )
-            dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-            kept_client_betas: Final = (
-                client_betas
-                if "safeguards" in optional_params
-                else tuple(beta for beta in client_betas if beta != dangerous_tool_use)
-            )
-            _anthropic_request["anthropic_beta"] = sorted({*kept_client_betas, *beta_list})
 
         return dict(
             strip_beta_gated_request_body(
@@ -330,14 +342,16 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
         )
         extra_betas: Final = _client_betas(unguarded.get("anthropic_beta"))
-        keeps_malformed_betas: Final = "anthropic_beta" in unguarded and extra_betas is None
-        betas_asked: Final = sorted({*(_client_betas(request.get("anthropic_beta")) or ()), *(extra_betas or ())})
-        sent: Final = {
-            **request,
-            **unguarded,
-            **({"anthropic_beta": betas_asked} if betas_asked and not keeps_malformed_betas else {}),
-        }
-        serves_resumption: Final = requests_resumption(sent) and self._serves_resumption(model, litellm_params)
+        plain: Final = {**request, **unguarded}
+        serves_resumption: Final = requests_resumption(plain) and self._serves_resumption(model, litellm_params)
+        merges_betas: Final = serves_resumption and not ("anthropic_beta" in unguarded and extra_betas is None)
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        merged_betas: Final = (
+            sorted({*(_client_betas(request.get("anthropic_beta")) or ()), *(extra_betas or ()), resumption})
+            if merges_betas
+            else []
+        )
+        sent: Final = {**plain, **({"anthropic_beta": merged_betas} if merges_betas else {})}
         stripped: Final = strip_beta_gated_request_body(
             self._without_unserved_resumption(sent, serves_resumption, litellm_params),
             {},
@@ -346,20 +360,13 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             provider="bedrock_invoke",
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
-        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        served: Final = (
-            (resumption,) if serves_resumption and requests_resumption(unguarded) and not keeps_malformed_betas else ()
-        )
-        merged_betas: Final = sorted({*betas_asked, *served})
         betas: Final = (
             {"anthropic_beta": merged_betas}
-            if merged_betas and not keeps_malformed_betas and (served or "anthropic_beta" in unguarded)
+            if merges_betas and (requests_resumption(unguarded) or "anthropic_beta" in unguarded)
             else {}
         )
         kept: Final = {
-            key: stripped[key]
-            for key in unguarded
-            if key in stripped and (keeps_malformed_betas or key != "anthropic_beta")
+            key: stripped[key] for key in unguarded if key in stripped and (not merges_betas or key != "anthropic_beta")
         }
         return {**kept, **betas}
 
