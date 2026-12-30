@@ -183,7 +183,7 @@ async def record_container_owners_from_responses_response(
             )
 
 
-def require_container_owner_scope(user_api_key_dict: UserAPIKeyAuth) -> str:
+def require_container_owner_scope(user_api_key_dict: UserAPIKeyAuth | None) -> str:
     owner: Final = get_primary_resource_owner_scope(user_api_key_dict)
     if owner is None:
         # Admins with identity (the common path: master-key auth populates

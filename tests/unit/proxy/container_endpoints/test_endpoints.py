@@ -161,7 +161,7 @@ async def user_api_key_auth(request, api_key):
 class FailureRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.failures: Final[list[Exception]] = []  # mutable-ok: records each failure the proxy reports
+        self.failures: Final[list[tuple[Exception, object]]] = []  # mutable-ok: records each failure the proxy reports
 
     async def async_post_call_failure_hook(
         self,
@@ -170,7 +170,18 @@ class FailureRecorder(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
-        self.failures.append(original_exception)
+        self.failures.append((original_exception, request_data.get("litellm_call_id")))
+
+
+class HeaderUserPreCallHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: object,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        user_api_key_dict.user_id = "user-from-operator-hook"
 
 
 def _boot_proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, general_settings: dict[str, object]) -> TestClient:
@@ -226,7 +237,7 @@ def test_create_container_refuses_a_caller_it_cannot_own_without_calling_the_pro
     response: Final = keyless_proxy.post("/v1/containers", json={"name": "unowned"}, headers=headers)
 
     assert response.status_code == 403
-    assert response.json()["detail"] == OWNERSHIP_REFUSAL
+    assert response.json()["error"]["message"] == OWNERSHIP_REFUSAL
     assert provider_create.call_count == 0
 
 
@@ -262,7 +273,7 @@ def test_create_container_refuses_an_admin_with_no_identity_without_calling_the_
     )
 
     assert response.status_code == 403
-    assert response.json()["detail"] == OWNERSHIP_REFUSAL
+    assert response.json()["error"]["message"] == OWNERSHIP_REFUSAL
     assert provider_create.call_count == 0
 
 
@@ -274,11 +285,15 @@ def test_create_container_reports_a_refused_create_to_failure_callbacks(
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     provider_create: Final = _provider_create(respx_mock, "unowned")
 
-    response: Final = keyless_proxy.post("/v1/containers", json={"name": "unowned"})
+    response: Final = keyless_proxy.post(
+        "/v1/containers", json={"name": "unowned"}, headers={"x-litellm-call-id": "caller-call-id"}
+    )
 
     assert response.status_code == 403
     assert provider_create.call_count == 0
-    assert [getattr(failure, "status_code", None) for failure in recorder.failures] == [403]
+    assert [(getattr(failure, "status_code", None), call_id) for failure, call_id in recorder.failures] == [
+        (403, "caller-call-id")
+    ]
 
 
 class FailingFailureLogger(CustomLogger):
@@ -313,7 +328,7 @@ def test_create_container_keeps_the_refusal_when_a_failure_callback_breaks(
     response: Final = keyless_proxy.post("/v1/containers", json={"name": "unowned"})
 
     assert response.status_code == 403
-    assert response.json()["detail"] == OWNERSHIP_REFUSAL
+    assert response.json()["error"]["message"] == OWNERSHIP_REFUSAL
     assert provider_create.call_count == 0
 
 
@@ -327,5 +342,30 @@ def test_create_container_answers_with_the_error_a_failure_callback_returns(
     response: Final = keyless_proxy.post("/v1/containers", json={"name": "unowned"})
 
     assert response.status_code == 451
-    assert response.json()["detail"] == "refused by the operator's hook"
+    assert response.json()["error"]["message"] == "refused by the operator's hook"
     assert provider_create.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_create_container_still_answers_a_missing_name_before_the_ownership_refusal(
+    keyless_proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    provider_create: Final = _provider_create(respx_mock, "unnamed")
+
+    response: Final = keyless_proxy.post("/v1/containers", json={})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "name"
+    assert provider_create.call_count == 0
+
+
+def test_create_container_sends_a_caller_an_operator_pre_call_hook_identifies_to_the_provider(
+    keyless_proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [HeaderUserPreCallHook()])
+    provider_create: Final = _provider_create(respx_mock, "hooked")
+
+    response: Final = keyless_proxy.post("/v1/containers", json={"name": "hooked"})
+
+    assert response.status_code == 200, response.text
+    assert provider_create.call_count == 1
