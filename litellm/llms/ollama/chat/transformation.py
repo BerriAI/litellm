@@ -481,21 +481,13 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                     function_args = tool_call.get("function").get("arguments")
                     if function_args is not None and len(function_args) > 0:
                         is_function_call_complete = self._is_function_call_complete(function_args)
-                        if is_function_call_complete:
-                            # Keep the id the provider sent (Ollama assigns one
-                            # per tool call); only mint one when it is missing
-                            # (#46543, preserving the #11262 uuid fallback).
-                            en: Mapping[str, str] = tool_call  # pyright: ignore[reportUnknownVariableType]  # untyped
-                            tool_call["id"] = (
-                                en.get("id")  # pyright: ignore[reportUnknownMemberType]  # untyped chunk payload
-                                or str(uuid.uuid4())
-                            )
+                        if is_function_call_complete and not tool_call.get("id"):
+                            tool_call["id"] = str(uuid.uuid4())
 
             # PROCESS REASONING CONTENT
-            reasoning_content: str | None = None
+            reasoning_content: str | None = chunk["message"].get("thinking") or None
             content: str | None = None
-            if chunk["message"].get("thinking"):
-                reasoning_content = chunk["message"].get("thinking")
+            if reasoning_content is not None:
                 self.started_reasoning_content = True
             if chunk["message"].get("content"):
                 if self.started_reasoning_content and not self.finished_reasoning_content:
