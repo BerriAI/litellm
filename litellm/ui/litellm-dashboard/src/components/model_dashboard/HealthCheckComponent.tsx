@@ -41,7 +41,7 @@ interface LatestHealthCheck {
 type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
-const MAX_WAIT_FOR_LAST_CHECKS_MS = 60_000;
+const MAX_WAIT_FOR_LAST_CHECKS_MS = 90_000;
 const NO_STATUSES: HealthStatusMap = {};
 const HEALTH_STATUSES_QUERY = {
   queryKey: ["modelHealthStatuses"],
@@ -180,7 +180,7 @@ interface FullRun {
   checkModel: (modelId: string) => Promise<void>;
 }
 
-const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: FullRun): Promise<string[]> => {
+const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: FullRun) => {
   const running = new Set<Promise<void>>();
   const startChecks = async (modelIds: string[]) => {
     for (const modelId of modelIds) {
@@ -197,14 +197,14 @@ const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: Full
   await startChecks(modelIds.slice(firstIds.length));
   const longestWait = new Promise((resolve) => setTimeout(resolve, MAX_WAIT_FOR_LAST_CHECKS_MS));
   await Promise.race([Promise.all(running), longestWait]);
-  return modelIds;
+  return { modelIds, unfinished: [...running] };
 };
 
 const FULL_RUN = {
   mutationKey: ["fullHealthCheckRun"],
   mutationFn: runLimitedChecks,
   networkMode: "always",
-} satisfies UseMutationOptions<string[], Error, FullRun>;
+} satisfies UseMutationOptions<Awaited<ReturnType<typeof runLimitedChecks>>, Error, FullRun>;
 
 interface HealthCheckComponentProps {
   accessToken: string | null;
@@ -467,11 +467,11 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
     };
 
-    const isFullRun = !hasSelection && !isEveryModelLoaded;
-    const modelsToCheck = isFullRun
-      ? await runEveryModel({ pageModelIds, listModelIds, checkModel })
-      : visibleModelsToCheck;
-    if (!isFullRun) await Promise.all(modelsToCheck.map(checkModel));
+    const { modelIds: modelsToCheck, unfinished } =
+      hasSelection || isEveryModelLoaded
+        ? { modelIds: visibleModelsToCheck, unfinished: visibleModelsToCheck.map(checkModel) }
+        : await runEveryModel({ pageModelIds, listModelIds, checkModel });
+    await Promise.all(unfinished);
 
     try {
       if (!accessToken) return;

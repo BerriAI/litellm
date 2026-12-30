@@ -327,21 +327,31 @@ describe("HealthCheckComponent", () => {
         expect(runButton()).toBeEnabled();
       });
 
-      it("allows a new full run a minute after the last check started, even when a check hangs", async () => {
+      it.each([
+        ["keeps the row of a hung check on the same page", false],
+        ["allows a new full run after changing the page, 90 seconds after the last check started", true],
+      ])("%s", async (_name, changesPage) => {
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const answers = holdHealthChecks();
           await renderHealthCheck(props);
+          const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+          mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": older } });
           await user.click(runButton());
-          await user.click(screen.getByTestId("pagination-next"));
+          if (changesPage) await user.click(screen.getByTestId("pagination-next"));
           for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
           expect(checkedIds()).toEqual(everyId);
 
-          await act(async () => vi.advanceTimersByTimeAsync(55_000));
+          await act(async () => vi.advanceTimersByTimeAsync(80_000));
           expect(runButton()).toBeDisabled();
-          await act(async () => vi.advanceTimersByTimeAsync(10_000));
-          expect(runButton()).toBeEnabled();
+          await act(async () => vi.advanceTimersByTimeAsync(20_000));
+          if (changesPage) {
+            expect(runButton()).toBeEnabled();
+            return;
+          }
+          expect(rowButtons()[0]).toBeDisabled();
+          expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
         } finally {
           vi.useRealTimers();
         }
