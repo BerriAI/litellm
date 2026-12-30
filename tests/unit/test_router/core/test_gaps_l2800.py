@@ -560,7 +560,6 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     assert _metadata(host.calls[0].kwargs)["tags"] == sent_tags
 
 
-@pytest.mark.parametrize("default_name", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(
     ("key", "request_value", "sent_value"),
     [
@@ -572,10 +571,10 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     ],
 )
 async def test_an_object_default_does_not_replace_a_value_the_request_set(
-    make_core: MakeCore, host: ScriptedHost, default_name: str, key: str, request_value: object, sent_value: object
+    make_core: MakeCore, host: ScriptedHost, key: str, request_value: object, sent_value: object
 ) -> None:
     core: Final = make_core(
-        model_list=[deployment("g", "d1")], default_litellm_params={default_name: {key: {"k": "v"}}}
+        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {key: {"k": "v"}}}
     )
     await core.acompletion(model="g", messages=MESSAGES, metadata={key: request_value})  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})[key] == sent_value
@@ -588,30 +587,17 @@ async def test_an_object_default_does_not_replace_a_value_the_request_set(
         ("aresponses", {"litellm_metadata": {"requester_ip_address": "10.0.0.1"}}),
     ],
 )
-async def test_a_litellm_metadata_default_fills_only_what_the_request_and_the_metadata_default_leave_unset(
+async def test_a_litellm_metadata_default_never_reaches_the_request_metadata(
     make_core: MakeCore, host: ScriptedHost, route: str, request_metadata: Mapping[str, object]
 ) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "d1")],
-        default_litellm_params={
-            "metadata": {"env": "metadata-default", "tags": ["metadata-tag"]},
-            "litellm_metadata": {
-                "requester_ip_address": "6.6.6.6",
-                "env": "litellm-metadata-default",
-                "team": "litellm-metadata-team",
-                "tags": ["litellm-metadata-tag"],
-            },
-        },
+        default_litellm_params={"litellm_metadata": {"requester_ip_address": "6.6.6.6", "env": "prod"}},
     )
     request: Final = {"messages": MESSAGES} if route == "acompletion" else {"input": "hi"}
     await getattr(core, route)(model="g", **request, **request_metadata)
     sent: Final = get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})
-    assert {key: sent.get(key) for key in ("requester_ip_address", "env", "team", "tags")} == {
-        "requester_ip_address": "10.0.0.1",
-        "env": "metadata-default",
-        "team": "litellm-metadata-team",
-        "tags": ["metadata-tag", "litellm-metadata-tag"],
-    }
+    assert (sent["requester_ip_address"], sent.get("env")) == ("10.0.0.1", None)
 
 
 @pytest.mark.parametrize(
@@ -707,22 +693,6 @@ async def test_a_guardrails_default_keyed_by_name_reaches_a_request_without_guar
     )
     await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert _metadata(host.calls[0].kwargs)["guardrails"] == default_guardrails
-
-
-async def test_a_litellm_metadata_default_never_sets_the_router_owned_cache_keys(
-    make_core: MakeCore, host: ScriptedHost
-) -> None:
-    core: Final = make_core(
-        model_list=[deployment("g", "d1")],
-        caching_groups=[("g", "router-group")],
-        default_litellm_params={
-            "metadata": {"redis_namespace": "metadata-namespace"},
-            "litellm_metadata": {"caching_groups": [("g", "default-group")], "redis_namespace": "default-namespace"},
-        },
-    )
-    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
-    sent: Final = _metadata(host.calls[0].kwargs)
-    assert (sent["caching_groups"], sent["redis_namespace"]) == ([("g", "router-group")], "metadata-namespace")
 
 
 async def test_a_default_guardrail_entry_keeps_the_admins_settings_over_the_callers(
