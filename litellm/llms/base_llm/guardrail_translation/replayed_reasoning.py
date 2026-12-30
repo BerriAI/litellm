@@ -85,6 +85,7 @@ _BODY_NEUTRAL_PARAMS: Final = frozenset(
 )
 _FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _REASONING_ROW_KEYS: Final = ("messages", "input")
+_UNREAD_API_KEY: Final = "unread"
 _NESTED_TEXT_KEYS: Final = frozenset({"text", "content", "thinking", "summary", "reasoning", "reasoning_content"})
 REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
 _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
@@ -311,9 +312,22 @@ def _provider_and_model(litellm_params: Mapping[str, object], model: str) -> tup
     ):
         return LlmProviders.LITELLM_PROXY.value, model.removeprefix(f"{LlmProviders.LITELLM_PROXY.value}/")
     provider_hint: Final = _optional_str(litellm_params.get("custom_llm_provider"))
-    return _declared_provider_and_model(model, provider_hint) or _inferred_provider_and_model(
-        model, provider_hint, _optional_str(litellm_params.get("api_base"))
+    api_base: Final = _optional_str(litellm_params.get("api_base"))
+    resolved: Final = _declared_provider_and_model(model, provider_hint) or _inferred_provider_and_model(
+        model, provider_hint, api_base
     )
+    if resolved is None:
+        return None
+    return _served_provider(resolved[0], resolved[1], api_base), resolved[1]
+
+
+def _served_provider(provider: str, model: str, api_base: str | None) -> str:
+    if provider != LlmProviders.AZURE_AI.value:
+        return provider
+    _, _, served = litellm.AzureAIStudioConfig().get_openai_compatible_provider_info(
+        model, api_base, _UNREAD_API_KEY, provider
+    )
+    return served
 
 
 def _unresolved(model: str, model_info: Mapping[str, object], primary: bool, requested: bool) -> _Target:
