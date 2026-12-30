@@ -896,6 +896,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    strip_queued_request_callback_credentials,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -1167,6 +1168,7 @@ from litellm.proxy.spend_tracking.experimental_cost_features import (
     prompt_cache_alerts_flag_enabled,
     spend_reconciliation_flag_enabled,
 )
+from litellm.proxy.spend_tracking.own_hold import own_hold_on
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -3590,17 +3592,20 @@ async def get_current_spend(
     if fallback_authoritative:
         verified = True
 
-    if max_budget is None or current >= max_budget:
-        return current
+    own_hold: Final = own_hold_on(counter_key)
+    spent: Final = max(current - own_hold, 0.0) if own_hold else current
+    if max_budget is None or spent >= max_budget:
+        return spent
 
     # Cheap staleness signal for primary counters: the counter reads below the
     # spend this caller already knows about. Window counters have no such signal
     # (fallback is 0), so they always re-check, bounded by the cache. Strict mode
     # (fail_closed_budget_enforcement) always re-checks against the authoritative
     # source too, so a counter that is stale-low at the same time as the caller's
-    # cached spend cannot slip through; the 5s cache keeps that bounded.
-    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend
-    if fallback_spend > current or needs_recorded_floor or _fail_closed_budget_enforcement():
+    # cached spend cannot slip through; the 5s cache keeps that bounded. Leaving out an
+    # own hold re-checks as well, since a counter lost and reseeded no longer has it.
+    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend or own_hold > 0
+    if fallback_spend > spent or needs_recorded_floor or _fail_closed_budget_enforcement():
         authoritative: Final = await _authoritative_floor_spend(
             counter_key=counter_key,
             window_entity_type=window_entity_type,
@@ -3612,8 +3617,9 @@ async def get_current_spend(
             verified = True
             if authoritative > current:
                 await _repair_stale_spend_counter(counter_key=counter_key, db_spend=authoritative)
+            if authoritative > spent:
                 return authoritative
-        elif fallback_spend > current and (verified or not _fail_closed_budget_enforcement()):
+        elif fallback_spend > spent and (verified or not _fail_closed_budget_enforcement()):
             # nothing to read (tag counters, an end user without a row or a DB client, a
             # failed read); fallback_spend is the authoritative recorded value loaded in auth.
             return fallback_spend
@@ -3625,7 +3631,7 @@ async def get_current_spend(
     if not verified and _fail_closed_budget_enforcement():
         _raise_budget_unverifiable(counter_key)
 
-    return current
+    return spent
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
@@ -21971,6 +21977,7 @@ async def async_queue_request(
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
+        strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
