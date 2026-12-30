@@ -936,6 +936,36 @@ def test_a_database_copied_from_the_schema_template_already_has_the_pushed_schem
     ) is None
 
 
+def test_a_nested_run_reuses_the_schema_template_its_enclosing_run_already_pushed(tmp_path: Path) -> None:
+    root: Final = Path(__file__).resolve().parents[3]
+    enclosing: Final = "template_pushed_by_the_enclosing_run"
+    with TemporaryDirectory(prefix="inherited-template-", dir=Path(__file__).parent) as directory:
+        probe: Final = Path(directory) / "test_fixture_probe.py"
+        probe.write_text(
+            "import os\n"
+            "def test_template():\n"
+            f"    assert os.environ[{SCHEMA_TEMPLATE_VARIABLE!r}] == {enclosing!r}\n"
+        )
+        result: Final = subprocess.run(
+            (
+                sys.executable,
+                "-P",
+                "tests/integration/run.py",
+                "database",
+                "--results",
+                str(tmp_path),
+                str(probe.relative_to(root)),
+            ),
+            cwd=root,
+            env={**_nested_pytest_environment(os.environ), SCHEMA_TEMPLATE_VARIABLE: enclosing},
+            capture_output=True,
+            text=True,
+            timeout=NESTED_RUN_SECONDS,
+            check=False,
+        )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_a_run_past_its_deadline_stops_between_cases_and_still_writes_junit_and_the_unfinished_cases(
     tmp_path: Path,
 ) -> None:
