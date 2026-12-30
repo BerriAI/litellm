@@ -1517,6 +1517,11 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
             [(("aws_access_key_id", "aws_secret_access_key", "aws_session_token"), True)],
         ),
         ({"api_base": "", "aws_bedrock_runtime_endpoint": None}, [], []),
+        (
+            {"fallbacks": [{"m": [{"model": "m", "api_base": "https://fallback.example"}], "model": "m"}, "m"]},
+            [("api_base", "https://fallback.example")],
+            [],
+        ),
     ],
     ids=[
         "no-endpoint",
@@ -1524,6 +1529,7 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
         "runtime-endpoint-and-fallback-target",
         "user-config-deployment",
         "blank-endpoints",
+        "target-under-a-mixed-list-rule-that-names-a-model",
     ],
 )
 async def test_the_proxy_records_the_endpoints_and_key_pairs_the_caller_sent(

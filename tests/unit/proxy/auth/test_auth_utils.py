@@ -4439,6 +4439,25 @@ class TestIsRequestBodySafeBlocksFallbackSmuggle:
                 model="gpt-4",
             )
 
+    @pytest.mark.parametrize(
+        "fallback_key",
+        ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"],
+    )
+    def test_api_base_under_a_mixed_list_rule_that_also_names_a_model_is_rejected(self, fallback_key):
+        with pytest.raises(ValueError, match="api_base"):
+            is_request_body_safe(
+                request_body={
+                    "model": "gpt-4",
+                    fallback_key: [
+                        {"gpt-4": [{"model": "gpt-4", "api_base": "https://caller.example"}], "model": "gpt-4"},
+                        "gpt-4",
+                    ],
+                },
+                general_settings={},
+                llm_router=None,
+                model="gpt-4",
+            )
+
     def test_string_only_fallbacks_are_accepted(self):
         assert (
             is_request_body_safe(

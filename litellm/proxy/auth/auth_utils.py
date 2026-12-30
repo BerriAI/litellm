@@ -70,6 +70,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
 from litellm.secret_managers.main import (
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
@@ -1255,6 +1256,7 @@ _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "content_policy_fallbacks",
 )
 _USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*_FALLBACK_FIELDS, "default_fallbacks")
+_FALLBACK_ENTRIES: Final = TypeAdapter(list[object])
 
 
 def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
@@ -1270,14 +1272,16 @@ def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[
         raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
     if not isinstance(value, list):
         return
-    for item in value:
+    entries: Final = _FALLBACK_ENTRIES.validate_python(value)
+    targets_are_params: Final = check_non_standard_fallback_format(entries)
+    for item in entries:
         if isinstance(item, str):
             yield item
         elif isinstance(item, Mapping):
             values = tuple(item.values())
             if not (values and all(isinstance(v, list) for v in values)):
                 yield item
-            if isinstance(item.get("model"), str):
+            if targets_are_params and isinstance(item.get("model"), str):
                 for field in _FALLBACK_FIELDS:
                     yield from _iter_fallback_targets(item.get(field), depth + 1)
             else:
