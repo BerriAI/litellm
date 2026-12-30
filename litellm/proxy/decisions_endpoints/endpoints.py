@@ -19,9 +19,9 @@ from litellm.decisions.google_format import (
     google_response,
     systemone_request,
 )
+from litellm.decisions.request_fields import without_raw_prompt_cache_breakpoints
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.token_counter import get_image_type
-from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
 from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,

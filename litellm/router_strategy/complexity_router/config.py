@@ -798,7 +798,7 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
                 _ = validate_oss_api_base(self.provider, self.api_base)
             return self
         if self.provider == "databricks":
-            from litellm.llms.databricks.decisions.transformation import (
+            from litellm.llms.databricks.decisions_endpoint import (
                 DATABRICKS_AI_DECIDE_MODEL,
                 validate_databricks_decisions_model,
             )
@@ -839,6 +839,25 @@ class OpenSourceClassifierConnectionError:
     message: str
 
 
+def _databricks_classifier_connection(
+    api_base: str | None, api_key: str | None
+) -> OpenSourceClassifierConnection | OpenSourceClassifierConnectionError:
+    from litellm.secret_managers.main import get_secret_str
+
+    base: Final = api_base or get_secret_str("DATABRICKS_API_BASE")
+    key: Final = (
+        api_key
+        if api_base is not None
+        else api_key or get_secret_str("DATABRICKS_API_KEY") or get_secret_str("DATABRICKS_TOKEN")
+    )
+    if not base or not key:
+        return OpenSourceClassifierConnectionError(
+            "Databricks requires api_key or DATABRICKS_API_KEY (or DATABRICKS_TOKEN) and api_base or "
+            "DATABRICKS_API_BASE pointing to https://<workspace-host>/serving-endpoints"
+        )
+    return OpenSourceClassifierConnection("databricks", base.rstrip("/"), key)
+
+
 def resolve_open_source_classifier_connection(
     config: OpenSourceClassifierConfig,
 ) -> OpenSourceClassifierConnection | OpenSourceClassifierConnectionError:
@@ -855,13 +874,7 @@ def resolve_open_source_classifier_connection(
             return OpenSourceClassifierConnectionError(str(exc))
         return OpenSourceClassifierConnection(config.provider, oss.api_base, oss.api_key)
     if config.provider == "databricks":
-        from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG
-
-        try:
-            databricks: Final = DATABRICKS_DECISIONS_CONFIG.connection(config.api_base, config.api_key)
-        except ValueError as exc:
-            return OpenSourceClassifierConnectionError(str(exc))
-        return OpenSourceClassifierConnection("databricks", databricks.api_base, databricks.api_key)
+        return _databricks_classifier_connection(config.api_base, config.api_key)
     api_key: Final = (
         get_secret_str(config.api_key)
         if config.api_key is not None and config.api_key.startswith("os.environ/")

@@ -89,7 +89,7 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
-from litellm.decisions.call import log_caller_request
+from litellm.decisions.request_logging import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity, stamp_server_span_metadata
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,

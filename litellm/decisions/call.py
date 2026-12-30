@@ -1,23 +1,26 @@
-import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import cache, partial
-from itertools import chain
+from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
 import httpx
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
-from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
 from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
-from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
-from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
+from litellm.decisions.request_fields import (
+    caller_drops_params,
+    decisions_outbound_headers,
+    drops_request_params,
+    sent_provider_fields,
+    with_readable_raw_prompt_cache_breakpoints,
+    without_raw_prompt_cache_breakpoints,
+)
+from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -42,18 +45,15 @@ from litellm.llms.base_llm.decisions.transformation import (
     systemone_request_to_ir,
     with_images_where,
     with_inlined_images,
-    with_readable_raw_prompt_cache_breakpoints,
     with_request_images_where,
     without_file_input,
     without_json_input,
     without_prompt_cache_breakpoints,
-    without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
-    openai_input_to_ir,
     openai_request_to_ir,
 )
 from litellm.types.decisions import (
@@ -86,11 +86,9 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
     UnsupportedDecisionsRequest,
 )
-from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     LlmProviders,
-    ProviderSpecificHeader,
     is_decisions_model_mode,
     normalize_legacy_decisions_mode,
 )
@@ -108,7 +106,6 @@ DecisionsRequestFormat: TypeAlias = DecisionsRequestBody | OpenAIDecisionRequest
 
 _SYSTEMONE_REQUEST_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = TypeAdapter(DecisionsRequestBody)
 _OPENAI_REQUEST_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAdapter(OpenAIDecisionRequestBody)
-_OPENAI_INPUT_ADAPTER: Final[TypeAdapter[OpenAIDecisionInput]] = TypeAdapter(OpenAIDecisionInput)
 _SAFETY_IDENTIFIER_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(
     str | None, config=ConfigDict(title="safety_identifier")
 )
@@ -125,22 +122,6 @@ _IMAGES_ADAPTER: Final[TypeAdapter[tuple[DecisionsImage, ...] | None]] = TypeAda
 _DOCUMENTS_ADAPTER: Final[TypeAdapter[tuple[DecisionsDocument, ...]]] = TypeAdapter(tuple[DecisionsDocument, ...])
 
 
-def _without_surrounding_whitespace(value: str) -> str:
-    return value.strip(" \t")
-
-
-_HeaderName: TypeAlias = Annotated[str, Field(pattern=r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")]
-_HeaderValue: TypeAlias = Annotated[
-    str, Field(pattern=r"^[\t\x20-\x7e]*$"), AfterValidator(_without_surrounding_whitespace)
-]
-_EXTRA_HEADERS_ADAPTER: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(
-    Mapping[_HeaderName, _HeaderValue] | None,
-    config=ConfigDict(title="extra_headers", hide_input_in_errors=True),
-)
-_HEADER_ADAPTER: Final[TypeAdapter[tuple[str, str]]] = TypeAdapter(tuple[_HeaderName, _HeaderValue])
-_PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
-    TypeAdapter[ProviderSpecificHeader | tuple[ProviderSpecificHeader, ...] | None]
-] = TypeAdapter(ProviderSpecificHeader | tuple[ProviderSpecificHeader, ...] | None)
 _HANDLER: Final = BaseLLMHTTPHandler()
 _BASE64_MARKER: Final = ";base64,"
 
@@ -154,7 +135,6 @@ _ASSET_ENTRY_ADAPTER: Final[TypeAdapter[tuple[DecisionsAssetReference, Decisions
     tuple[DecisionsAssetReference, DecisionsAsset]
 )
 _ASSET_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-_HEADER_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 
 
 def _valid_image(image: object) -> DecisionsImage | None:
@@ -334,7 +314,7 @@ def _google_body(
 ) -> Mapping[str, object] | _UnsentGoogleFields:
     if not carried.non_http_uris:
         return carried.body
-    if _drops_params(kwargs):
+    if drops_request_params(kwargs):
         return carried.body_without_non_http_uris
     return _UnsentGoogleFields(carried.non_http_uris, changed_by_hook=False)
 
@@ -354,7 +334,7 @@ def _google_request(
         and _sent_systemone_fields(sent) == carried.systemone_fields
     ):
         return _google_body(carried, kwargs)
-    if carried.unsupported and not _drops_params(kwargs):
+    if carried.unsupported and not drops_request_params(kwargs):
         return _UnsentGoogleFields(carried.unsupported, changed_by_hook=provider_config.takes_google_requests)
     return None
 
@@ -448,24 +428,6 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         provider_config.validate_client_connection(api_base, api_key if isinstance(api_key, str) else None)
     except ValueError as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
-
-
-@cache
-def _provider_request_fields() -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            frozenset(
-                chain.from_iterable(
-                    get_decisions_provider_config("", provider).provider_request_fields
-                    for provider in supported_decisions_providers()
-                )
-            )
-        )
-    )
-
-
-def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
-    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
 
 
 def _split_provider_documents(
@@ -569,18 +531,10 @@ def _ir_request(
             assert_never(request)
 
 
-def _caller_drops_params(kwargs: Mapping[str, object]) -> bool:
-    return normalize_drop_params(kwargs.get("drop_params")) is True
-
-
-def _drops_params(kwargs: Mapping[str, object]) -> bool:
-    return litellm.drop_params is True or _caller_drops_params(kwargs)
-
-
 def _request_safety_identifier(
     safety_identifier: object, provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]
 ) -> str | None:
-    if not _drops_params(kwargs):
+    if not drops_request_params(kwargs):
         return _SAFETY_IDENTIFIER_ADAPTER.validate_python(safety_identifier)
     if not isinstance(safety_identifier, str) or not provider_config.supports_safety_identifier:
         return None
@@ -666,7 +620,7 @@ def deployment_refuses_media(
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
     file_input: Final = decision_input is not None and has_file_input(decision_input)
-    drops_params: Final = _drops_params(call_kwargs)
+    drops_params: Final = drops_request_params(call_kwargs)
     if drops_params and not json_input and not file_input:
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
@@ -693,15 +647,6 @@ def deployment_refuses_media(
     )
 
 
-def routed_decision_input(request_input: object) -> DecisionsIRState | DecisionsIRMessages | None:
-    try:
-        return openai_input_to_ir(
-            _OPENAI_INPUT_ADAPTER.validate_python(without_raw_prompt_cache_breakpoints(request_input))
-        )
-    except ValidationError:
-        return None
-
-
 def _resolved_support(
     provider_config: BaseDecisionsConfig,
     model: str,
@@ -724,7 +669,7 @@ def _resolved_support(
 def _fields_without_unsupported_media(
     fields: RequestFields, support: _ResolvedSupport, kwargs: Mapping[str, object]
 ) -> RequestFields:
-    if not _drops_params(kwargs):
+    if not drops_request_params(kwargs):
         return fields
     return replace(
         fields,
@@ -904,7 +849,7 @@ def _provider_ir_request(
     unsupported: Final = _unsupported_params(ir_request, provider_config, headers, support)
     if not unsupported:
         return ir_request
-    if not _drops_params(kwargs):
+    if not drops_request_params(kwargs):
         return _UnsupportedParams(names=unsupported)
     supported: Final = _without_unsupported_params(ir_request, provider_config, headers, support)
     if _leaves_no_input(
@@ -914,98 +859,6 @@ def _provider_ir_request(
     if not supported.questions:
         return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
     return supported
-
-
-def _valid_header(entry: tuple[object, object]) -> tuple[str, str] | None:
-    try:
-        return _HEADER_ADAPTER.validate_python(entry)
-    except ValidationError:
-        return None
-
-
-def _header_entries(extra_headers: object) -> Mapping[object, object]:
-    try:
-        return _HEADER_ENTRIES_ADAPTER.validate_python(extra_headers)
-    except ValidationError:
-        return MappingProxyType({})
-
-
-_HEADER_LABEL_END: Final = re.compile(r"[\s:]")
-
-
-def _header_label(name: str | int) -> str:
-    return _HEADER_LABEL_END.split(str(name), maxsplit=1)[0]
-
-
-def _without_full_header_name(detail: ErrorDetails) -> InitErrorDetails:
-    loc: Final = detail["loc"]
-    return InitErrorDetails(
-        type=detail["type"],
-        loc=(_header_label(loc[0]), *loc[1:]) if loc else loc,
-        input=None,
-        ctx=detail.get("ctx", {}),
-    )
-
-
-def _strict_extra_headers(extra_headers: object) -> Mapping[str, str]:
-    try:
-        return _EXTRA_HEADERS_ADAPTER.validate_python(extra_headers) or MappingProxyType({})
-    except ValidationError as error:
-        raise ValidationError.from_exception_data(
-            error.title, [_without_full_header_name(detail) for detail in error.errors()], hide_input=True
-        ) from None
-
-
-def _request_extra_headers(extra_headers: object, drops_params: bool) -> Mapping[str, str]:
-    if not extra_headers:
-        return MappingProxyType({})
-    if not drops_params:
-        return _strict_extra_headers(extra_headers)
-    return MappingProxyType(
-        dict(header for header in map(_valid_header, _header_entries(extra_headers).items()) if header is not None)
-    )
-
-
-def decisions_outbound_headers(
-    extra_headers: object, custom_llm_provider: str, kwargs: Mapping[str, object]
-) -> Mapping[str, str]:
-    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
-        provider_specific_header=_PROVIDER_SPECIFIC_HEADER_ADAPTER.validate_python(
-            kwargs.get("provider_specific_header")
-        ),
-        custom_llm_provider=custom_llm_provider,
-    )
-    return MappingProxyType({**_request_extra_headers(extra_headers, _drops_params(kwargs)), **forwarded})
-
-
-_LOGGED_FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-
-
-def _jsonable_fallback(value: object) -> object:
-    return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
-
-
-def _jsonable_fields(fields: object) -> Mapping[str, object]:
-    return _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
-    )
-
-
-def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
-    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
-    sent_fields: Final = json.dumps(
-        dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
-    )
-    return ChatCompletionUserMessage(role="user", content=sent_fields)
-
-
-def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> None:
-    """Record every request field the caller sent as the logged `messages`, before any validation."""
-    logging_obj: Final = kwargs.get("litellm_logging_obj")
-    if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages(
-            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
-        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -1061,7 +914,7 @@ def prepare_call(
             _fields_without_unsupported_media(validated_fields, support, kwargs), provider_config
         )
         request: Final = sent_fields.validate(
-            safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs)
+            safety_identifier=request_safety_identifier, drops_params=drops_request_params(kwargs)
         )
     except ValidationError as error:
         raise litellm.BadRequestError(
@@ -1096,15 +949,15 @@ def prepare_call(
             _ir_request(
                 request,
                 request_safety_identifier,
-                _caller_drops_params(kwargs),
-                _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
+                caller_drops_params(kwargs),
+                _dropped_request_image_positions(sent_fields, drops_request_params(kwargs)),
                 MappingProxyType(
-                    {**_sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
+                    {**sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
                 ),
             ),
             provider_config,
         ),
-        _drops_params(kwargs),
+        drops_request_params(kwargs),
     )
     if isinstance(caller_ir_request, _MalformedImages):
         raise litellm.BadRequestError(
@@ -1283,7 +1136,7 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     if not unsupported:
         return call
     supported: Final = with_request_images_where(call.ir_request, partial(_has_media_type_in, media_types))
-    if _drops_params(call.litellm_params) and not _leaves_no_input(supported.input):
+    if drops_request_params(call.litellm_params) and not _leaves_no_input(supported.input):
         return replace(call, ir_request=supported)
     raise litellm.BadRequestError(
         message=(
@@ -1302,7 +1155,7 @@ def _checked_image_encoding(call: DecisionsCall) -> DecisionsCall:
     if not unfit:
         return call
     fitting: Final = with_request_images_where(call.ir_request, fits_an_asset)
-    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting.input):
+    if drops_request_params(call.litellm_params) and not _leaves_no_input(fitting.input):
         return replace(call, ir_request=fitting)
     raise litellm.BadRequestError(
         message=(
@@ -1524,7 +1377,7 @@ def reject_other_format(*, model: str, kwargs: Mapping[str, object], field_name:
 
 
 def reject_images_next_to_input(*, model: str, kwargs: Mapping[str, object]) -> None:
-    if not kwargs.get("images") or _drops_params(kwargs):
+    if not kwargs.get("images") or drops_request_params(kwargs):
         return
     raise litellm.BadRequestError(
         message=(

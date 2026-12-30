@@ -723,6 +723,7 @@ class OpenAIDecisionResponse(_HiddenParamsResponse):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+BIVIA_REQUEST_FIELDS: Final = ("mode", "documents", "signals")
 _NO_EXTRA: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_ASSETS: Final[Mapping[str, DecisionsAsset]] = MappingProxyType({})
 
@@ -736,6 +737,12 @@ class DecisionsIRState:
 @dataclass(frozen=True, slots=True)
 class DecisionsIRMessages:
     messages: tuple[OpenAIDecisionInputMessage, ...]
+
+
+def openai_input_to_ir(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
+    if isinstance(decision_input, str):
+        return DecisionsIRState(state=decision_input)
+    return DecisionsIRMessages(messages=tuple(decision_input))
 
 
 @dataclass(frozen=True, slots=True)
