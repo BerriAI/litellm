@@ -897,10 +897,8 @@ def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential(cr
     )
 
 
-def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credential() -> None:
-    """A key's aliases and fallbacks can move the request off the opted-in deployment after this check, so
-    only the proxy-wide switch lets a request name a stored credential."""
-    with pytest.raises(ValueError, match=r"requires `general_settings\.allow_client_side_credentials = true`"):
+def test_a_deployment_opt_in_lets_a_request_body_name_a_stored_credential() -> None:
+    assert (
         is_request_body_safe(
             request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
             general_settings={},
@@ -910,6 +908,8 @@ def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credentia
             model="opted-in",
             route="/v1/chat/completions",
         )
+        is True
+    )
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))

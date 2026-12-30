@@ -1081,6 +1081,27 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         ),
         ("model: pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, False),
         ("model: region-optin", "acompletion", "/v1/chat/completions", {"aws_region_name": "us-west-2"}, True),
+        (
+            "model: pinned-bedrock",
+            "acompletion",
+            "/v1/chat/completions",
+            {"litellm_credential_name": "caller-cred"},
+            False,
+        ),
+        (
+            "model: credential-optin",
+            "acompletion",
+            "/v1/chat/completions",
+            {"litellm_credential_name": "caller-cred"},
+            True,
+        ),
+        (
+            "model: credential-optin",
+            "acompletion",
+            "/v1/chat/completions",
+            {"extra_body": {"litellm_credential_name": ""}},
+            False,
+        ),
         ("model: pinned-bedrock\naws_region_name: us-west-2", "acompletion", "/v1/chat/completions", {}, True),
         (
             "model: region-optin,pinned-bedrock",
@@ -1117,6 +1138,9 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         "template_swaps_in_pinned_group_with_null_body_keys",
         "responses_template_swaps_in_pinned_group",
         "template_swaps_in_opted_in_group",
+        "template_swaps_in_group_without_credential_name_opt_in",
+        "template_swaps_in_group_that_opts_in_the_credential_name",
+        "template_swaps_in_opted_in_group_with_a_blank_nested_credential_name",
         "template_sets_its_own_region",
         "chat_batches_a_comma_template_model_into_a_pinned_member",
         "chat_batches_a_comma_template_model_when_the_body_api_key_is_blank",
@@ -1125,7 +1149,7 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         "queued_chat_serves_a_comma_named_opted_in_group_whole",
     ],
 )
-async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
+async def test_caller_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
     monkeypatch: pytest.MonkeyPatch,
@@ -1165,6 +1189,13 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
                     "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
                 },
                 {"model_name": "openai-chat", "litellm_params": {"model": "openai/gpt-6-luna"}},
+                {
+                    "model_name": "credential-optin",
+                    "litellm_params": {
+                        "model": "openai/gpt-6-luna",
+                        "configurable_clientside_auth_params": ["litellm_credential_name"],
+                    },
+                },
             ]
         ),
     )
@@ -1210,4 +1241,4 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
             user_api_key_dict=make_user_api_key_auth(request_route=route), data=data, call_type=call_type
         )
     assert int(rejection.value.code) == 401
-    assert next(iter(body_fields)) in str(rejection.value)
+    assert next(iter(body_fields)) in str(rejection.value) or "litellm_credential_name" in str(rejection.value)

@@ -14174,3 +14174,255 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
     assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+def _stored_credential_opt_in_router() -> litellm.Router:
+    opted_in: Final = {
+        "model": "openai/gpt-5.4-nano",
+        "api_key": "<API_KEY>",
+        "configurable_clientside_auth_params": ["litellm_credential_name", "user_config"],
+    }
+    plain: Final = {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}
+    return litellm.Router(
+        model_list=[
+            {"model_name": "opted-in", "litellm_params": opted_in},
+            {"model_name": "opted-in-backup", "litellm_params": opted_in},
+            {"model_name": "plain", "litellm_params": plain},
+            {"model_name": "mixed", "litellm_params": opted_in},
+            {"model_name": "mixed", "litellm_params": plain},
+            {"model_name": "opted-falls-to-plain", "litellm_params": opted_in},
+            {"model_name": "prompt-template", "litellm_params": {**opted_in, "model": "dotprompt/gpt-5.4-nano"}},
+            {"model_name": "agent", "litellm_params": {**opted_in, "model": "litellm_agent/support-agent"}},
+        ],
+        fallbacks=[{"opted-falls-to-plain": ["plain"]}],
+    )
+
+
+def _stored_credential_request(
+    monkeypatch: pytest.MonkeyPatch,
+    key_fields: Mapping[str, object],
+    body: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    cli_model: str | None,
+) -> Request:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": general_settings,
+        "llm_router": _stored_credential_opt_in_router(),
+        "llm_model_list": None,
+        "user_model": cli_model,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": json.dumps(body).encode()}),
+    )
+
+
+async def _assert_stored_credential_name_judged(request: Request, is_allowed: bool) -> None:
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_fields, body_model, body_fields, general_settings, cli_model, is_allowed",
+    [
+        ({}, "opted-in", {}, {}, None, True),
+        ({}, "plain", {}, {}, None, False),
+        ({}, "mixed", {}, {}, None, False),
+        ({}, "opted-falls-to-plain", {}, {}, None, False),
+        ({}, "prompt-template", {}, {}, None, False),
+        ({}, "agent", {}, {}, None, False),
+        ({}, "unserved-group", {}, {}, None, False),
+        ({"aliases": {"key-alias": "opted-in"}}, "key-alias", {}, {}, None, True),
+        ({"aliases": {"key-alias": "plain"}}, "key-alias", {}, {}, None, False),
+        ({"aliases": {"opted-in": "plain"}}, "opted-in", {}, {}, None, False),
+        ({"router_settings": {"model_group_alias": {"key-alias": "opted-in"}}}, "key-alias", {}, {}, None, True),
+        ({"router_settings": {"model_group_alias": {"opted-in": "plain"}}}, "opted-in", {}, {}, None, False),
+        ({"router_settings": {"fallbacks": [{"opted-in": ["opted-in-backup"]}]}}, "opted-in", {}, {}, None, True),
+        ({"router_settings": {"fallbacks": [{"opted-in": ["plain"]}]}}, "opted-in", {}, {}, None, False),
+        ({}, "opted-in", {"fallbacks": ["plain"]}, {}, None, False),
+        ({}, "opted-in", {}, {"completion_model": "plain"}, None, False),
+        ({}, "opted-in", {}, {}, "plain", False),
+        ({}, "plain", {}, {"allow_client_side_credentials": True}, None, True),
+    ],
+    ids=[
+        "group_that_opts_in",
+        "group_without_opt_in",
+        "group_with_one_deployment_without_opt_in",
+        "router_fallback_without_opt_in",
+        "prompt_template_deployment_that_picks_its_own_model",
+        "agent_deployment",
+        "unserved_model",
+        "key_alias_to_group_that_opts_in",
+        "key_alias_to_group_without_opt_in",
+        "key_alias_reusing_an_opted_in_group_name",
+        "router_settings_alias_to_group_that_opts_in",
+        "router_settings_alias_to_group_without_opt_in",
+        "router_settings_fallback_to_group_that_opts_in",
+        "router_settings_fallback_to_group_without_opt_in",
+        "body_fallback_to_group_without_opt_in",
+        "completion_model_without_opt_in",
+        "cli_model_without_opt_in",
+        "proxy_wide_opt_in",
+    ],
+)
+async def test_a_deployment_opt_in_admits_a_body_credential_name_only_when_every_serving_model_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+    key_fields: Mapping[str, object],
+    body_model: str,
+    body_fields: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    cli_model: str | None,
+    is_allowed: bool,
+) -> None:
+    body: Final = {
+        "model": body_model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_credential_name": "caller-cred",
+        **body_fields,
+    }
+    request: Final = _stored_credential_request(monkeypatch, key_fields, body, general_settings, cli_model)
+    await _assert_stored_credential_name_judged(request, is_allowed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body_fields, is_allowed",
+    [
+        ({"litellm_credential_name": "caller-cred"}, True),
+        ({"extra_body": {"litellm_credential_name": "caller-cred"}}, True),
+        ({"litellm_credential_name": ""}, False),
+        ({"litellm_credential_name": None}, False),
+        ({"fallbacks": [{"model": "opted-in-backup", "litellm_credential_name": "caller-cred"}]}, True),
+        ({"fallbacks": [{"model": "plain", "litellm_credential_name": "caller-cred"}]}, False),
+        (
+            {
+                "user_config": {
+                    "model_list": [
+                        {
+                            "model_name": "client-model",
+                            "litellm_params": {
+                                "model": "openai/gpt-5.4-nano",
+                                "litellm_credential_name": "caller-cred",
+                            },
+                        }
+                    ]
+                }
+            },
+            False,
+        ),
+    ],
+    ids=[
+        "top_level",
+        "extra_body",
+        "blank_name_would_drop_the_deployments_credential",
+        "null_name_would_drop_the_deployments_credential",
+        "fallback_entry_to_group_that_opts_in",
+        "fallback_entry_to_group_without_opt_in",
+        "client_router_config",
+    ],
+)
+async def test_a_deployment_opt_in_admits_a_named_stored_credential_wherever_the_body_places_it(
+    monkeypatch: pytest.MonkeyPatch, body_fields: Mapping[str, object], is_allowed: bool
+) -> None:
+    body: Final = {"model": "opted-in", "messages": [{"role": "user", "content": "hi"}], **body_fields}
+    request: Final = _stored_credential_request(monkeypatch, {}, body, {}, None)
+    await _assert_stored_credential_name_judged(request, is_allowed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_template, path, path_params, key_aliases, is_allowed",
+    [
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/opted-in/chat/completions",
+            {"model": "opted-in"},
+            {},
+            True,
+        ),
+        ("/engines/{model:path}/chat/completions", "/engines/plain/chat/completions", {"model": "plain"}, {}, False),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/engine-alias/chat/completions",
+            {"model": "engine-alias"},
+            {"engine-alias": "plain"},
+            False,
+        ),
+        ("/engines/{model:path}/completions", "/engines/plain/completions", {"model": "plain"}, {}, False),
+        ("/engines/{model:path}/embeddings", "/engines/plain/embeddings", {"model": "plain"}, {}, False),
+        (
+            "/openai/deployments/{model:path}/chat/completions",
+            "/openai/deployments/plain/chat/completions",
+            {"model": "plain"},
+            {},
+            False,
+        ),
+    ],
+    ids=[
+        "engines_chat_model_that_opts_in",
+        "engines_chat_model_without_opt_in",
+        "engines_chat_key_alias_to_group_without_opt_in",
+        "engines_completions_model_without_opt_in",
+        "engines_embeddings_model_without_opt_in",
+        "azure_deployment_model_without_opt_in",
+    ],
+)
+async def test_a_body_credential_name_is_judged_against_the_url_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_template: str,
+    path: str,
+    path_params: Mapping[str, str],
+    key_aliases: Mapping[str, str],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+
+    body: Final = {
+        "model": "opted-in",
+        "messages": [{"role": "user", "content": "hi"}],
+        "input": "hi",
+        "prompt": "hi",
+        "litellm_credential_name": "caller-cred",
+    }
+    plain_request: Final = _stored_credential_request(monkeypatch, {"aliases": dict(key_aliases)}, body, {}, None)
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_template and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            **plain_request.scope,
+            "path": path,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": path_params,
+        },
+        receive=plain_request.receive,
+    )
+    await _assert_stored_credential_name_judged(request, is_allowed)

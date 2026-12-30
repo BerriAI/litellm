@@ -10671,7 +10671,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
 
     @staticmethod
     async def _call_rate_limited_on_gpt_a(
-        processor: ProxyBaseLLMRequestProcessing, caller: ProxyUserAPIKeyAuth
+        processor: ProxyBaseLLMRequestProcessing, caller: ProxyUserAPIKeyAuth, gpt_b_opt_ins: tuple[str, ...]
     ) -> None:
         from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
@@ -10680,8 +10680,20 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 raise ProxyRateLimitError(detail="RPM limit exceeded", headers={"retry-after": "30"})
             return processor.data, MagicMock()
 
-        router: Final = route_entry_points_to_stubs(MagicMock())
-        router.fallbacks = [{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}]
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-a", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}},
+                {
+                    "model_name": "gpt-b",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.4-nano",
+                        "api_key": "<API_KEY>",
+                        "configurable_clientside_auth_params": list(gpt_b_opt_ins),
+                    },
+                },
+            ],
+            fallbacks=[{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}],
+        )
         with patch.object(processor, "common_processing_pre_call_logic", side_effect=rate_limit_gpt_a):
             await processor._pre_call_with_fallbacks(
                 request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
@@ -10714,19 +10726,112 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         ids=["config-yaml", "saved-on-the-key"],
     )
     @pytest.mark.asyncio
-    async def test_a_rate_limited_call_never_carries_a_fallbacks_stored_credential_name(
+    async def test_a_rate_limited_call_never_carries_a_fallbacks_stored_credential_name_to_a_model_without_opt_in(
         self, caller: ProxyUserAPIKeyAuth
     ) -> None:
-        """A team-scoped model can share the fallback's public name, so the walk cannot know which
-        deployment a named credential would reach and treats a fallback entry like the request."""
+        """A team-scoped model can share the fallback's public name, so the walk judges a fallback entry's
+        credential name like the request's, against every deployment the fallback model resolves to."""
         from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
         processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-a"})
 
         with pytest.raises(ProxyRateLimitError):
-            await self._call_rate_limited_on_gpt_a(processor, caller)
+            await self._call_rate_limited_on_gpt_a(processor, caller, gpt_b_opt_ins=())
 
         assert "litellm_credential_name" not in processor.data
+
+    @pytest.mark.parametrize(
+        "caller",
+        [
+            ProxyUserAPIKeyAuth(api_key="sk-caller"),
+            ProxyUserAPIKeyAuth(
+                api_key="sk-caller",
+                router_settings={
+                    "fallbacks": [{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}]
+                },
+            ),
+        ],
+        ids=["config-yaml", "saved-on-the-key"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_rate_limited_call_carries_a_fallbacks_stored_credential_name_to_a_model_that_opts_it_in(
+        self, caller: ProxyUserAPIKeyAuth
+    ) -> None:
+        processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-a"})
+
+        await self._call_rate_limited_on_gpt_a(processor, caller, gpt_b_opt_ins=("litellm_credential_name",))
+
+        assert processor.data["model"] == "gpt-b"
+        assert processor.data["litellm_credential_name"] == "backup-cred"
+
+    @pytest.mark.parametrize(
+        "fallback, key_aliases, served_model",
+        [
+            ("opted-in-backup", {}, "opted-in-backup"),
+            ("plain", {}, None),
+            ("opted-in-backup", {"opted-in-backup": "plain"}, None),
+        ],
+        ids=[
+            "fallback_that_opts_in",
+            "fallback_without_opt_in",
+            "key_alias_moves_the_fallback_to_a_model_without_opt_in",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_rate_limited_call_carries_a_body_credential_name_only_to_a_fallback_that_opts_it_in(
+        self, fallback: str, key_aliases: dict[str, str], served_model: str | None
+    ) -> None:
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "opted-in", "litellm_credential_name": "caller-cred"}
+        )
+
+        async def rate_limit_opted_in(**kwargs: object) -> tuple[dict[str, object], MagicMock]:
+            if processor.data.get("model") == "opted-in":
+                raise ProxyRateLimitError(detail="RPM limit exceeded", headers={"retry-after": "30"})
+            return processor.data, MagicMock()
+
+        opted_in: Final = {
+            "model": "openai/gpt-5.4-nano",
+            "api_key": "<API_KEY>",
+            "configurable_clientside_auth_params": ["litellm_credential_name"],
+        }
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "opted-in", "litellm_params": opted_in},
+                {"model_name": "opted-in-backup", "litellm_params": opted_in},
+                {"model_name": "plain", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}},
+            ],
+            fallbacks=[{"opted-in": [fallback]}],
+        )
+        caller: Final = ProxyUserAPIKeyAuth(api_key="sk-caller", aliases=key_aliases)
+        walk: Final = partial(
+            processor._pre_call_with_fallbacks,
+            request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+            general_settings={},
+            proxy_logging_obj=MagicMock(),
+            user_api_key_dict=caller,
+            version=None,
+            proxy_config=_proxy_config(),
+            user_model=None,
+            user_temperature=None,
+            user_request_timeout=None,
+            user_max_tokens=None,
+            user_api_base=None,
+            model="opted-in",
+            route_type="acompletion",
+            llm_router=router,
+        )
+        with patch.object(processor, "common_processing_pre_call_logic", side_effect=rate_limit_opted_in):
+            if served_model is None:
+                with pytest.raises(ProxyRateLimitError):
+                    await walk()
+                return
+            data, _ = await walk()
+
+        assert data["model"] == served_model
+        assert data["litellm_credential_name"] == "caller-cred"
 
     @pytest.mark.asyncio
     async def test_fallback_uses_key_level_router_settings(self):
