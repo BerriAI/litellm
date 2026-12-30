@@ -141,6 +141,7 @@ def register_passthrough_batch(
         user_id=optional_str(request_metadata.get("user_api_key_user_id")),
         api_key=optional_str(request_metadata.get("user_api_key")),
         team_id=optional_str(request_metadata.get("user_api_key_team_id")),
+        project_id=optional_str(request_metadata.get("user_api_key_project_id")),
         user_role=LitellmUserRoles.CUSTOMER,
         spend=0.0,
         models=[],
