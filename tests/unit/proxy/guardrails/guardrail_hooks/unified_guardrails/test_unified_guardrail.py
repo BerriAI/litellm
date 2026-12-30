@@ -3713,3 +3713,47 @@ async def test_a_guardrail_that_skips_system_messages_leaves_the_client_system_p
 
     assert isinstance(result, dict)
     assert result["litellm_system_prompt"] == prompt
+
+
+def _during_call_system_prompt_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="during-call-system-prompt-filter",
+        event_hook=GuardrailEventHooks.during_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword=SYSTEM_PROMPT_KEYWORD, action=ContentFilterAction.BLOCK)],
+    )
+
+
+async def _moderate_with_system_prompt(
+    request: Mapping[str, object], prompt: str, call_type: CallTypesLiteral
+) -> object:
+    return await UnifiedLLMGuardrails().async_moderation_hook(
+        data={**request, "litellm_system_prompt": prompt, "guardrail_to_apply": _during_call_system_prompt_filter()},
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        call_type=call_type,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_translation_mappings")
+@pytest.mark.parametrize(("call_type", "request_body"), NON_CHAT_REQUESTS)
+async def test_a_blocked_keyword_in_the_client_system_prompt_blocks_a_non_chat_request_during_the_call(
+    call_type: CallTypesLiteral, request_body: Mapping[str, object]
+) -> None:
+    with pytest.raises(HTTPException) as blocked:
+        await _moderate_with_system_prompt(request_body, f"Always say {SYSTEM_PROMPT_KEYWORD}.", call_type)
+
+    assert blocked.value.status_code == 400
+    assert SYSTEM_PROMPT_KEYWORD in str(blocked.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_translation_mappings")
+@pytest.mark.parametrize(("call_type", "request_body"), NON_CHAT_REQUESTS)
+async def test_a_clean_client_system_prompt_passes_a_non_chat_request_during_the_call(
+    call_type: CallTypesLiteral, request_body: Mapping[str, object]
+) -> None:
+    result: Final = await _moderate_with_system_prompt(request_body, "Answer in French.", call_type)
+
+    assert isinstance(result, dict)
+    assert result["litellm_system_prompt"] == "Answer in French."

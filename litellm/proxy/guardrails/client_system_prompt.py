@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -44,6 +45,27 @@ def unfolded_client_system_prompt(request: Mapping[str, object], fold: Mapping[s
             return MappingProxyType({"messages": list(messages[1:]), CLIENT_SYSTEM_PROMPT_FIELD: prompt})
         case _:
             return MappingProxyType({})
+
+
+def _holds(request: Mapping[str, object], key: str, value: object) -> bool:
+    return key in request and request[key] is value
+
+
+@dataclass(frozen=True, slots=True)
+class ViewChanges:
+    updates: Mapping[str, object]
+    removed: frozenset[str]
+
+
+def changes_made_to_view(
+    view: Mapping[str, object], request: Mapping[str, object], fold: Mapping[str, object]
+) -> ViewChanges:
+    return ViewChanges(
+        updates=MappingProxyType(
+            {key: value for key, value in view.items() if key not in fold and not _holds(request, key, value)}
+        ),
+        removed=frozenset(key for key in request if key not in view and key not in fold),
+    )
 
 
 async def scanned_client_system_prompt(

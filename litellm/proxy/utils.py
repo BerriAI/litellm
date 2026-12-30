@@ -356,6 +356,7 @@ from litellm.proxy.db.token_auth import (
     resolve_database_token_auth,
 )
 from litellm.proxy.guardrails.client_system_prompt import (
+    changes_made_to_view,
     folded_client_system_prompt,
     unfolded_client_system_prompt,
 )
@@ -5202,9 +5203,18 @@ class ProxyLogging:
         def start(callback: object, request: object) -> Awaitable[object] | None:
             return self._start_during_call(callback, request, user_api_key_dict, call_type, guardrails_only)
 
-        _ = kwargs_after(
-            raise_v2_abort(await run_subscribers(subscribers, KwargsFields(data, PROXY_REQUEST_KEYS), start))
-        )
+        fold: Final = folded_client_system_prompt(data, call_type)
+        scanned: Final = {**data, **fold} if fold else data
+        try:
+            _ = kwargs_after(
+                raise_v2_abort(await run_subscribers(subscribers, KwargsFields(scanned, PROXY_REQUEST_KEYS), start))
+            )
+        finally:
+            if scanned is not data:
+                changes: Final = changes_made_to_view(scanned, data, fold)
+                data.update(changes.updates)
+                for key in changes.removed:
+                    del data[key]  # rebind-ok: a key removed from the view leaves the live request
         return data
 
     def _start_during_call(
