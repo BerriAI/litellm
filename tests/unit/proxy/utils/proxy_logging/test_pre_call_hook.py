@@ -1220,7 +1220,7 @@ _ROUTE_REQUESTS: Final = {
 }
 
 
-def _register_word_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+def _register_word_prompt(monkeypatch: pytest.MonkeyPatch, dotprompt_content: str = _WORD_PROMPT) -> None:
     from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
     from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
 
@@ -1230,7 +1230,7 @@ def _register_word_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
         PromptSpec(
             prompt_id="word_prompt",
             litellm_params=PromptLiteLLMParams(
-                prompt_id="word_prompt", prompt_integration="dotprompt", dotprompt_content=_WORD_PROMPT
+                prompt_id="word_prompt", prompt_integration="dotprompt", dotprompt_content=dotprompt_content
             ),
         )
     )
@@ -1344,6 +1344,28 @@ async def test_a_stored_prompt_on_anthropic_messages_puts_its_system_text_before
         {"role": "user", "content": "go"},
     ]
     assert "prompt_id" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_stored_prompt_without_system_text_leaves_the_callers_anthropic_system_alone(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_word_prompt(monkeypatch, dotprompt_content="User: The word is {{word}}")
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request("anthropic_messages", "pineapple", system="Be brief."),
+        call_type="anthropic_messages",
+    )
+
+    assert result is not None
+    assert result["system"] == "Be brief."
+    assert result["messages"] == [
+        {"role": "user", "content": "The word is pineapple"},
+        {"role": "user", "content": "go"},
+    ]
 
 
 @pytest.mark.asyncio
