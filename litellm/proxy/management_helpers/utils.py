@@ -123,16 +123,18 @@ class BudgetWriteTx(Protocol):
     def litellm_budgettable(self) -> _PrismaBudgetTable: ...
 
 
-class MemberWriteTx(BudgetWriteTx, Protocol):
+class UserWriteTx(Protocol):
+    @property
+    def litellm_usertable(self) -> _PrismaUserTable: ...
+
+
+class MemberWriteTx(BudgetWriteTx, UserWriteTx, Protocol):
     """Transaction surface `add_new_member` writes through when the caller owns one.
 
     A caller already holding a transaction, and with it a pooled connection plus that
     transaction's locks, passes it here so these writes reuse that connection rather than
     checking out another one that lock waiters may already have drained from the pool.
     """
-
-    @property
-    def litellm_usertable(self) -> _PrismaUserTable: ...
 
     @property
     def litellm_teammembership(self) -> _PrismaTeamMembershipTable: ...
@@ -261,7 +263,7 @@ async def _upsert_user_row(
 
 
 async def create_user_row(
-    prisma_client: PrismaClient, tx: MemberWriteTx | None, user_data: dict[str, object]
+    prisma_client: PrismaClient, tx: UserWriteTx | None, user_data: dict[str, object]
 ) -> _PrismaUserRecord | None:
     if tx is not None:
         return await _upsert_user_row(tx.litellm_usertable, str(user_data["user_id"]), jsonify_object(user_data))

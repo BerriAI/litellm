@@ -1567,7 +1567,8 @@ async def _save_member(
     budget_id: Final = str(uuid.uuid4())
     clock: Final = asyncio.get_running_loop().time
     gives_up_at: Final = clock() + _MEMBER_ADD_WAIT.total_seconds()
-    async with prisma_client.tx(max_wait=_MEMBER_ADD_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx:
+    async with prisma_client.tx(max_wait=_MEMBER_ADD_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as opened:
+        tx: Final = cast("PrismaTransaction", opened)  # cast-ok: the writer transaction
         await tx.execute_raw(lock_timeout_sql(max(1_000, int((gives_up_at - clock()) * 1_000))))
         await new_budget(
             budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=member_budget.max_budget),
