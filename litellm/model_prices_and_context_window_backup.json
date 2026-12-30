@@ -124954,9 +124954,13 @@
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
         "output_cost_per_image_1.5K": 0.07,
+        "output_cost_per_image_1.5k": 0.07,
         "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_1k": 0.048,
         "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_2k": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_4k": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -125019,9 +125023,13 @@
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
         "output_cost_per_image_1.5K": 0.07,
+        "output_cost_per_image_1.5k": 0.07,
         "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_1k": 0.048,
         "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_2k": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_4k": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"

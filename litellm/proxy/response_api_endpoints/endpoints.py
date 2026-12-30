@@ -2727,17 +2727,19 @@ async def _turn_model_refusal(
         _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
     )
     from litellm.proxy.proxy_server import current_general_settings
+    from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 
     routed: Final = resolve_model_group_alias(caller_group_alias, model) or model
     try:
-        await _enforce_responses_ws_first_frame_model_auth(
-            request=_ws_pre_call_request(websocket, routed, turn),
-            model=routed,
-            user_api_key_dict=user_api_key_dict.model_copy(),
-            llm_router=llm_router,
-            sub_call=True,
-            turn=turn,
-        )
+        with own_hold_excluded(user_api_key_dict.budget_reservation):
+            await _enforce_responses_ws_first_frame_model_auth(
+                request=_ws_pre_call_request(websocket, routed, turn),
+                model=routed,
+                user_api_key_dict=user_api_key_dict.model_copy(),
+                llm_router=llm_router,
+                sub_call=True,
+                turn=turn,
+            )
     except Exception as refusal:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and the turn answers with the refusal HTTP gives
         return _as_proxy_exception(refusal, current_general_settings())
     return None
