@@ -1192,6 +1192,7 @@ class _RowRecorder(CustomLogger):
         self.logged: tuple[StandardLoggingPayload, ...] = ()
         self.responses: tuple[object, ...] = ()
         self.client_usage_cost: float | None = None
+        self.failed: tuple[StandardLoggingPayload, ...] = ()
         self.first_row: Final = asyncio.Event()
 
     async def async_log_success_event(
@@ -1200,6 +1201,11 @@ class _RowRecorder(CustomLogger):
         self.logged = (*self.logged, kwargs["standard_logging_object"])
         self.responses = (*self.responses, response_obj)
         self.first_row.set()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failed = (*self.failed, kwargs["standard_logging_object"])
 
     async def rows(self) -> tuple[StandardLoggingPayload, ...]:
         await asyncio.wait_for(self.first_row.wait(), timeout=10)
@@ -1534,3 +1540,51 @@ async def test_streamed_emulated_file_search_reports_the_search_progress_like_na
         ("response.file_search_call.completed", search_call_id),
         ("response.output_item.done", search_call_id),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_emulated_file_search_a_post_call_guardrail_blocks_bills_only_its_rounds(
+    anthropic_rounds: _ServeRounds,
+) -> None:
+    from litellm.exceptions import GuardrailRaisedException
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    recorder: Final = _RowRecorder()
+    logging_obj: Final = Logging(
+        model=_FS_MODEL,
+        messages=[{"role": "user", "content": _FS_QUESTION}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fs-stream-guardrail-blocked",
+        function_id="fs-stream-guardrail-blocked",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+        kwargs={"tools": [{"type": "file_search", "vector_store_ids": [_FS_STORE]}]},
+    )
+    blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
+
+    stream: Final = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=stream, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+    assert _streamed_text([event async for event in stream]) == _FS_ANSWER
+    ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked)
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await logging_obj.async_failure_handler(blocked, "blocked by output-policy")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+    both_rounds: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    assert recorder.failed[0]["response_cost"] == pytest.approx(both_rounds)
+    assert recorder.failed[0]["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)

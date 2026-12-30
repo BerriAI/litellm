@@ -793,17 +793,18 @@ class BaseResponsesAPIStreamingIterator:
             use_default_image_token_count=failed,
         )
 
+    def _deferred_price(self, response: ResponsesAPIResponse) -> UncachedPrice:
+        if self._completed_response_cache_hit:
+            return UncachedPrice(0.0, None)
+        return self.logging_obj.uncached_price(response)
+
     def _deferred_logging_dispatch(
         self, logging_coroutine: Coroutine[object, object, None], logging_response: object
     ) -> BilledRoundsDispatch | Coroutine[object, object, None]:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        price: Final = (
-            UncachedPrice(0.0, None)
-            if self._completed_response_cache_hit
-            else self.logging_obj.uncached_price(response)
-        )
+        price: Final = self._deferred_price(response)
         usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage)
         spend: Final = BilledRoundsSpend(
             usage_with_service_tier(usage, served_service_tier(response, usage)),
@@ -1948,6 +1949,8 @@ class AssembledResponsesAPIStreamingIterator(PricedAtStreamEnd, MockResponsesAPI
     such as a round the cache served for free or a built-in tool no provider ran, and a client that leaves before
     reading to the end still owes it, since every round ran before the first event."""
 
+    _rounds_bill: float | None = None
+
     def __init__(
         self,
         response: ResponsesAPIResponse,
@@ -1977,8 +1980,14 @@ class AssembledResponsesAPIStreamingIterator(PricedAtStreamEnd, MockResponsesAPI
             self._set_events_from_response(transformed=assembled, logging_obj=logging_obj)
             return
         stamp_litellm_bill_on_usage(assembled, usage, float(bill), custom_llm_provider)
+        self._rounds_bill = float(bill)
         self._completed_response_cache_hit = True if bill == 0 and served_from_cache(assembled) else None
         self._set_events_from_response(transformed=assembled, logging_obj=None)
+
+    def _deferred_price(self, response: ResponsesAPIResponse) -> UncachedPrice:
+        if self._rounds_bill is None:
+            return super()._deferred_price(response)
+        return UncachedPrice(self._rounds_bill, self.logging_obj.cost_breakdown)
 
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         assembled: Final = getattr(self.completed_response, "response", None)

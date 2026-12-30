@@ -24,6 +24,15 @@ _COST_MAP: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
 _MODEL_ROW: Final = _COST_MAP.validate_json(
     (files("litellm") / "model_prices_and_context_window_backup.json").read_bytes()
 )[_MODEL]
+_STREAMED_USAGE: Final = {
+    "completion_tokens": 3,
+    "prompt_tokens": 4,
+    "total_tokens": 7,
+    "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 3},
+    "cost": pytest.approx(
+        4 * float(str(_MODEL_ROW["input_cost_per_token"])) + 3 * float(str(_MODEL_ROW["output_cost_per_token"]))
+    ),
+}
 _THINKING_LEVELS: Final = tuple(
     level
     for level in ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -247,6 +256,12 @@ def test_cursor_responses_input_uses_responses_wire_and_chat_output(
                         "model": model,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     },
+                    {
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [],
+                        "usage": _STREAMED_USAGE,
+                    },
                 ], response.text
             else:
                 payload: Final = _JSON_OBJECT.validate_json(response.content)
@@ -350,10 +365,6 @@ def test_cursor_responses_body_sends_only_client_metadata_and_bills_the_key(
 
 
 def test_cursor_stream_reports_usage_when_the_client_asks_for_it(gateway: Gateway) -> None:
-    pytest.skip(
-        "BUG: /cursor/chat/completions with stream_options.include_usage streams no usage chunk; "
-        "the Responses usage from response.completed never reaches the chat client"
-    )
     raw_id: Final = f"resp_cursor_usage_{uuid.uuid4().hex}"
 
     def respond(request: Request) -> Reply:
@@ -380,9 +391,7 @@ def test_cursor_stream_reports_usage_when_the_client_asks_for_it(gateway: Gatewa
             for line in response.text.splitlines()
             if line.startswith("data: ") and line != "data: [DONE]"
         )
-        assert [event["usage"] for event in events if event.get("usage")] == [
-            {"completion_tokens": 3, "prompt_tokens": 4, "total_tokens": 7}
-        ], response.text
+        assert [event["usage"] for event in events if event.get("usage")] == [_STREAMED_USAGE], response.text
         assert [request.target for request in drain_contract_requests(wire)] == ["/v1/responses"]
 
 
