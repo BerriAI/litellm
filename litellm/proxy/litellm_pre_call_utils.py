@@ -168,7 +168,7 @@ from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_met
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
-from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
+from litellm.types.proxy.auth.user_api_key_auth import hash_token, hashed_litellm_credential, jwt_session_key
 from litellm.types.semantic_cache import (
     CachePolicyScope,
     SemanticCacheParams,
@@ -2314,6 +2314,23 @@ class _SupportsLower(Protocol):
     def lower(self) -> object: ...
 
 
+def _holds_litellm_key(value: str, litellm_key_tokens: frozenset[str]) -> bool:
+    from litellm.proxy.auth.user_api_key_auth import get_bearer_token
+
+    if not litellm_key_tokens:
+        return False
+    credential: Final = get_bearer_token(value) or value.strip()
+    return not litellm_key_tokens.isdisjoint((hash_token(credential), hashed_litellm_credential(credential)))
+
+
+def _litellm_key_tokens(caller_token: str | None) -> frozenset[str]:
+    from litellm.proxy import proxy_server
+
+    master_key: Final = proxy_server.master_key
+    master_key_token: Final = hash_token(master_key) if isinstance(master_key, str) and master_key else None
+    return frozenset(token for token in (caller_token, master_key_token) if token)
+
+
 def clean_headers(
     headers: Headers,
     litellm_key_header_name: object = None,
@@ -2321,6 +2338,7 @@ def clean_headers(
     authenticated_with_header: str | None = None,
     *,
     iap_authenticated: bool = False,
+    litellm_key_tokens: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """
     Removes litellm api key from headers
@@ -2332,6 +2350,7 @@ def clean_headers(
         authenticated_with_header: Which header was used for LiteLLM authentication
             (e.g., "x-litellm-api-key", "authorization", "x-api-key")
         iap_authenticated: Whether the configured header supplied the IAP JWT.
+        litellm_key_tokens: Tokens of LiteLLM keys (the caller's, the master key) no credential header may carry.
 
     Returns:
         Cleaned headers dict
@@ -2353,6 +2372,8 @@ def clean_headers(
     for header, value in headers.items():
         header_lower = header.lower()
         if matches_proxy_key_header(header, litellm_key_lower):
+            continue
+        if header_lower in _SPECIAL_HEADERS_CACHE and _holds_litellm_key(value, litellm_key_tokens):
             continue
 
         if header_lower == "authorization" and forward_llm_provider_auth_headers and separate_configured_credential:
@@ -3725,6 +3746,7 @@ def _cleaned_request_headers(
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
+    caller_token: str | None,
     iap_authenticated: bool = False,
 ) -> Mapping[str, str]:
     custom_header: Final = general_settings.get("litellm_key_header_name") if general_settings is not None else None
@@ -3736,6 +3758,7 @@ def _cleaned_request_headers(
             request.headers, custom_header if iap_authenticated else None
         ),
         iap_authenticated=iap_authenticated,
+        litellm_key_tokens=_litellm_key_tokens(caller_token),
     )
     _strip_untrusted_request_header_controls(
         headers,
@@ -3766,6 +3789,7 @@ def logging_safe_request_headers(
             allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
                 user_api_key_dict
             ),
+            caller_token=user_api_key_dict.token,
         )
     )
 
@@ -3795,6 +3819,7 @@ def guardrail_request_context(
         request,
         general_settings,
         allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        caller_token=user_api_key_dict.token,
         iap_authenticated=is_iap_authenticated(request),
     )
     return {
@@ -3883,6 +3908,7 @@ async def add_litellm_data_to_request(
             request,
             general_settings,
             allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+            caller_token=user_api_key_dict.token,
             iap_authenticated=iap_authenticated,
         ),
         general_settings_view or {},

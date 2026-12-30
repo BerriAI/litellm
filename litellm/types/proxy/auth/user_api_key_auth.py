@@ -81,6 +81,15 @@ def hash_token(token: str) -> str:
     return hashed_token
 
 
+def hashed_litellm_credential(api_key: str) -> str:
+    normalized: Final = api_key[7:] if api_key[:7].lower() == "bearer " else api_key
+    if normalized.startswith("sk-"):
+        return hash_token(normalized)
+    if is_jwt(token=normalized):
+        return f"hashed-jwt-{hash_token(token=normalized)}"
+    return normalized
+
+
 _UntypedDict: TypeAlias = dict[Any, Any]
 
 
@@ -427,14 +436,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         1. Regular API keys from LiteLLM DB
         2. JWT tokens used for connecting to LiteLLM API
         """
-        normalized = api_key
-        if normalized[:7].lower() == "bearer ":
-            normalized = normalized[7:]
-        if normalized.startswith("sk-"):
-            return hash_token(normalized)
-        if is_jwt(token=normalized):
-            return f"hashed-jwt-{hash_token(token=normalized)}"
-        return normalized
+        return hashed_litellm_credential(api_key)
 
     @classmethod
     def get_litellm_internal_health_check_user_api_key_auth(cls) -> "UserAPIKeyAuth":

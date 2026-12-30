@@ -7884,6 +7884,178 @@ def test_clean_headers_strips_x_api_key_when_byok_enabled_but_x_api_key_was_auth
     assert "x-api-key" not in result
 
 
+async def _forwarded_with_provider_auth_headers(
+    sent: Mapping[str, str], caller: UserAPIKeyAuth, general_settings: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [*((name.encode(), value.encode()) for name, value in sent.items()), (b"x-safe", b"value")],
+        }
+    )
+    return await add_litellm_data_to_request(
+        data={"model": "test-model", "messages": []},
+        request=request,
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={
+            "forward_llm_provider_auth_headers": True,
+            "forward_client_headers_to_llm_api": True,
+            **(general_settings or {}),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "other_headers"),
+    [
+        ("x-goog-api-key", {}),
+        ("api-key", {}),
+        ("ocp-apim-subscription-key", {}),
+        ("x-api-key", {}),
+        ("x-api-key", {"authorization": ""}),
+    ],
+)
+async def test_provider_auth_forwarding_never_passes_on_the_header_the_caller_authenticated_with(
+    header: str, other_headers: Mapping[str, str]
+) -> None:
+    litellm_key: Final = "-".join(("sk", uuid.uuid4().hex))
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {**other_headers, header: litellm_key}, UserAPIKeyAuth(api_key=litellm_key)
+    )
+
+    assert result["headers"] == {"x-safe": "value"}
+    assert header not in result["proxy_server_request"]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_header", "auth_prefix", "copy_header", "general_settings"),
+    [
+        ("authorization", "Bearer ", "x-api-key", {}),
+        ("authorization", "Basic ", "x-goog-api-key", {}),
+        ("x-litellm-api-key", "", "x-goog-api-key", {}),
+        ("x-team-key", "Basic ", "x-api-key", {"litellm_key_header_name": "x-team-key"}),
+    ],
+)
+async def test_provider_auth_forwarding_drops_a_second_copy_of_the_callers_litellm_key(
+    auth_header: str, auth_prefix: str, copy_header: str, general_settings: Mapping[str, object]
+) -> None:
+    litellm_key: Final = "-".join(("sk", uuid.uuid4().hex))
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {auth_header: f"{auth_prefix}{litellm_key}", copy_header: litellm_key},
+        UserAPIKeyAuth(api_key=litellm_key),
+        general_settings,
+    )
+
+    assert result["headers"] == {"x-safe": "value"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_header", "auth_prefix", "provider_header", "general_settings"),
+    [
+        ("x-litellm-api-key", "", "x-goog-api-key", {}),
+        ("authorization", "Bearer ", "x-goog-api-key", {}),
+        ("authorization", "Bearer ", "x-api-key", {}),
+        ("x-team-key", "", "x-goog-api-key", {"litellm_key_header_name": "x-team-key"}),
+    ],
+)
+async def test_provider_auth_forwarding_still_passes_on_a_provider_key_the_caller_did_not_authenticate_with(
+    auth_header: str, auth_prefix: str, provider_header: str, general_settings: Mapping[str, object]
+) -> None:
+    litellm_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    provider_key: Final = uuid.uuid4().hex
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {auth_header: f"{auth_prefix}{litellm_key}", provider_header: provider_key},
+        UserAPIKeyAuth(api_key=litellm_key),
+        general_settings,
+    )
+
+    assert result["headers"] == {provider_header: provider_key, "x-safe": "value"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [UserAPIKeyAuth(api_key="tenant-token", user_id="tenant"), UserAPIKeyAuth()],
+    ids=["custom-auth-caller", "caller-with-no-key"],
+)
+async def test_provider_auth_forwarding_passes_on_a_provider_key_when_no_header_held_the_callers_key(
+    caller: UserAPIKeyAuth,
+) -> None:
+    provider_key: Final = uuid.uuid4().hex
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {"x-tenant-token": "tenant-token", "x-goog-api-key": provider_key}, caller
+    )
+
+    assert result["headers"] == {"x-tenant-token": "tenant-token", "x-goog-api-key": provider_key, "x-safe": "value"}
+
+
+def _master_key_caller() -> UserAPIKeyAuth:
+    from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+
+    return UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in_with", ["master-key", "virtual-key"])
+async def test_provider_auth_forwarding_never_passes_on_the_master_key(
+    signed_in_with: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    master_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    virtual_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    caller: Final = _master_key_caller() if signed_in_with == "master-key" else UserAPIKeyAuth(api_key=virtual_key)
+    signed_in_key: Final = master_key if signed_in_with == "master-key" else virtual_key
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {"authorization": f"Bearer {signed_in_key}", "x-goog-api-key": master_key}, caller
+    )
+
+    assert result["headers"] == {"x-safe": "value"}
+
+
+@pytest.mark.asyncio
+async def test_provider_auth_forwarding_passes_on_a_provider_key_beside_the_master_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    master_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    provider_key: Final = uuid.uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {"authorization": f"Bearer {master_key}", "x-goog-api-key": provider_key}, _master_key_caller()
+    )
+
+    assert result["headers"] == {"x-goog-api-key": provider_key, "x-safe": "value"}
+
+
+@pytest.mark.asyncio
+async def test_provider_auth_forwarding_drops_a_copy_of_an_oauth2_access_token() -> None:
+    from litellm.proxy._types import hash_token
+
+    access_token: Final = uuid.uuid4().hex
+
+    result: Final = await _forwarded_with_provider_auth_headers(
+        {"authorization": f"Bearer {access_token}", "x-goog-api-key": access_token},
+        UserAPIKeyAuth(api_key=hash_token(access_token), user_id="oauth-user"),
+    )
+
+    assert result["headers"] == {"x-safe": "value"}
+
+
 # ---------------------------------------------------------------------------
 # Team guardrail + global policy regression tests
 # ---------------------------------------------------------------------------
