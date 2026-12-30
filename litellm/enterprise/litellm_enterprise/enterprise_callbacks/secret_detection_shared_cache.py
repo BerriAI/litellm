@@ -16,11 +16,14 @@ from typing import Final, Protocol
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm._internal_context import with_service_target
 from litellm._redis import resolve_secret_references
 from litellm.caching.redis_cache import RedisCache
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
 
 _KEY_PREFIX: Final = "litellm:hide_secrets:clean"
+
+_SERVICE_TARGET: Final = "hide_secrets_clean_scans"
 
 _PLUGIN_PATHS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
 
@@ -47,6 +50,7 @@ class SharedCleanScans:
     ttl_seconds: int
     writes: set[asyncio.Task[None]]  # mutable-ok: holds each fire-and-forget write until it finishes
 
+    @with_service_target(_SERVICE_TARGET)
     async def clean(self, key_prefix: str, digests: Sequence[bytes]) -> frozenset[bytes]:
         """The digests another worker already scanned clean. A Redis error reads as no hits, so the text is scanned."""
         if not digests:
@@ -60,9 +64,13 @@ class SharedCleanScans:
         entries: Final = tuple((f"{key_prefix}:{digest.hex()}", 1) for digest in digests)
         if not entries:
             return
-        write: Final = asyncio.ensure_future(self.store.async_set_cache_pipeline(entries, ttl=self.ttl_seconds))
+        write: Final = asyncio.ensure_future(self._write(entries))
         self.writes.add(write)  # rebind-ok: keeps the task alive until it finishes
         write.add_done_callback(self.writes.discard)
+
+    @with_service_target(_SERVICE_TARGET)
+    async def _write(self, entries: Sequence[tuple[str, object]]) -> None:
+        await self.store.async_set_cache_pipeline(entries, ttl=self.ttl_seconds)
 
 
 def _package_version(name: str) -> str:
