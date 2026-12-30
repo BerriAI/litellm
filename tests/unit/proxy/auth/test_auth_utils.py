@@ -5000,6 +5000,70 @@ def test_a_silent_model_fallback_on_another_api_base_makes_the_own_api_base_need
     _assert_gpt_request({"api_base": _CONFIGURED_HOST}, {}, router, error)
 
 
+@pytest.mark.parametrize(
+    ("route", "forwards_body_verbatim", "error"),
+    [
+        pytest.param("/vantage/settings", False, None, id="vantage_settings_base_url"),
+        pytest.param("/vantage/init", False, None, id="vantage_init_base_url"),
+        pytest.param("/qa-echo", True, None, id="user_defined_pass_through_body"),
+        pytest.param("/v1/chat/completions", False, _NEEDS_OWN_KEY, id="model_call_base_url"),
+    ],
+)
+def test_a_base_url_that_never_reaches_a_model_call_needs_no_caller_key(
+    route: str, forwards_body_verbatim: bool, error: str | None
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"base_url": _CALLER_HOST},
+        general_settings=_PROXY_WIDE,
+        llm_router=None,
+        model="",
+        route=route,
+        forwards_body_verbatim=forwards_body_verbatim,
+    )
+    if error is None:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=error):
+        check()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dispatched_to_pass_through", "is_allowed"),
+    [
+        pytest.param(True, True, id="user_defined_pass_through"),
+        pytest.param(False, False, id="built_in_handler_on_the_same_path"),
+    ],
+)
+async def test_a_pass_through_body_api_base_needs_no_caller_key_before_the_key_lookup(
+    monkeypatch: pytest.MonkeyPatch, dispatched_to_pass_through: bool, is_allowed: bool
+) -> None:
+    def built_in_handler() -> None: ...
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(_PROXY_WIDE))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    route: Final = "/qa-echo"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "endpoint": _pass_through_endpoint() if dispatched_to_pass_through else built_in_handler,
+        }
+    )
+    check: Final = partial(
+        pre_db_read_auth_checks, request=request, request_data={"api_base": _CALLER_HOST}, route=route
+    )
+    if is_allowed:
+        await check()
+        return
+    with pytest.raises(ValueError, match=_NEEDS_OWN_KEY):
+        await check()
+
+
 def test_a_fallback_target_that_sets_only_base_url_still_answers_for_the_inherited_api_base() -> None:
     router: Final = Router(
         model_list=[

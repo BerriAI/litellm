@@ -1257,6 +1257,7 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
 
 _CALLER_ENDPOINT_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
 _CALLER_ENDPOINT_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config",)
+_ROUTES_OWNING_BASE_URL: Final = frozenset({"/vantage/init", "/vantage/settings"})
 _PIN_EXAMPLE: Final = '{"api_base": "^https://your-host\\.example/v1$"}'
 
 
@@ -1358,8 +1359,9 @@ def _reject_caller_endpoints_without_own_key(
     admin_chose: Callable[[str, object], bool],
     defer_model_checks: bool,
     query_only_fields: frozenset[str],
+    reaches_a_model: bool,
 ) -> None:
-    if defer_model_checks:
+    if defer_model_checks or not reaches_a_model:
         return
     unkeyed: Final = next(_unkeyed_caller_endpoints(request_body, root_body, admin_chose, query_only_fields), None)
     if unkeyed is not None:
@@ -1674,6 +1676,7 @@ def is_request_body_safe(
     url_model: str | None = None,
     admits_stored_credential_name: bool = False,
     query_only_fields: frozenset[str] = frozenset(),
+    forwards_body_verbatim: bool = False,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1833,6 +1836,7 @@ def is_request_body_safe(
         admin_chose=partial(_admin_chose_endpoint, llm_router=llm_router, opt_in_groups=opt_in_groups),
         defer_model_checks=defer_model_checks,
         query_only_fields=query_only_fields,
+        reaches_a_model=not forwards_body_verbatim and route not in _ROUTES_OWNING_BASE_URL,
     )
     _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
@@ -2245,6 +2249,7 @@ async def pre_db_read_auth_checks(
         body_skips_batch=parsed_body_skips_comma_batch(request),
         url_model=handler_url_model(request),
         query_only_fields=query_only_fields(request),
+        forwards_body_verbatim=request_dispatched_to_pass_through_endpoint(request),
     )
     try:
         check_body()
