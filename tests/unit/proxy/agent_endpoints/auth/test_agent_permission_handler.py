@@ -24,6 +24,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 def _key_row(auth: UserAPIKeyAuth) -> dict[str, object]:
@@ -579,13 +580,11 @@ class TestAgentRequestHandler:
             )
         } == {"alpha", "beta"}
 
-    @pytest.mark.parametrize("value", [None, "false"])
+    @pytest.mark.parametrize("value", [None, False])
     async def test_accessible_agents_leaves_the_history_alone_while_change_requests_are_off(
-        self, monkeypatch: pytest.MonkeyPatch, value: str | None
+        self, monkeypatch: pytest.MonkeyPatch, value: bool | None
     ) -> None:
-        monkeypatch.delenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", raising=False)
-        if value is not None:
-            monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", value)
+        switch_change_requests(monkeypatch, value)
         registry: Final = _registry_with("alpha", "beta")
         member: Final = UserAPIKeyAuth(user_id="alice", team_id="team-a", user_role=LitellmUserRoles.INTERNAL_USER)
 

@@ -78,6 +78,7 @@ from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.sagemaker.completion.transformation import SagemakerConfig
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from litellm.llms.vllm.completion import handler as vllm_handler
+from tests.thinking_after_text import FIRST, MESSAGES, SECOND, TURN
 from litellm.llms.watsonx.common_utils import _convert_watsonx_messages_core
 from litellm.types.llms.bedrock import BedrockConverseReasoningContentBlock
 from litellm.types.llms.bedrock import ContentBlock as BedrockContentBlock
@@ -2529,6 +2530,123 @@ async def test_bedrock_process_image_async_factory():
     assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
+@pytest.mark.parametrize(
+    ("image_url", "reason"),
+    [
+        ("data:text/plain;base64,QUJD,REVG", "cannot read this base64 data URL"),
+        ("data:image/png;base64", "cannot read this base64 data URL"),
+        (
+            "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
+        ),
+        (
+            "data:image/png;base64,iVBORw0KGgo... (litellm_truncated skipped 4096 chars.) ...RU5ErkJggg==",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
+        ),
+    ],
+    ids=["comma_inside_the_data", "no_comma", "stored_cut", "stored_cut_with_one_comma"],
+)
+def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str, reason: str):
+    with respx.mock(assert_all_called=False) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match=reason) as refusal:
+            litellm.completion(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What does this say?"},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert not bedrock.called
+
+
+def test_bedrock_converse_fetches_an_image_link_whose_path_says_base64(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A logo."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    with respx.mock(assert_all_called=False) as router:
+        image: Final = router.get("https://cdn.example.com/base64/logo.png").mock(
+            return_value=httpx.Response(200, content=png, headers={"content-type": "image/png"})
+        )
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": "https://cdn.example.com/base64/logo.png"}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert image.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
+
+
+def test_bedrock_converse_reads_a_data_url_whose_parameters_name_a_link():
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A dot."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    data_url: Final = "data:image/png;src=https://cdn.example.com/dot.png;base64," + base64.b64encode(png).decode()
+    with respx.mock(assert_all_called=False) as router:
+        link: Final = router.get(url__regex=r"https://cdn\.example\.com/.*").mock(return_value=httpx.Response(404))
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert not link.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
+
+
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
     """Ensure unpack_defs correctly resolves $ref inside items within anyOf (Issue #11372)."""
     from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
@@ -3204,7 +3322,8 @@ def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside
     ]
 
 
-def test_gemini_tool_result_image_carries_its_detail_into_the_function_response() -> None:
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(custom_llm_provider: str) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
         {
             "role": "tool",
@@ -3214,7 +3333,7 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
             ],
         },
         None,
-        custom_llm_provider="gemini",
+        custom_llm_provider=custom_llm_provider,
         model="gemini-3.8-flash",
     )
 
@@ -10914,7 +11033,11 @@ def test_anthropic_messages_pt_replays_a_code_execution_result_before_the_next_c
     ("earlier_turns", "expected_results"),
     [
         (
-            [_paris_code_turn(), {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}, _answer_turn(())],
+            [
+                _paris_code_turn(),
+                {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+                _answer_turn(()),
+            ],
             [_CODE_RESULT],
         ),
         (
@@ -12002,3 +12125,103 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
         [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
         second_assistant_turn,
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+def test_anthropic_messages_pt_keeps_an_unrun_web_search_after_the_tool_call_claude_wrote_before_it():
+    """Claude signs later thinking over the order it wrote, so a reply of thinking, a tool call
+    and a web search it has not run yet must be sent back in that order."""
+    messages: Final = [
+        {"role": "user", "content": "Save a note, and search for the current Python version."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_01Note",
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "Both at once.", "signature": "signed"}],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_01Search",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "current Python version"}'},
+                        "caller": {"type": "direct"},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert result[1]["content"] == [
+        {"type": "thinking", "thinking": "Both at once.", "signature": "signed"},
+        {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {"text": "started research"}},
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_01Search",
+            "name": "web_search",
+            "input": {"query": "current Python version"},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("server_tool_name", "server_tool_input"),
+    [("web_search", {"query": "current Python version"}), ("code_execution", {"code": "print(1)"})],
+)
+def test_anthropic_messages_pt_keeps_an_unrun_server_call_before_the_tool_call_claude_wrote_after_it(
+    server_tool_name: str, server_tool_input: dict[str, str]
+) -> None:
+    """Claude can also write the unrun server call first. The ``index`` of each call records the
+    order it wrote, and later signed thinking is rejected when the calls go back in another order."""
+    messages: Final = [
+        {"role": "user", "content": "Search for the current Python version, and save a note."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_01Note",
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "index": 2,
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "Both at once.", "signature": "signed"}],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_01First",
+                        "type": "function",
+                        "function": {"name": server_tool_name, "arguments": json.dumps(server_tool_input)},
+                        "index": 1,
+                        "caller": {"type": "direct"},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert result[1]["content"] == [
+        {"type": "thinking", "thinking": "Both at once.", "signature": "signed"},
+        {"type": "server_tool_use", "id": "srvtoolu_01First", "name": server_tool_name, "input": server_tool_input},
+        {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {"text": "started research"}},
+    ]
+
+
+def test_blank_text_between_thinking_blocks_is_not_sent_as_its_own_text_block() -> None:
+    turn: Final = {**TURN, "content": "\n\nDone.", "thinking_blocks": [FIRST, {**SECOND, "text_offset": 2}]}
+    replayed: Final = anthropic_messages_pt([MESSAGES[0], turn, MESSAGES[2]], "claude-opus-5-6", "anthropic")
+
+    assert replayed[1]["content"] == [FIRST, SECOND, {"type": "text", "text": "Done."}]

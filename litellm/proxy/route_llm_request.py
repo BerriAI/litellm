@@ -2,8 +2,9 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -17,6 +18,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -26,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
@@ -38,7 +41,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     team_deployment_the_caller_may_use,
 )
 from litellm.router import router_arguments
-from litellm.router_api import router_init_args
+from litellm.router_api import ChangeSet, router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
 from litellm.utils import get_deployment_order
@@ -89,6 +92,7 @@ def _async_endpoint(endpoint: object) -> Callable[..., Awaitable[object]]:
     return require_attributes(callable_of(endpoint), _AsyncEndpoint, "__call__")
 
 
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _PER_REQUEST_ROUTER_SETTINGS: Final = (
     "fallbacks",
     "context_window_fallbacks",
@@ -140,11 +144,25 @@ async def _route_user_config_request(
         _router_init_config(sent_config if checked_config is None else checked_config)
     )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
-    cached_router: Final = user_config_routers.get(
-        filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
-    )
+    cached_router: Final = user_config_routers.get(filtered_config, lambda: _request_router(filtered_config))
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
+    """Built with ``cache_responses`` a router installs a process-wide response cache when the proxy has none,
+    so a request's router gets the flag after it is built, where it only opts into the proxy's own cache."""
+    router: Final = litellm.Router.from_config(
+        build_router_config(router_arguments(**_without_keys(router_config, ("cache_responses",))))
+    )
+    if not router_config.get("cache_responses"):
+        return router
+    if litellm.cache is None:
+        verbose_proxy_logger.warning(
+            "user_config cache_responses has no effect: this proxy has no response cache configured"
+        )
+    _ = router.apply(ChangeSet(assign={"cache_responses": True}))
+    return router
 
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
@@ -360,11 +378,88 @@ def spend_endpoint(call_type: str, metadata: Mapping[str, object]) -> str | None
 _AVAILABLE_MODELS_HINT: Final = "Call `/v1/models` to view available models for your key."
 
 
+_LOCAL_STR_TUPLE_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_LOCAL_STR_DICT_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _extract_str_keys(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(_LOCAL_STR_DICT_ADAPTER.validate_python(value).keys())
+    except ValidationError:
+        pass
+    try:
+        return _LOCAL_STR_TUPLE_ADAPTER.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _unmatched_local_mode_model(
+    *,
+    requested_model: object,
+    default_deployment: object,
+    patterns: object,
+) -> str | None:
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
+    if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
+        return None
+    provider: Final = inferred_provider(requested_model)
+    prefixed_model: Final = f"{provider}/{requested_model}" if provider else requested_model
+    if any(
+        re.match(pattern, requested_model) or re.match(pattern, prefixed_model)
+        for pattern in _extract_str_keys(patterns)
+    ):
+        return None
+    return requested_model
+
+
+def _sorted_string_names(names: object) -> tuple[str, ...]:
+    return tuple(sorted(_extract_str_keys(names)))
+
+
+def _visible_local_model_names(
+    names: object,
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> tuple[str, ...]:
+    all_names: Final = _sorted_string_names(names)
+    if user_api_key_dict is None:
+        return all_names
+    key_models: Final = _extract_str_keys(
+        user_api_key_dict.models  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped UserAPIKeyAuth.models
+    )
+    if not key_models or "all-proxy-models" in key_models or "*" in key_models:
+        return all_names
+    allowed: Final = frozenset(key_models)
+    return tuple(name for name in all_names if name in allowed)
+
+
 class ProxyModelNotFoundError(HTTPException):
-    def __init__(self, route: str, model_name: str, retryable_with_model_read_through: bool = True):
+    def __init__(
+        self,
+        route: str,
+        model_name: str,
+        retryable_with_model_read_through: bool = True,
+        available_models: Sequence[str] | None = None,
+    ):
+        from litellm.proxy.local_mode import (
+            format_local_model_not_found_hint,
+            is_local_mode_enabled,
+        )
+
         self.retryable_with_model_read_through: Final = retryable_with_model_read_through
-        self.spend_log_error_message: Final = f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
-        detail: Final = {"error": f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"}
+        use_local_hint: Final = available_models is not None and is_local_mode_enabled()
+        spend_msg: Final = (
+            format_local_model_not_found_hint(route, model_name, available_models)
+            if use_local_hint and available_models is not None
+            else f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
+        )
+        detail_msg: Final = (
+            spend_msg
+            if use_local_hint
+            else f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"
+        )
+        self.spend_log_error_message: Final = spend_msg
+        detail: Final = {"error": detail_msg}
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
@@ -1219,7 +1314,10 @@ async def _route_request_single_attempt(
         # Map generationConfig to config parameter for Google GenAI compatibility
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
-    if "api_key" in data or "api_base" in data:
+    request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
+        request_fields.get("api_base")
+    ):
         if llm_router is not None:
             return _named_endpoint(llm_router, route_type)(**data)
         else:
@@ -1405,6 +1503,25 @@ async def _route_request_single_attempt(
                 llm_router.settings().default_deployment is not None
                 or len(llm_router.registry().patterns().patterns) > 0
             ):
+                unmatched_local_model: Final = _unmatched_local_mode_model(
+                    requested_model=data["model"],  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict
+                    default_deployment=llm_router.settings().default_deployment,
+                    patterns=llm_router.registry().patterns().patterns,  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped router patterns
+                )
+                if unmatched_local_model is not None:
+                    if data["model"] in llm_router.registry().names(kind="deployment_names"):
+                        return _named_endpoint(llm_router, route_type)(**data, specific_deployment=True)
+                    local_route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+                    available_names: Final = _visible_local_model_names(
+                        router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+                        user_api_key_dict,
+                    )
+                    raise ProxyModelNotFoundError(
+                        route=local_route_name,
+                        model_name=unmatched_local_model,
+                        retryable_with_model_read_through=False,
+                        available_models=available_names,
+                    )
                 return _named_endpoint(llm_router, route_type)(**data)
             elif data["model"] in llm_router.registry().names(kind="deployment_names"):
                 # Only match deployment_names if no wildcard matched
@@ -1470,8 +1587,19 @@ async def _route_request_single_attempt(
         return direct_litellm_endpoint()(**direct_litellm_kwargs())
 
     # if no route found then it's a bad request
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
     route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+    local_available_models: Final[tuple[str, ...] | None] = (
+        _visible_local_model_names(
+            router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+            user_api_key_dict,
+        )
+        if llm_router is not None and is_local_mode_enabled()
+        else None
+    )
     raise ProxyModelNotFoundError(
         route=route_name,
         model_name=data.get("model", ""),
+        available_models=local_available_models,
     )

@@ -22,7 +22,6 @@ from litellm.repositories.table_repositories import (
 from litellm.types.vector_stores import (
     LiteLLM_ManagedVectorStore,
     LiteLLM_ManagedVectorStoreIndex,
-    LiteLLM_ManagedVectorStoreListResponse,
     VectorStoreToolParams,
 )
 
@@ -102,12 +101,6 @@ class VectorStoreIndexRegistry:
                 self.vector_store_indexes[i] = vector_store_index
                 return
         self.vector_store_indexes.append(vector_store_index)
-
-    def delete_vector_store_index(self, vector_store_index: str):
-        """
-        Deletes a vector store index from the registry
-        """
-        self.vector_store_indexes = [index for index in self.vector_store_indexes if index != vector_store_index]
 
     def is_vector_store_index(self, vector_store_index_name: str) -> bool:
         """
@@ -322,48 +315,6 @@ class VectorStoreRegistry:
                 return vector_store
         return None
 
-    def pop_vector_stores_to_run(
-        self, non_default_params: MutableMapping[str, object], tools: list[dict[str, object]] | None = None
-    ) -> list[LiteLLM_ManagedVectorStore]:
-        """
-        Pops the vector stores to run with their tool parameters merged.
-
-        Primary function to use for vector store pre call hook.
-
-        Args:
-            non_default_params: Parameters dict to pop vector_store_ids from
-            tools: Optional list of tools to extract vector store params from
-
-        Returns:
-            List of vector stores with tool parameters merged into litellm_params
-        """
-        # Pop vector_store_ids from params
-        vector_store_ids: Final = [*listed_vector_store_ids(non_default_params.pop("vector_store_ids", None))]
-
-        # Extract params from tools and collect IDs
-        params_by_id = self.get_and_pop_recognised_vector_store_tools(tools=tools, vector_store_ids=vector_store_ids)
-
-        vector_stores_to_run: Final[list[LiteLLM_ManagedVectorStore]] = []
-
-        for vector_store_id in vector_store_ids:
-            for vector_store in self.vector_stores:
-                if vector_store.get("vector_store_id") == vector_store_id:
-                    # Create a copy to avoid modifying the registry
-                    vector_store_copy = vector_store.copy()
-
-                    # Merge tool params if they exist
-                    if vector_store_id in params_by_id:
-                        existing_params = vector_store_copy.get("litellm_params", {}) or {}
-                        tool_params_dict = params_by_id[vector_store_id].to_dict()
-                        # Tool params take precedence over existing params
-                        tool_params_dict.update(existing_params)
-                        vector_store_copy["litellm_params"] = tool_params_dict
-
-                    vector_stores_to_run.append(vector_store_copy)
-                    break
-
-        return vector_stores_to_run
-
     async def pop_vector_stores_to_run_with_db_fallback(
         self,
         non_default_params: MutableMapping[str, object],
@@ -467,24 +418,6 @@ class VectorStoreRegistry:
         )
         validate_vector_store_fallbacks(loaded)
         self.vector_stores = list(snapshot)
-
-    def list_all_vector_stores(self) -> LiteLLM_ManagedVectorStoreListResponse:
-        """
-        List all vector stores in the required format
-
-        Returns:
-            LiteLLM_ManagedVectorStoreListResponse: A standardized response with vector store data
-        """
-        # Prepare the response
-        response: Final = LiteLLM_ManagedVectorStoreListResponse(
-            object="list",
-            data=self.vector_stores,
-            total_count=len(self.vector_stores),
-            current_page=1,
-            total_pages=1,
-        )
-
-        return response
 
     def is_config_vector_store(self, vector_store_id: str) -> bool:
         vector_store: Final = self.get_litellm_managed_vector_store_from_registry(vector_store_id=vector_store_id)

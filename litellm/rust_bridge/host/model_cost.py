@@ -8,6 +8,7 @@ from typing import Final
 from litellm.litellm_core_utils import fallback_generalizations, model_cost_table
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, Landing
+from litellm.types.utils import ModelInfo
 
 
 def entry(fields: Mapping[str, object], names: tuple[str, ...]) -> AliasedCostEntry:
@@ -45,6 +46,13 @@ def inputs() -> object:
     from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 
     return model_cost_inputs
+
+
+def model_info(model: str, custom_llm_provider: str) -> ModelInfo:
+    """The model info a call on ``model`` is priced from when the caller resolved no row."""
+    from litellm.utils import get_model_info
+
+    return get_model_info(model=model, custom_llm_provider=custom_llm_provider)
 
 
 def known_names() -> tuple[frozenset[str], frozenset[str]]:
@@ -85,7 +93,7 @@ def kept(previous: dict[str, object] | None, registration: Mapping[str, object])
     into the one kept before it."""
     from litellm.utils import base_fields_replaced_by, update_dictionary
 
-    replaced: Final = base_fields_replaced_by(registration)
+    replaced: Final = base_fields_replaced_by(registration, previous)
     return {
         name: value
         for name, value in update_dictionary(dict(previous or {}), registration).items()

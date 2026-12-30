@@ -7,7 +7,9 @@ a worker has started with none exited and Granian not shutting down. A worker th
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
 startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
-reported its startup also turns respawn off, unless Granian is shutting down. A reload (SIGHUP) stops every running
+reported its startup also turns respawn off, unless Granian is shutting down. A worker dumping core counts as
+exited, since the kernel keeps it until the core dump handler, such as apport, finishes, which can take longer than
+5.5 s on a busy host. A reload (SIGHUP) stops every running
 worker on purpose, so each reload starts a new generation of replacements and a worker of an older generation
 that exits is not counted. A worker recreates the reports directory when a temp cleaner removed it, so a
 replacement that fails its startup can still stop the instance. A replacement that exits before it reports
@@ -36,7 +38,7 @@ REPLACEMENT_ENV: Final = "LITELLM_GRANIAN_REPLACEMENT_WORKER"
 RESPAWN_ON_NOTICE: Final = "LiteLLM Proxy: a Granian worker started, so a worker that exits is now replaced"
 STOP_WARNING: Final = "LiteLLM Proxy: a Granian worker failed its startup, so the proxy stops"
 CRASH_LOOP_WARNING: Final = (
-    "LiteLLM Proxy: a Granian worker exited right after its startup, so the next worker exit stops the proxy"
+    "LiteLLM Proxy: a Granian worker died right after its startup, so the next worker exit stops the proxy"
 )
 UNREPORTED_STARTUPS_WARNING: Final = (
     "LiteLLM Proxy: Granian workers keep exiting before their startup finishes, so the next worker exit stops the proxy"
@@ -88,14 +90,22 @@ async def report_worker_failed() -> None:
         await asyncio.sleep(_POLL_SECONDS)
 
 
-def process_is_running(pid: int) -> bool:
+def _dumping_core(pid: int, proc: Path) -> bool:
+    try:
+        status: Final = (proc / str(pid) / "status").read_bytes()
+    except OSError:
+        return False
+    return b"CoreDumping:\t1" in status.splitlines()
+
+
+def process_is_running(pid: int, proc: Path = Path("/proc")) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    return not _dumping_core(pid, proc)
 
 
 def start_a_generation_of_replacements() -> None:
