@@ -56,6 +56,7 @@ from litellm.proxy.auth.auth_utils import (
     normalize_request_route,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
+    router_alias_of,
     router_settings_fallback_model_names,
     warn_once_if_custom_auth_skips_common_checks,
 )
@@ -9462,6 +9463,30 @@ def test_router_settings_fallbacks_count_only_what_the_router_would_send_the_req
 
     assert (
         router_settings_fallback_model_names(router_settings, ("openai/requested",), request_body, config_aliases.get)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_group_alias", "expected"),
+    [(None, ("cheap",)), ({"cheap": "backup"}, ("cheap", "pinned"))],
+    ids=["no_router", "router_alias"],
+)
+def test_router_settings_fallbacks_follow_the_router_s_own_config_aliases(
+    model_group_alias: dict[str, str] | None, expected: tuple[str, ...]
+) -> None:
+    router: Final = (
+        None
+        if model_group_alias is None
+        else Router(
+            model_list=[{"model_name": "backup", "litellm_params": {"model": "openai/gpt-5.6"}}],
+            model_group_alias=model_group_alias,
+        )
+    )
+    router_settings: Final = {"fallbacks": [{"openai/requested": ["cheap"]}, {"backup": ["pinned"]}]}
+
+    assert (
+        router_settings_fallback_model_names(router_settings, ("openai/requested",), {}, router_alias_of(router))
         == expected
     )
 

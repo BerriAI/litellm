@@ -3511,16 +3511,23 @@ async def test_proxy_caller_vertex_project_reaches_only_a_deployment_that_opts_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fallback_group", "caller_sent_fallbacks", "expected_project"),
+    ("fallback_group", "caller_sent_fallbacks", "records_caller_fields", "expected_project"),
     (
-        pytest.param("router-not-opted-in", True, "configured-project", id="caller-target-to-strategy-router-tier"),
-        pytest.param("pinned", True, "configured-project", id="caller-target-to-pinned"),
-        pytest.param("router-to-opted-in-tier", True, "caller-project", id="caller-target-to-opted-in-tier"),
-        pytest.param("router-not-opted-in", False, "caller-project", id="admin-target-to-strategy-router-tier"),
+        pytest.param(
+            "router-not-opted-in", True, True, "configured-project", id="caller-target-to-strategy-router-tier"
+        ),
+        pytest.param("pinned", True, True, "configured-project", id="caller-target-to-pinned"),
+        pytest.param("router-to-opted-in-tier", True, True, "caller-project", id="caller-target-to-opted-in-tier"),
+        pytest.param("router-not-opted-in", False, True, "caller-project", id="admin-target-to-strategy-router-tier"),
+        pytest.param("pinned", False, False, "configured-project", id="unrecorded-caller-fields-to-pinned"),
     ),
 )
 async def test_vertex_project_a_caller_sets_in_a_fallback_target_reaches_only_a_deployment_that_opts_in(
-    monkeypatch: pytest.MonkeyPatch, fallback_group: str, caller_sent_fallbacks: bool, expected_project: str
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_group: str,
+    caller_sent_fallbacks: bool,
+    records_caller_fields: bool,
+    expected_project: str,
 ) -> None:
     import responses
 
@@ -3554,7 +3561,11 @@ async def test_vertex_project_a_caller_sets_in_a_fallback_target_reaches_only_a_
             messages=[{"role": "user", "content": "hi"}],
             fallbacks=fallbacks,
             metadata=_proxy_caller_metadata(),
-            proxy_server_request={"caller_pinned_fields": caller_pinned_field_paths(caller_body, "/chat/completions")},
+            proxy_server_request=(
+                {"caller_pinned_fields": caller_pinned_field_paths(caller_body, "/chat/completions")}
+                if records_caller_fields
+                else {}
+            ),
         )
 
     assert f"/projects/{expected_project}/" in str(vertex.calls.last.request.url)
