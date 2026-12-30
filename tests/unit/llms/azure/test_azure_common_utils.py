@@ -3916,6 +3916,24 @@ def test_azure_call_api_key_wins_over_the_deployments_username_and_password(
     assert sent.get("authorization") != "Bearer token-for-deployment-user"
 
 
-@pytest.mark.parametrize("azure_ad_token", ("caller-token ", " caller-token", "caller-token\n"))
-def test_get_azure_ad_token_drops_whitespace_at_either_end_of_a_static_token(azure_ad_token: str) -> None:
-    assert get_azure_ad_token(GenericLiteLLMParams(azure_ad_token=azure_ad_token)) == "caller-token"
+@pytest.mark.parametrize("azure_ad_token", (" caller-token", "caller-token "), ids=["leading-space", "trailing-space"])
+def test_azure_chat_and_responses_send_a_callers_static_token_exactly_as_given(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    azure_ad_token: str,
+) -> None:
+    _use_host_entra("client_secret", monkeypatch)
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path="/openai/deployments/gpt-4.1/chat/completions").mock(
+        return_value=httpx.Response(200, json=dict(_CHAT_BODY))
+    )
+
+    _chat_with(f"https://{host}", "2025-04-01-preview", {"azure_ad_token": azure_ad_token})
+    responses_headers: Final = BaseAzureLLM.base_validate_azure_environment(
+        headers={},
+        litellm_params=GenericLiteLLMParams(azure_ad_token=azure_ad_token),
+    )
+
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {azure_ad_token}"
+    assert responses_headers == {"Authorization": f"Bearer {azure_ad_token}"}
