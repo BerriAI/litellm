@@ -1,7 +1,8 @@
 import json
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -104,6 +105,187 @@ def test_anthropic_sdk_pdf_documents_reach_azure_as_file_parts_named_by_title(ga
             {"type": "image_url", "image_url": {"url": _URL}},
             {"type": "text", "text": question},
         ]
+
+
+_READ_FILE: Final = {
+    "name": "read_file",
+    "description": "Read a file from the workspace",
+    "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+}
+
+
+def _tool_result_pdf_turns(tool_use_id: str, data: str) -> list[JsonValue]:
+    return [
+        {"role": "user", "content": "What codeword does report.pdf carry?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_use_id, "name": "read_file", "input": {"path": "report.pdf"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": [document({"type": "base64", "media_type": "application/pdf", "data": data})],
+                }
+            ],
+        },
+    ]
+
+
+def _tool_result_text_document_turns(tool_use_id: str, data: str) -> list[JsonValue]:
+    return [
+        {"role": "user", "content": "What codeword does notes.txt carry?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_use_id, "name": "read_file", "input": {"path": "notes.txt"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        document({"type": "base64", "media_type": "text/plain", "data": data}),
+                    ],
+                }
+            ],
+        },
+    ]
+
+
+def _turns(body: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    return _PARTS.validate_python(body["messages"])
+
+
+def _media_parts(turn: dict[str, JsonValue]) -> Iterator[tuple[JsonValue, dict[str, JsonValue]]]:
+    content: Final = turn.get("content")
+    parts: Final = _PARTS.validate_python(content) if isinstance(content, list) else []
+    return ((turn["role"], part) for part in parts if part.get("type") in ("file", "image_url"))
+
+
+def _media_parts_by_role(body: dict[str, JsonValue]) -> list[tuple[JsonValue, dict[str, JsonValue]]]:
+    return list(chain.from_iterable(_media_parts(turn) for turn in _turns(body)))
+
+
+@pytest.mark.parametrize(
+    "provider,deployment",
+    (("azure", {"api_version": "2024-10-21"}), ("azure_ai", {})),
+    ids=["azure", "azure_ai"],
+)
+def test_anthropic_sdk_tool_result_pdf_reaches_the_provider_as_a_file_part_after_the_tool_turn(
+    gateway: Gateway, provider: str, deployment: dict[str, JsonValue]
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    backend: Final = f"gpt-pdf-{marker[:8]}"
+    identity: Final = f"chatcmpl-{marker}"
+    data: Final = _pdf(f"PELICAN-42 {marker}")
+    with wire_server(lambda _: _chat_completion(identity, backend)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"{provider}/{backend}", api_base=wire.url, api_key=_API_KEY, **deployment)
+        client: Final = anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0)
+        message: Final = client.messages.create(
+            model=model,
+            max_tokens=64,
+            tools=[_READ_FILE],
+            messages=_tool_result_pdf_turns(f"toolu_{marker}", data),
+        )
+        assert message.id == identity
+        body: Final = _only_body(wire)
+    assert [turn["role"] for turn in _turns(body)] == ["user", "assistant", "tool", "user"]
+    assert _media_parts_by_role(body) == [
+        (
+            "user",
+            {"type": "file", "file": {"filename": "document.pdf", "file_data": f"data:application/pdf;base64,{data}"}},
+        )
+    ]
+
+
+def test_anthropic_sdk_tool_result_text_document_reaches_azure_ai_inside_the_tool_turn(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    backend: Final = f"gpt-text-{marker[:8]}"
+    identity: Final = f"chatcmpl-{marker}"
+    data: Final = encoded(f"PELICAN-42 {marker}".encode())
+    with wire_server(lambda _: _chat_completion(identity, backend)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"azure_ai/{backend}", api_base=wire.url, api_key=_API_KEY)
+        client: Final = anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0)
+        message: Final = client.messages.create(
+            model=model,
+            max_tokens=64,
+            tools=[_READ_FILE],
+            messages=_tool_result_text_document_turns(f"toolu_{marker}", data),
+        )
+        assert message.id == identity
+        body: Final = _only_body(wire)
+    assert [turn["role"] for turn in _turns(body)] == ["user", "assistant", "tool"]
+    assert data in json.dumps(_turns(body)[2]["content"])
+
+
+def test_tool_result_pdf_to_a_deployment_declaring_no_pdf_input_fails_before_the_provider(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    backend: Final = f"gpt-nopdf-{marker[:8]}"
+    with wire_server(lambda _: _chat_completion(f"chatcmpl-{marker}", backend)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"azure/{backend}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            api_version="2024-10-21",
+            model_info={"supports_pdf_input": False},
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": model,
+                "max_tokens": 64,
+                "tools": [_READ_FILE],
+                "messages": _tool_result_pdf_turns(f"toolu_{marker}", _pdf(f"PELICAN-42 {marker}")),
+            },
+            headers={"anthropic-version": "2023-06-01"},
+        )
+        assert response.status_code == 400, response.text
+        assert f"azure/{backend} does not accept PDF input" in response.text
+        assert wire.drain() == ()
+
+
+def test_drop_params_sends_the_tool_result_without_its_pdf_to_a_deployment_declaring_no_pdf_input(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    backend: Final = f"gpt-nopdf-{marker[:8]}"
+    tool_use_id: Final = f"toolu_{marker}"
+    with wire_server(lambda _: _chat_completion(f"chatcmpl-{marker}", backend)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"azure/{backend}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            api_version="2024-10-21",
+            drop_params=True,
+            model_info={"supports_pdf_input": False},
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": model,
+                "max_tokens": 64,
+                "tools": [_READ_FILE],
+                "messages": _tool_result_pdf_turns(tool_use_id, _pdf(f"PELICAN-42 {marker}")),
+            },
+            headers={"anthropic-version": "2023-06-01"},
+        )
+        assert response.status_code == 200, response.text
+        body: Final = _only_body(wire)
+    assert [(turn["role"], turn.get("tool_call_id")) for turn in _turns(body)] == [
+        ("user", None),
+        ("assistant", None),
+        ("tool", tool_use_id),
+    ]
+    assert _media_parts_by_role(body) == []
+    assert [part.get("type") for part in _PARTS.validate_python(_turns(body)[2]["content"])] == ["text"]
+    assert "PDF" in json.dumps(_turns(body)[2]["content"])
 
 
 @dataclass(frozen=True, slots=True)

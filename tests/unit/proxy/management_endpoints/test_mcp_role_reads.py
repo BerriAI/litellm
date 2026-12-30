@@ -199,7 +199,7 @@ def test_a_view_only_admin_gets_the_accounts_and_the_mark(rows: Rows, monkeypatc
     monkeypatch.setattr(
         global_mcp_server_manager, "config_mcp_servers", {"other": _server("other", auth_profiles=[account])}
     )
-    caller: Final = _caller(Permission.MCP_TOOLSET_WRITE, user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    caller: Final = _caller(Permission.MCP_TOOLSET_UPDATE, user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
 
     status, servers = _get(caller, "/v1/mcp/server")
 

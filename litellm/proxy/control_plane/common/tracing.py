@@ -61,7 +61,14 @@ FULL_URL_ATTRIBUTES: Final = ("http.url", "url.full")
 QUERY_ATTRIBUTES: Final = ("url.query",)
 HTTP_CAPTURE_HEADERS_SANITIZE_FIELDS_ENV: Final = "OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_SANITIZE_FIELDS"
 HTTP_CAPTURE_HEADERS_SERVER_REQUEST_ENV: Final = "OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_SERVER_REQUEST"
-SENSITIVE_HTTP_HEADERS: Final = ("authorization", "cookie", "set-cookie", "x-api-key", "x-litellm-api-key")
+SENSITIVE_HTTP_HEADERS: Final = (
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
+)
 
 
 def _http_capture_headers_sanitize_fields(environ: Mapping[str, str]) -> tuple[str, ...]:
