@@ -204,9 +204,9 @@ def _served_through(
     )
 
 
-def deployments_for(
-    model_list: Sequence[object], model: str, caller_provider: object = None
-) -> tuple[Mapping[str, object], ...]:
+def _served_slots(
+    model_list: Sequence[object], model: str, caller_provider: object
+) -> tuple[tuple[Mapping[str, object], ...], ...]:
     entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
     deployments: Final = _deployments_named(entries, model)
     if not deployments:
@@ -214,11 +214,20 @@ def deployments_for(
             message=f"model_list has no deployment named {model}", model=model, llm_provider=None
         )
     return tuple(
-        chain.from_iterable(
-            _served_through(entries, deployment, caller_provider)
-            for deployment in _each_with_a_model(deployments, model)
-        )
+        _served_through(entries, deployment, caller_provider) for deployment in _each_with_a_model(deployments, model)
     )
+
+
+def deployments_for(
+    model_list: Sequence[object], model: str, caller_provider: object = None
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(chain.from_iterable(_served_slots(model_list, model, caller_provider)))
+
+
+def deployments_sent_at_once(
+    model_list: Sequence[object], model: str, caller_provider: object = None
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(slot[0] for slot in _served_slots(model_list, model, caller_provider))
 
 
 async def acompletion_from_deployments(

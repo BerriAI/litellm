@@ -296,7 +296,7 @@ from litellm.utils import (
 )
 
 from ._logging import WarningLogger, verbose_logger
-from .batch_completion.main import acompletion_from_deployments, deployments_for
+from .batch_completion.main import acompletion_from_deployments, deployments_for, deployments_sent_at_once
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -5255,7 +5255,7 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model, routing_kwargs.get("custom_llm_provider")),
+                deployments=deployments_sent_at_once(model_list, model, routing_kwargs.get("custom_llm_provider")),
                 **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:

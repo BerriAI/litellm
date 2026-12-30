@@ -608,6 +608,50 @@ async def test_a_model_list_agent_deployment_answers_through_the_group_it_names(
 
 
 @pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_agent_deployment_sends_one_request_to_a_served_group_of_several(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    first_route: Final = respx_mock.post("https://served-one.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the first served deployment")
+    )
+    second_route: Final = respx_mock.post("https://served-two.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the second served deployment")
+    )
+
+    response: Final = await _complete(
+        acompletion,
+        {
+            "model": "agent",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [
+                {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served"}},
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/served-model",
+                        "api_base": "https://served-one.test/v1",
+                        "api_key": "first-key",
+                    },
+                },
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/served-model",
+                        "api_base": "https://served-two.test/v1",
+                        "api_key": "second-key",
+                    },
+                },
+            ],
+            "max_retries": 0,
+        },
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert (len(first_route.calls), len(second_route.calls)) == (1, 0)
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
 @pytest.mark.parametrize(
     "model_list",
     [
