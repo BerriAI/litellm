@@ -596,14 +596,20 @@ async def test_gemini_stream_bills_the_price_set_on_the_request_over_the_reporte
     assert await logged_cost(cost_recorder) == pytest.approx(10 * 0.001 + 5 * 0.002)
 
 
+_DEPLOYMENT_RATES: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+_UPLIFT_ONLY: Final = {"regional_processing_uplift_multiplier_eu": 1.1}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("provider", "deployment_price_wins", "expected_cost"),
+    ("provider", "deployment_price_wins", "deployment_pricing", "expected_cost"),
     [
-        ("opencode", True, 10 * 0.001 + 5 * 0.002),
-        ("opencode_go", True, 10 * 0.001 + 5 * 0.002),
-        ("opencode", False, 0.0022),
-        ("opencode_go", False, 0.00412),
+        ("opencode", True, _DEPLOYMENT_RATES, 10 * 0.001 + 5 * 0.002),
+        ("opencode_go", True, _DEPLOYMENT_RATES, 10 * 0.001 + 5 * 0.002),
+        ("opencode", False, _DEPLOYMENT_RATES, 0.0022),
+        ("opencode_go", False, _DEPLOYMENT_RATES, 0.00412),
+        ("opencode", True, _UPLIFT_ONLY, 0.0022),
+        ("opencode_go", True, _UPLIFT_ONLY, 0.00412),
     ],
 )
 async def test_gemini_stream_bills_the_deployment_price_only_when_the_operator_lets_it_beat_the_reported_cost(
@@ -612,6 +618,7 @@ async def test_gemini_stream_bills_the_deployment_price_only_when_the_operator_l
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
     deployment_price_wins: bool,
+    deployment_pricing: Mapping[str, float],
     expected_cost: float,
 ) -> None:
     monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", deployment_price_wins)
@@ -632,8 +639,7 @@ async def test_gemini_stream_bills_the_deployment_price_only_when_the_operator_l
                 "litellm_params": {
                     "model": f"{provider}/fixture-gemini",
                     "api_key": "console-key",
-                    "input_cost_per_token": 0.001,
-                    "output_cost_per_token": 0.002,
+                    **deployment_pricing,
                 },
             }
         ]

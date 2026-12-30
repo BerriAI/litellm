@@ -258,13 +258,25 @@ def test_base_model_picks_the_cost_map_row_and_makes_the_price_request_independe
     assert row["model_info"]["input_cost_per_token"] == OTHER_INPUT
 
 
-@pytest.mark.parametrize(("custom_price_overrides", "provider_total_wins"), [(False, True), (True, False)])
+@pytest.mark.parametrize(
+    ("litellm_params", "custom_price_overrides", "provider_total_wins"),
+    [
+        ({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, False, True),
+        ({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, True, False),
+        ({"regional_processing_uplift_multiplier_eu": 1.1}, False, True),
+        ({"regional_processing_uplift_multiplier_eu": 1.1}, True, True),
+    ],
+)
 def test_provider_total_flag_follows_the_setting_billing_reads(
-    catalog: None, monkeypatch: pytest.MonkeyPatch, custom_price_overrides: bool, provider_total_wins: bool
+    catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, object],
+    custom_price_overrides: bool,
+    provider_total_wins: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", custom_price_overrides)
 
-    row: Final = _listed({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, {"id": "rp-provider-total"})
+    row: Final = _listed(litellm_params, {"id": "rp-provider-total"})
 
     assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is provider_total_wins
 

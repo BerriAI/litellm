@@ -2520,3 +2520,65 @@ async def test_bridged_content_reports_the_cost_its_one_completion_log_billed(
     assert outer_logging.model_call_details["response_cost"] == pytest.approx(
         usage["prompt_tokens"] * 1e-06 + usage["completion_tokens"] * 2e-06
     )
+
+
+class ReportedCostContentLLM(CustomLLM):
+    def completion(self, **kwargs: object) -> litellm.ModelResponse:
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "adapter result"}}],
+            usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, cost=0.25),
+        )
+
+    async def acompletion(self, **kwargs: object) -> litellm.ModelResponse:
+        return self.completion(**kwargs)
+
+
+class ContentCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[object, ...] = ()
+        self.logged = Event()
+
+    def log_success_event(self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object) -> None:
+        self.costs = (*self.costs, kwargs.get("response_cost"))
+        self.logged.set()
+
+
+@pytest.mark.parametrize(
+    ("pricing", "expected_cost"),
+    [
+        pytest.param({}, 0.25, id="no_pricing"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, 0.25, id="uplift_only"),
+        pytest.param({"output_vector_size": 3}, 0.25, id="vector_size_only"),
+        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, 10 * 0.001 + 5 * 0.002, id="rates"),
+    ],
+)
+def test_custom_content_adapter_bills_the_reported_cost_unless_the_request_sends_a_rate(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing: Mapping[str, float],
+    expected_cost: float,
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": ReportedCostContentLLM()}]
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "native_image_test/chat-model",
+        {
+            "litellm_provider": "native_image_test",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+        },
+    )
+    recorder: Final = ContentCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [recorder])
+
+    litellm.generate_content(
+        model="native_image_test/chat-model", contents=[{"parts": [{"text": "hello"}]}], **pricing
+    )
+
+    assert recorder.logged.wait(5)
+    assert recorder.costs[-1] == pytest.approx(expected_cost)
