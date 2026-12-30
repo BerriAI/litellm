@@ -121,7 +121,6 @@ from litellm.llms.anthropic.messages.safeguards import (
 from litellm.llms.anthropic.messages.utils import (
     current_messages_key_hash_stamp,
     is_reasoning_auto_summary_enabled,
-    request_base_model,
 )
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
@@ -129,7 +128,7 @@ from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.chat.inference_profile_pricing import ApplicationProfilePricing, request_profile_pricing
 from litellm.llms.bedrock.common_utils import (
-    bedrock_capability_model,
+    BedrockModelInfo,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -397,18 +396,12 @@ def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, objec
         raise
 
 
-def _shape_bedrock_tools(tools: object, model: str) -> None:
-    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped."""
+def _shape_bedrock_tools(tools: object) -> None:
+    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped.
+    It drops the cache_control fields Bedrock refuses only on copies, so those stay on the caller's tools here too."""
     if not isinstance(tools, list):
         return
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
     body: Final[dict[str, object]] = {"tools": tools}  # mutable-ok: the Bedrock transform helpers shape it in place
-    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the transform's own in-place step
-        anthropic_messages_request=body, model=model
-    )
     normalize_custom_field_on_tools(body)
     normalize_tool_input_schema_types_for_bedrock_invoke(body)
     ensure_bedrock_anthropic_messages_tool_names(body)
@@ -421,13 +414,7 @@ def body_params(
     own tool dicts in place."""
     fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(
-            fields.get("tools"),
-            bedrock_capability_model(
-                str(request["model"]).removeprefix("bedrock/"),
-                request_base_model(request.get("base_model"), request.get("model_info")),
-            ),
-        )
+        _shape_bedrock_tools(fields.get("tools"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)
@@ -1788,10 +1775,12 @@ def _with_call_settings(
 def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     if _resolved_provider(request) != "bedrock":
         return None
-    api_base: Final = optional_str(request.get("api_base"))
-    return bedrock_price_region(
-        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    model: Final = _requested_model(request)
+    route: Final = (
+        "claude_platform" if BedrockModelInfo.named_bedrock_route(model, None) == "claude_platform" else "invoke"
     )
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(route, model, api_base or bedrock_runtime_endpoint(request), request)
 
 
 def _invoked_model_id(request: Mapping[str, object]) -> str | None:
