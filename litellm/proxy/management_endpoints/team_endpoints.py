@@ -4639,6 +4639,11 @@ async def team_member_add(
         prisma_client=prisma_client,
         current_member_ids=current_member_ids,
     )
+    pre_existing_user_ids: Final = _pre_existing_user_ids(
+        members=resolved,
+        caller_supplied_user_ids=caller_supplied_user_ids,
+        existing_user_ids=existing_user_ids,
+    )
     add_request: Final = (
         data.model_copy(update={"member": list(resolved) if isinstance(data.member, list) else resolved[0]})
         if strict_org_membership
@@ -4675,11 +4680,6 @@ async def team_member_add(
 
     _emit_team_members_metric(complete_team_data)
 
-    pre_existing_user_ids: Final = _pre_existing_user_ids(
-        members=resolved,
-        caller_supplied_user_ids=caller_supplied_user_ids,
-        existing_user_ids=existing_user_ids,
-    )
     audit_users: Final = (
         tuple({user.user_id: user for user in (*created_by_email, *updated_users)}.values())
         if created_by_email
