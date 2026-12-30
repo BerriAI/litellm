@@ -4,8 +4,10 @@ assembled before it ran."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from itertools import chain
+from functools import partial
+from itertools import accumulate, chain, repeat, takewhile
 from typing import Final, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -13,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
     EmbeddingResponse,
     ModelResponse,
     ModelResponseStream,
@@ -24,6 +28,7 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_JSON_DECODER: Final = json.JSONDecoder()
 
 
 class ServedChoiceText(NamedTuple):
@@ -200,11 +205,48 @@ def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[Streamin
     )
 
     return served._replace(
-        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(choices)),
+        tool_calls=tuple(_served_call(call) for call in combined_stream_tool_calls(choices)),
         finish_reason=next(
             (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
     )
+
+
+def _served_call(call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall) -> Mapping[str, object]:
+    if not isinstance(call, ChatCompletionMessageToolCall):
+        return call.model_dump()
+    arguments: Final = _last_json_value(call.function.arguments)
+    if arguments == call.function.arguments:
+        return call.model_dump()
+    return call.model_copy(update={"function": call.function.model_copy(update={"arguments": arguments})}).model_dump()
+
+
+def _last_json_value(arguments: str) -> str:
+    """A guardrail that replays a streamed MCP auto-run as one chunk joins every round's arguments for a call index, so
+    when the arguments are several JSON values back to back, this call's are the last one."""
+    ends: Final = tuple(
+        takewhile(_is_position, accumulate(repeat(None), partial(_next_json_value_end, arguments), initial=0))
+    )
+    if len(ends) < 3 or arguments[ends[-1] :].strip():
+        return arguments
+    return arguments[ends[-2] : ends[-1]].strip()
+
+
+def _is_position(position: int | None) -> bool:
+    return position is not None
+
+
+def _next_json_value_end(text: str, position: int | None, _: None) -> int | None:
+    if position is None:
+        return None
+    rest: Final = text[position:]
+    start: Final = position + len(rest) - len(rest.lstrip())
+    if start >= len(text):
+        return None
+    try:
+        return _JSON_DECODER.raw_decode(text, start)[1]
+    except ValueError:
+        return None
 
 
 def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
