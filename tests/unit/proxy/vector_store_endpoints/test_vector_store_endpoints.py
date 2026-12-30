@@ -4544,3 +4544,25 @@ async def test_a_personal_keys_user_model_list_limits_its_vector_store_calls_lik
 
     assert response.status_code == expected_status, response.text
     assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_session_skips_its_users_model_list_as_chat_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    session: Final = UserAPIKeyAuth(api_key="hashed-dashboard-session", user_id="personal-key-owner")
+    session.bind_dashboard_session(
+        UserAPIKeyAuth(api_key="hashed-ui-login", user_id="personal-key-owner", team_id="litellm-dashboard")
+    )
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        session,
+        "GET",
+        "/v1/vector_stores",
+        None,
+        users=(LiteLLM_UserTable(user_id="personal-key-owner", models=["claude-qa"]),),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
