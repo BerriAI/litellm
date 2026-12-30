@@ -14,6 +14,7 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
@@ -44,10 +45,27 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
 )
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.proxy.conftest import httpx_transport
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
+
+
+class _StoredSecrets(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="stored-secrets")
+        self.secrets: Final = secrets
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.secrets.get(secret_name)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.secrets.get(secret_name)
 
 
 @pytest.fixture
@@ -360,6 +378,40 @@ class TestOpenAIResponsesAPIConfig:
 
         assert result["tools"] == tools
         assert result["input"] == history
+
+    @pytest.mark.parametrize(
+        "stored_api_base, expected_search_tool",
+        [
+            pytest.param(
+                "https://gateway.example/v1",
+                {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
+                id="another gateway",
+            ),
+            pytest.param("https://api.openai.com/v1", {"type": "tool_search", "execution": "server"}, id="openai"),
+        ],
+    )
+    def test_maps_anthropic_search_tool_only_for_an_openai_api_base_kept_in_a_secret_manager(
+        self, monkeypatch: pytest.MonkeyPatch, stored_api_base: str, expected_search_tool: dict[str, object]
+    ) -> None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.setattr(litellm, "api_base", None)
+        monkeypatch.setattr(litellm, "secret_manager_client", _StoredSecrets({"OPENAI_BASE_URL": stored_api_base}))
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+        deferred: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}, "defer_loading": True}
+
+        result: Final = self.config.transform_responses_api_request(
+            model=self.model,
+            input="Find a tool",
+            response_api_optional_request_params={
+                "tools": [{"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}, deferred]
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert result["tools"] == [expected_search_tool, deferred]
 
     def _transform_tools(self, model: str, tools: list[dict[str, object]], drop_params: bool) -> object:
         return self.config.transform_responses_api_request(
