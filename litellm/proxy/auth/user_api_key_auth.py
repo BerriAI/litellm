@@ -4057,6 +4057,7 @@ async def _authorize_customer_request(
                     request_model,
                     route,
                     member_header=customer_header_names.member_id,
+                    teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                 )
                 user_api_key_auth_obj.customer_hierarchy = bound  # rebind-ok: request state
             elif customer_identity is not None and has_customer:
@@ -4089,6 +4090,7 @@ async def _authorize_customer_request(
                     request_model,
                     route,
                     member_header=customer_header_names.member_id,
+                    teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                 )
                 if fixed_websocket
                 else user_api_key_auth_obj.customer_hierarchy

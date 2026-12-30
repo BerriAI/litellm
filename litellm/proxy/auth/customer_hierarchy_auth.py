@@ -946,6 +946,7 @@ async def resolve_key_bound_customer_hierarchy(
     route: str,
     *,
     member_header: str,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth | None:
     bound_org_id: Final = key_metadata.get("customer_org_id")
     if bound_org_id is None:
@@ -968,6 +969,7 @@ async def resolve_key_bound_customer_hierarchy(
         route,
         key_metadata,
         member_header=member_header,
+        teamless_caller=teamless_caller,
     )
 
 
@@ -981,6 +983,7 @@ async def resolve_bound_customer_team_or_member(
     route: str,
     *,
     member_header: str,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth:
     from litellm.proxy.proxy_server import get_current_spend
 
@@ -1006,6 +1009,7 @@ async def resolve_bound_customer_team_or_member(
         route,
         key_metadata,
         member_header=member_header,
+        teamless_caller=teamless_caller,
     )
 
 

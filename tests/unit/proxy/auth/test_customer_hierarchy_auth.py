@@ -14,6 +14,7 @@ from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, teamless_caller_auth
 from litellm.proxy.auth.customer_hierarchy_auth import (
+    resolve_bound_customer_team_or_member,
     CUSTOMER_MEMBER_ID_HEADER,
     CUSTOMER_ORG_ALIAS_HEADER,
     CUSTOMER_TEAM_ID_HEADER,
@@ -417,6 +418,38 @@ async def test_customer_admission_lets_an_access_group_reach_another_teams_deplo
             _router_with_a_team_deployment_in_a_shared_group(),
             model,
             "/v1/chat/completions",
+            teamless_caller=teamless_caller_auth(key),
+        )
+
+    if allowed:
+        await admit()
+        return
+    with pytest.raises(ProxyException) as exc:
+        await admit()
+    assert exc.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, "model_name_team-b_1234", False), ("team-b", "model_name_team-b_1234", True)],
+)
+async def test_a_key_bound_customer_member_reaches_another_teams_deployment_only_for_that_team(
+    team_id: str | None, model: str, allowed: bool
+) -> None:
+    members: Final = _MemberTable({"member-1": _row(template={"allowed_models": ["nova-group"]})})
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], team_id=team_id)
+
+    async def admit() -> None:
+        await resolve_bound_customer_team_or_member(
+            None,
+            {"customer_member_id": "member-1"},
+            _Prisma(members),
+            UserApiKeyCache(),
+            _router_with_a_team_deployment_in_a_shared_group(),
+            model,
+            "/soniox",
+            member_header=CUSTOMER_MEMBER_ID_HEADER,
             teamless_caller=teamless_caller_auth(key),
         )
 
