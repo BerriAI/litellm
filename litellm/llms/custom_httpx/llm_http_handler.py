@@ -289,6 +289,7 @@ from litellm.utils import (
     ImageResponse,
     ModelResponse,
     ProviderConfigManager,
+    async_post_call_success_deployment_hook,
     async_pre_call_deployment_hook,
 )
 
@@ -915,6 +916,39 @@ def _has_pre_call_deployment_hook(logging_obj: LiteLLMLoggingObj) -> bool:
     return False
 
 
+def _overrides_post_call_deployment_hook(callback: "CustomLogger") -> bool:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    own_classes: Final = type(callback).__mro__[: type(callback).__mro__.index(CustomLogger)]
+    return any("async_post_call_success_deployment_hook" in vars(klass) for klass in own_classes)
+
+
+def _has_post_call_deployment_hook(logging_obj: LiteLLMLoggingObj) -> bool:
+    if any(_overrides_post_call_deployment_hook(cb) for cb in _custom_logger_callbacks(logging_obj)):
+        return True
+    return (
+        Hook.post_deployment_success in CustomLoggerV2.declared_hooks
+        and hook_subscribers(Hook.post_deployment_success, litellm.callbacks, admit=Admit.every_logger).has_v2
+    )
+
+
+def _responses_deployment_request(
+    *,
+    model: str,
+    request_input: str | ResponseInputParam,
+    custom_llm_provider: str,
+    optional_params: Mapping[str, object],
+    litellm_params: GenericLiteLLMParams,
+) -> dict[str, object]:  # mutable-ok: deployment hooks rewrite the request dict they are handed
+    return {
+        **dict(litellm_params),
+        **optional_params,
+        "model": model,
+        "input": request_input,
+        "custom_llm_provider": custom_llm_provider,
+    }
+
+
 def _run_responses_deployment_hook(
     *,
     model: str,
@@ -925,13 +959,13 @@ def _run_responses_deployment_hook(
 ) -> Mapping[str, object]:
     return run_async_function(
         async_pre_call_deployment_hook,
-        {
-            **dict(litellm_params),
-            **optional_params,
-            "model": model,
-            "input": request_input,
-            "custom_llm_provider": custom_llm_provider,
-        },
+        _responses_deployment_request(
+            model=model,
+            request_input=request_input,
+            custom_llm_provider=custom_llm_provider,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+        ),
         CallTypes.responses.value,
         include_v2=True,
     )
@@ -3738,15 +3772,35 @@ class BaseLLMHTTPHandler:
             fake_stream=fake_stream,
             litellm_metadata=litellm_metadata,
         )
-        try:
-            return send(input=input)
-        except BaseLLMException as error:
-            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
-            if retry_input is None:
-                raise
-            _record_rejected_reasoning_recovery(logging_obj, error, model=model)
-            with logging_obj.preserving_original_request_for_replay():
-                return send(input=retry_input)
+
+        def send_with_reasoning_recovery() -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
+            try:
+                return send(input=input)
+            except BaseLLMException as error:
+                retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+                if retry_input is None:
+                    raise
+                _record_rejected_reasoning_recovery(logging_obj, error, model=model)
+                with logging_obj.preserving_original_request_for_replay():
+                    return send(input=retry_input)
+
+        response: Final = send_with_reasoning_recovery()
+        if not isinstance(response, ResponsesAPIResponse) or not _has_post_call_deployment_hook(logging_obj):
+            return response
+        hooked: Final = run_async_function(
+            async_post_call_success_deployment_hook,
+            _responses_deployment_request(
+                model=model,
+                request_input=input,
+                custom_llm_provider=custom_llm_provider,
+                optional_params=response_api_optional_request_params,
+                litellm_params=litellm_params,
+            ),
+            response,
+            CallTypes.responses,
+            include_v2=True,
+        )
+        return hooked if isinstance(hooked, ResponsesAPIResponse) else response
 
     def _sync_response_api_request(
         self,

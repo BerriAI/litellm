@@ -3129,6 +3129,82 @@ class TestFallbackModelLevelGuardrailRunsOnEveryEndpoint:
         assert not any(_EMAIL in body for body in (*primary_bodies, *guarded_bodies))
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "send",
+        [
+            pytest.param(
+                lambda router: asyncio.to_thread(router.responses, model="guarded", input=_PROMPT),
+                id="sync_responses",
+            ),
+            pytest.param(lambda router: router.aresponses(model="guarded", input=_PROMPT), id="async_responses"),
+        ],
+    )
+    async def test_masking_guardrail_restores_the_reply_on_responses(self, send, monkeypatch: pytest.MonkeyPatch):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        import litellm
+
+        received: Final[list[str]] = []
+        masked_reply: Final = {
+            **_PROVIDER_REPLIES["/responses"],
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "[EMAIL]", "annotations": []}],
+                }
+            ],
+        }
+
+        async def provider(request: web.Request) -> web.Response:
+            received.append(await request.text())
+            return web.json_response(masked_reply)
+
+        app: Final = web.Application()
+        app.router.add_post("/{tail:.*}", provider)
+        monkeypatch.setattr(litellm, "callbacks", [_EmailRestoringGuardrail()])
+        async with TestServer(app) as server:
+            router: Final = litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "guarded",
+                        "litellm_params": {
+                            "model": "openai/gpt-5.4-nano",
+                            "api_key": "test-key",
+                            "api_base": f"{server.make_url('')}/v1",
+                            "guardrails": ["restore-email"],
+                        },
+                    }
+                ],
+                num_retries=0,
+            )
+            response: Final = await send(router)
+
+        assert len(received) == 1
+        assert _EMAIL not in received[0]
+        assert response.output_text == _EMAIL
+
+
+class _EmailRestoringGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="restore-email",
+            event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            default_on=False,
+        )
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        data["input"] = str(data["input"]).replace(_EMAIL, "[EMAIL]")
+        return data
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        return type(response).model_validate_json(response.model_dump_json().replace("[EMAIL]", _EMAIL))
+
+
 async def _send_through_fallback(
     model: str,
     send,

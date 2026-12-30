@@ -2329,7 +2329,7 @@ def _unstreamed_when_post_call_guardrails_apply(
 
 
 async def async_post_call_success_deployment_hook(
-    request_data: dict,  # mutable-ok: the attempt's request dict the hooks receive
+    request_data: dict[str, object],  # mutable-ok: the attempt's request dict the hooks receive
     response: object,
     call_type: CallTypes | None,
     *,
